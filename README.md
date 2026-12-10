@@ -24,15 +24,15 @@ scripts/build.sh
 
 The build script downloads and verifies the pinned
 [libvfio-user](https://github.com/nutanix/libvfio-user) source. Run the built
-binary with a socket path and three hexadecimal PCI codes.
+binary with a socket path, vendor ID, device ID, and class code. This example
+uses the GeForce RTX 5090 PCI identity.
 
 ```sh
-build/vfio-test-card .work/card.sock 10de 1ff2 030200
+build/vfio-test-card .work/card.sock 10de 2b85 030000
 ```
 
-This example uses the NVIDIA T400 PCI identity. To test discovery for another
-vendor, pass its PCI IDs and class code. Use a distinct socket path for each
-card and start a new card process for each QEMU connection.
+Use a distinct socket path for each card and start a new card process for each
+QEMU connection.
 
 In the QEMU command for the first VM, add the card to a PCI bus and use
 a shared memory backend, such as `memory-backend-memfd` with `share=on`.
@@ -45,6 +45,28 @@ Here, `fixture` is the ID of a `pcie-root-port` on the QEMU command line. The
 [integration harness](tests/run-libvirt.py) shows the full command, including
 the virtual IOMMU and PCI topology.
 
+## PCI identities
+
+Pass the vendor and device IDs as four hexadecimal digits and the class code
+as six. The class code contains the base class, subclass, and programming
+interface in that order.
+
+| GPU example | Vendor ID | Device ID | Class code |
+| --- | --- | --- | --- |
+| NVIDIA GeForce RTX 5090 | `10de` | `2b85` | `030000` (VGA controller) |
+| NVIDIA T4 | `10de` | `1eb8` | `030200` (3D controller) |
+| AMD Radeon RX 7900 XTX | `1002` | `744c` | `030000` (VGA controller) |
+| AMD Radeon RX 6800 XT | `1002` | `73bf` | `030000` (VGA controller) |
+
+Look up more devices in the
+[NVIDIA Linux driver table](https://download.nvidia.com/XFree86/Linux-x86_64/580.119.02/README/supportedchips.html)
+or the [AMD GPUOpen device table](https://github.com/GPUOpen-Tools/device_info/blob/dff4582fe929ae85e6224a5b4a8761eec4872d18/device_info.cpp).
+
+Multiple models can share a device ID. For a specific card, read its vendor
+and device IDs with `lspci -Dnn` and its full class code from
+`/sys/bus/pci/devices/<address>/class`. See the
+[PCI-SIG class-code table](https://pcisig.com/sites/default/files/files/PCI_Code-ID_r_1_12__v9_Jan_2020.pdf#page=12).
+
 ## Test with libvirt
 
 Use an x86-64 Linux host with access to `/dev/kvm` and QEMU with the
@@ -53,7 +75,7 @@ KVM. The inner VM uses QEMU software emulation.
 
 ```sh
 sudo apt-get install python3 qemu-system-x86 qemu-utils xorriso
-scripts/smoke-test.sh
+scripts/smoke-test.sh --vendor 10de --device 2b85 --class-code 030000
 ```
 
 The script downloads a pinned Ubuntu 26.04 minimal image and boots a temporary
@@ -70,18 +92,45 @@ scripts/smoke-test.sh --vendor 1002 --device 73bf --class-code 030000
 
 ## Use in GitHub Actions
 
-Install the build dependencies on the runner, then add the composite action
-to your workflow. The action builds the card and exposes the binary path to
-later steps.
+Install the build dependencies on the runner and add the composite action to
+your workflow. Use its `binary-path` output to start the card. Pass the PCI
+values as arguments in the step that runs your QEMU tests. Quote each value in
+YAML to preserve its hexadecimal digits and leading zeros.
 
 ```yaml
 - uses: CheapGPU/vfio-test-card@main
   id: fixture
-- name: Check the fixture binary
+- name: Run QEMU tests with a GeForce RTX 5090 identity
+  shell: bash
   env:
     VFIO_TEST_CARD: ${{ steps.fixture.outputs.binary-path }}
-  run: test -x "$VFIO_TEST_CARD"
+    PCI_VENDOR_ID: '10de'
+    PCI_DEVICE_ID: '2b85'
+    PCI_CLASS_CODE: '030000'
+  run: |
+    socket_dir=$(mktemp -d)
+    socket="$socket_dir/card.sock"
+    "$VFIO_TEST_CARD" "$socket" "$PCI_VENDOR_ID" "$PCI_DEVICE_ID" "$PCI_CLASS_CODE" &
+    card_pid=$!
+    cleanup() {
+      kill "$card_pid" 2>/dev/null || true
+      wait "$card_pid" 2>/dev/null || true
+      rm -rf "$socket_dir"
+    }
+    trap cleanup EXIT
+    for _ in {1..50}; do
+      if test -S "$socket"; then
+        break
+      fi
+      kill -0 "$card_pid"
+      sleep 0.1
+    done
+    test -S "$socket"
+    ./ci/run-qemu-tests.sh "$socket"
 ```
+
+Replace `./ci/run-qemu-tests.sh` with your test command. Use the socket path
+passed to the command for the QEMU `vfio-user-pci` device.
 
 Pin the action to a commit SHA for reproducible builds. The
 [CI workflow](.github/workflows/ci.yml) shows how to install the dependencies
