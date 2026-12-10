@@ -129,7 +129,8 @@ for cycle in 1 2; do
     while virsh domstate "$guest_domain" >/dev/null 2>&1; do
         if [ "$elapsed" -ge 90 ]; then
             echo "Guest did not power off" >&2
-            cat "$positive_logs" >&2
+            cat "$positive_logs" >&2 || true
+            virsh destroy "$guest_domain" || true
             exit 1
         fi
         elapsed=$((elapsed + 1))
