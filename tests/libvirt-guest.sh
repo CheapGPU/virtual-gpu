@@ -25,14 +25,8 @@ for pci in "$devices"/*; do
         [ "$(cat "$pci/class")" = "0x$class" ] || continue
     group=$(readlink -f "$pci/iommu_group")
     test -d "$group/devices"
-    set --
-    for member in "$group"/devices/*; do
-        case "$(cat "$member/class")" in
-            0x0604*) ;; # PCI bridges do not need to bind to vfio-pci.
-            *) set -- "$@" "$member" ;;
-        esac
-    done
-    printf 'VFIO_TEST_CARD_GROUP device=%s group=%s endpoints=%s\n' \
+    set -- "$group"/devices/*
+    printf 'VFIO_TEST_CARD_GROUP device=%s group=%s members=%s\n' \
         "$(basename "$pci")" "$(basename "$group")" "$#"
     if [ "$#" -eq 1 ]; then
         test -z "$isolated"

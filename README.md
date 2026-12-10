@@ -41,7 +41,7 @@ a shared memory backend, such as `memory-backend-memfd` with `share=on`.
 -device '{"driver":"vfio-user-pci","bus":"fixture","socket":{"type":"unix","path":".work/card.sock"}}'
 ```
 
-Here, `fixture` is the ID of a `pcie-pci-bridge` on the QEMU command line. The
+Here, `fixture` is the ID of a `pcie-root-port` on the QEMU command line. The
 [integration harness](tests/run-libvirt.py) shows the full command, including
 the virtual IOMMU and PCI topology.
 
@@ -57,10 +57,10 @@ scripts/smoke-test.sh
 ```
 
 The script downloads a pinned Ubuntu 24.04 minimal image and boots a temporary
-VM. The VM installs libvirt and runs two attach, boot, and release cycles for an
-isolated card. It also checks that VFIO rejects a second card whose IOMMU group
-contains an active network device. All VFIO operations run inside the temporary
-VM.
+VM. The VM installs libvirt and runs two attach, boot, and release cycles for a
+card alone in its IOMMU group. It also checks that VFIO rejects a second card
+whose IOMMU group contains an active network device. All VFIO operations run
+inside the temporary VM.
 
 To test another PCI identity, supply its codes to the smoke test.
 

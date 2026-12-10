@@ -88,15 +88,17 @@ def run(work, image, identity):
         for i in (1, 2):
             socket = f"card{i}.sock"
             start_card(stack, work, socket, identity)
-            qemu += [
-                "-device", f"pcie-root-port,id=root{i},chassis={i},slot={i}",
-                "-device", f"pcie-pci-bridge,bus=root{i},id=pci{i}",
-                "-device", json.dumps({
-                    "driver": "vfio-user-pci", "bus": f"pci{i}", "addr": "0.0",
-                    "socket": {"type": "unix", "path": socket},
-                }),
-            ]
-        qemu += ["-device", "e1000,bus=pci2,addr=1.0"]
+            bus = f"root{i}"
+            qemu += ["-device", f"pcie-root-port,id={bus},chassis={i},slot={i}"]
+            if i == 2:
+                # Conventional PCI aliases the card and NIC into the same group.
+                qemu += ["-device", f"pcie-pci-bridge,bus={bus},id=shared"]
+                bus = "shared"
+            qemu += ["-device", json.dumps({
+                "driver": "vfio-user-pci", "bus": bus, "addr": "0.0",
+                "socket": {"type": "unix", "path": socket},
+            })]
+        qemu += ["-device", "e1000,bus=shared,addr=1.0"]
         console = work / "supplier.log"
         try:
             with console.open("w") as output:
