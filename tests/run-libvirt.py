@@ -112,7 +112,7 @@ def run(work, image, identity):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("image", type=pathlib.Path, help="Ubuntu 24.04 minimal amd64 qcow2 image")
+    parser.add_argument("image", type=pathlib.Path, help="Ubuntu 26.04 minimal amd64 qcow2 image")
     parser.add_argument("--vendor", default="10de", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--device", default="1ff2", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--class-code", default="030200", type=lambda x: pci_hex(x, 6))

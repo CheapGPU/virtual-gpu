@@ -87,6 +87,8 @@ write_domain() {
     <initrd>$scratch/initrd</initrd>
     <cmdline>console=ttyS0 quiet panic=1</cmdline>
   </os>
+  <!-- The test kernel needs ACPI to power the guest off. -->
+  <features><acpi/></features>
   <on_poweroff>destroy</on_poweroff>
   <on_crash>destroy</on_crash>
   <devices>
@@ -125,7 +127,12 @@ for cycle in 1 2; do
     virsh create "$scratch/domain.xml"
     elapsed=0
     while virsh domstate "$guest_domain" >/dev/null 2>&1; do
-        test "$elapsed" -lt 90
+        if [ "$elapsed" -ge 90 ]; then
+            echo "Guest did not power off" >&2
+            cat "$positive_logs" >&2 || true
+            virsh destroy "$guest_domain" || true
+            exit 1
+        fi
         elapsed=$((elapsed + 1))
         sleep 1
     done

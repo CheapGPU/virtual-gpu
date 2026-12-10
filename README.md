@@ -56,7 +56,7 @@ sudo apt-get install python3 qemu-system-x86 qemu-utils xorriso
 scripts/smoke-test.sh
 ```
 
-The script downloads a pinned Ubuntu 24.04 minimal image and boots a temporary
+The script downloads a pinned Ubuntu 26.04 minimal image and boots a temporary
 VM. The VM installs libvirt and runs two attach, boot, and release cycles for a
 card alone in its IOMMU group. It also checks that VFIO rejects a second card
 whose IOMMU group contains an active network device. All VFIO operations run
