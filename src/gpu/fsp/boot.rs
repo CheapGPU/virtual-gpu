@@ -9,6 +9,7 @@ use sha2::{Digest, Sha384};
 use crate::dma::DmaMappings;
 use crate::gpu::Model;
 
+mod gb100;
 mod gh100;
 
 // Packed NVDM_PAYLOAD_COT from NVIDIA 580.196.07's kern_fsp_cot_payload.h.
@@ -87,6 +88,9 @@ impl BootInputs {
         match model {
             Model::Gb202 => {
                 CotRequest::decode(payload, 2)?.read_inputs(dma, &GB202_FMC_IMAGES, verify_p384)
+            }
+            Model::Gb100 => {
+                CotRequest::decode(payload, 2)?.read_inputs(dma, &gb100::IMAGES, verify_p384)
             }
             Model::Gh100 => {
                 CotRequest::decode(payload, 1)?.read_inputs(dma, &gh100::IMAGES, verify_rsa_pss)

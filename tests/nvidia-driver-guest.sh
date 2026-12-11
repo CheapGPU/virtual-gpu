@@ -3,6 +3,7 @@ set -eu
 
 case "$1" in
   gb202) expected='NVIDIA GeForce RTX 5090' ;;
+  gb100) expected='NVIDIA B200' ;;
   gh100) expected='NVIDIA H100 80GB HBM3' ;;
   *) printf 'Unknown NVIDIA model: %s\n' "$1" >&2; exit 2 ;;
 esac

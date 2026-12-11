@@ -100,8 +100,8 @@ impl CopyChannel {
     }
 
     pub(super) fn token(self) -> u32 {
-        // GB202 sets SUBMIT_TO_ESCHED. GH100 uses the GA100 runlist/channel token.
-        let esched = u32::from(self.model == Model::Gb202) << 30;
+        // Blackwell sets SUBMIT_TO_ESCHED. GH100 uses the GA100 runlist/channel token.
+        let esched = u32::from(matches!(self.model, Model::Gb100 | Model::Gb202)) << 30;
         esched | (RUNLIST_ID << 16) | self.id
     }
 
@@ -128,7 +128,7 @@ impl CopyChannel {
             // and points it at the next method block. The host semaphore
             // carries that same next index.
             let slot = match self.model {
-                Model::Gb202 => self.get,
+                Model::Gb100 | Model::Gb202 => self.get,
                 Model::Gh100 => next,
             };
             let mut entry = [0; 8];

@@ -4,7 +4,8 @@ Run GPU driver and management software tests in QEMU on a CPU-only Linux host.
 Virtual GPU implements PCI device models in userspace and connects them to QEMU
 through [vfio-user](https://www.qemu.org/docs/master/system/devices/vfio-user.html).
 
-The [GB202 model](docs/gb202.md) presents a GeForce RTX 5090 and the
+The [GB202 model](docs/gb202.md) presents a GeForce RTX 5090. The
+[GB100 model](docs/gb100.md) presents an NVIDIA B200 and the
 [GH100 model](docs/gh100.md) presents an H100 80GB HBM3. The
 [LS10 model](docs/nvswitch.md) presents a third-generation NVSwitch.
 The `driver` test boots one Ubuntu 26.04 VM and installs the stock NVIDIA
@@ -32,8 +33,8 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu
 ```
 
 The smoke test checks the Ubuntu image against its pinned checksum. The VM
-installs packages from the Ubuntu Azure HTTPS archive. Add `--model gh100`
-for the H100 driver test, `--model ls10` for standalone NVSwitch, or
+installs packages from the Ubuntu Azure HTTPS archive. Add `--model gb100`
+for the B200 driver test, `--model gh100` for H100, `--model ls10` for standalone NVSwitch, or
 `--model hgx-h100` for H100 Fabric Manager. Use `--model cx7-bridge` for the
 ConnectX-7 management function. To run a nested test,
 use `--profile vfio-passthrough --model gb202` for the RTX 5090 layout, or
@@ -50,8 +51,8 @@ to `/dev/kvm`. See the [CI workflow](.github/workflows/ci.yml) for an Ubuntu
 - uses: CheapGPU/virtual-gpu@main
 ```
 
-Select `model: hgx-h100` to test Fabric Manager. Use `model: gh100` for a
-single H100, `model: ls10` for a standalone NVSwitch, or `model: cx7-bridge`
+Select `model: hgx-h100` to test Fabric Manager. Use `model: gb100` for a
+single B200, `model: gh100` for a single H100, `model: ls10` for a standalone NVSwitch, or `model: cx7-bridge`
 for the ConnectX-7 management function.
 
 ```yaml
