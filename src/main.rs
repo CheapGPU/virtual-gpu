@@ -7,7 +7,7 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
 mod cx7;
@@ -18,7 +18,10 @@ mod nvswitch;
 mod pci;
 
 use cx7::Cx7;
-use fabric::{HgxH100, GPU_COUNT, SWITCH_COUNT};
+use fabric::{
+    management::{ManagementPort, Qm3Subnet},
+    Hgx, HgxFabric, GPU_COUNT,
+};
 use gpu::Model;
 use nvswitch::Ls10;
 use pci::{Device, PciIdentity, Profile};
@@ -42,18 +45,41 @@ where
     T::try_from(u32::from_str_radix(digits, 16).map_err(|_| error())?).map_err(|_| error())
 }
 
-fn run_hgx_h100(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let board = Arc::new(HgxH100::default());
-    let mut endpoints = Vec::with_capacity(GPU_COUNT + SWITCH_COUNT);
-    for index in 0..GPU_COUNT + SWITCH_COUNT {
+fn run_hgx(directory: &Path, layout: Hgx) -> Result<(), Box<dyn std::error::Error>> {
+    let board = Arc::new(HgxFabric::new(layout));
+    let model = match layout {
+        Hgx::H100 => Model::Gh100,
+        Hgx::B200 => Model::Gb100,
+    };
+    let subnet = match layout {
+        Hgx::H100 => None,
+        Hgx::B200 => Some(Arc::new(Mutex::new(Qm3Subnet::new(Arc::clone(&board))))),
+    };
+    let count = GPU_COUNT + layout.switch_count();
+    let mut endpoints = Vec::with_capacity(count);
+    for index in 0..count {
         let device = if index < GPU_COUNT {
-            let mut gpu = Device::new(Profile::Nvidia(Model::Gh100), Model::Gh100.identity())?;
+            let mut gpu = Device::new(Profile::Nvidia(model), model.identity())?;
             gpu.connect_gpu(board.gpu(index));
             gpu
         } else {
-            let mut switch = Device::new(Profile::Ls10, Ls10::IDENTITY)?;
-            switch.connect_switch(board.switch(index - GPU_COUNT));
-            switch
+            let switch = board.switch(index - GPU_COUNT);
+            match layout {
+                Hgx::H100 => {
+                    let mut device = Device::new(Profile::Ls10, Ls10::IDENTITY)?;
+                    device.connect_switch(switch);
+                    device
+                }
+                Hgx::B200 => {
+                    let mut device = Device::new(Profile::Cx7, Cx7::IDENTITY)?;
+                    let management = ManagementPort::B200 {
+                        subnet: Arc::clone(subnet.as_ref().unwrap()),
+                        index: index - GPU_COUNT,
+                    };
+                    device.connect_management(switch, management)?;
+                    device
+                }
+            }
         };
         let socket = directory.join(format!("card{}.sock", index + 1));
         let server = vfio_user::Server::new(&socket, true, device.irqs(), device.regions())?;
@@ -100,7 +126,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Model::Gb100.identity(),
         ),
         [flag, directory] if flag == "--hgx-h100" => {
-            return run_hgx_h100(Path::new(directory));
+            return run_hgx(Path::new(directory), Hgx::H100);
+        }
+        [flag, directory] if flag == "--hgx-b200" => {
+            return run_hgx(Path::new(directory), Hgx::B200);
         }
         [flag, socket] if flag == "--ls10" => (socket, Profile::Ls10, Ls10::IDENTITY),
         [flag, socket] if flag == "--cx7-bridge" => (socket, Profile::Cx7, Cx7::IDENTITY),
@@ -120,7 +149,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Usage: virtual-gpu SOCKET VENDOR_ID DEVICE_ID CLASS_CODE\n       virtual-gpu --gb202|--gb100|--gh100|--ls10|--cx7-bridge SOCKET\n       virtual-gpu --hgx-h100 SOCKET_DIRECTORY",
+                "Usage: virtual-gpu SOCKET VENDOR_ID DEVICE_ID CLASS_CODE\n       virtual-gpu --gb202|--gb100|--gh100|--ls10|--cx7-bridge SOCKET\n       virtual-gpu --hgx-h100|--hgx-b200 SOCKET_DIRECTORY",
             )
             .into());
         }

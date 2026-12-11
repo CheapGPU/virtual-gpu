@@ -26,7 +26,10 @@ pub(super) const ENABLE_LINKS: u32 = 0x2080_303a;
 pub(super) const REMOVE_MAPPINGS: u32 = 0x2080_0a5f;
 pub(super) const GET_RX_LINK_MASK: u32 = 0x2080_0a85;
 
-const NVLINK_4_0: u32 = 7;
+const GET_POWER_STATE: u32 = 0x2080_300e;
+const GET_NVLE_LIDS: u32 = 0x2080_308d;
+const REPLAY_SUPPRESSED_ERRORS: u32 = 0x2080_0b01;
+
 const LINKS_PER_IOCTRL: usize = 6;
 const IOCTRL_COUNT: usize = GPU_LINKS / LINKS_PER_IOCTRL;
 
@@ -40,7 +43,7 @@ pub(super) struct LinkState {
 
 pub(super) fn size(command: u32) -> Option<usize> {
     match command {
-        GET_MODULE_INFO => Some(8),
+        GET_MODULE_INFO | GET_POWER_STATE => Some(8),
         ALI_ENABLED => Some(1),
         GET_PORT_EVENTS => Some(24 + 64 * 24),
         CORE_CALLBACK => Some(64),
@@ -55,21 +58,26 @@ pub(super) fn size(command: u32) -> Option<usize> {
         GET_DEVICE_INFO => Some(1056),
         GET_IOCTRL_INFO => Some(32),
         GET_RX_LINK_MASK => Some(264),
-        REMOVE_MAPPINGS => Some(12),
+        REMOVE_MAPPINGS | GET_NVLE_LIDS => Some(12),
         SYNC_LINK_MASKS => Some(176),
-        ENABLE_LINKS => Some(0),
+        ENABLE_LINKS | REPLAY_SUPPRESSED_ERRORS => Some(0),
         PROCESS_DISABLED_LINKS => Some(32),
         _ => None,
     }
 }
 
 pub(super) fn status(command: u32, request: &[u8], gpu: Option<&GpuEndpoint>) -> u32 {
-    if gpu.is_none() {
+    let Some(gpu) = gpu else {
         return NV_ERR_NOT_SUPPORTED;
-    }
+    };
     match command {
+        GET_NVLE_LIDS if gpu.nvle_lids().is_none() => super::NV_ERR_INVALID_STATE,
         REMOVE_MAPPINGS if !matches!(word(request, 0), 1..=3) || request[8] > 1 => {
             NV_ERR_INVALID_ARGUMENT
+        }
+        GET_POWER_STATE if word(request, 0) as usize >= GPU_LINKS => NV_ERR_INVALID_ARGUMENT,
+        GET_POWER_STATE if gpu.trained_links() & (1 << word(request, 0)) == 0 => {
+            super::NV_ERR_INVALID_STATE
         }
         GET_IOCTRL_INFO if word(request, 0) as usize >= IOCTRL_COUNT => NV_ERR_INVALID_ARGUMENT,
         CORE_CALLBACK | REMOTE_LOCAL_SID | UPDATE_LINK_CONNECTION
@@ -101,6 +109,12 @@ pub(super) fn encode(
     state: &mut LinkState,
 ) {
     match command {
+        GET_NVLE_LIDS => {
+            let (clid, alid) = gpu.nvle_lids().unwrap();
+            put_word(response, 0, word(request, 0));
+            put_word(response, 4, clid);
+            put_word(response, 8, u32::from(alid));
+        }
         GET_MODULE_INFO => {
             put_word(response, 0, u32::from(gpu.module()));
             response[4] = 1; // NVSWITCH_SUPPORTED.
@@ -195,7 +209,7 @@ pub(super) fn encode(
             response[4] = IOCTRL_COUNT as u8;
             put_word(response, 8, IOCTRL_COUNT as u32);
             put_word(response, 16, GPU_LINK_MASK);
-            put_word(response, 24, NVLINK_4_0);
+            put_word(response, 24, gpu.nvlink_version());
             put_word(response, 28, GPU_LINKS as u32);
             for (link, record) in response[32..]
                 .chunks_exact_mut(16)
@@ -207,7 +221,7 @@ pub(super) fn encode(
                 put_word(record, 4, (link / LINKS_PER_IOCTRL) as u32);
                 record[8] = (link & !1) as u8; // PLL master.
                 record[9] = (link | 1) as u8; // PLL slave.
-                put_word(record, 12, NVLINK_4_0);
+                put_word(record, 12, gpu.nvlink_version());
             }
         }
         GET_IOCTRL_INFO => {
@@ -216,7 +230,7 @@ pub(super) fn encode(
             put_word(response, 4, ioctrl);
             put_word(response, 8, (1 << LINKS_PER_IOCTRL) - 1);
             put_word(response, 12, ioctrl * LINKS_PER_IOCTRL as u32);
-            put_word(response, 24, NVLINK_4_0);
+            put_word(response, 24, gpu.nvlink_version());
         }
         SYNC_LINK_MASKS => {
             // Preserve the input fields through bridgedLinkMasks.
@@ -239,6 +253,12 @@ pub(super) fn encode(
             response[24] = request[24];
         }
         ENABLE_LINKS => gpu.enable_links(GPU_LINK_MASK & !state.disabled),
+        GET_POWER_STATE => {
+            response[..4].copy_from_slice(&request[..4]);
+            put_word(response, 4, 0); // Trained links are in the active L0 state.
+        }
+        // The modeled links have no boot-time errors to replay.
+        REPLAY_SUPPRESSED_ERRORS => {}
         GET_RX_LINK_MASK => {
             let links = gpu.trained_links();
             put_word(response, 0, links);

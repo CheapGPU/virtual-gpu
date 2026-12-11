@@ -1,0 +1,600 @@
+/* SPDX-License-Identifier: MIT */
+
+use std::collections::BTreeMap;
+use std::io;
+use std::sync::{Arc, Mutex};
+
+use super::*;
+use crate::fabric::inband::PROBE_RESPONSE_SIZE;
+use crate::fabric::{GpuEndpoint, HgxFabric, B200_PORTS, GPU_COUNT, GPU_LINKS};
+
+const SWITCHES: usize = 2;
+pub(super) const CX7_LINK: u8 = 73;
+pub(super) const SWITCH_LINK: u8 = 74;
+const ANYCAST_LID_INFO: u16 = 0xff89;
+const ANYCAST_LID_ENTRIES: usize = 2;
+const EXTENDED_NODE_INFO_CAP: u32 = 1 << 13;
+const NVLINK_MGMT_CLASS: u8 = 0x0f;
+const CLASS_PORT_INFO: u16 = 1;
+const GPU_PROBE_REQUEST: u16 = 0x12;
+const GPU_PROBE_RESPONSE: u16 = 0x13;
+const GPU_UNICAST_REMAP: u16 = 0x14;
+const GPU_GENERAL_INFO: u16 = 0x18;
+const GPU_PORT_ENTRIES: u16 = 0x19;
+const GB100_ARCH: u32 = 0x1a0; // NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_GB100.
+const ALID_MASK: u32 = 0x000f_ffff;
+const GPU_GUID_BASE: u64 = 0x0200_0000_0000_0200;
+
+#[derive(Default)]
+pub(crate) struct Standalone {
+    host: Port,
+    switch: ManagementSwitch,
+}
+
+pub(crate) enum ManagementPort {
+    Standalone(Box<Standalone>),
+    B200 {
+        subnet: Arc<Mutex<Qm3Subnet>>,
+        index: usize,
+    },
+}
+
+impl Default for ManagementPort {
+    fn default() -> Self {
+        Self::Standalone(Box::default())
+    }
+}
+
+impl ManagementPort {
+    pub(crate) fn host<T>(&mut self, access: impl FnOnce(&mut Port) -> T) -> T {
+        match self {
+            Self::Standalone(device) => access(&mut device.host),
+            Self::B200 { subnet, index } => access(&mut subnet.lock().unwrap().hosts[*index]),
+        }
+    }
+
+    pub(crate) fn smp(&mut self, request: &[u8; MAD_SIZE]) -> Option<[u8; MAD_SIZE]> {
+        match self {
+            Self::Standalone(device) => device.switch.smp(request),
+            Self::B200 { subnet, index } => subnet.lock().unwrap().smp(*index, request),
+        }
+    }
+
+    pub(crate) fn gsi(&mut self, lid: u16, packet: &[u8; MAD_SIZE]) -> Option<[u8; MAD_SIZE]> {
+        let Self::B200 { subnet, index } = self else {
+            return None;
+        };
+        subnet.lock().unwrap().gsi(*index, lid, packet)
+    }
+
+    pub(crate) fn deliver_probe(
+        &self,
+        receive: impl FnMut(u16, &[u8; MAD_SIZE]) -> io::Result<bool>,
+    ) -> io::Result<()> {
+        if let Self::B200 { subnet, index } = self {
+            subnet.lock().unwrap().deliver_probe(*index, receive)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reset(&mut self) {
+        match self {
+            Self::Standalone(device) => **device = Standalone::default(),
+            Self::B200 { subnet, index } => {
+                let mut subnet = subnet.lock().unwrap();
+                subnet.hosts[*index] = Port::management_host(*index as u8);
+                subnet.switches[*index] = ManagementSwitch::qm3(*index as u8);
+            }
+        }
+    }
+}
+
+pub(crate) struct Qm3Subnet {
+    hosts: [Port; SWITCHES],
+    switches: [ManagementSwitch; SWITCHES],
+    gpus: [GpuNode; GPU_COUNT],
+    board: Arc<HgxFabric>,
+    manager: Option<usize>,
+}
+
+impl Qm3Subnet {
+    pub(crate) fn new(board: Arc<HgxFabric>) -> Self {
+        Self {
+            board,
+            manager: None,
+            hosts: std::array::from_fn(|index| Port::management_host(index as u8)),
+            switches: std::array::from_fn(|index| ManagementSwitch::qm3(index as u8)),
+            gpus: std::array::from_fn(GpuNode::new),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Target {
+    Cx7(usize),
+    Switch(usize),
+    Gpu(usize),
+}
+
+impl Target {
+    fn peer(self, port: u8) -> Option<(Self, u8)> {
+        match (self, port) {
+            (Self::Cx7(index), 1) => Some((Self::Switch(index), CX7_LINK)),
+            (Self::Switch(index), CX7_LINK) => Some((Self::Cx7(index), 1)),
+            (Self::Switch(index), SWITCH_LINK) => Some((Self::Switch(1 - index), SWITCH_LINK)),
+            (Self::Switch(index), port @ 1..=72) => {
+                B200_PORTS.iter().enumerate().find_map(|(module, ports)| {
+                    ports
+                        .iter()
+                        .position(|&link| link == (index as u8, port))
+                        .map(|link| (Self::Gpu(module), link as u8 + 1))
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Qm3Subnet {
+    fn deliver_probe(
+        &mut self,
+        root: usize,
+        mut receive: impl FnMut(u16, &[u8; MAD_SIZE]) -> io::Result<bool>,
+    ) -> io::Result<()> {
+        if self.manager != Some(root) || self.hosts[root].lid == 0 {
+            return Ok(());
+        }
+        for index in 0..GPU_COUNT {
+            let endpoint = self.board.gpu(index);
+            let Some(inband) = endpoint.pending_probe() else {
+                continue;
+            };
+            let Some((lid, pkey)) = self.probe_source(root, index, endpoint.trained_links()) else {
+                continue;
+            };
+            let gpu = &mut self.gpus[index];
+            let request_id = u64::from_le_bytes(inband[2..10].try_into().unwrap());
+            if gpu.sent_probe == Some(request_id) {
+                continue;
+            }
+            let packet = gpu.probe_mad(request_id, &inband[28..], pkey);
+            if !receive(lid, &packet)? {
+                break;
+            }
+            log::debug!("CX7 delivered GB100 fabric probe from PLID {lid:#06x}");
+            gpu.sent_probe = Some(request_id);
+        }
+        Ok(())
+    }
+
+    fn probe_source(&self, root: usize, gpu: usize, trained: u32) -> Option<(u16, u16)> {
+        let manager_lid = usize::from(self.hosts[root].lid);
+        self.gpus[gpu]
+            .ports
+            .iter()
+            .zip(B200_PORTS[gpu])
+            .enumerate()
+            .find_map(|(index, (port, (switch, _)))| {
+                let switch = usize::from(switch);
+                let exit = if switch == root {
+                    CX7_LINK
+                } else {
+                    SWITCH_LINK
+                };
+                let reachable = trained & (1 << index) != 0
+                    && port.state == 4
+                    && port.lid != 0
+                    && self.switches[switch].lft.get(manager_lid) == Some(&exit);
+                if !reachable {
+                    return None;
+                }
+                self.gpus[gpu]
+                    .partition
+                    .filter(|pkey| port.pkeys.contains(pkey))
+                    .map(|pkey| (port.lid, pkey))
+            })
+    }
+
+    fn gsi(&mut self, root: usize, lid: u16, packet: &[u8; MAD_SIZE]) -> Option<[u8; MAD_SIZE]> {
+        let board = Arc::clone(&self.board);
+        let gpu = self.route_gpu(root, lid)?;
+        let endpoint = board.gpu(usize::from(gpu.module));
+        gpu.gsi(packet, &endpoint)
+    }
+
+    fn route_gpu(&mut self, mut index: usize, lid: u16) -> Option<&mut GpuNode> {
+        if lid == 0 {
+            return None;
+        }
+        // A packet can cross the inter-switch link once before reaching a GPU.
+        for _ in 0..SWITCHES {
+            let switch = &self.switches[index];
+            let port = *switch.lft.get(usize::from(lid))?;
+            let (target, ingress) = Target::Switch(index).peer(port)?;
+            match target {
+                Target::Switch(next) => index = next,
+                Target::Gpu(module) => {
+                    let gpu = &mut self.gpus[module];
+                    let port = &gpu.ports[usize::from(ingress - 1)];
+                    return (port.lid == lid
+                        || gpu
+                            .anycast_lids
+                            .iter()
+                            .any(|&entry| entry & ALID_MASK == u32::from(lid)))
+                    .then_some(gpu);
+                }
+                Target::Cx7(_) => return None,
+            }
+        }
+        None
+    }
+
+    fn smp(&mut self, root: usize, packet: &[u8; MAD_SIZE]) -> Option<[u8; MAD_SIZE]> {
+        let message = Request::parse(packet)?;
+        let hops = usize::from(packet[7]);
+        if packet[1] != SUBNET_DIRECTED_ROUTE || packet[6] != 1 || !(1..64).contains(&hops) {
+            return None;
+        }
+        let mut target = Target::Cx7(root);
+        let mut ingress = 0;
+        let mut return_path = [0; 64];
+        for hop in 1..=hops {
+            // A channel adapter (including GB100) can terminate an SMP.
+            // Only a switch can forward it to another hop.
+            if hop != 1 && !matches!(target, Target::Switch(_)) {
+                return None;
+            }
+            (target, ingress) = target.peer(packet[128 + hop])?;
+            return_path[hop] = ingress;
+        }
+        let result = match target {
+            Target::Cx7(index) => self.hosts[index].host_attribute(message),
+            Target::Switch(index) => self.switches[index].attribute(message, ingress),
+            Target::Gpu(index) => self.gpus[index].attribute(message, ingress),
+        };
+        if result.is_ok() && message.attribute == FABRIC_MANAGER_INFO && message.set {
+            self.manager = (packet[64 + 7] != 0).then_some(root);
+        }
+        let mut response = message.reply(result);
+        response[193..193 + hops].copy_from_slice(&return_path[1..=hops]);
+        Some(response)
+    }
+}
+
+struct GpuNode {
+    module: u8,
+    guid: u64,
+    ports: [Port; GPU_LINKS],
+    anycast_lids: [u32; ANYCAST_LID_ENTRIES],
+    anycast_lid_top: u8,
+    sent_probe: Option<u64>,
+    partition: Option<u16>,
+    remap: BTreeMap<(u8, u16), [u8; 10]>,
+}
+
+impl GpuNode {
+    fn new(index: usize) -> Self {
+        let guid = GPU_GUID_BASE + (index as u64) * 0x20;
+        Self {
+            module: index as u8,
+            guid,
+            anycast_lids: [0; ANYCAST_LID_ENTRIES],
+            anycast_lid_top: 0,
+            sent_probe: None,
+            partition: None,
+            remap: BTreeMap::new(),
+            ports: std::array::from_fn(|link| Port {
+                node_guid: guid,
+                cap_flags: HIERARCHY_INFO_CAP,
+                port_guid: guid + link as u64 + 1,
+                ..Port::default()
+            }),
+        }
+    }
+
+    fn anycast_lid(&self) -> Option<u16> {
+        self.anycast_lids.iter().find_map(|&entry| {
+            let lid = u16::try_from(entry & ALID_MASK).ok()?;
+            (lid != 0).then_some(lid)
+        })
+    }
+
+    fn probe_mad(&self, request_id: u64, inband: &[u8], pkey: u16) -> [u8; MAD_SIZE] {
+        // The Blackwell NVLink management class carries the probe in a MAD.
+        // The integer fields in the MAD are in network byte order.
+        let mut packet = [0; MAD_SIZE];
+        packet[..4].copy_from_slice(&[1, NVLINK_MGMT_CLASS, 1, 2]);
+        packet[8..16].copy_from_slice(&request_id.to_be_bytes());
+        packet[16..18].copy_from_slice(&GPU_PROBE_REQUEST.to_be_bytes());
+        let payload = &mut packet[24..];
+        payload[4] = self.module;
+        payload[6..8].copy_from_slice(&2u16.to_be_bytes());
+        payload[0x10..0x18].copy_from_slice(&self.guid.to_be_bytes());
+        payload[0x18..0x20].copy_from_slice(&request_id.to_be_bytes());
+        payload[0x20..0x28]
+            .copy_from_slice(&u64::from_le_bytes(inband[..8].try_into().unwrap()).to_be_bytes());
+        payload[0x28..0x38].copy_from_slice(&inband[9..25]);
+        payload[0x38] = self.module;
+        payload[0x3c..0x40].copy_from_slice(&GB100_ARCH.to_be_bytes());
+        payload[0x40..0x44]
+            .copy_from_slice(&u32::from_le_bytes(inband[41..45].try_into().unwrap()).to_be_bytes());
+        for (new, old) in [(0x44, 25), (0x4c, 33)] {
+            payload[new..new + 8].copy_from_slice(
+                &u64::from_le_bytes(inband[old..old + 8].try_into().unwrap()).to_be_bytes(),
+            );
+        }
+        payload[0x58..0x5b].copy_from_slice(&inband[45..48]);
+        payload[0x5b..0x5d].copy_from_slice(&pkey.to_be_bytes());
+        packet
+    }
+
+    fn gsi(&mut self, packet: &[u8; MAD_SIZE], endpoint: &GpuEndpoint) -> Option<[u8; MAD_SIZE]> {
+        let attribute = half(packet, 16);
+        if packet[..3] != [1, NVLINK_MGMT_CLASS, 1] {
+            return None;
+        }
+        let mut response = *packet;
+        response[3] = 0x81;
+        response[4..6].fill(0);
+        response[24..].fill(0);
+        match (attribute, packet[3]) {
+            (CLASS_PORT_INFO, 1) => {
+                response[24..26].copy_from_slice(&[1, 1]);
+                response[64..72].copy_from_slice(&self.guid.to_be_bytes());
+            }
+            (GPU_GENERAL_INFO, 1) => self.general_info(&mut response),
+            (GPU_PORT_ENTRIES, 1) => self.port_entries(&mut response),
+            (GPU_UNICAST_REMAP, 1 | 2) => self.unicast_remap(packet, &mut response),
+            (GPU_PROBE_RESPONSE, 2) => {
+                if !self.probe_response(&packet[24..], endpoint) {
+                    response[5] = INVALID_FIELD;
+                }
+            }
+            _ => response[5] = UNSUPPORTED,
+        }
+        Some(response)
+    }
+
+    fn probe_response(&self, payload: &[u8], endpoint: &GpuEndpoint) -> bool {
+        let word = |offset| u32::from_be_bytes(payload[offset..offset + 4].try_into().unwrap());
+        let wide = |offset| u64::from_be_bytes(payload[offset..offset + 8].try_into().unwrap());
+        let request_id = wide(0x18);
+        let status = word(8);
+        if self.sent_probe != Some(request_id) || wide(0x10) != self.guid {
+            return false;
+        }
+        let lids = self.anycast_lid().and_then(|alid| {
+            self.remap
+                .values()
+                .find(|entry| half(*entry, 4) == alid)
+                .map(|entry| (u32::from(half(entry, 0)), alid))
+        });
+        // Translate the management datagram to the packed GSP in-band response
+        // from nvlink_inband_msg.h. The MAD expresses addresses in 4 GiB units.
+        let mut body = [0; PROBE_RESPONSE_SIZE];
+        body[..8].copy_from_slice(&wide(0x20).to_le_bytes()); // GPU handle.
+        body[8..12].copy_from_slice(&word(0x3c).to_le_bytes()); // GFID.
+        body[12..20].copy_from_slice(&wide(0x28).to_le_bytes()); // FM capabilities.
+        body[20..36].copy_from_slice(&payload[0x64..0x74]); // Cluster UUID.
+        body[36..38].copy_from_slice(&half(payload, 0x38).to_le_bytes());
+        for (to, from) in [(38, 0x44), (46, 0x4c), (54, 0x50), (62, 0x54)] {
+            body[to..to + 8].copy_from_slice(&(u64::from(word(from)) << 32).to_le_bytes());
+        }
+        body[70..74].copy_from_slice(&(wide(0x30) as u32).to_le_bytes()); // Reduced links.
+        body[74..78].copy_from_slice(&word(0x40).to_le_bytes()); // Clique.
+        body[78..82].copy_from_slice(&word(0x78).to_le_bytes()); // Fabric health.
+        body[82..86].copy_from_slice(&word(0x48).to_le_bytes()); // EGM high address.
+        body[86] = payload[0x7c]; // Maximum reduced bandwidth links.
+        if let Some((clid, _)) = lids {
+            body[87..91].copy_from_slice(&clid.to_le_bytes());
+        }
+        let accepted = endpoint.receive_managed_probe(request_id, status, &body, lids);
+        log::debug!(
+            "GB100 module {} probe response {request_id:#x}: status {status:#x}, LIDs {lids:?}, accepted {accepted}",
+            self.module,
+        );
+        accepted
+    }
+
+    fn general_info(&self, response: &mut [u8; MAD_SIZE]) {
+        response[0x18..0x1c].copy_from_slice(&1u32.to_be_bytes()); // Protocol version 1.12.
+        response[0x1c..0x20].copy_from_slice(&12u32.to_be_bytes());
+        response[0x24..0x2c].copy_from_slice(&self.guid.to_be_bytes());
+        response[0x34..0x38].copy_from_slice(&GB100_ARCH.to_be_bytes());
+        response[0x38..0x3c].copy_from_slice(&0x1f0u32.to_be_bytes()); // Architecture mask.
+        let mask = |state| {
+            self.ports
+                .iter()
+                .enumerate()
+                .filter(|(_, port)| port.state >= state)
+                .fold(0u64, |mask, (index, _)| mask | (1 << index))
+                .to_be_bytes()
+        };
+        response[0x44..0x4c].copy_from_slice(&mask(2)); // Discovered links.
+        response[0x4c..0x54].copy_from_slice(&mask(4)); // Active links.
+        response[0x77] = 1; // Chassis slot.
+        response[0x79] = 1; // GPU baseboard.
+        response[0x7a] = 1; // Compute slot.
+        response[0x7b] = 1; // Compute node.
+        response[0x7c] = self.module;
+    }
+
+    fn port_entries(&self, response: &mut [u8; MAD_SIZE]) {
+        response[0x1c] = self.module;
+        response[0x24..0x28].copy_from_slice(&(GPU_LINKS as u32).to_be_bytes());
+        for (index, port) in self.ports.iter().enumerate() {
+            let offset = 0x28 + index * 4;
+            response[offset..offset + 2].copy_from_slice(&((index + 1) as u16).to_be_bytes());
+            response[offset + 2..offset + 4].copy_from_slice(&port.lid.to_be_bytes());
+        }
+    }
+
+    fn unicast_remap(&mut self, request: &[u8; MAD_SIZE], response: &mut [u8; MAD_SIZE]) {
+        const ENTRIES: usize = 20;
+        const ENTRY_SIZE: usize = 10;
+        const ENTRY_START: usize = 0x28;
+        let count = usize::from(request[0x24]);
+        if count > ENTRIES {
+            response[5] = INVALID_FIELD;
+            return;
+        }
+        response[0x1c] = self.module;
+        response[0x24..0x28].copy_from_slice(&request[0x24..0x28]);
+        if request[3] == 2 {
+            let partition = half(request, 0x26);
+            self.partition = (partition != 0).then_some(partition);
+        }
+        for index in 0..count {
+            let offset = ENTRY_START + index * ENTRY_SIZE;
+            let key = (request[offset + 8], half(request, offset));
+            if request[3] == 2 {
+                let entry = request[offset..offset + ENTRY_SIZE].try_into().unwrap();
+                self.remap.insert(key, entry);
+            }
+            if let Some(entry) = self.remap.get(&key) {
+                response[offset..offset + ENTRY_SIZE].copy_from_slice(entry);
+            }
+        }
+        if count != 0 {
+            log::debug!(
+                "GB100 module {} unicast remap: modifier {:#010x}, flags {:02x?}, entries {:02x?}",
+                self.module,
+                u32::from_be_bytes(request[20..24].try_into().unwrap()),
+                &request[0x24..0x28],
+                &request[ENTRY_START..ENTRY_START + count * ENTRY_SIZE],
+            );
+        }
+    }
+
+    fn attribute(&mut self, message: Request<'_>, ingress: u8) -> AttributeResult {
+        match (message.attribute, message.modifier, message.set) {
+            (NODE_INFO | NODE_DESCRIPTION, 0, false) => Ok(node_data(
+                message.attribute,
+                Node::Gpu {
+                    guid: self.guid,
+                    port_guid: self.ports[usize::from(ingress - 1)].port_guid,
+                    local: ingress,
+                },
+            )),
+            (GENERAL_INFO, CAPABILITY_MASK, false) => {
+                Ok(capabilities(EXTENDED_NODE_INFO_CAP, 0, CHASSIS_INFO_CAP))
+            }
+            (CHASSIS_INFO, 0, false) => Ok(chassis_info()),
+            (HIERARCHY_INFO, port, false) if (port as usize) <= GPU_LINKS => {
+                let port = if port == 0 { ingress } else { port as u8 };
+                Ok(hierarchy_info(
+                    self.module,
+                    1,
+                    Some((HierarchyPort::Gpu, port - 1)),
+                ))
+            }
+            (EXTENDED_NODE_INFO, 0, _) => self.extended_node_info(message),
+            (ANYCAST_LID_INFO, 0, _) => self.anycast_lid_info(message),
+            (PORT_INFO, port, _) if port as usize <= GPU_LINKS => {
+                let port = if port == 0 { ingress } else { port as u8 };
+                self.ports[usize::from(port - 1)].port_info(message, ingress)
+            }
+            (PKEY_TABLE, block, _) => {
+                self.ports[usize::from(ingress - 1)].pkey_table(message, block)
+            }
+            _ => Err(UNSUPPORTED),
+        }
+    }
+
+    fn extended_node_info(&mut self, message: Request<'_>) -> AttributeResult {
+        // ib_extended_node_info defines the AnycastLID capacity and active size.
+        if message.set {
+            let top = message.packet[64 + 13];
+            if usize::from(top) > ANYCAST_LID_ENTRIES {
+                return Err(INVALID_FIELD);
+            }
+            self.anycast_lid_top = top;
+        }
+        let mut data = [0; ATTRIBUTE_SIZE];
+        data[13] = self.anycast_lid_top;
+        data[14] = ANYCAST_LID_ENTRIES as u8;
+        data[15] = 1; // Extended node type GPU.
+        Ok(data)
+    }
+
+    fn anycast_lid_info(&mut self, message: Request<'_>) -> AttributeResult {
+        // Each SMP_AnycastLIDInfo entry contains a 20-bit LID and 8-bit properties.
+        const RESERVED: u32 = 0x00f0_0000;
+        if message.set {
+            let entries = std::array::from_fn(|index| {
+                let offset = 64 + index * 4;
+                u32::from_be_bytes(message.packet[offset..offset + 4].try_into().unwrap())
+            });
+            if entries.iter().any(|entry| entry & RESERVED != 0) {
+                return Err(INVALID_FIELD);
+            }
+            self.anycast_lids = entries;
+            log::debug!(
+                "GB100 node {:#018x} assigned AnycastLID entries {entries:#x?}",
+                self.guid
+            );
+        }
+        let mut data = [0; ATTRIBUTE_SIZE];
+        for (slot, entry) in data.chunks_exact_mut(4).zip(self.anycast_lids) {
+            slot.copy_from_slice(&entry.to_be_bytes());
+        }
+        Ok(data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(path: &[u8], attribute: u16, modifier: u32) -> [u8; MAD_SIZE] {
+        let mut packet = [0; MAD_SIZE];
+        packet[..4].copy_from_slice(&[1, SUBNET_DIRECTED_ROUTE, 1, 1]);
+        packet[6..8].copy_from_slice(&[1, path.len() as u8]);
+        packet[16..18].copy_from_slice(&attribute.to_be_bytes());
+        packet[20..24].copy_from_slice(&modifier.to_be_bytes());
+        packet[129..129 + path.len()].copy_from_slice(path);
+        packet
+    }
+
+    #[test]
+    fn discovers_the_same_gpu_from_both_switches() {
+        let board = Arc::new(HgxFabric::new(crate::fabric::Hgx::B200));
+        let mut subnet = Qm3Subnet::new(board);
+        let port = subnet.smp(0, &request(&[1], PORT_INFO, 3)).unwrap();
+        assert_eq!(port[64 + 28], CX7_LINK);
+        let first = subnet.smp(0, &request(&[1, 3], NODE_INFO, 0)).unwrap();
+        let second = subnet
+            .smp(0, &request(&[1, SWITCH_LINK, 2], NODE_INFO, 0))
+            .unwrap();
+        assert_eq!(first[76..84], second[76..84]);
+        assert_ne!(first[84..92], second[84..92]);
+        assert_eq!(first[193..195], [CX7_LINK, 3]);
+        assert_eq!(second[193..196], [CX7_LINK, SWITCH_LINK, 1]);
+    }
+
+    #[test]
+    fn rail_filter_write_applies_only_to_selected_ingress_ports() {
+        let board = Arc::new(HgxFabric::new(crate::fabric::Hgx::B200));
+        let mut subnet = Qm3Subnet::new(board);
+        let mut write = request(&[1], RAIL_FILTER_CONFIG, 0);
+        write[3] = 2;
+        write[65..68].copy_from_slice(&[2, 0, 4]); // Enable unicast on VL 2.
+        write[83] = 1 << 3; // Ingress port 3.
+        write[115] = 1 << 7; // Egress port 7.
+        assert_eq!(subnet.smp(0, &write).unwrap()[5], 0);
+
+        let port = subnet
+            .smp(0, &request(&[1], RAIL_FILTER_CONFIG, 3))
+            .unwrap();
+        assert_eq!(&port[65..68], &[2, 0, 4]);
+        assert_eq!(port[115], 1 << 7);
+        let adjacent = subnet
+            .smp(0, &request(&[1], RAIL_FILTER_CONFIG, 4))
+            .unwrap();
+        let other = subnet
+            .smp(1, &request(&[1], RAIL_FILTER_CONFIG, 3))
+            .unwrap();
+        assert_eq!(adjacent[65], 0);
+        assert_eq!(other[65], 0);
+    }
+}

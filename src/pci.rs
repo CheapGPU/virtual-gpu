@@ -19,7 +19,7 @@ use vfio_user::{DmaMapFlags, DmaUnmapFlags, IrqInfo, ServerBackend, ServerRegion
 
 use crate::cx7::{Cx7, MSI_X_PBA, MSI_X_TABLE, MSI_X_VECTORS};
 use crate::dma::DmaMappings;
-use crate::fabric::{GpuEndpoint, SwitchEndpoint};
+use crate::fabric::{management::ManagementPort, GpuEndpoint, SwitchEndpoint};
 use crate::gpu::bar2;
 use crate::gpu::fsp::Mailbox;
 use crate::gpu::Model;
@@ -402,6 +402,17 @@ impl Device {
             .collect()
     }
 
+    pub(crate) fn connect_management(
+        &mut self,
+        endpoint: SwitchEndpoint,
+        port: ManagementPort,
+    ) -> io::Result<()> {
+        self.cx7
+            .as_mut()
+            .unwrap()
+            .connect_management(endpoint, port)
+    }
+
     pub fn irqs(&self) -> Vec<IrqInfo> {
         (0..VFIO_PCI_NUM_IRQS)
             .map(|index| {
@@ -540,7 +551,7 @@ impl ServerBackend for Device {
         }
         self.check_bar(region, offset, data.len())?;
         if let Some(cx7) = &mut self.cx7 {
-            return cx7.write(offset, data, &self.dma);
+            return cx7.write(offset, data);
         }
         if let Some(ls10) = &mut self.ls10 {
             ls10.write(offset, data, &self.dma);
@@ -588,10 +599,16 @@ impl ServerBackend for Device {
         size: u64,
         file: Option<File>,
     ) -> io::Result<()> {
+        if let Some(cx7) = &mut self.cx7 {
+            return cx7.dma_map(flags, offset, address, size, file);
+        }
         self.dma.map(flags, offset, address, size, file)
     }
 
     fn dma_unmap(&mut self, flags: DmaUnmapFlags, address: u64, size: u64) -> io::Result<()> {
+        if let Some(cx7) = &mut self.cx7 {
+            return cx7.dma_unmap(flags, address, size);
+        }
         self.dma.unmap(flags, address, size)
     }
 

@@ -2,9 +2,14 @@
 
 use std::fs::File;
 use std::io;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use vfio_user::{DmaMapFlags, DmaUnmapFlags};
 
 use crate::dma::DmaMappings;
+use crate::fabric::{management::ManagementPort, SwitchEndpoint};
 use crate::pci::PciIdentity;
 
 mod command;
@@ -23,20 +28,27 @@ const DOORBELL: u64 = 0x18;
 const HEALTH_COUNTER: u64 = 0x1010;
 const FW_REVISION: u32 = 28 | (1 << 16);
 
+#[derive(Default)]
 pub(crate) struct Cx7 {
+    registers: Arc<Mutex<Registers>>,
+}
+
+struct Registers {
     started: Instant,
     queue_address: u64,
     firmware: command::Firmware,
     interrupts: [Option<File>; MSI_X_VECTORS],
+    dma: DmaMappings,
 }
 
-impl Default for Cx7 {
+impl Default for Registers {
     fn default() -> Self {
         Self {
             started: Instant::now(),
             queue_address: 0,
             firmware: command::Firmware::default(),
             interrupts: Default::default(),
+            dma: DmaMappings::default(),
         }
     }
 }
@@ -49,13 +61,96 @@ impl Cx7 {
         class: 0x020700, // InfiniBand controller.
     };
 
+    pub(crate) fn connect_management(
+        &mut self,
+        endpoint: SwitchEndpoint,
+        management: ManagementPort,
+    ) -> io::Result<()> {
+        let position = endpoint.position();
+        self.registers.lock().unwrap().firmware = command::Firmware::new(endpoint, management);
+        let registers = Arc::downgrade(&self.registers);
+        thread::Builder::new()
+            .name(format!("cx7-gsi-{}", position + 1))
+            .spawn(move || {
+                while let Some(owner) = registers.upgrade() {
+                    let result = owner.lock().unwrap().receive_management();
+                    if let Err(error) = result {
+                        log::debug!("CX7 GSI delivery: {error}");
+                    }
+                    drop(owner);
+                    // RQ producers are updated in guest memory without an MMIO write.
+                    thread::sleep(Duration::from_millis(25));
+                }
+            })?;
+        Ok(())
+    }
+
     pub(crate) fn reset(&mut self) {
-        self.started = Instant::now();
-        self.queue_address = 0;
-        self.firmware = command::Firmware::default();
+        self.registers.lock().unwrap().reset();
     }
 
     pub(crate) fn read(&self, offset: u64, data: &mut [u8]) {
+        self.registers.lock().unwrap().read(offset, data);
+    }
+
+    pub(crate) fn write(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.registers.lock().unwrap().write(offset, data)
+    }
+
+    pub(crate) fn dma_map(
+        &mut self,
+        flags: DmaMapFlags,
+        offset: u64,
+        address: u64,
+        size: u64,
+        file: Option<File>,
+    ) -> io::Result<()> {
+        self.registers
+            .lock()
+            .unwrap()
+            .dma
+            .map(flags, offset, address, size, file)
+    }
+
+    pub(crate) fn dma_unmap(
+        &mut self,
+        flags: DmaUnmapFlags,
+        address: u64,
+        size: u64,
+    ) -> io::Result<()> {
+        self.registers
+            .lock()
+            .unwrap()
+            .dma
+            .unmap(flags, address, size)
+    }
+
+    pub(crate) fn set_interrupts(
+        &mut self,
+        start: u32,
+        count: u32,
+        files: Vec<File>,
+    ) -> io::Result<()> {
+        self.registers
+            .lock()
+            .unwrap()
+            .set_interrupts(start, count, files)
+    }
+}
+
+impl Registers {
+    fn receive_management(&mut self) -> io::Result<()> {
+        self.firmware
+            .receive_management(&self.dma, &self.interrupts)
+    }
+
+    fn reset(&mut self) {
+        self.started = Instant::now();
+        self.queue_address = 0;
+        self.firmware.reset();
+    }
+
+    fn read(&self, offset: u64, data: &mut [u8]) {
         data.fill(0);
         for (address, value) in [
             (0, FW_REVISION),
@@ -73,9 +168,11 @@ impl Cx7 {
         }
     }
 
-    pub(crate) fn write(&mut self, offset: u64, data: &[u8], dma: &DmaMappings) -> io::Result<()> {
+    fn write(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
         if data.len() == 8 {
-            return self.firmware.ring_uar(offset, data, dma, &self.interrupts);
+            return self
+                .firmware
+                .ring_uar(offset, data, &self.dma, &self.interrupts);
         }
         let Ok(bytes) = data.try_into() else {
             return Ok(());
@@ -92,12 +189,14 @@ impl Cx7 {
             DOORBELL => {
                 // The driver polls for the command that creates its command EQ.
                 let existing_queue = self.firmware.events.command_queue();
-                let finished = self.firmware.service(self.queue_address, value, dma)?;
+                let finished = self
+                    .firmware
+                    .service(self.queue_address, value, &self.dma)?;
                 if finished != 0 {
                     self.firmware.events.commands_completed(
                         existing_queue,
                         finished,
-                        dma,
+                        &self.dma,
                         &self.interrupts,
                     )?;
                 }
@@ -110,12 +209,7 @@ impl Cx7 {
         Ok(())
     }
 
-    pub(crate) fn set_interrupts(
-        &mut self,
-        start: u32,
-        count: u32,
-        files: Vec<File>,
-    ) -> io::Result<()> {
+    fn set_interrupts(&mut self, start: u32, count: u32, files: Vec<File>) -> io::Result<()> {
         if count == 0 {
             self.interrupts.fill_with(|| None);
             return Ok(());

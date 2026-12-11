@@ -3,11 +3,12 @@
 use std::fs::File;
 use std::io::{self, Write};
 
-use super::{GpuEndpoint, SwitchEndpoint, PORTS};
+use super::{GpuEndpoint, SwitchEndpoint};
 
 const PACKET_BYTES: usize = 256; // nvlink_inband_drv_header.h transfer size.
 const PROBE_REQ_SIZE: usize = 105;
 const PROBE_HEADER_SIZE: usize = 28;
+pub(super) const PROBE_RESPONSE_SIZE: usize = 102;
 const MAGIC: u16 = 0xadbc;
 const PROBE_RESPONSE: u16 = 1;
 
@@ -16,12 +17,13 @@ pub(super) struct GpuInband {
     generation: u64,
     outstanding: Option<(u64, u8, u8)>,
     response: Option<Vec<u8>>,
+    nvle_lids: Option<(u32, u16)>,
 }
 
 #[derive(Default)]
 pub(super) struct SwitchInband {
     requests: std::collections::BTreeMap<u8, Vec<u8>>,
-    pending: u64,
+    pending: u128,
     armed_groups: u16,
     delivered: bool,
     msi: Option<File>,
@@ -29,7 +31,7 @@ pub(super) struct SwitchInband {
 
 impl SwitchInband {
     fn interrupt(&mut self) -> io::Result<()> {
-        let pending = pending_groups(self.pending) & self.armed_groups != 0;
+        let pending = pending_groups(self.pending as u64) & self.armed_groups != 0;
         if !pending {
             self.delivered = false;
         } else if !self.delivered {
@@ -52,8 +54,8 @@ fn pending_groups(ports: u64) -> u16 {
 impl GpuEndpoint {
     pub(crate) fn start_probe(&self, pci: u64, uuid: [u8; 16], bw_mode: u8) -> bool {
         let link_mask = self.trained_links();
-        let Some(&(switch, port)) =
-            PORTS[usize::from(self.module)].get(link_mask.trailing_zeros() as usize)
+        let Some(&(switch, port)) = self.board.layout.ports()[usize::from(self.module)]
+            .get(link_mask.trailing_zeros() as usize)
         else {
             log::debug!("GPU {} fabric probe has no trained link", self.module + 1);
             return false;
@@ -65,6 +67,7 @@ impl GpuEndpoint {
         probe.generation = probe.generation.wrapping_add(1);
         probe.outstanding = Some((request_id, switch, port));
         probe.response = None;
+        probe.nvle_lids = None;
         let mut wire = vec![0u8; PROBE_REQ_SIZE];
         // nvlink_inband_msg.h defines a packed header followed by the GPU probe.
         wire[..2].copy_from_slice(&MAGIC.to_le_bytes());
@@ -99,6 +102,7 @@ impl GpuEndpoint {
             .lock()
             .unwrap();
         probe.response = None;
+        probe.nvle_lids = None;
         if let Some((_, switch, port)) = probe.outstanding.take() {
             let mut state = self.board.inband_switches[usize::from(switch)]
                 .lock()
@@ -111,12 +115,66 @@ impl GpuEndpoint {
         }
     }
 
+    pub(crate) fn pending_probe(&self) -> Option<Vec<u8>> {
+        let probe = self.board.inband_gpus[usize::from(self.module)]
+            .lock()
+            .unwrap();
+        let (_, switch, port) = probe.outstanding?;
+        self.board.inband_switches[usize::from(switch)]
+            .lock()
+            .unwrap()
+            .requests
+            .get(&port)
+            .cloned()
+    }
+
     pub(crate) fn take_probe_response(&self) -> Option<Vec<u8>> {
         self.board.inband_gpus[usize::from(self.module)]
             .lock()
             .unwrap()
             .response
             .take()
+    }
+
+    pub(crate) fn nvle_lids(&self) -> Option<(u32, u16)> {
+        self.board.inband_gpus[usize::from(self.module)]
+            .lock()
+            .unwrap()
+            .nvle_lids
+    }
+
+    pub(super) fn receive_managed_probe(
+        &self,
+        request_id: u64,
+        status: u32,
+        body: &[u8; PROBE_RESPONSE_SIZE],
+        lids: Option<(u32, u16)>,
+    ) -> bool {
+        let mut probe = self.board.inband_gpus[usize::from(self.module)]
+            .lock()
+            .unwrap();
+        let Some((id, switch, port)) = probe.outstanding else {
+            return false;
+        };
+        if id != request_id {
+            return false;
+        }
+        let mut packet = vec![0; PROBE_HEADER_SIZE + body.len()];
+        packet[..2].copy_from_slice(&MAGIC.to_le_bytes());
+        packet[2..10].copy_from_slice(&request_id.to_le_bytes());
+        packet[10..14].copy_from_slice(&status.to_le_bytes());
+        packet[14..16].copy_from_slice(&PROBE_RESPONSE.to_le_bytes());
+        packet[16..20].copy_from_slice(&(body.len() as u32).to_le_bytes());
+        packet[PROBE_HEADER_SIZE..].copy_from_slice(body);
+        let mut state = self.board.inband_switches[usize::from(switch)]
+            .lock()
+            .unwrap();
+        state.requests.remove(&port);
+        state.pending &= !(1 << port);
+        probe.outstanding = None;
+        probe.nvle_lids = lids;
+        probe.response = Some(packet);
+        true
     }
 }
 
@@ -156,7 +214,7 @@ impl SwitchEndpoint {
         self.board.inband_switches[usize::from(self.position)]
             .lock()
             .unwrap()
-            .pending
+            .pending as u64
     }
 
     pub(crate) fn acknowledge_inband(&self, port: u8) {
@@ -185,7 +243,10 @@ impl SwitchEndpoint {
     }
 
     pub(crate) fn reply_to_probe(&self, port: u8, wire: Vec<u8>) -> bool {
-        let Some((module, _)) = PORTS
+        let Some((module, _)) = self
+            .board
+            .layout
+            .ports()
             .iter()
             .enumerate()
             .find(|(_, links)| links.contains(&(self.position, port)))
@@ -224,12 +285,12 @@ impl SwitchEndpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fabric::{HgxH100, GPU_LINK_MASK};
+    use crate::fabric::{HgxFabric, GPU_LINK_MASK};
     use std::sync::Arc;
 
     #[test]
     fn routes_a_reply_only_to_the_current_gpu_probe() {
-        let board = Arc::new(HgxH100::default());
+        let board = Arc::new(HgxFabric::default());
         let gpu = board.gpu(0);
         let switch = board.switch(1);
         assert!(!gpu.start_probe(0x100, [1; 16], 0));

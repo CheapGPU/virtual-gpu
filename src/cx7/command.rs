@@ -3,7 +3,8 @@
 use std::{fs::File, io};
 
 use crate::dma::DmaMappings;
-use crate::fabric::management::{ManagementSwitch, Port};
+use crate::fabric::management::ManagementPort;
+use crate::fabric::SwitchEndpoint;
 
 use super::{event::Events, port, rdma::Rdma, MSI_X_VECTORS};
 
@@ -37,11 +38,42 @@ pub(super) struct Firmware {
     pub(super) events: Events,
     xrc_domains: [bool; 8],
     rdma: Rdma,
-    port: Port,
-    switch: ManagementSwitch,
+    management: ManagementPort,
+    endpoint: Option<SwitchEndpoint>,
 }
 
 impl Firmware {
+    pub(super) fn new(endpoint: SwitchEndpoint, management: ManagementPort) -> Self {
+        Self {
+            management,
+            endpoint: Some(endpoint),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        let mut management = std::mem::take(&mut self.management);
+        management.reset();
+        *self = match self.endpoint.take() {
+            Some(endpoint) => {
+                endpoint.set_ready(false);
+                Self::new(endpoint, management)
+            }
+            None => Self::default(),
+        };
+    }
+
+    pub(super) fn receive_management(
+        &mut self,
+        dma: &DmaMappings,
+        interrupts: &[Option<File>; MSI_X_VECTORS],
+    ) -> io::Result<()> {
+        self.management.deliver_probe(|lid, packet| {
+            self.rdma
+                .receive_gsi(lid, packet, dma, &mut self.events, interrupts)
+        })
+    }
+
     pub(super) fn ring_uar(
         &mut self,
         offset: u64,
@@ -55,7 +87,7 @@ impl Firmware {
             dma,
             &mut self.events,
             interrupts,
-            &mut self.switch,
+            &mut self.management,
         )
     }
 
@@ -143,11 +175,14 @@ impl Firmware {
                 0
             }
             (0x105, Hca::Enabled) => {
-                *self = Self::default();
+                self.reset();
                 0
             }
             (0x102, Hca::Enabled) => {
                 self.hca = Hca::Initialized;
+                if let Some(endpoint) = &self.endpoint {
+                    endpoint.set_ready(true);
+                }
                 0
             }
             (0x103, Hca::Initialized) => {
@@ -177,12 +212,12 @@ impl Firmware {
                 output[16] = self.host_endianness;
                 0
             }
-            (0x762 | 0x764 | 0x765, Hca::Initialized) if op_mod == 0 && output.len() >= 16 => {
-                port::query(opcode, input, output, &self.port)
-            }
-            (0x763, Hca::Initialized) if op_mod == 0 && input.len() == 528 => {
-                port::modify_caps(input, &mut self.port.cap_flags)
-            }
+            (0x762 | 0x764 | 0x765, Hca::Initialized) if op_mod == 0 && output.len() >= 16 => self
+                .management
+                .host(|host| port::query(opcode, input, output, host)),
+            (0x763, Hca::Initialized) if op_mod == 0 && input.len() == 528 => self
+                .management
+                .host(|host| port::modify_caps(input, &mut host.cap_flags)),
             (0x805, Hca::Initialized) if op_mod == 1 && input.len() >= 18 && output.len() >= 18 => {
                 port::register(half(input, 10), &input[16..], &mut output[16..])
             }
@@ -238,7 +273,9 @@ impl Firmware {
             (0x50b, Hca::Initialized) if input.len() >= 16 && output.len() >= 256 => {
                 self.rdma.query_qp(input, output)
             }
-            (0x50d, Hca::Initialized) if op_mod <= 3 => port::mad(input, output, &mut self.port),
+            (0x50d, Hca::Initialized) if op_mod <= 3 => {
+                self.management.host(|host| port::mad(input, output, host))
+            }
             // The firmware model does not request host-owned startup pages.
             (0x107, _) if matches!(op_mod, 1..=3) && output.len() >= 16 => 0,
             (0x10a, _) if output.len() >= 112 => {

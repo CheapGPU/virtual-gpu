@@ -6,7 +6,7 @@ use std::io;
 
 use crate::cx7::MSI_X_VECTORS;
 use crate::dma::DmaMappings;
-use crate::fabric::management::{ManagementSwitch, MAD_SIZE};
+use crate::fabric::management::{ManagementPort, MAD_SIZE};
 
 use super::{bits, dword, word, CompletionQueue, Events, MemoryKey, QueuePair, Rdma, PAGE};
 
@@ -14,6 +14,7 @@ const CQ_DOORBELL: u64 = 0x20;
 const BLUEFLAME: u64 = 0x800;
 const SEND: u8 = 0x0a;
 const SM_QUEUE: u64 = 7;
+const GSI_QUEUE: u64 = 8;
 const WQEBB: usize = 64;
 const SEGMENT: usize = 16;
 const UD_DATA_OFFSET: usize = 64;
@@ -22,6 +23,39 @@ const RECEIVE_SIZE: usize = GRH_SIZE + MAD_SIZE;
 const CQ_INDEX_MASK: u32 = 0x00ff_ffff;
 
 impl Rdma {
+    pub(in crate::cx7) fn receive_gsi(
+        &mut self,
+        source_lid: u16,
+        packet: &[u8; MAD_SIZE],
+        dma: &DmaMappings,
+        events: &mut Events,
+        interrupts: &[Option<File>; MSI_X_VECTORS],
+    ) -> io::Result<bool> {
+        let Some((&id, qp)) = self
+            .queue_pairs
+            .iter_mut()
+            .find(|(_, qp)| bits(&qp.context, 8, 8) == GSI_QUEUE && qp.state == 3)
+        else {
+            return Ok(false);
+        };
+        let recv_cq = self.completion_queues.get_mut(&qp.recv_cq).unwrap();
+        if recv_cq.available(dma)? == 0 || !qp.write_packet(dma, &self.memory_keys, packet)? {
+            return Ok(false);
+        }
+        recv_cq.publish(
+            dma,
+            id,
+            qp.recv_consumer,
+            Completion::Receive {
+                source_lid,
+                source_qpn: 1,
+            },
+        )?;
+        qp.recv_consumer = qp.recv_consumer.wrapping_add(1);
+        recv_cq.notify(qp.recv_cq, dma, events, interrupts)?;
+        Ok(true)
+    }
+
     pub(in crate::cx7) fn doorbell(
         &mut self,
         offset: u64,
@@ -29,7 +63,7 @@ impl Rdma {
         dma: &DmaMappings,
         events: &mut Events,
         interrupts: &[Option<File>; MSI_X_VECTORS],
-        switch: &mut ManagementSwitch,
+        management: &mut ManagementPort,
     ) -> io::Result<()> {
         let uar = (offset / PAGE as u64) as u32;
         if !events.has_uar(uar) {
@@ -51,12 +85,9 @@ impl Rdma {
         let Some(qp) = self.queue_pairs.get_mut(&id) else {
             return Ok(());
         };
-        log::debug!(
-            "CX7 SQ doorbell QPN {id} type {} state {}",
-            bits(&qp.context, 8, 8),
-            qp.state
-        );
-        if qp.uar != uar || qp.state != 3 || bits(&qp.context, 8, 8) != SM_QUEUE {
+        let queue = bits(&qp.context, 8, 8);
+        log::debug!("CX7 SQ doorbell QPN {id} type {queue} state {}", qp.state);
+        if qp.uar != uar || qp.state != 3 || !matches!(queue, SM_QUEUE | GSI_QUEUE) {
             return Ok(());
         }
         let producer = read_word(dma, qp.doorbell + 4)? as u16;
@@ -79,7 +110,7 @@ impl Rdma {
                 return Err(io::Error::other("Invalid CX7 send work request"));
             }
             let packet = if opcode == SEND {
-                qp.read_packet(dma, &self.memory_keys, sq_offset, count)
+                qp.read_packet(dma, &self.memory_keys, sq_offset, count, queue)
             } else {
                 Err(io::Error::other("Unsupported CX7 management opcode"))
             };
@@ -88,9 +119,18 @@ impl Rdma {
                 return Err(io::Error::other("CX7 send completion queue is full"));
             }
             let syndrome = match packet {
-                Ok(packet) => {
-                    log::debug!("CX7 management MAD class {:#04x} method {:#04x} attribute {:#06x} hop {}/{}", packet[1], packet[3], u16::from_be_bytes([packet[16], packet[17]]), packet[6], packet[7]);
-                    if let Some(reply) = switch.smp(&packet) {
+                Ok((packet, lid)) => {
+                    let attribute = u16::from_be_bytes([packet[16], packet[17]]);
+                    log::debug!(
+                        "CX7 management MAD class {:#04x} method {:#04x} attribute {attribute:#06x} modifier {:#010x} hop {}/{} LID {lid:#06x}",
+                        packet[1], packet[3], word(&packet, 20), packet[6], packet[7],
+                    );
+                    let response = match queue {
+                        SM_QUEUE => management.smp(&packet),
+                        GSI_QUEUE => management.gsi(lid, &packet),
+                        _ => unreachable!(),
+                    };
+                    if let Some(reply) = response {
                         let recv_cq = self.completion_queues.get_mut(&qp.recv_cq).unwrap();
                         let needed = if qp.send_cq == qp.recv_cq { 2 } else { 1 };
                         if recv_cq.available(dma)? >= needed
@@ -98,11 +138,12 @@ impl Rdma {
                         {
                             recv_cq.publish(
                                 dma,
-                                2,
                                 id,
-                                0,
                                 qp.recv_consumer,
-                                RECEIVE_SIZE as u32,
+                                Completion::Receive {
+                                    source_lid: if queue == GSI_QUEUE { lid } else { 0 },
+                                    source_qpn: u32::from(queue == GSI_QUEUE),
+                                },
                             )?;
                             qp.recv_consumer = qp.recv_consumer.wrapping_add(1);
                         }
@@ -116,14 +157,7 @@ impl Rdma {
             };
             let send_cq = self.completion_queues.get_mut(&qp.send_cq).unwrap();
             if control[11] & 8 != 0 || syndrome != 0 {
-                send_cq.publish(
-                    dma,
-                    if syndrome == 0 { 0 } else { 13 },
-                    id,
-                    opcode,
-                    index,
-                    syndrome,
-                )?;
+                send_cq.publish(dma, id, index, Completion::Send { opcode, syndrome })?;
             }
             qp.send_consumer = index.wrapping_add(blocks as u16);
             send_cq.notify(qp.send_cq, dma, events, interrupts)?;
@@ -152,12 +186,17 @@ impl QueuePair {
         keys: &BTreeMap<u32, MemoryKey>,
         offset: usize,
         segments: usize,
-    ) -> io::Result<[u8; MAD_SIZE]> {
-        // A QP0 management send has a full address vector and a destination QP of zero.
+        queue: u64,
+    ) -> io::Result<([u8; MAD_SIZE], u16)> {
+        // mlx5_av in Linux qp.h. Management sends use a full address vector.
         let address_vector = self.read_send_segment(dma, offset + SEGMENT)?;
-        if word(&address_vector, 8) & CQ_INDEX_MASK != 0 {
-            return Err(io::Error::other("CX7 management packet must address QP0"));
+        let destination_qpn = word(&address_vector, 8) & CQ_INDEX_MASK;
+        if destination_qpn != u32::from(queue == GSI_QUEUE) {
+            return Err(io::Error::other(
+                "CX7 management packet has the wrong destination QP",
+            ));
         }
+        let lid = u16::from_be_bytes(address_vector[14..16].try_into().unwrap());
         let mut packet = [0; MAD_SIZE];
         let mut length = 0;
         for position in (UD_DATA_OFFSET..segments * SEGMENT).step_by(SEGMENT) {
@@ -176,7 +215,7 @@ impl QueuePair {
         if length != packet.len() {
             return Err(io::Error::other("Incomplete CX7 management datagram"));
         }
-        Ok(packet)
+        Ok((packet, lid))
     }
 
     fn write_packet(
@@ -211,6 +250,11 @@ impl QueuePair {
     }
 }
 
+enum Completion {
+    Receive { source_lid: u16, source_qpn: u32 },
+    Send { opcode: u8, syndrome: u8 },
+}
+
 impl CompletionQueue {
     fn available(&self, dma: &DmaMappings) -> io::Result<u32> {
         let consumer = read_word(dma, self.doorbell)? & CQ_INDEX_MASK;
@@ -221,20 +265,33 @@ impl CompletionQueue {
     fn publish(
         &mut self,
         dma: &DmaMappings,
-        opcode: u8,
         qpn: u32,
-        wqe_opcode: u8,
         wqe_index: u16,
-        value: u32,
+        completion: Completion,
     ) -> io::Result<()> {
         let offset = (self.producer % self.entries) as usize * self.stride + self.stride - 64;
         let address = ring_address(&self.pages, offset);
         let mut cqe = [0; 64];
-        if opcode == 13 {
-            cqe[55] = value as u8; // Request error syndrome.
-        } else {
-            cqe[44..48].copy_from_slice(&value.to_be_bytes());
-        }
+        let (opcode, wqe_opcode) = match completion {
+            Completion::Receive {
+                source_lid,
+                source_qpn,
+            } => {
+                // mlx5_cqe64: SLID, flags_rqpn and byte count.
+                cqe[22..24].copy_from_slice(&source_lid.to_be_bytes());
+                cqe[24..28].copy_from_slice(&source_qpn.to_be_bytes());
+                cqe[44..48].copy_from_slice(&(RECEIVE_SIZE as u32).to_be_bytes());
+                (2, 0)
+            }
+            Completion::Send {
+                opcode,
+                syndrome: 0,
+            } => (0, opcode),
+            Completion::Send { opcode, syndrome } => {
+                cqe[55] = syndrome;
+                (13, opcode)
+            }
+        };
         let qpn_and_opcode = (u32::from(wqe_opcode) << 24) | qpn;
         cqe[56..60].copy_from_slice(&qpn_and_opcode.to_be_bytes());
         cqe[60..62].copy_from_slice(&wqe_index.to_be_bytes());

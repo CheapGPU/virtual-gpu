@@ -14,6 +14,8 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 UBUNTU_ARCHIVE = "https://azure.archive.ubuntu.com/ubuntu"
+HGX_MODELS = {"hgx-h100": (12, "6144M"), "hgx-b200": (10, "8192M")}
+DRIVER_MODELS = ("gb202", "gb100", "gh100", "ls10", *HGX_MODELS, "cx7-bridge")
 
 
 def pci_hex(value, digits):
@@ -77,9 +79,9 @@ def prepare_disks(work, image, script, arguments):
 
 
 def run(work, image, gpu_binary, identity, model, driver):
-    hgx = model == "hgx-h100"
-    if hgx:
-        prepare_disks(work, image, "nvidia-fabric-guest.sh", [])
+    hgx = HGX_MODELS.get(model)
+    if hgx is not None:
+        prepare_disks(work, image, "nvidia-fabric-guest.sh", [model])
     elif model == "cx7-bridge":
         prepare_disks(work, image, "cx7-bridge-guest.sh", [])
     elif model == "ls10":
@@ -90,8 +92,8 @@ def run(work, image, gpu_binary, identity, model, driver):
         prepare_disks(work, image, "libvirt-guest.sh",
                       [*identity, "gb202" if model == "gb202" else "generic"])
 
-    # Each H100 has its own GSP allocations in the guest.
-    memory = "6144M" if hgx else "2048M"
+    # HGX boots eight separate GSP instances in the guest.
+    memory = hgx[1] if hgx else "2048M"
     cpus = "4" if hgx else "2"
     qemu = [
         "qemu-system-x86_64",
@@ -108,10 +110,10 @@ def run(work, image, gpu_binary, identity, model, driver):
         qemu += ["-device", "amd-iommu,intremap=on,dma-remap=on"]
 
     with contextlib.ExitStack() as stack:
-        count = 12 if hgx else 1 if driver else 2
+        count = hgx[0] if hgx else 1 if driver else 2
         sockets = [f"card{i}.sock" for i in range(1, count + 1)]
         if hgx:
-            start_device(stack, work, gpu_binary, sockets, ["--hgx-h100", "."])
+            start_device(stack, work, gpu_binary, sockets, [f"--{model}", "."])
         for i, socket in enumerate(sockets, 1):
             if not hgx:
                 args = [socket, *identity] if model == "pci" else [f"--{model}", socket]
@@ -148,7 +150,7 @@ def main():
     parser.add_argument("--gpu-binary", type=pathlib.Path, required=True,
                         help="path to the virtual-gpu executable")
     parser.add_argument("--profile", choices=("driver", "vfio-passthrough"), default="driver")
-    parser.add_argument("--model", choices=("gb202", "gb100", "gh100", "ls10", "hgx-h100", "cx7-bridge", "pci"), default="gb202")
+    parser.add_argument("--model", choices=(*DRIVER_MODELS, "pci"), default="gb202")
     parser.add_argument("--vendor", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--device", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--class-code", type=lambda x: pci_hex(x, 6))
@@ -156,7 +158,7 @@ def main():
     driver = args.profile == "driver"
     if driver and args.model == "pci":
         parser.error("the driver profile requires a stock-driver device model")
-    if not driver and args.model in ("gb100", "gh100", "ls10", "hgx-h100", "cx7-bridge"):
+    if not driver and args.model not in ("gb202", "pci"):
         parser.error(f"the {args.model} model supports the driver profile")
     if args.model != "pci" and any((args.vendor, args.device, args.class_code)):
         parser.error(f"the {args.model} model supplies its own PCI identity")

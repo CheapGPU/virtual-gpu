@@ -44,7 +44,7 @@ pub(super) struct Links {
 
 impl Links {
     pub(super) fn new(endpoint: SwitchEndpoint) -> Self {
-        let port_mask = endpoint.port_mask();
+        let port_mask = u64::try_from(endpoint.port_mask()).expect("LS10 has 64 ports");
         let mut discovery = BTreeMap::new();
         let mut ptop: Vec<_> = PTOP_TABLE
             .chunks_exact(2)
