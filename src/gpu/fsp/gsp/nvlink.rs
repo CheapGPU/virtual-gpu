@@ -1,0 +1,257 @@
+/* SPDX-License-Identifier: MIT */
+
+use crate::fabric::{GpuEndpoint, GPU_LINKS, GPU_LINK_MASK};
+
+use super::{double_word, put_word, word, NV_ERR_INVALID_ARGUMENT, NV_ERR_NOT_SUPPORTED, NV_OK};
+
+// NVIDIA 580.196.07 ctrl2080pmgr.h and ctrl2080internal.h.
+pub(super) const GET_MODULE_INFO: u32 = 0x2080_2609;
+pub(super) const GET_PORT_EVENTS: u32 = 0x2080_3044;
+pub(super) const UPDATE_LINK_CONNECTION: u32 = 0x2080_0a82;
+pub(super) const POST_TOPOLOGY_LINKS: u32 = 0x2080_0a83;
+pub(super) const CORE_CALLBACK: u32 = 0x2080_0a24;
+pub(super) const REMOTE_LOCAL_SID: u32 = 0x2080_0a25;
+pub(super) const ALI_ENABLED: u32 = 0x2080_0a29;
+pub(super) const GET_DEVICE_INFO: u32 = 0x2080_0a87;
+pub(super) const ACTIVE_LINKS_PER_IOCTRL: u32 = 0x2080_0ac7;
+pub(super) const TOTAL_LINKS_PER_IOCTRL: u32 = 0x2080_0ac8;
+pub(super) const PROGRAM_BUFFER_READY: u32 = 0x2080_0a64;
+pub(super) const UPDATE_CONFIG: u32 = 0x2080_0a78;
+pub(super) const PROGRAM_LINK_SPEED: u32 = 0x2080_0a8f;
+pub(super) const ARE_LINKS_TRAINED: u32 = 0x2080_0a90;
+pub(super) const GET_IOCTRL_INFO: u32 = 0x2080_0a8e;
+pub(super) const SYNC_LINK_MASKS: u32 = 0x2080_3039;
+pub(super) const PROCESS_DISABLED_LINKS: u32 = 0x2080_303b;
+pub(super) const ENABLE_LINKS: u32 = 0x2080_303a;
+pub(super) const REMOVE_MAPPINGS: u32 = 0x2080_0a5f;
+pub(super) const GET_RX_LINK_MASK: u32 = 0x2080_0a85;
+
+const NVLINK_4_0: u32 = 7;
+const LINKS_PER_IOCTRL: usize = 6;
+const IOCTRL_COUNT: usize = GPU_LINKS / LINKS_PER_IOCTRL;
+
+#[derive(Clone, Default)]
+pub(super) struct LinkState {
+    disabled: u32,
+    connection_reports: u32,
+    buffer_ready: u32,
+    saved_buffer_ready: u32,
+}
+
+pub(super) fn size(command: u32) -> Option<usize> {
+    match command {
+        GET_MODULE_INFO => Some(8),
+        ALI_ENABLED => Some(1),
+        GET_PORT_EVENTS => Some(24 + 64 * 24),
+        CORE_CALLBACK => Some(64),
+        UPDATE_LINK_CONNECTION => Some(24),
+        POST_TOPOLOGY_LINKS => Some(8),
+        REMOTE_LOCAL_SID => Some(32),
+        ACTIVE_LINKS_PER_IOCTRL | TOTAL_LINKS_PER_IOCTRL => Some(4),
+        ARE_LINKS_TRAINED => Some(72),
+        PROGRAM_LINK_SPEED => Some(12),
+        PROGRAM_BUFFER_READY => Some(16),
+        UPDATE_CONFIG => Some(1),
+        GET_DEVICE_INFO => Some(1056),
+        GET_IOCTRL_INFO => Some(32),
+        GET_RX_LINK_MASK => Some(264),
+        REMOVE_MAPPINGS => Some(12),
+        SYNC_LINK_MASKS => Some(176),
+        ENABLE_LINKS => Some(0),
+        PROCESS_DISABLED_LINKS => Some(32),
+        _ => None,
+    }
+}
+
+pub(super) fn status(command: u32, request: &[u8], gpu: Option<&GpuEndpoint>) -> u32 {
+    if gpu.is_none() {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    match command {
+        REMOVE_MAPPINGS if !matches!(word(request, 0), 1..=3) || request[8] > 1 => {
+            NV_ERR_INVALID_ARGUMENT
+        }
+        GET_IOCTRL_INFO if word(request, 0) as usize >= IOCTRL_COUNT => NV_ERR_INVALID_ARGUMENT,
+        CORE_CALLBACK | REMOTE_LOCAL_SID | UPDATE_LINK_CONNECTION
+            if word(request, 0) as usize >= GPU_LINKS =>
+        {
+            NV_ERR_INVALID_ARGUMENT
+        }
+        CORE_CALLBACK if !matches!(request[8], 0 | 2 | 4 | 6 | 8 | 12 | 13) => {
+            log::debug!("Unsupported NVLink core callback {:#04x}", request[8]);
+            NV_ERR_NOT_SUPPORTED
+        }
+        PROGRAM_BUFFER_READY
+            if word(request, 0) > 2
+                || request[4] > 1
+                || double_word(request, 8) & !u64::from(GPU_LINK_MASK) != 0 =>
+        {
+            NV_ERR_INVALID_ARGUMENT
+        }
+        PROGRAM_LINK_SPEED if request[0] != 0 && word(request, 4) != 0 => NV_ERR_NOT_SUPPORTED,
+        _ => NV_OK,
+    }
+}
+
+pub(super) fn encode(
+    command: u32,
+    request: &[u8],
+    response: &mut [u8],
+    gpu: &GpuEndpoint,
+    state: &mut LinkState,
+) {
+    match command {
+        GET_MODULE_INFO => {
+            put_word(response, 0, u32::from(gpu.module()));
+            response[4] = 1; // NVSWITCH_SUPPORTED.
+        }
+        // The fixture has no GPU peer or system memory mappings to remove.
+        REMOVE_MAPPINGS => response.copy_from_slice(request),
+        ALI_ENABLED => response[0] = 1,
+        CORE_CALLBACK => {
+            response[..16].copy_from_slice(&request[..16]);
+            let trained = gpu.trained_links() & (1 << word(request, 0)) != 0;
+            match request[8] {
+                0 | 2 => put_word(response, 16, u32::from(trained)), // OFF or HS.
+                4 | 6 => put_word(response, 16, if trained { 0 } else { 7 }), // HS or OFF.
+                8 => put_word(response, 16, if trained { 0xf } else { 0 }),
+                12 => {} // The ALI engine tracks training through the shared link.
+                13 => response[16] = u8::from(!trained),
+                _ => unreachable!(),
+            }
+        }
+        UPDATE_LINK_CONNECTION => {
+            response.copy_from_slice(request);
+            let mask = 1 << word(request, 0);
+            if request[23] != 0 {
+                state.connection_reports |= mask;
+            } else {
+                state.connection_reports &= !mask;
+            }
+        }
+        POST_TOPOLOGY_LINKS => {
+            let enabled = word(request, 0);
+            put_word(response, 0, enabled);
+            put_word(
+                response,
+                4,
+                enabled & gpu.trained_links() & state.connection_reports,
+            );
+        }
+        REMOTE_LOCAL_SID => {
+            let link = word(request, 0);
+            put_word(response, 0, link);
+            response[24..32].copy_from_slice(&gpu.sid().to_le_bytes());
+            if let Some((sid, remote_link)) = gpu.remote_switch(link as usize) {
+                response[8..16].copy_from_slice(&sid.to_le_bytes());
+                put_word(response, 16, 3); // NVLINK_DEVICE_TYPE_NVSWITCH.
+                put_word(response, 20, u32::from(remote_link));
+            }
+        }
+        GET_PORT_EVENTS => {
+            // The fixture does not emit port fault or hotplug events.
+            response[..8].copy_from_slice(&request[..8]);
+            response[8..16].copy_from_slice(&request[..8]);
+        }
+        ACTIVE_LINKS_PER_IOCTRL | TOTAL_LINKS_PER_IOCTRL => {
+            put_word(response, 0, LINKS_PER_IOCTRL as u32);
+        }
+        UPDATE_CONFIG => {
+            // The HGX links connect GPUs to NVSwitch, with no system memory link.
+            response[0] = 0;
+        }
+        PROGRAM_BUFFER_READY => {
+            response.copy_from_slice(request);
+            if request[4] == 0 {
+                let mask = word(request, 8);
+                match word(request, 0) {
+                    0 => state.buffer_ready |= mask,
+                    1 => {
+                        state.saved_buffer_ready =
+                            (state.saved_buffer_ready & !mask) | (state.buffer_ready & mask);
+                    }
+                    2 => {
+                        state.buffer_ready =
+                            (state.buffer_ready & !mask) | (state.saved_buffer_ready & mask);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        PROGRAM_LINK_SPEED => {
+            response[..8].copy_from_slice(&request[..8]);
+            // The HGX fixture uses the platform's default line rate.
+            put_word(response, 8, 0);
+        }
+        ARE_LINKS_TRAINED => {
+            response[..5].copy_from_slice(&request[..5]);
+            let links = gpu.trained_links() & word(request, 0);
+            for (link, is_active) in response[5..5 + GPU_LINKS].iter_mut().enumerate() {
+                *is_active = u8::from(links & (1 << link) != 0);
+            }
+        }
+        GET_DEVICE_INFO => {
+            put_word(response, 0, (1 << IOCTRL_COUNT) - 1);
+            response[4] = IOCTRL_COUNT as u8;
+            put_word(response, 8, IOCTRL_COUNT as u32);
+            put_word(response, 16, GPU_LINK_MASK);
+            put_word(response, 24, NVLINK_4_0);
+            put_word(response, 28, GPU_LINKS as u32);
+            for (link, record) in response[32..]
+                .chunks_exact_mut(16)
+                .take(GPU_LINKS)
+                .enumerate()
+            {
+                record[0] = 1;
+                record[1] = link as u8;
+                put_word(record, 4, (link / LINKS_PER_IOCTRL) as u32);
+                record[8] = (link & !1) as u8; // PLL master.
+                record[9] = (link | 1) as u8; // PLL slave.
+                put_word(record, 12, NVLINK_4_0);
+            }
+        }
+        GET_IOCTRL_INFO => {
+            let ioctrl = word(request, 0);
+            put_word(response, 0, ioctrl);
+            put_word(response, 4, ioctrl);
+            put_word(response, 8, (1 << LINKS_PER_IOCTRL) - 1);
+            put_word(response, 12, ioctrl * LINKS_PER_IOCTRL as u32);
+            put_word(response, 24, NVLINK_4_0);
+        }
+        SYNC_LINK_MASKS => {
+            // Preserve the input fields through bridgedLinkMasks.
+            response[..96].copy_from_slice(&request[..96]);
+            let links = gpu.trained_links();
+            for offset in [104, 128, 152] {
+                response[offset] = 1; // One 64-bit word per link mask.
+            }
+            put_word(response, 96, state.disabled);
+            put_word(response, 112, state.disabled);
+            put_word(response, 144, links);
+            put_word(response, 160, links);
+            response[168] = 1; // Enable training at load.
+        }
+        PROCESS_DISABLED_LINKS => {
+            state.disabled = (word(request, 0) | word(request, 16)) & GPU_LINK_MASK;
+            put_word(response, 0, state.disabled);
+            response[8] = 1;
+            put_word(response, 16, state.disabled);
+            response[24] = request[24];
+        }
+        ENABLE_LINKS => gpu.enable_links(GPU_LINK_MASK & !state.disabled),
+        GET_RX_LINK_MASK => {
+            let links = gpu.trained_links();
+            put_word(response, 0, links);
+            for (link, lane_status) in response[8..]
+                .chunks_exact_mut(4)
+                .take(GPU_LINKS)
+                .enumerate()
+            {
+                if links & (1 << link) != 0 {
+                    put_word(lane_status, 0, 0xf);
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+}

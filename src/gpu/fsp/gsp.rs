@@ -4,12 +4,14 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, ErrorKind};
 
 use crate::dma::DmaMappings;
+use crate::fabric::GpuEndpoint;
 use crate::gpu::bar2::{Bar2, DIRECTORY_SHIFT, RPC_BAR_TYPE};
 use crate::gpu::Model;
 use crate::pci::PciIdentity;
 
 mod copy_channel;
 mod global_va;
+mod nvlink;
 mod rm_alloc;
 mod rm_control;
 mod static_info;
@@ -320,6 +322,7 @@ pub(super) struct Gsp {
     status_sequence: u32,
     os_version: u32,
     running: bool,
+    pending_inband: Option<Vec<u8>>,
 }
 
 impl Gsp {
@@ -357,7 +360,12 @@ impl Gsp {
             status_sequence: 1,
             os_version: 0,
             running: true,
+            pending_inband: None,
         })
+    }
+
+    pub(super) fn connect_fabric(&mut self, endpoint: GpuEndpoint) {
+        self.controls.fabric_endpoint = Some(endpoint);
     }
 
     pub(super) fn read(&self, offset: u64) -> Option<u32> {
@@ -407,6 +415,7 @@ impl Gsp {
     }
 
     fn service_commands(&mut self, dma: &DmaMappings) -> io::Result<()> {
+        self.publish_inband(dma)?;
         if !self.running {
             return Ok(());
         }
@@ -429,7 +438,7 @@ impl Gsp {
             let previous_root =
                 client_handle.and_then(|handle| self.root_clients.get(&handle).copied());
             let mut root_client = previous_root;
-            let mut controls = self.controls;
+            let mut controls = self.controls.clone();
             let mut bar2_update = None;
             let mut unload = false;
             let (reply, result) = match function {
@@ -542,6 +551,25 @@ impl Gsp {
             self.command_read_index = next_command;
             self.command_sequence = self.command_sequence.wrapping_add(1);
             self.status_sequence = self.status_sequence.wrapping_add(1);
+            if let Some(endpoint) = &self.controls.fabric_endpoint {
+                if self.controls.probe_stopped || unload {
+                    endpoint.stop_probe();
+                    self.pending_inband = None;
+                }
+                if unload {
+                    endpoint.enable_links(0);
+                }
+                if let Some(bw_mode) = self.controls.probe_to_start {
+                    if endpoint.start_probe(
+                        self.static_info.pci_address,
+                        self.static_info.gid(self.model),
+                        bw_mode,
+                    ) {
+                        self.controls.probe_to_start = None;
+                        self.controls.probe_count = self.controls.probe_count.saturating_add(1);
+                    }
+                }
+            }
             log::debug!(
                 "GSP replied to RPC {function}, sequence {rpc_sequence}, status {result:#x}"
             );
@@ -552,6 +580,44 @@ impl Gsp {
                 return Ok(());
             }
         }
+        Ok(())
+    }
+
+    fn publish_inband(&mut self, dma: &DmaMappings) -> io::Result<()> {
+        let Some(endpoint) = &self.controls.fabric_endpoint else {
+            return Ok(());
+        };
+        if self.pending_inband.is_none() {
+            self.pending_inband = endpoint.take_probe_response();
+        }
+        let Some(packet) = self.pending_inband.as_ref() else {
+            return Ok(());
+        };
+
+        // NVLINK_INBAND_RECEIVED_DATA_256, defined in rpc_global_enums.h.
+        let mut event = [0; PAGE];
+        let length = RPC_HEADER_SIZE + 4 + 256;
+        put_word(&mut event, RPC_OFFSET, RPC_HEADER_VERSION);
+        put_word(&mut event, RPC_OFFSET + 4, RPC_SIGNATURE);
+        put_word(&mut event, RPC_OFFSET + 8, length as u32);
+        put_word(&mut event, RPC_OFFSET + 12, 0x1013);
+        let payload = RPC_OFFSET + RPC_HEADER_SIZE;
+        put_word(&mut event, payload, packet.len() as u32);
+        event[payload + 4..payload + 4 + packet.len()].copy_from_slice(packet);
+        prepare_status_record(&mut event, length, self.status_sequence);
+        self.status_write_index = self.queues.publish_status(
+            dma,
+            self.status_write_index,
+            self.command_read_index,
+            &event,
+            None,
+        )?;
+        self.status_sequence = self.status_sequence.wrapping_add(1);
+        self.pending_inband = None;
+        log::debug!(
+            "GSP published a fabric probe response for GPU {}",
+            endpoint.module() + 1
+        );
         Ok(())
     }
 

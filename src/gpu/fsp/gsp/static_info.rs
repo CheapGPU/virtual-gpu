@@ -34,7 +34,7 @@ const INTERNAL_DEVICE_OFFSET: usize = 1732;
 const INTERNAL_SUBDEVICE_OFFSET: usize = 1736;
 
 pub(super) struct StaticInfo {
-    pci_address: u64,
+    pub(super) pci_address: u64,
     pub(super) bar_offsets: [u64; 3],
 }
 
@@ -47,6 +47,19 @@ impl StaticInfo {
             pci_address: double_word(payload, SYSTEM_PCI_ADDRESS),
             bar_offsets: SYSTEM_BAR_OFFSETS.map(|offset| double_word(payload, offset)),
         })
+    }
+
+    pub(super) fn gid(&self, model: Model) -> [u8; 16] {
+        // Give each PCI function in the guest a deterministic, fixture-local GID.
+        let mut gid = Sha384::new();
+        // Preserve the GB202 UUID across repository and executable renames.
+        let gid_prefix: &[u8] = match model {
+            Model::Gb202 => b"vfio-gpu:gb202:",
+            Model::Gh100 => b"virtual-gpu:gh100:",
+        };
+        gid.update(gid_prefix);
+        gid.update(self.pci_address.to_le_bytes());
+        gid.finalize()[..16].try_into().unwrap()
     }
 
     pub(super) fn encode(&self, model: Model) -> [u8; SIZE] {
@@ -78,18 +91,9 @@ impl StaticInfo {
             data[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
         }
 
-        // Give each PCI function in the guest a deterministic, fixture-local GID.
-        let mut gid = Sha384::new();
-        // Preserve the GB202 UUID across repository and executable renames.
-        let gid_prefix: &[u8] = match model {
-            Model::Gb202 => b"vfio-gpu:gb202:",
-            Model::Gh100 => b"virtual-gpu:gh100:",
-        };
-        gid.update(gid_prefix);
-        gid.update(self.pci_address.to_le_bytes());
         put_word(&mut data, GID_FLAGS, 2); // Binary GID, as used by CPU RM.
         put_word(&mut data, GID_LENGTH, 16);
-        data[GID_DATA..GID_DATA + 16].copy_from_slice(&gid.finalize()[..16]);
+        data[GID_DATA..GID_DATA + 16].copy_from_slice(&self.gid(model));
 
         put_word(&mut data, INTERNAL_CLIENT_OFFSET, INTERNAL_CLIENT);
         put_word(&mut data, INTERNAL_DEVICE_OFFSET, INTERNAL_DEVICE);

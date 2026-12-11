@@ -7,12 +7,16 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::{mpsc, Arc};
+use std::thread;
 
 mod dma;
+mod fabric;
 mod gpu;
 mod nvswitch;
 mod pci;
 
+use fabric::{HgxH100, GPU_COUNT, SWITCH_COUNT};
 use gpu::Model;
 use nvswitch::Ls10;
 use pci::{Device, PciIdentity, Profile};
@@ -36,8 +40,47 @@ where
     T::try_from(u32::from_str_radix(digits, 16).map_err(|_| error())?).map_err(|_| error())
 }
 
+fn run_hgx_h100(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let board = Arc::new(HgxH100::default());
+    let mut endpoints = Vec::with_capacity(GPU_COUNT + SWITCH_COUNT);
+    for index in 0..GPU_COUNT + SWITCH_COUNT {
+        let device = if index < GPU_COUNT {
+            let mut gpu = Device::new(Profile::Nvidia(Model::Gh100), Model::Gh100.identity())?;
+            gpu.connect_gpu(board.gpu(index));
+            gpu
+        } else {
+            let mut switch = Device::new(Profile::Ls10, Ls10::IDENTITY)?;
+            switch.connect_switch(board.switch(index - GPU_COUNT));
+            switch
+        };
+        let socket = directory.join(format!("card{}.sock", index + 1));
+        let server = vfio_user::Server::new(&socket, true, device.irqs(), device.regions())?;
+        endpoints.push((server, device));
+    }
+
+    let (outcomes, results) = mpsc::channel();
+    for (index, (server, mut device)) in endpoints.into_iter().enumerate() {
+        let outcome = outcomes.clone();
+        thread::Builder::new()
+            .name(format!("hgx-pci-{}", index + 1))
+            .spawn(move || {
+                let result = server.run(&mut device).map_err(|error| {
+                    io::Error::other(format!("HGX PCI device {}: {error}", index + 1))
+                });
+                let _ = outcome.send(result);
+            })?;
+    }
+    drop(outcomes);
+    for result in results {
+        result?;
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    // Only the endpoint's owner may connect to the device server.
+    rustix::process::umask(rustix::fs::Mode::RWXG | rustix::fs::Mode::RWXO);
     let (socket, profile, identity) = match args.as_slice() {
         [flag, socket] if flag == "--gb202" => (
             socket,
@@ -49,6 +92,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Profile::Nvidia(Model::Gh100),
             Model::Gh100.identity(),
         ),
+        [flag, directory] if flag == "--hgx-h100" => {
+            return run_hgx_h100(Path::new(directory));
+        }
         [flag, socket] if flag == "--ls10" => (socket, Profile::Ls10, Ls10::IDENTITY),
         [socket, vendor, device, class] => {
             let identity = PciIdentity {
@@ -66,14 +112,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Usage: virtual-gpu SOCKET VENDOR_ID DEVICE_ID CLASS_CODE\n       virtual-gpu --gb202|--gh100|--ls10 SOCKET",
+                "Usage: virtual-gpu SOCKET VENDOR_ID DEVICE_ID CLASS_CODE\n       virtual-gpu --gb202|--gh100|--ls10 SOCKET\n       virtual-gpu --hgx-h100 SOCKET_DIRECTORY",
             )
             .into());
         }
     };
 
-    // Only the endpoint's owner may connect to the device server.
-    rustix::process::umask(rustix::fs::Mode::RWXG | rustix::fs::Mode::RWXO);
     let mut device = Device::new(profile, identity)?;
     let server = vfio_user::Server::new(Path::new(socket), true, device.irqs(), device.regions())?;
     server.run(&mut device)?;

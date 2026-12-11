@@ -1,11 +1,15 @@
 /* SPDX-License-Identifier: MIT */
 
 use crate::dma::DmaMappings;
+use crate::fabric::GpuEndpoint;
 use crate::gpu::Model;
-use crate::pci::{nvidia_bar_sizes, PciIdentity, NVIDIA_BAR0_SIZE, PCI_REVISION_ID};
+use crate::pci::{
+    nvidia_bar_sizes, PciIdentity, NVIDIA_BAR0_SIZE, NVIDIA_FRAMEBUFFER_SIZE, PCI_REVISION_ID,
+};
 
 use super::copy_channel;
 use super::global_va::{self, GlobalDirectory};
+use super::nvlink;
 use super::rm_alloc::RootClient;
 use super::{
     double_word, put_word, word, Rpc, INTERNAL_CLIENT, INTERNAL_SUBDEVICE, NV_ERR_INVALID_ADDRESS,
@@ -17,12 +21,19 @@ const GET_CHIP_INFO: u32 = 0x2080_0a36;
 const GET_OEM_BOARD_INFO: u32 = 0x2080_013f;
 const GET_USER_REGISTER_ACCESS_MAP: u32 = 0x2080_0a41;
 const GET_CONSTRUCTED_FALCON_INFO: u32 = 0x2080_01b0;
-const NVLINK_GET_DEVICE_INFO: u32 = 0x2080_0a87;
+const SYNC_EXTERNAL_FABRIC_MANAGEMENT: u32 = 0x013c;
+const START_FABRIC_PROBE: u32 = 0x2080_01f5;
+const STOP_FABRIC_PROBE: u32 = 0x2080_01f6;
+const GET_FABRIC_PROBE_INFO: u32 = 0x2080_01f4;
+const FLA_BIND_INSTANCE_BLOCK: u32 = 0x2080_3502;
+const NVLINK_FABRIC_ADDRESS: u32 = 0x2080_0aae;
+const NVLINK_ENABLE_COMPUTE_PEER: u32 = 0x2080_0aad;
 const GET_DEVICE_INFO_TABLE: u32 = 0x2080_0a40;
 const FIFO_GET_DEVICE_INFO_TABLE: u32 = 0x2080_1112;
 const FIFO_GET_NUM_CHANNELS: u32 = 0x2080_0a61;
 const INTR_GET_KERNEL_TABLE: u32 = 0x2080_0a5c;
 const MEMSYS_GET_STATIC_CONFIG: u32 = 0x2080_0a1c;
+const GET_PCIE_P2P_CAPS: u32 = 0x2080_0ab8;
 const BUS_GET_PCI_BAR_INFO: u32 = 0x2080_1803;
 const DISPLAY_GET_IP_VERSION: u32 = 0x2080_0a4b;
 const GPU_GET_SMC_MODE: u32 = 0x2080_0a4c;
@@ -77,8 +88,6 @@ const USERMODE_REGISTER_BASE: u32 = 0x00bb_0000;
 const REGISTER_MAP_PARAMS_SIZE: usize = 8204;
 // ctrl2080gpu.h defines a 32-bit count followed by 64 five-word records.
 const FALCON_INFO_SIZE: usize = 1284;
-// ctrl2080internal.h defines a 32-byte prefix followed by 64 16-byte records.
-const NVLINK_DEVICE_INFO_SIZE: usize = 1056;
 // ctrl2080internal.h defines a 32-bit count followed by 512 48-byte records.
 const DEVICE_INFO_TABLE_SIZE: usize = 24580;
 // Use GB202's first asynchronous logical copy engine. The architectural
@@ -191,10 +200,19 @@ const BITMAP_SIZE: u32 = (NVIDIA_BAR0_SIZE / 32) as u32;
 // `head -c 524288 /dev/zero | gzip -n > gb202-register-access-map.gz`.
 const COMPRESSED_REGISTER_MAP: &[u8] = include_bytes!("gb202-register-access-map.gz");
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct State {
     model: Model,
+    pub(super) fabric_endpoint: Option<GpuEndpoint>,
+    pub(super) probe_to_start: Option<u8>,
+    pub(super) probe_count: u64,
+    pub(super) probe_stopped: bool,
     ccu_buffer: Option<u64>,
+    compute_peer_enabled: bool,
+    externally_managed_fabric: bool,
+    nvlink: nvlink::LinkState,
+    fla_binding: Option<(u64, u32)>,
+    fabric_address: Option<u64>,
     global_directory: Option<GlobalDirectory>,
 }
 
@@ -202,9 +220,57 @@ impl State {
     pub(super) fn new(model: Model) -> Self {
         Self {
             model,
+            fabric_endpoint: None,
+            probe_to_start: None,
+            probe_count: 0,
+            probe_stopped: false,
             ccu_buffer: None,
+            compute_peer_enabled: false,
+            externally_managed_fabric: false,
+            nvlink: nvlink::LinkState::default(),
+            fla_binding: None,
+            fabric_address: None,
             global_directory: None,
         }
+    }
+
+    fn bind_fla(&mut self, params: &[u8], dma: &DmaMappings) -> u32 {
+        if self.fabric_endpoint.is_none() {
+            return NV_ERR_NOT_SUPPORTED;
+        }
+        let address = double_word(params, 0);
+        let space = word(params, 8);
+        match word(params, 12) {
+            0 if address.is_multiple_of(PAGE as u64) => {
+                let mapped = match space {
+                    0 => dma.check_read(address, PAGE).is_ok(),
+                    1 => address < NVIDIA_FRAMEBUFFER_SIZE,
+                    _ => return NV_ERR_INVALID_ARGUMENT,
+                };
+                if !mapped {
+                    return NV_ERR_INVALID_ADDRESS;
+                }
+                self.fla_binding = Some((address, space));
+            }
+            1 => self.fla_binding = None,
+            _ => return NV_ERR_INVALID_ARGUMENT,
+        }
+        NV_OK
+    }
+
+    fn program_fabric_address(&mut self, params: &[u8]) -> u32 {
+        if self.fabric_endpoint.is_none() {
+            return NV_ERR_NOT_SUPPORTED;
+        }
+        let address = double_word(params, 8);
+        match params[0] {
+            0 if address == u64::MAX => self.fabric_address = None,
+            // GH100 fabric address mappings use 512 GiB slots.
+            0 if address.is_multiple_of(1 << 39) => self.fabric_address = Some(address),
+            1 => {}
+            _ => return NV_ERR_INVALID_ARGUMENT,
+        }
+        NV_OK
     }
 }
 
@@ -225,18 +291,24 @@ pub(super) fn reply(
     };
     let command = word(header, COMMAND);
     let graphics_query = graphics_static_query(command);
+    let nvlink_size = nvlink::size(command);
     let params_size = match command {
         GET_CHIP_INFO => CHIP_INFO_SIZE,
         GET_OEM_BOARD_INFO => 136,
         GET_USER_REGISTER_ACCESS_MAP => REGISTER_MAP_PARAMS_SIZE,
         GET_CONSTRUCTED_FALCON_INFO => FALCON_INFO_SIZE,
-        NVLINK_GET_DEVICE_INFO => NVLINK_DEVICE_INFO_SIZE,
         GET_DEVICE_INFO_TABLE => DEVICE_INFO_TABLE_SIZE,
         FIFO_GET_DEVICE_INFO_TABLE => FIFO_DEVICE_INFO_SIZE,
         FIFO_GET_NUM_CHANNELS => FIFO_NUM_CHANNELS_PARAMS_SIZE,
         INTR_GET_KERNEL_TABLE => KERNEL_INTERRUPT_TABLE_SIZE,
         MEMSYS_GET_STATIC_CONFIG => MEMSYS_STATIC_CONFIG_SIZE,
         BUS_GET_PCI_BAR_INFO => PCI_BAR_INFO_SIZE,
+        GET_PCIE_P2P_CAPS => 3,
+        FLA_BIND_INSTANCE_BLOCK | NVLINK_FABRIC_ADDRESS => 16,
+        START_FABRIC_PROBE => 2,
+        GET_FABRIC_PROBE_INFO => 8,
+        STOP_FABRIC_PROBE => 0,
+        SYNC_EXTERNAL_FABRIC_MANAGEMENT => 1,
         DISPLAY_GET_IP_VERSION => DISPLAY_IP_VERSION_SIZE,
         GPU_GET_SMC_MODE => 4,
         CONF_COMPUTE_GET_STATIC_INFO => CONF_COMPUTE_STATIC_INFO_SIZE,
@@ -255,7 +327,7 @@ pub(super) fn reply(
         CHANNEL_WORK_SUBMIT_TOKEN => 4,
         GMMU_GET_STATIC_INFO => GMMU_STATIC_INFO_SIZE,
         MEMSYS_L2_INVALIDATE_EVICT => L2_INVALIDATE_EVICT_PARAMS_SIZE,
-        BUS_FLUSH_WITH_SYSMEMBAR => 0,
+        BUS_FLUSH_WITH_SYSMEMBAR | NVLINK_ENABLE_COMPUTE_PEER => 0,
         PERF_GPU_BOOST_SYNC_GET_INFO => GPU_BOOST_SYNC_INFO_SIZE,
         GR_GET_FECS_TRACE_HW_ENABLE => FECS_TRACE_HW_ENABLE_SIZE,
         CCU_GET_SAMPLE_INFO => CCU_SAMPLE_INFO_SIZE,
@@ -264,7 +336,7 @@ pub(super) fn reply(
         GPU_GET_VMMU_SEGMENT_SIZE => VMMU_SEGMENT_SIZE_PARAMS_SIZE,
         GMMU_COPY_RESERVED_GLOBAL_VA | VASPACE_COPY_RESERVED_PDES => global_va::PARAMS_SIZE,
         _ => {
-            if let Some((size, _)) = graphics_query {
+            if let Some(size) = nvlink_size.or(graphics_query.map(|(size, _)| size)) {
                 size
             } else {
                 let sequence = word(&rpc.data, RPC_SEQUENCE);
@@ -345,6 +417,15 @@ pub(super) fn reply(
                 )
             });
         result.err().unwrap_or(NV_OK)
+    } else if command == SYNC_EXTERNAL_FABRIC_MANAGEMENT {
+        if word(header, 0) != INTERNAL_CLIENT || word(header, 4) != INTERNAL_CLIENT {
+            NV_ERR_INVALID_CLIENT
+        } else if request_params[0] > 1 {
+            NV_ERR_INVALID_ARGUMENT
+        } else {
+            state.externally_managed_fabric = request_params[0] == 1;
+            NV_OK
+        }
     } else if word(header, 0) != INTERNAL_CLIENT {
         NV_ERR_INVALID_CLIENT
     } else if word(header, 4) != INTERNAL_SUBDEVICE {
@@ -352,10 +433,34 @@ pub(super) fn reply(
     } else {
         match command {
             // CPU-RM interprets this control status as an absent capability.
-            NVLINK_GET_DEVICE_INFO
-            | DISPLAY_GET_IP_VERSION
-            | GPU_GET_VMMU_SEGMENT_SIZE
-            | GET_OEM_BOARD_INFO => NV_ERR_NOT_SUPPORTED,
+            DISPLAY_GET_IP_VERSION | GPU_GET_VMMU_SEGMENT_SIZE | GET_OEM_BOARD_INFO => {
+                NV_ERR_NOT_SUPPORTED
+            }
+            _ if nvlink_size.is_some() => {
+                nvlink::status(command, request_params, state.fabric_endpoint.as_ref())
+            }
+            NVLINK_ENABLE_COMPUTE_PEER if state.fabric_endpoint.is_some() => {
+                state.compute_peer_enabled = true;
+                NV_OK
+            }
+            NVLINK_ENABLE_COMPUTE_PEER => NV_ERR_NOT_SUPPORTED,
+            START_FABRIC_PROBE if state.fabric_endpoint.is_none() => NV_ERR_NOT_SUPPORTED,
+            START_FABRIC_PROBE if request_params[0] > 4 || request_params[1] != 0 => {
+                NV_ERR_INVALID_ARGUMENT
+            }
+            START_FABRIC_PROBE => {
+                state.probe_stopped = false;
+                state.probe_to_start = Some(request_params[0]);
+                NV_OK
+            }
+            STOP_FABRIC_PROBE => {
+                state.probe_to_start = None;
+                state.probe_stopped = true;
+                NV_OK
+            }
+            GET_FABRIC_PROBE_INFO => NV_OK,
+            FLA_BIND_INSTANCE_BLOCK => state.bind_fla(request_params, dma),
+            NVLINK_FABRIC_ADDRESS => state.program_fabric_address(request_params),
             FIFO_GET_DEVICE_INFO_TABLE => fifo_device_info_status(word(request_params, 0)),
             CE_GET_PCE_MASK if word(request_params, 0) != COPY_ENGINE_TYPE => {
                 NV_ERR_INVALID_ARGUMENT
@@ -569,6 +674,28 @@ pub(super) fn reply(
                     LEGACY_SUBCONTEXT_COUNT,
                 );
             }
+            START_FABRIC_PROBE | SYNC_EXTERNAL_FABRIC_MANAGEMENT | FLA_BIND_INSTANCE_BLOCK => {
+                params.copy_from_slice(request_params)
+            }
+            NVLINK_FABRIC_ADDRESS => {
+                params[0] = request_params[0];
+                params[8..16]
+                    .copy_from_slice(&state.fabric_address.unwrap_or(u64::MAX).to_le_bytes());
+            }
+            GET_FABRIC_PROBE_INFO => params.copy_from_slice(&state.probe_count.to_le_bytes()),
+            STOP_FABRIC_PROBE => {}
+            NVLINK_ENABLE_COMPUTE_PEER => {}
+            GET_PCIE_P2P_CAPS => {
+                // No PCIe peer reads or writes on these root ports.
+                params.copy_from_slice(&[0, 5, 5]); // P2P_CAPS_STATUS_NOT_SUPPORTED.
+            }
+            _ if nvlink_size.is_some() => nvlink::encode(
+                command,
+                request_params,
+                params,
+                state.fabric_endpoint.as_ref().unwrap(),
+                &mut state.nvlink,
+            ),
             _ if graphics_query.is_some() => {
                 // These output-only records describe disabled capabilities and
                 // empty topology, context-buffer, or trace-record data.

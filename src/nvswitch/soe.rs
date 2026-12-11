@@ -75,6 +75,7 @@ impl Ring {
 }
 
 pub(super) struct Soe {
+    pub(super) position: u8,
     emem: [u8; EMEM_SIZE],
     emem_control: u32,
     commands: Ring,
@@ -86,6 +87,7 @@ pub(super) struct Soe {
 impl Soe {
     pub(super) fn new() -> Self {
         Self {
+            position: 0,
             emem: [0; EMEM_SIZE],
             emem_control: 0,
             commands: Ring::new(EMEM_START + QUEUE_SIZE),
@@ -199,7 +201,7 @@ impl Soe {
         let command = &self.emem[index..index + size];
         match (unit, command.get(HEADER_SIZE).copied(), size) {
             (UNIT_NULL, None, HEADER_SIZE) => {}
-            (UNIT_CORE, Some(CORE_READ_BIOS), 24) => read_bios(command, dma)?,
+            (UNIT_CORE, Some(CORE_READ_BIOS), 24) => read_bios(command, dma, self.position)?,
             (UNIT_CORE, Some(CORE_DMA_SELF_TEST), 20) => dma_self_test(command, dma)?,
             (UNIT_CORE, Some(CORE_I2C_ACCESS), 20) => i2c_access(command, dma)?,
             // Initialization has no per-link work on the standalone switch.
@@ -229,7 +231,7 @@ impl Soe {
     }
 }
 
-fn read_bios(command: &[u8], dma: &DmaMappings) -> io::Result<()> {
+fn read_bios(command: &[u8], dma: &DmaMappings, position: u8) -> io::Result<()> {
     // RM_SOE_CORE_CMD_BIOS includes an aligned DMA address, an image offset,
     // and a byte count of up to 8 KiB in one command.
     let address = u64::from_le_bytes(command[8..16].try_into().unwrap());
@@ -240,7 +242,7 @@ fn read_bios(command: &[u8], dma: &DmaMappings) -> io::Result<()> {
         return Err(invalid("Invalid SOE BIOS read range"));
     }
     let mut buffer = [0; 8192];
-    rom::read(offset, &mut buffer[..length]);
+    rom::read(offset, &mut buffer[..length], position);
     dma.write_all(address, &buffer[..length])
 }
 

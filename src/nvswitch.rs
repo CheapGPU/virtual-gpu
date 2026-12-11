@@ -1,18 +1,28 @@
 /* SPDX-License-Identifier: MIT */
 
+use sha2::{Digest, Sha384};
+use std::fs::File;
+use std::io;
+
 use crate::dma::DmaMappings;
+use crate::fabric::SwitchEndpoint;
 use crate::pci::PciIdentity;
 
+mod links;
+mod minion;
 mod rom;
+mod routing;
 mod soe;
 
 // The LS10 driver's IO check reads BAR0 offset zero before discovering any
 // engines. The switch's chip ID also appears in dev_boot.h's PMC_BOOT_42.
+const GPIO_INPUT: u64 = 0xd740;
 const CHIP_ID: u32 = 7 << 20;
 const FSP_BOOT_PROGRESS: u64 = 0x660bc;
 const PTOP: u64 = 0x2c000;
 const SAW: u64 = 0x28000;
 const SCRATCH_BASE: u64 = SAW + 0x4e0;
+const SECURE_UUID: u64 = SAW + 0xc30;
 const SOE: u64 = 0x840000;
 const SYSTEM_PRI_HUB: u64 = 0x300000;
 const SYSTEM_CLOCKS: u64 = 0x310000;
@@ -35,6 +45,8 @@ const NPORT_BCAST: u64 = 0x390000;
 const TILE_BCAST: u64 = 0x3a0000;
 const TILEOUT_BCAST: u64 = 0x3b0000;
 // dev_ctrl_ip.h assigns separate set and clear addresses to each enable mask.
+const CPU_INTR_TOP_PENDING: u64 = GIN + 0x13400;
+const CPU_INTR_NVLW_FATAL: u64 = GIN + 0x14000;
 const CPU_INTR_TOP_ENABLE_SET: u64 = GIN + 0x13800;
 const CPU_INTR_TOP_ENABLE_CLEAR: u64 = GIN + 0x13c00;
 const CPU_INTR_LEAF_ENABLE_SET: u64 = GIN + 0x18000;
@@ -190,6 +202,10 @@ pub(crate) struct Ls10 {
     top_interrupt_enable: [u32; 64],
     leaf_interrupt_enable: [u32; 1024],
     soe: soe::Soe,
+    gpio_input: u32,
+    uuid: [u32; 4],
+    fabric_endpoint: Option<SwitchEndpoint>,
+    links: Option<links::Links>,
 }
 
 impl Ls10 {
@@ -210,7 +226,49 @@ impl Ls10 {
             top_interrupt_enable: [0; 64],
             leaf_interrupt_enable: [0; 1024],
             soe: soe::Soe::new(),
+            gpio_input: 0,
+            uuid: [0; 4],
+            fabric_endpoint: None,
+            links: None,
         }
+    }
+
+    pub(crate) fn connect_fabric(&mut self, endpoint: SwitchEndpoint) {
+        self.soe.position = endpoint.position();
+        let digest =
+            Sha384::digest([b"virtual-gpu:ls10:".as_slice(), &[endpoint.position()]].concat());
+        let mut uuid: [u8; 16] = digest[..16].try_into().unwrap();
+        uuid[6] = (uuid[6] & 0xf) | 0x80; // Fixture-local UUID v8.
+        uuid[8] = (uuid[8] & 0x3f) | 0x80;
+        for (word, bytes) in self.uuid.iter_mut().zip(uuid.chunks_exact(4)) {
+            *word = u32::from_le_bytes(bytes.try_into().unwrap());
+        }
+        self.links = Some(links::Links::new(endpoint.clone()));
+        self.fabric_endpoint = Some(endpoint);
+    }
+
+    pub(crate) fn set_msi(&self, fd: Option<File>) -> io::Result<()> {
+        if let Some(endpoint) = &self.fabric_endpoint {
+            endpoint.set_inband_msi(fd)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reset(&mut self) {
+        let endpoint = self.fabric_endpoint.take();
+        *self = Self::new();
+        if let Some(endpoint) = endpoint {
+            endpoint.set_ready(false);
+            endpoint.reset_inband();
+            self.connect_fabric(endpoint);
+        }
+    }
+
+    fn gpio_input(&self) -> u32 {
+        let pin = self.gpio_input & 0xff;
+        let position = self.soe.position;
+        let strap = pin < 3 && position & (1 << pin) != 0;
+        self.gpio_input | (u32::from(strap ^ (self.gpio_input & (1 << 8) != 0)) << 9)
     }
 
     pub(crate) fn read(&mut self, offset: u64, bytes: &mut [u8]) {
@@ -226,10 +284,34 @@ impl Ls10 {
             SWITCH_PLL_CONFIG => 1 << 17,
             SWITCH_PLL_CONTROL => 1 << 28,
             SWITCH_CLOCK_DIVIDER | SYSTEM_CLOCK_DIVIDER => 1 << 22,
-            MINION_STATUS => 1, // MINION_STATUS_BOOT.
-            _ => DISCOVERY_TABLES
-                .iter()
-                .find_map(|&(base, table)| table_word(offset, base, table))
+            MINION_STATUS => {
+                if let Some(endpoint) = &self.fabric_endpoint {
+                    endpoint.set_ready(true);
+                }
+                1 // MINION_STATUS_BOOT.
+            }
+            GPIO_INPUT => self.gpio_input(),
+            CPU_INTR_TOP_PENDING => {
+                let groups = self
+                    .fabric_endpoint
+                    .as_ref()
+                    .map_or(0, SwitchEndpoint::pending_inband_groups);
+                u32::from(groups != 0)
+            }
+            CPU_INTR_NVLW_FATAL => self
+                .fabric_endpoint
+                .as_ref()
+                .map_or(0, |endpoint| u32::from(endpoint.pending_inband_groups())),
+            _ => self
+                .links
+                .as_ref()
+                .and_then(|links| links.read(offset))
+                .or_else(|| {
+                    DISCOVERY_TABLES
+                        .iter()
+                        .find_map(|&(base, table)| table_word(offset, base, table))
+                })
+                .or_else(|| table_word(offset, SECURE_UUID, &self.uuid))
                 .or_else(|| self.platform_control(offset).map(|word| *word))
                 .or_else(|| self.scratch_index(offset).map(|index| self.scratch[index]))
                 .or_else(|| self.interrupt_mask(offset).map(|(mask, _)| *mask))
@@ -254,7 +336,16 @@ impl Ls10 {
         if let Ok(word) = bytes.try_into() {
             let value = u32::from_le_bytes(word);
             log::trace!("LS10 BAR0 write {offset:#09x} <- {value:#010x}");
-            if let Some(index) = self.scratch_index(offset) {
+            if self
+                .links
+                .as_mut()
+                .is_some_and(|links| links.write(offset, value))
+            {
+                return;
+            }
+            if offset == GPIO_INPUT {
+                self.gpio_input = value & 0x1ff;
+            } else if let Some(index) = self.scratch_index(offset) {
                 self.scratch[index] = value;
             } else if let Some(control) = self.platform_control(offset) {
                 *control = value;
@@ -263,6 +354,16 @@ impl Ls10 {
                     *mask |= value;
                 } else {
                     *mask &= !value;
+                }
+                if let Some(endpoint) = &self.fabric_endpoint {
+                    let groups = if self.top_interrupt_enable[0] & 1 != 0 {
+                        self.leaf_interrupt_enable[0] as u16
+                    } else {
+                        0
+                    };
+                    if let Err(error) = endpoint.configure_inband_interrupts(groups) {
+                        log::debug!("Failed to signal the LS10 in-band interrupt: {error}");
+                    }
                 }
             } else if let Some(offset) = offset.checked_sub(SOE) {
                 self.soe
