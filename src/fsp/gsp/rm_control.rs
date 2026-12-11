@@ -23,6 +23,7 @@ const CONF_COMPUTE_GET_STATIC_INFO: u32 = 0x2080_0af3;
 const BIF_GET_STATIC_INFO: u32 = 0x2080_0aac;
 const CE_GET_FAULT_METHOD_BUFFER_SIZE: u32 = 0x2080_2a08;
 const INIT_USER_SHARED_DATA: u32 = 0x2080_0afe;
+const USER_SHARED_DATA_SET_DATA_POLL: u32 = 0x2080_0aff;
 const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
 const NV_ERR_INVALID_CLIENT: u32 = 0x23;
 const NV_ERR_INVALID_OBJECT_HANDLE: u32 = 0x33;
@@ -82,6 +83,9 @@ const USER_SHARED_DATA_PARAMS_SIZE: usize = 16;
 const USER_SHARED_DATA_PHYS_ADDR: usize = 8;
 const USER_SHARED_DATA_SIZE: usize = 2608;
 const USER_SHARED_DATA_ALIGNMENT: u64 = 8;
+// The polling parameters are an aligned u64 mask and a u32 interval.
+const USER_SHARED_DATA_POLL_PARAMS_SIZE: usize = 16;
+const USER_SHARED_DATA_POLL_FIELDS_SIZE: usize = 12;
 const FIFO_DEVICES_PER_PAGE: u32 = 32;
 const FIFO_MAX_DEVICES: u32 = 256;
 // NVIDIA 580.196.07's ENG_GR(0), RM_ENGINE_TYPE_GR0 and MC_ENGINE_IDX_GR0.
@@ -129,6 +133,7 @@ pub(super) fn reply(
         BIF_GET_STATIC_INFO => BIF_STATIC_INFO_SIZE,
         CE_GET_FAULT_METHOD_BUFFER_SIZE => CE_FAULT_METHOD_BUFFER_PARAMS_SIZE,
         INIT_USER_SHARED_DATA => USER_SHARED_DATA_PARAMS_SIZE,
+        USER_SHARED_DATA_SET_DATA_POLL => USER_SHARED_DATA_POLL_PARAMS_SIZE,
         _ => {
             let sequence = word(&rpc.data, RPC_SEQUENCE);
             log::debug!("GSP awaiting handler for RM control {command:#010x}, sequence {sequence}");
@@ -158,6 +163,10 @@ pub(super) fn reply(
                 NV_ERR_INVALID_ARGUMENT
             }
             INIT_USER_SHARED_DATA => user_shared_data_status(request_params, dma),
+            // The fixture can keep polling off but has no periodic data source.
+            USER_SHARED_DATA_SET_DATA_POLL if double_word(request_params, 0) != 0 => {
+                NV_ERR_NOT_SUPPORTED
+            }
             _ => NV_OK,
         }
     };
@@ -182,6 +191,10 @@ pub(super) fn reply(
                 params[0] = request_params[0];
                 params[USER_SHARED_DATA_PHYS_ADDR..]
                     .copy_from_slice(&request_params[USER_SHARED_DATA_PHYS_ADDR..]);
+            }
+            USER_SHARED_DATA_SET_DATA_POLL => {
+                params[..USER_SHARED_DATA_POLL_FIELDS_SIZE]
+                    .copy_from_slice(&request_params[..USER_SHARED_DATA_POLL_FIELDS_SIZE]);
             }
             MEMSYS_GET_STATIC_CONFIG => {
                 // The BAR1-backed framebuffer has no compression backing or
@@ -321,6 +334,40 @@ mod tests {
             &DmaMappings::default(),
             sequence,
         )
+    }
+
+    #[test]
+    fn user_shared_data_polling_accepts_an_empty_mask_only() {
+        let mut request = Rpc {
+            data: vec![0; PAGE],
+            length: 88,
+        };
+        put_word(&mut request.data, 60, 76);
+        put_word(&mut request.data, 72, 19);
+        put_word(&mut request.data, 80, INTERNAL_CLIENT);
+        put_word(&mut request.data, 84, INTERNAL_SUBDEVICE);
+        put_word(&mut request.data, 88, 0x2080_0aff);
+        put_word(&mut request.data, 96, 16);
+        request.data[132..136].fill(0xff);
+
+        for (mask, interval, expected_status, returned_interval) in [
+            (0u64, 1000, 0, 1000),
+            (0, 0, 0, 0),
+            (1, 1000, 0x56, 0),
+            (1 << 63, 1000, 0x56, 0),
+        ] {
+            request.data[120..128].copy_from_slice(&mask.to_le_bytes());
+            put_word(&mut request.data, 128, interval);
+
+            let (response, status) = reply_without_dma(&request, 20).unwrap();
+            assert_eq!(status, expected_status, "polling mask {mask:#x}");
+            assert_eq!(word(&response, 56), 88);
+            assert_eq!(word(&response, 64), 0);
+            assert_eq!(word(&response, 92), expected_status);
+            assert_eq!(double_word(&response, 120), 0);
+            assert_eq!(word(&response, 128), returned_interval);
+            assert_eq!(&response[132..136], &[0; 4]);
+        }
     }
 
     #[test]
