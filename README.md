@@ -45,6 +45,18 @@ Here, `fixture` is the ID of a `pcie-root-port` on the QEMU command line. The
 [integration harness](tests/run-libvirt.py) shows the full command, including
 the virtual IOMMU and PCI topology.
 
+## GB202 PCI profile
+
+```sh
+build/vfio-test-card --gb202 .work/card.sock
+```
+
+This profile presents `10de:2b85` (GeForce RTX 5090), the GB202 boot
+identification registers, a 16 MiB BAR0, and 64-bit prefetchable BAR1 and
+BAR3 windows of 256 MiB and 32 MiB. It is intended for testing PCI resource
+assignment, reset, and driver probing. For full NVIDIA driver initialization,
+the FSP and GSP device behavior is tracked in [issue #4](https://github.com/CheapGPU/vfio-test-card/issues/4).
+
 ## PCI identities
 
 Pass the vendor and device IDs as four hexadecimal digits and the class code
@@ -89,6 +101,9 @@ To test another PCI identity, supply its codes to the smoke test.
 ```sh
 scripts/smoke-test.sh --vendor 1002 --device 73bf --class-code 030000
 ```
+
+Run `scripts/smoke-test.sh --gb202` to verify the GB202 BAR sizes and flags
+after both inner-guest attachments.
 
 ## Use in GitHub Actions
 

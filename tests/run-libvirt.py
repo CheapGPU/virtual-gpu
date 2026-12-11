@@ -30,9 +30,10 @@ def stop(process):
             process.wait()
 
 
-def start_card(stack, work, socket, identity):
+def start_card(stack, work, socket, identity, gb202):
+    arguments = ["--gb202", socket] if gb202 else [socket, *identity]
     process = subprocess.Popen(
-        [ROOT / "build/vfio-test-card", socket, *identity], cwd=work
+        [ROOT / "build/vfio-test-card", *arguments], cwd=work
     )
     stack.callback(stop, process)
     deadline = time.monotonic() + 5
@@ -42,7 +43,7 @@ def start_card(stack, work, socket, identity):
         time.sleep(0.05)
 
 
-def prepare_disks(work, image, identity):
+def prepare_disks(work, image, identity, gb202):
     subprocess.run(
         ["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2",
          "-b", image, "supplier.qcow2", "8G"],
@@ -50,12 +51,13 @@ def prepare_disks(work, image, identity):
         check=True,
     )
     guest_script = (ROOT / "tests/libvirt-guest.sh").read_text()
+    profile = "gb202" if gb202 else "generic"
     config = {
         "write_files": [
             {"path": "/root/libvirt-guest.sh", "content": guest_script},
         ],
         "runcmd": [
-            f"sh /root/libvirt-guest.sh {' '.join(identity)}; rc=$?; "
+            f"sh /root/libvirt-guest.sh {' '.join(identity)} {profile}; rc=$?; "
             'echo "VFIO_TEST_CARD_RESULT=$rc" > /dev/ttyS0; poweroff',
         ],
         "output": {"all": "| tee -a /var/log/cloud-init-output.log /dev/ttyS0"},
@@ -70,8 +72,8 @@ def prepare_disks(work, image, identity):
     )
 
 
-def run(work, image, identity):
-    prepare_disks(work, image, identity)
+def run(work, image, identity, gb202):
+    prepare_disks(work, image, identity, gb202)
     qemu = [
         "qemu-system-x86_64",
         "-machine", "q35,accel=kvm,kernel-irqchip=split,memory-backend=ram",
@@ -87,7 +89,7 @@ def run(work, image, identity):
     with contextlib.ExitStack() as stack:
         for i in (1, 2):
             socket = f"card{i}.sock"
-            start_card(stack, work, socket, identity)
+            start_card(stack, work, socket, identity, gb202)
             bus = f"root{i}"
             qemu += ["-device", f"pcie-root-port,id={bus},chassis={i},slot={i}"]
             if i == 2:
@@ -113,14 +115,19 @@ def run(work, image, identity):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=pathlib.Path, help="Ubuntu 26.04 minimal amd64 qcow2 image")
-    parser.add_argument("--vendor", default="10de", type=lambda x: pci_hex(x, 4))
-    parser.add_argument("--device", default="1ff2", type=lambda x: pci_hex(x, 4))
-    parser.add_argument("--class-code", default="030200", type=lambda x: pci_hex(x, 6))
+    parser.add_argument("--vendor", type=lambda x: pci_hex(x, 4))
+    parser.add_argument("--device", type=lambda x: pci_hex(x, 4))
+    parser.add_argument("--class-code", type=lambda x: pci_hex(x, 6))
+    parser.add_argument("--gb202", action="store_true", help="exercise the GB202 PCI profile")
     args = parser.parse_args()
+    if args.gb202 and any((args.vendor, args.device, args.class_code)):
+        parser.error("--gb202 supplies its own PCI identity")
+    identity = (["10de", "2b85", "030000"] if args.gb202 else
+                [args.vendor or "10de", args.device or "1ff2", args.class_code or "030200"])
     image = args.image.resolve(strict=True)
     scratch = ROOT / ".work"
     with tempfile.TemporaryDirectory(prefix="libvirt-", dir=scratch) as tmp:
-        run(pathlib.Path(tmp), image, [args.vendor, args.device, args.class_code])
+        run(pathlib.Path(tmp), image, identity, args.gb202)
 
 
 if __name__ == "__main__":

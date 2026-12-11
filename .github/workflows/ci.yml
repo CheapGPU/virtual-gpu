@@ -29,3 +29,5 @@ jobs:
       - uses: ./
       - name: Test PCI passthrough and group rejection
         run: scripts/smoke-test.sh
+      - name: Test GB202 PCI resources in the inner guest
+        run: scripts/smoke-test.sh --gb202
