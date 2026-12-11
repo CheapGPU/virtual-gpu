@@ -15,16 +15,29 @@ const LIBOS_ENTRY_SIZE: usize = 32;
 const RMARGS_ID: u64 = u64::from_be_bytes(*b"\0\0RMARGS");
 const RM_INIT_ARGS_SIZE: usize = 44;
 const TX_HEADER_SIZE: usize = 32;
+const TX_WRITE_INDEX: usize = 16;
 const RX_HEADER_OFFSET: usize = 32;
 const TX_SWAP_RX: u32 = 1;
 const RPC_OFFSET: usize = 48;
 const RPC_HEADER_SIZE: usize = 32;
+const RPC_RESULT: usize = RPC_OFFSET + 16;
+const RPC_RESULT_PRIVATE: usize = RPC_OFFSET + 20;
+const RPC_SEQUENCE: usize = RPC_OFFSET + 24;
 const RPC_HEADER_VERSION: u32 = 0x0300_0000;
 const RPC_SIGNATURE: u32 = 0x4350_5256;
 const MAX_RPC_PAGES: usize = 16;
+const SET_GUEST_SYSTEM_INFO: u32 = 1;
 const GSP_SET_SYSTEM_INFO: u32 = 72;
 const SET_REGISTRY: u32 = 73;
 const GSP_INIT_DONE: u32 = 0x1001;
+
+// NVIDIA 580.196.07's rpc_set_guest_system_info_v03_00 has six u32 fields and
+// three 256-byte strings. vgpu_version.h gives the supported VGX version pair.
+const GUEST_SYSTEM_INFO_SIZE: usize = 6 * size_of::<u32>() + 3 * 256;
+const VGX_VERSION: (u32, u32) = (0x2b, 0x13);
+const NV_OK: u32 = 0;
+const NV_ERR_INVALID_DATA: u32 = 0x25;
+const NV_ERR_NOT_SUPPORTED: u32 = 0x56;
 
 // The GB202 HAL uses the GSP Falcon and RISC-V register windows from the
 // published dev_gsp.h, dev_falcon_v4.h and dev_riscv_pri.h.
@@ -51,13 +64,13 @@ fn double_word(data: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap())
 }
 
-struct BootQueues {
+struct Queues {
     pages: Vec<u64>,
     command_page: usize,
     status_page: usize,
 }
 
-impl BootQueues {
+impl Queues {
     fn read(args: &[u8; 88], dma: &DmaMappings) -> io::Result<Self> {
         // gspifpub.h and libos_init_args.h in NVIDIA 580.196.07.
         if args[COT_GSP_RM_BOOT] != 1 {
@@ -128,8 +141,8 @@ impl BootQueues {
         // msgq_priv.h and message_queue_priv.h define the two headers.
         let mut header = [0; TX_HEADER_SIZE];
         dma.read_exact(self.pages[self.command_page], &mut header)?;
-        let entry_count = self.status_page - self.command_page - 1;
-        let write_index = word(&header, 16) as usize;
+        let entry_count = self.command_entries().len();
+        let write_index = word(&header, TX_WRITE_INDEX) as usize;
         if word(&header, 0) != 0
             || word(&header, 4) as usize != (entry_count + 1) * PAGE
             || word(&header, 8) as usize != PAGE
@@ -145,16 +158,35 @@ impl BootQueues {
         Ok(write_index)
     }
 
+    fn command_entries(&self) -> &[u64] {
+        &self.pages[self.command_page + 1..self.status_page]
+    }
+
+    fn status_entries(&self) -> &[u64] {
+        &self.pages[self.status_page + 1..]
+    }
+
+    fn read_command(
+        &self,
+        dma: &DmaMappings,
+        read_index: usize,
+        write_index: usize,
+        sequence: u32,
+    ) -> io::Result<Rpc> {
+        let entries = self.command_entries();
+        let available = (write_index + entries.len() - read_index) % entries.len();
+        read_rpc(dma, entries, read_index, available, sequence)
+    }
+
     fn read_boot_commands(&self, dma: &DmaMappings) -> io::Result<usize> {
         let write_index = self.command_write_index(dma)?;
-        let entries = &self.pages[self.command_page + 1..self.command_page + 1 + write_index];
         let mut read_index = 0;
         for (sequence, function) in [GSP_SET_SYSTEM_INFO, SET_REGISTRY].into_iter().enumerate() {
-            let rpc = read_rpc(dma, &entries[read_index..], sequence)?;
-            if rpc.function != function {
+            let rpc = self.read_command(dma, read_index, write_index, sequence as u32)?;
+            if rpc.function() != function {
                 return Err(invalid("Unexpected GSP boot RPC function"));
             }
-            read_index += rpc.pages;
+            read_index += rpc.pages();
         }
         if read_index != write_index {
             return Err(invalid(
@@ -164,62 +196,82 @@ impl BootQueues {
         Ok(write_index)
     }
 
-    fn publish_init_done(&self, dma: &DmaMappings, commands: usize) -> io::Result<()> {
-        let header = self.pages[self.status_page];
-        let first_entry = self.pages[self.status_page + 1];
-        let size = (self.pages.len() - self.status_page) * PAGE;
+    fn status_read_index(&self, dma: &DmaMappings) -> io::Result<usize> {
+        // With MSGQ_FLAGS_SWAP_RX, the driver's read index for the status
+        // queue lives in the command queue's RX header.
+        let mut read_index = [0; 4];
+        dma.read_exact(
+            self.pages[self.command_page] + RX_HEADER_OFFSET as u64,
+            &mut read_index,
+        )?;
+        let index = word(&read_index, 0) as usize;
+        if index >= self.status_entries().len() {
+            return Err(invalid("Invalid GSP status queue read index"));
+        }
+        Ok(index)
+    }
 
-        // Check both destinations before writing. The guest links the queue
-        // by reading its TX header, so publish that header after the event.
-        dma.check_write(first_entry, PAGE)?;
+    fn publish_status(
+        &self,
+        dma: &DmaMappings,
+        slot: usize,
+        command_read_index: usize,
+        record: &[u8; PAGE],
+    ) -> io::Result<usize> {
+        let header = self.pages[self.status_page];
+        let entries = self.status_entries();
+        let next = (slot + 1) % entries.len();
+        dma.check_write(entries[slot], PAGE)?;
         dma.check_write(header, TX_HEADER_SIZE + size_of::<u32>())?;
 
-        let mut event = [0; PAGE];
-        put_word(&mut event, 40, 1); // One page, with queue sequence zero.
-        put_word(&mut event, RPC_OFFSET, RPC_HEADER_VERSION);
-        put_word(&mut event, RPC_OFFSET + 4, RPC_SIGNATURE);
-        put_word(&mut event, RPC_OFFSET + 8, RPC_HEADER_SIZE as u32);
-        put_word(&mut event, RPC_OFFSET + 12, GSP_INIT_DONE);
-        let check = checksum(&event[..RPC_OFFSET + RPC_HEADER_SIZE]);
-        put_word(&mut event, 32, check);
-        dma.write_all(first_entry, &event)?;
-
-        // With MSGQ_FLAGS_SWAP_RX, the status queue's RX header holds the
-        // device's read index for the host command queue.
+        // The model owns both headers on the status page. Publish both
+        // indices in one header write after the record is available.
+        dma.write_all(entries[slot], record)?;
         let mut tx = [0; TX_HEADER_SIZE + size_of::<u32>()];
-        put_word(&mut tx, 4, size as u32);
+        put_word(&mut tx, 4, ((entries.len() + 1) * PAGE) as u32);
         put_word(&mut tx, 8, PAGE as u32);
-        put_word(&mut tx, 12, (size / PAGE - 1) as u32);
-        put_word(&mut tx, 16, 1);
+        put_word(&mut tx, 12, entries.len() as u32);
+        put_word(&mut tx, TX_WRITE_INDEX, next as u32);
         put_word(&mut tx, 20, TX_SWAP_RX);
         put_word(&mut tx, 24, RX_HEADER_OFFSET as u32);
         put_word(&mut tx, 28, PAGE as u32);
-        put_word(&mut tx, RX_HEADER_OFFSET, commands as u32);
-        dma.write_all(header, &tx)
+        put_word(&mut tx, RX_HEADER_OFFSET, command_read_index as u32);
+        dma.write_all(header, &tx)?;
+        Ok(next)
     }
 }
 
 pub(super) struct Gsp {
-    queues: BootQueues,
-    consumed_commands: usize,
+    queues: Queues,
+    command_read_index: usize,
+    command_sequence: u32,
+    status_write_index: usize,
+    status_sequence: u32,
     os_version: u32,
-    observed_runtime_rpc: bool,
 }
 
 impl Gsp {
     pub(super) fn boot(args: &[u8; 88], dma: &DmaMappings) -> io::Result<Self> {
-        let queues = BootQueues::read(args, dma)?;
+        let queues = Queues::read(args, dma)?;
         let consumed_commands = queues.read_boot_commands(dma)?;
         log::debug!(
             "GSP boot RPCs validated: GSP_SET_SYSTEM_INFO, SET_REGISTRY ({consumed_commands} queue pages)"
         );
-        queues.publish_init_done(dma, consumed_commands)?;
+        let mut event = [0; PAGE];
+        put_word(&mut event, RPC_OFFSET, RPC_HEADER_VERSION);
+        put_word(&mut event, RPC_OFFSET + 4, RPC_SIGNATURE);
+        put_word(&mut event, RPC_OFFSET + 8, RPC_HEADER_SIZE as u32);
+        put_word(&mut event, RPC_OFFSET + 12, GSP_INIT_DONE);
+        prepare_status_record(&mut event, RPC_HEADER_SIZE, 0);
+        let status_write_index = queues.publish_status(dma, 0, consumed_commands, &event)?;
         log::debug!("GSP status queue initialized with GSP_INIT_DONE");
         Ok(Self {
             queues,
-            consumed_commands,
+            command_read_index: consumed_commands,
+            command_sequence: 2,
+            status_write_index,
+            status_sequence: 1,
             os_version: 0,
-            observed_runtime_rpc: false,
         })
     }
 
@@ -235,42 +287,103 @@ impl Gsp {
     pub(super) fn write(&mut self, offset: u64, value: u32, dma: &DmaMappings) {
         match offset {
             FALCON_OS => self.os_version = value,
-            COMMAND_QUEUE_HEAD if !self.observed_runtime_rpc => match self.first_runtime_rpc(dma) {
-                Ok(Some(function)) => {
-                    self.observed_runtime_rpc = true;
-                    log::debug!("GSP received first post-init RPC: {function}");
+            COMMAND_QUEUE_HEAD => {
+                if let Err(error) = self.service_commands(dma) {
+                    log::debug!("GSP command queue unavailable: {error}");
                 }
-                Ok(None) => {}
-                Err(error) => log::debug!("GSP post-init RPC unavailable: {error}"),
-            },
+            }
             _ => {}
         }
     }
 
-    fn first_runtime_rpc(&self, dma: &DmaMappings) -> io::Result<Option<u32>> {
-        let mut acknowledgement = [0; 4];
-        dma.read_exact(
-            self.queues.pages[self.queues.command_page] + RX_HEADER_OFFSET as u64,
-            &mut acknowledgement,
-        )?;
-        // The host advances its status-queue read pointer after consuming INIT_DONE.
-        if word(&acknowledgement, 0) != 1 {
-            return Ok(None);
-        }
+    fn service_commands(&mut self, dma: &DmaMappings) -> io::Result<()> {
         let write_index = self.queues.command_write_index(dma)?;
-        if write_index <= self.consumed_commands {
-            return Ok(None);
+        while self.command_read_index != write_index {
+            let rpc = self.queues.read_command(
+                dma,
+                self.command_read_index,
+                write_index,
+                self.command_sequence,
+            )?;
+            let function = rpc.function();
+            let rpc_sequence = word(&rpc.data, RPC_SEQUENCE);
+            if function != SET_GUEST_SYSTEM_INFO {
+                log::debug!("GSP awaiting handler for RPC {function}, sequence {rpc_sequence}");
+                return Ok(());
+            }
+            let next_status = (self.status_write_index + 1) % self.queues.status_entries().len();
+            if next_status == self.queues.status_read_index(dma)? {
+                return Err(io::Error::new(
+                    ErrorKind::WouldBlock,
+                    "GSP status queue is full",
+                ));
+            }
+
+            let (reply, result) = rpc.guest_system_info_reply(self.status_sequence);
+            let next_command =
+                (self.command_read_index + rpc.pages()) % self.queues.command_entries().len();
+            self.status_write_index =
+                self.queues
+                    .publish_status(dma, self.status_write_index, next_command, &reply)?;
+            self.command_read_index = next_command;
+            self.command_sequence = self.command_sequence.wrapping_add(1);
+            self.status_sequence = self.status_sequence.wrapping_add(1);
+            log::debug!(
+                "GSP replied to RPC {function}, sequence {rpc_sequence}, status {result:#x}"
+            );
         }
-        let start = self.queues.command_page + 1;
-        let entries = &self.queues.pages[start + self.consumed_commands..start + write_index];
-        let rpc = read_rpc(dma, entries, 2)?;
-        Ok(Some(rpc.function))
+        Ok(())
     }
 }
 
 struct Rpc {
-    pages: usize,
-    function: u32,
+    data: Vec<u8>,
+    length: usize,
+}
+
+impl Rpc {
+    fn pages(&self) -> usize {
+        self.data.len() / PAGE
+    }
+
+    fn function(&self) -> u32 {
+        word(&self.data, RPC_OFFSET + 12)
+    }
+
+    fn guest_system_info_reply(&self, status_sequence: u32) -> ([u8; PAGE], u32) {
+        let (length, status) = if self.length != RPC_HEADER_SIZE + GUEST_SYSTEM_INFO_SIZE {
+            (RPC_HEADER_SIZE, NV_ERR_INVALID_DATA)
+        } else {
+            let version = (
+                word(&self.data, RPC_OFFSET + RPC_HEADER_SIZE),
+                word(&self.data, RPC_OFFSET + RPC_HEADER_SIZE + 4),
+            );
+            let status = if version == VGX_VERSION {
+                NV_OK
+            } else {
+                NV_ERR_NOT_SUPPORTED
+            };
+            (self.length, status)
+        };
+
+        // Keep the driver's function, RPC sequence, and supported version.
+        // The status ring has its own sequence, including the startup event.
+        let mut reply = [0; PAGE];
+        reply[RPC_OFFSET..RPC_OFFSET + length]
+            .copy_from_slice(&self.data[RPC_OFFSET..RPC_OFFSET + length]);
+        put_word(&mut reply, RPC_OFFSET + 8, length as u32);
+        put_word(&mut reply, RPC_RESULT, status);
+        put_word(&mut reply, RPC_RESULT_PRIVATE, status);
+        prepare_status_record(&mut reply, length, status_sequence);
+        (reply, status)
+    }
+}
+
+fn prepare_status_record(record: &mut [u8; PAGE], length: usize, sequence: u32) {
+    put_word(record, 36, sequence);
+    put_word(record, 40, 1);
+    let sum = checksum(&record[..(RPC_OFFSET + length).next_multiple_of(8)]);
+    put_word(record, 32, sum);
 }
 
 fn checksum(data: &[u8]) -> u32 {
@@ -279,40 +392,39 @@ fn checksum(data: &[u8]) -> u32 {
         .fold(0, |sum, bytes| sum ^ word(bytes, 0))
 }
 
-fn read_rpc(dma: &DmaMappings, entries: &[u64], sequence: usize) -> io::Result<Rpc> {
-    let Some(&first) = entries.first() else {
-        return Err(invalid("Missing GSP boot RPC"));
-    };
-    let mut page = [0; PAGE];
-    dma.read_exact(first, &mut page)?;
-    let length = word(&page, RPC_OFFSET + 8) as usize;
-    let pages = word(&page, 40) as usize;
-    if word(&page, 36) as usize != sequence
+fn read_rpc(
+    dma: &DmaMappings,
+    entries: &[u64],
+    start: usize,
+    available: usize,
+    sequence: u32,
+) -> io::Result<Rpc> {
+    if available == 0 {
+        return Err(invalid("Missing GSP command RPC"));
+    }
+    let mut first = [0; PAGE];
+    dma.read_exact(entries[start], &mut first)?;
+    let length = word(&first, RPC_OFFSET + 8) as usize;
+    let pages = word(&first, 40) as usize;
+    if word(&first, 36) != sequence
         || !(RPC_HEADER_SIZE..=MAX_RPC_PAGES * PAGE - RPC_OFFSET).contains(&length)
-        || !(1..=MAX_RPC_PAGES).contains(&pages)
         || pages != (RPC_OFFSET + length).div_ceil(PAGE)
-        || pages > entries.len()
-        || word(&page, RPC_OFFSET) != RPC_HEADER_VERSION
-        || word(&page, RPC_OFFSET + 4) != RPC_SIGNATURE
+        || pages > available
+        || word(&first, RPC_OFFSET) != RPC_HEADER_VERSION
+        || word(&first, RPC_OFFSET + 4) != RPC_SIGNATURE
     {
-        return Err(invalid("Invalid GSP boot RPC header"));
+        return Err(invalid("Invalid GSP command RPC header"));
     }
 
-    let function = word(&page, RPC_OFFSET + 12);
-    let mut remaining = (RPC_OFFSET + length).next_multiple_of(8);
-    let mut sum = 0;
-    for (index, &address) in entries[..pages].iter().enumerate() {
-        if index != 0 {
-            dma.read_exact(address, &mut page)?;
-        }
-        let bytes = remaining.min(PAGE);
-        sum ^= checksum(&page[..bytes]);
-        remaining -= bytes;
+    let mut data = vec![0; pages * PAGE];
+    data[..PAGE].copy_from_slice(&first);
+    for (index, page) in data.chunks_exact_mut(PAGE).enumerate().skip(1) {
+        dma.read_exact(entries[(start + index) % entries.len()], page)?;
     }
-    if sum != 0 {
-        return Err(invalid("Invalid GSP boot RPC checksum"));
+    if checksum(&data[..(RPC_OFFSET + length).next_multiple_of(8)]) != 0 {
+        return Err(invalid("Invalid GSP command RPC checksum"));
     }
-    Ok(Rpc { pages, function })
+    Ok(Rpc { data, length })
 }
 
 #[cfg(test)]
@@ -421,6 +533,79 @@ mod tests {
         assert_eq!(word(&event, 36), 0);
         assert_eq!(word(&event, 40), 1);
         assert_eq!(checksum(&event), 0);
+    }
+
+    fn enqueue_guest_system_info(file: &File, major: u32) {
+        let mut request = rpc(1, 2);
+        put_word(&mut request, 32, 0);
+        put_word(&mut request, 56, 824);
+        put_word(&mut request, 64, u32::MAX);
+        put_word(&mut request, 68, u32::MAX);
+        put_word(&mut request, 72, 7);
+        put_word(&mut request, 80, major);
+        put_word(&mut request, 84, 0x13);
+        let sum = checksum(&request[..872]);
+        put_word(&mut request, 32, sum);
+        file.write_all_at(&request, (6 * PAGE) as u64).unwrap();
+        // The two boot commands occupy slots 0 and 1. Slot 2 wraps the writer to 0.
+        file.write_all_at(&0u32.to_le_bytes(), (COMMAND + 16) as u64)
+            .unwrap();
+    }
+
+    #[test]
+    fn answers_guest_system_info_after_the_driver_makes_room_for_the_reply() {
+        let (args, file, dma) = boot_memory(DmaMapFlags::READ | DmaMapFlags::WRITE);
+        let mut gsp = Gsp::boot(&args, &dma).unwrap();
+        enqueue_guest_system_info(&file, 0x2b);
+
+        let mut header = [0; 36];
+        let mut reply = [0xff; 872];
+        gsp.write(0x110c00, 0, &dma);
+        file.read_exact_at(&mut header, STATUS as u64).unwrap();
+        assert_eq!(word(&header, 16), 1);
+        assert_eq!(word(&header, 32), 2);
+        file.read_exact_at(&mut reply, (STATUS + 2 * PAGE) as u64)
+            .unwrap();
+        assert_eq!(reply, [0; 872]);
+
+        // The driver's status read index advances after consuming INIT_DONE.
+        file.write_all_at(&1u32.to_le_bytes(), (COMMAND + 32) as u64)
+            .unwrap();
+        gsp.write(0x110c00, 0, &dma);
+        file.read_exact_at(&mut header, STATUS as u64).unwrap();
+        assert_eq!(word(&header, 16), 0);
+        assert_eq!(word(&header, 32), 0);
+        file.read_exact_at(&mut reply, (STATUS + 2 * PAGE) as u64)
+            .unwrap();
+        assert_eq!(word(&reply, 36), 1);
+        assert_eq!(word(&reply, 56), 824);
+        assert_eq!(word(&reply, 60), 1);
+        assert_eq!(word(&reply, 64), 0);
+        assert_eq!(word(&reply, 68), 0);
+        assert_eq!(word(&reply, 72), 7);
+        assert_eq!((word(&reply, 80), word(&reply, 84)), (0x2b, 0x13));
+        assert_eq!(checksum(&reply), 0);
+
+        gsp.write(0x110c00, 0, &dma);
+        file.read_exact_at(&mut header, STATUS as u64).unwrap();
+        assert_eq!(word(&header, 16), 0);
+    }
+
+    #[test]
+    fn guest_system_info_rejects_an_unsupported_version() {
+        let (args, file, dma) = boot_memory(DmaMapFlags::READ | DmaMapFlags::WRITE);
+        let mut gsp = Gsp::boot(&args, &dma).unwrap();
+        enqueue_guest_system_info(&file, 0x2c);
+        file.write_all_at(&1u32.to_le_bytes(), (COMMAND + 32) as u64)
+            .unwrap();
+        gsp.write(0x110c00, 0, &dma);
+
+        let mut reply = [0; 872];
+        file.read_exact_at(&mut reply, (STATUS + 2 * PAGE) as u64)
+            .unwrap();
+        assert_eq!(word(&reply, 64), 0x56);
+        assert_eq!(word(&reply, 72), 7);
+        assert_eq!(checksum(&reply), 0);
     }
 
     #[test]

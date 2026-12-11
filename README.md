@@ -68,10 +68,11 @@ signature with the published NVIDIA public key paired with that image.
 For a supported cold boot, the model validates the driver's
 `GSP_SET_SYSTEM_INFO` and `SET_REGISTRY` queue entries, initializes the
 status queue, and publishes `GSP_INIT_DONE` before acknowledging COT.
-This models the host-visible startup interface in CPU-only QEMU. With
-`RUST_LOG=vfio_gpu::fsp=debug`, the endpoint logs the first RPC it receives
-after the driver consumes that event. Runtime RPC responses and execution
-of the NVIDIA firmware are pending in
+After startup, the status queue also returns the `SET_GUEST_SYSTEM_INFO`
+version handshake for NVIDIA 580.196.07. With `RUST_LOG=vfio_gpu::fsp=debug`,
+the endpoint logs the reply and the next request, `GET_GSP_STATIC_INFO`.
+Device information RPCs, full driver initialization, and execution of the
+NVIDIA firmware are tracked in
 [issue #2](https://github.com/CheapGPU/vfio-gpu/issues/2).
 
 Run `make test` for the DMA mapping, boot queue, mailbox register, and reset tests.
