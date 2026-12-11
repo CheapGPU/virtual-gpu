@@ -80,7 +80,9 @@ a bitmap with all user-mode register permissions denied.
 `GET_CONSTRUCTED_FALCON_INFO` reports the model's empty list of constructed
 Falcon engines. `NVLINK_GET_NVLINK_DEVICE_INFO` reports that NVLink is
 unavailable on this model. `GET_DEVICE_INFO_TABLE` returns an empty PTOP
-device table. With `RUST_LOG=vfio_gpu::fsp=debug`, the endpoint
+device table. `FIFO_GET_DEVICE_INFO_TABLE` exposes only the software engine,
+with no hardware runlists or push-buffer DMA engines. With
+`RUST_LOG=vfio_gpu::fsp=debug`, the endpoint
 logs replies and the first unhandled request. Full driver initialization and
 execution of the NVIDIA firmware are tracked in
 [issue #2](https://github.com/CheapGPU/vfio-gpu/issues/2).

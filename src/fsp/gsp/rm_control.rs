@@ -12,6 +12,8 @@ const GET_USER_REGISTER_ACCESS_MAP: u32 = 0x2080_0a41;
 const GET_CONSTRUCTED_FALCON_INFO: u32 = 0x2080_01b0;
 const NVLINK_GET_DEVICE_INFO: u32 = 0x2080_0a87;
 const GET_DEVICE_INFO_TABLE: u32 = 0x2080_0a40;
+const FIFO_GET_DEVICE_INFO_TABLE: u32 = 0x2080_1112;
+const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
 const NV_ERR_INVALID_CLIENT: u32 = 0x23;
 const NV_ERR_INVALID_OBJECT_HANDLE: u32 = 0x33;
 
@@ -36,13 +38,20 @@ const FALCON_INFO_SIZE: usize = 1284;
 const NVLINK_DEVICE_INFO_SIZE: usize = 1056;
 // ctrl2080internal.h defines a 32-bit count followed by 512 48-byte records.
 const DEVICE_INFO_TABLE_SIZE: usize = 24580;
+// The FIFO ABI returns a 12-byte page header and space for 32 100-byte rows.
+const FIFO_DEVICE_INFO_SIZE: usize = 3212;
+const FIFO_DEVICES_PER_PAGE: u32 = 32;
+const FIFO_MAX_DEVICES: u32 = 256;
+// ENG_SW and RM_ENGINE_TYPE_SW in NVIDIA 580.196.07.
+const SOFTWARE_ENGINE_DESCRIPTOR: u32 = 0x95a6_f500;
+const SOFTWARE_ENGINE_TYPE: u32 = 0x2d;
 const BITMAP_SIZE: u32 = (GB202_BAR0_SIZE / 32) as u32;
 // One bit per 32-bit register, all cleared. Regenerate with
 // `head -c 524288 /dev/zero | gzip -n > gb202-register-access-map.gz`.
 const COMPRESSED_REGISTER_MAP: &[u8] = include_bytes!("gb202-register-access-map.gz");
 
 pub(super) fn reply(rpc: &Rpc, pci: PciIdentity, status_sequence: u32) -> Option<(Vec<u8>, u32)> {
-    let Some((header, params)) = rpc.payload().split_at_checked(HEADER_SIZE) else {
+    let Some((header, request_params)) = rpc.payload().split_at_checked(HEADER_SIZE) else {
         return Some((
             rpc.reply(&[], NV_ERR_INVALID_DATA, status_sequence),
             NV_ERR_INVALID_DATA,
@@ -55,13 +64,14 @@ pub(super) fn reply(rpc: &Rpc, pci: PciIdentity, status_sequence: u32) -> Option
         GET_CONSTRUCTED_FALCON_INFO => FALCON_INFO_SIZE,
         NVLINK_GET_DEVICE_INFO => NVLINK_DEVICE_INFO_SIZE,
         GET_DEVICE_INFO_TABLE => DEVICE_INFO_TABLE_SIZE,
+        FIFO_GET_DEVICE_INFO_TABLE => FIFO_DEVICE_INFO_SIZE,
         _ => {
             let sequence = word(&rpc.data, RPC_SEQUENCE);
             log::debug!("GSP awaiting handler for RM control {command:#010x}, sequence {sequence}");
             return None;
         }
     };
-    if params.len() != params_size
+    if request_params.len() != params_size
         || word(header, PARAMS_SIZE) as usize != params_size
         || word(header, RPC_FLAGS) & RPC_FLAGS_SERIALIZED != 0
     {
@@ -75,12 +85,13 @@ pub(super) fn reply(rpc: &Rpc, pci: PciIdentity, status_sequence: u32) -> Option
         NV_ERR_INVALID_CLIENT
     } else if word(header, 4) != INTERNAL_SUBDEVICE {
         NV_ERR_INVALID_OBJECT_HANDLE
-    } else if command == NVLINK_GET_DEVICE_INFO {
-        // The model has no NVLink hardware. The driver interprets this control
-        // status as absence in knvlinkIsPresent_IMPL.
-        NV_ERR_NOT_SUPPORTED
     } else {
-        NV_OK
+        match command {
+            // knvlinkIsPresent_IMPL treats this control status as absence.
+            NVLINK_GET_DEVICE_INFO => NV_ERR_NOT_SUPPORTED,
+            FIFO_GET_DEVICE_INFO_TABLE => fifo_device_info_status(word(request_params, 0)),
+            _ => NV_OK,
+        }
     };
     let mut body = vec![0; HEADER_SIZE + params_size];
     // Preserve the request's fields and leave the reserved word clear.
@@ -91,6 +102,7 @@ pub(super) fn reply(rpc: &Rpc, pci: PciIdentity, status_sequence: u32) -> Option
         match command {
             GET_CHIP_INFO => encode_chip_info(params, pci),
             GET_USER_REGISTER_ACCESS_MAP => encode_register_map(params),
+            FIFO_GET_DEVICE_INFO_TABLE => encode_fifo_device_info(params, word(request_params, 0)),
             GET_CONSTRUCTED_FALCON_INFO | GET_DEVICE_INFO_TABLE => {
                 // The model exposes neither constructed Falcon engines nor
                 // PTOP device entries. The zeroed count describes each table.
@@ -116,6 +128,28 @@ fn encode_register_map(params: &mut [u8]) {
     put_word(params, 0, BITMAP_SIZE);
     put_word(params, 4, COMPRESSED_REGISTER_MAP.len() as u32);
     params[8..8 + COMPRESSED_REGISTER_MAP.len()].copy_from_slice(COMPRESSED_REGISTER_MAP);
+}
+
+fn fifo_device_info_status(base_index: u32) -> u32 {
+    if base_index >= FIFO_MAX_DEVICES || !base_index.is_multiple_of(FIFO_DEVICES_PER_PAGE) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    NV_OK
+}
+
+fn encode_fifo_device_info(params: &mut [u8], base_index: u32) {
+    put_word(params, 0, base_index);
+    if base_index != 0 {
+        return;
+    }
+
+    // CPU-RM expects a final software entry when counting the hardware engines.
+    // Leave host-driven and PBDMA fields clear for this software-only entry.
+    put_word(params, 4, 1);
+    let entry = &mut params[12..112];
+    put_word(entry, 0, SOFTWARE_ENGINE_DESCRIPTOR);
+    put_word(entry, 8, SOFTWARE_ENGINE_TYPE);
+    entry[84..86].copy_from_slice(b"SW");
 }
 
 #[cfg(test)]
@@ -202,5 +236,49 @@ mod tests {
         assert_eq!(word(&response, 92), 0x56);
         assert_eq!(word(&response, 96), 1056);
         assert_eq!(&response[120..1176], &[0; 1056]);
+    }
+
+    #[test]
+    fn fifo_table_reports_one_software_engine_and_validates_the_page_index() {
+        let mut request = Rpc {
+            data: vec![0; PAGE],
+            length: 3284,
+        };
+        put_word(&mut request.data, 60, 76);
+        put_word(&mut request.data, 72, 9);
+        put_word(&mut request.data, 80, 0xc1e0_0000);
+        put_word(&mut request.data, 84, 0xabcd_2080);
+        put_word(&mut request.data, 88, 0x2080_1112);
+        put_word(&mut request.data, 96, 3212);
+        request.data[120..3332].fill(0xff);
+
+        put_word(&mut request.data, 120, 0);
+        let (first, status) = reply(&request, PciIdentity::GB202, 10).unwrap();
+        assert_eq!(status, 0);
+        assert_eq!(word(&first, 56), 3284);
+        assert_eq!(word(&first, 72), 9);
+        assert_eq!(word(&first, 120), 0);
+        assert_eq!(word(&first, 124), 1);
+        assert_eq!(first[128], 0);
+        assert_eq!(word(&first, 132), 0x95a6_f500);
+        assert_eq!(word(&first, 140), 0x2d);
+        assert_eq!(word(&first, 180), 0);
+        assert_eq!(word(&first, 212), 0);
+        assert_eq!(&first[216..219], b"SW\0");
+        assert!(first[232..3332].iter().all(|&byte| byte == 0));
+
+        put_word(&mut request.data, 120, 32);
+        let (later, status) = reply(&request, PciIdentity::GB202, 10).unwrap();
+        assert_eq!(status, 0);
+        assert_eq!(word(&later, 120), 32);
+        assert!(later[124..3332].iter().all(|&byte| byte == 0));
+
+        for base in [1, 256] {
+            put_word(&mut request.data, 120, base);
+            let (invalid, status) = reply(&request, PciIdentity::GB202, 10).unwrap();
+            assert_eq!(status, 0x1f);
+            assert_eq!(word(&invalid, 64), 0);
+            assert_eq!(word(&invalid, 92), 0x1f);
+        }
     }
 }
