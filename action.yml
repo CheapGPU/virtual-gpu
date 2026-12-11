@@ -1,4 +1,4 @@
-name: Virtual GPU Tests
+name: Virtual GPU
 description: Test a virtual GPU with QEMU on a CPU-only Linux runner
 inputs:
   profile:
