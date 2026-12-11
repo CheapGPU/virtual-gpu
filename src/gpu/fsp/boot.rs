@@ -3,12 +3,15 @@
 use std::io;
 
 use p384::ecdsa::{signature::hazmat::PrehashVerifier, Signature, VerifyingKey};
+use rsa::{pss, BigUint, RsaPublicKey};
 use sha2::{Digest, Sha384};
 
 use crate::dma::DmaMappings;
+use crate::gpu::Model;
+
+mod gh100;
 
 // Packed NVDM_PAYLOAD_COT from NVIDIA 580.196.07's kern_fsp_cot_payload.h.
-const COT_VERSION: u16 = 2;
 const COT_SIZE: usize = 860;
 const FMC_ADDRESS_WORD: usize = 4 / size_of::<u32>();
 const FMC_DIGEST_WORD: usize = 36 / size_of::<u32>();
@@ -18,16 +21,16 @@ const GSP_ADDRESS_WORD: usize = 852 / size_of::<u32>();
 // Native x86-64 GSP_FMC_BOOT_PARAMS from NVIDIA's gspifpub.h.
 const GSP_ARGUMENTS_SIZE: usize = 88;
 
-struct FmcImage {
+struct FmcImage<const K: usize> {
     digest: [u8; 48],
-    public_key: [u8; 97],
+    public_key: [u8; K],
     size: usize,
 }
 
 // COT carries the image's digest and address. The GB202 debug- and
 // production-signed GSP-RM FMC bindata archives supply the image sizes and
 // trusted SEC1 public keys for this profile.
-const GB202_FMC_IMAGES: [FmcImage; 2] = [
+const GB202_FMC_IMAGES: [FmcImage<97>; 2] = [
     FmcImage {
         digest: [
             0x65, 0xde, 0xa2, 0x91, 0x8c, 0xff, 0x68, 0x6b, 0x45, 0x5b, 0xf7, 0x6f, 0x25, 0xc5,
@@ -66,11 +69,11 @@ const GB202_FMC_IMAGES: [FmcImage; 2] = [
     },
 ];
 
-struct CotRequest {
+struct CotRequest<const K: usize, const S: usize> {
     fmc_address: u64,
     fmc_digest: [u8; 48],
-    fmc_public_key: [u8; 97],
-    fmc_signature: [u8; 96],
+    fmc_public_key: [u8; K],
+    fmc_signature: [u8; S],
     gsp_address: u64,
 }
 
@@ -80,8 +83,15 @@ pub(super) struct BootInputs {
 }
 
 impl BootInputs {
-    pub(super) fn read(payload: &[u32], dma: &DmaMappings) -> io::Result<Self> {
-        CotRequest::decode(payload)?.read_inputs(dma, &GB202_FMC_IMAGES)
+    pub(super) fn read(model: Model, payload: &[u32], dma: &DmaMappings) -> io::Result<Self> {
+        match model {
+            Model::Gb202 => {
+                CotRequest::decode(payload, 2)?.read_inputs(dma, &GB202_FMC_IMAGES, verify_p384)
+            }
+            Model::Gh100 => {
+                CotRequest::decode(payload, 1)?.read_inputs(dma, &gh100::IMAGES, verify_rsa_pss)
+            }
+        }
     }
 }
 
@@ -93,15 +103,15 @@ fn cot_bytes<const N: usize>(payload: &[u32], word_offset: usize) -> [u8; N] {
     field
 }
 
-impl CotRequest {
-    fn decode(payload: &[u32]) -> io::Result<Self> {
+impl<const K: usize, const S: usize> CotRequest<K, S> {
+    fn decode(payload: &[u32], version: u16) -> io::Result<Self> {
         if size_of_val(payload) != COT_SIZE || (payload[0] >> 16) as usize != COT_SIZE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Invalid COT payload size",
             ));
         }
-        if payload[0] as u16 != COT_VERSION {
+        if payload[0] as u16 != version {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "Unsupported COT payload version",
@@ -128,20 +138,22 @@ impl CotRequest {
         })
     }
 
-    fn read_inputs(&self, dma: &DmaMappings, images: &[FmcImage]) -> io::Result<BootInputs> {
+    fn read_inputs(
+        &self,
+        dma: &DmaMappings,
+        images: &[FmcImage<K>],
+        verify: impl FnOnce(&[u8; K], &[u8; S], &[u8; 48]) -> io::Result<()>,
+    ) -> io::Result<BootInputs> {
         let image = images
             .iter()
             .find(|image| image.digest == self.fmc_digest)
             .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "Unrecognized GB202 FMC image digest",
-                )
+                io::Error::new(io::ErrorKind::Unsupported, "Unrecognized FMC image digest")
             })?;
         if self.fmc_public_key != image.public_key {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "COT FMC public key does not match the GB202 image profile",
+                "COT FMC public key does not match the image profile",
             ));
         }
         let mut fmc = vec![0; image.size];
@@ -156,20 +168,7 @@ impl CotRequest {
                 "FMC image SHA-384 mismatch",
             ));
         }
-        let key = VerifyingKey::from_sec1_bytes(&image.public_key)
-            .map_err(|_| io::Error::other("Invalid built-in GB202 FMC public key"))?;
-        let signature = Signature::from_slice(&self.fmc_signature).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Invalid GB202 FMC P-384 signature encoding",
-            )
-        })?;
-        key.verify_prehash(&digest, &signature).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "FMC signature verification failed",
-            )
-        })?;
+        verify(&image.public_key, &self.fmc_signature, &digest)?;
 
         let mut gsp_arguments = [0; GSP_ARGUMENTS_SIZE];
         dma.read_exact(self.gsp_address, &mut gsp_arguments)
@@ -181,6 +180,33 @@ impl CotRequest {
             })?;
         Ok(BootInputs { fmc, gsp_arguments })
     }
+}
+
+fn verify_p384(key: &[u8; 97], signature: &[u8; 96], digest: &[u8; 48]) -> io::Result<()> {
+    let key = VerifyingKey::from_sec1_bytes(key)
+        .map_err(|_| io::Error::other("Invalid built-in FMC P-384 public key"))?;
+    let signature = Signature::from_slice(signature)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid FMC P-384 signature"))?;
+    key.verify_prehash(digest, &signature)
+        .map_err(|_| verification_failed())
+}
+
+fn verify_rsa_pss(key: &[u8; 384], signature: &[u8; 384], digest: &[u8; 48]) -> io::Result<()> {
+    let key = RsaPublicKey::new(BigUint::from_bytes_be(key), BigUint::from(65537u32))
+        .map_err(|_| io::Error::other("Invalid built-in FMC RSA public key"))?;
+    let signature = pss::Signature::try_from(signature.as_slice())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid FMC RSA signature"))?;
+    // SHA-384 also specifies the mask generator digest and 48-byte salt here.
+    pss::VerifyingKey::<Sha384>::new(key)
+        .verify_prehash(digest, &signature)
+        .map_err(|_| verification_failed())
+}
+
+fn verification_failed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "FMC signature verification failed",
+    )
 }
 
 #[cfg(test)]
@@ -216,7 +242,7 @@ mod tests {
         )
     }
 
-    fn request() -> (CotRequest, FmcImage) {
+    fn request() -> (CotRequest<97, 96>, FmcImage<97>) {
         let (public_key, signature) = sign(0x21);
         let image = FmcImage {
             digest: Sha384::digest(FMC).into(),
@@ -234,7 +260,7 @@ mod tests {
             .chunks_exact(4)
             .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
             .collect();
-        (CotRequest::decode(&payload).unwrap(), image)
+        (CotRequest::decode(&payload, 2).unwrap(), image)
     }
 
     #[test]
@@ -243,7 +269,7 @@ mod tests {
         let mut dma = DmaMappings::default();
         map(&mut dma, FMC_ADDRESS, FMC);
         map(&mut dma, GSP_ADDRESS, &GSP_ARGS);
-        let inputs = request.read_inputs(&dma, &[image]).unwrap();
+        let inputs = request.read_inputs(&dma, &[image], verify_p384).unwrap();
         assert_eq!(inputs.fmc, FMC);
         assert_eq!(inputs.gsp_arguments, GSP_ARGS);
     }
@@ -252,7 +278,7 @@ mod tests {
     fn rejects_unknown_digest_before_reading_guest_memory() {
         let (request, _) = request();
         let error = request
-            .read_inputs(&DmaMappings::default(), &GB202_FMC_IMAGES)
+            .read_inputs(&DmaMappings::default(), &GB202_FMC_IMAGES, verify_p384)
             .err()
             .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
@@ -263,12 +289,18 @@ mod tests {
         let (request, image) = request();
         let images = [image];
         let mut dma = DmaMappings::default();
-        let error = request.read_inputs(&dma, &images).err().unwrap();
+        let error = request
+            .read_inputs(&dma, &images, verify_p384)
+            .err()
+            .unwrap();
         assert!(error.to_string().starts_with("FMC DMA read failed"));
 
         map(&mut dma, FMC_ADDRESS, FMC);
         map(&mut dma, GSP_ADDRESS, &GSP_ARGS[..GSP_ARGUMENTS_SIZE - 1]);
-        let error = request.read_inputs(&dma, &images).err().unwrap();
+        let error = request
+            .read_inputs(&dma, &images, verify_p384)
+            .err()
+            .unwrap();
         assert!(error
             .to_string()
             .starts_with("GSP boot arguments DMA read failed"));
@@ -279,7 +311,10 @@ mod tests {
         let (request, image) = request();
         let mut dma = DmaMappings::default();
         map(&mut dma, FMC_ADDRESS, &[0; FMC.len()]);
-        let error = request.read_inputs(&dma, &[image]).err().unwrap();
+        let error = request
+            .read_inputs(&dma, &[image], verify_p384)
+            .err()
+            .unwrap();
         assert_eq!(error.to_string(), "FMC image SHA-384 mismatch");
     }
 
@@ -290,11 +325,14 @@ mod tests {
         let mut dma = DmaMappings::default();
         map(&mut dma, FMC_ADDRESS, FMC);
         map(&mut dma, GSP_ADDRESS, &GSP_ARGS);
-        let error = request.read_inputs(&dma, &[image]).err().unwrap();
+        let error = request
+            .read_inputs(&dma, &[image], verify_p384)
+            .err()
+            .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(
             error.to_string(),
-            "COT FMC public key does not match the GB202 image profile"
+            "COT FMC public key does not match the image profile"
         );
     }
 
@@ -305,7 +343,21 @@ mod tests {
         let mut dma = DmaMappings::default();
         map(&mut dma, FMC_ADDRESS, FMC);
         map(&mut dma, GSP_ADDRESS, &GSP_ARGS);
-        let error = request.read_inputs(&dma, &[image]).err().unwrap();
+        let error = request
+            .read_inputs(&dma, &[image], verify_p384)
+            .err()
+            .unwrap();
         assert_eq!(error.to_string(), "FMC signature verification failed");
+    }
+
+    #[test]
+    fn verifies_the_hopper_rsa_signature_and_rejects_corruption() {
+        // Public signature from the NVIDIA 580.196.07 debug-signed FMC bindata.
+        let image = &gh100::IMAGES[0];
+        let mut signature = *include_bytes!("boot/gh100-fmc-debug-signature.bin");
+        verify_rsa_pss(&image.public_key, &signature, &image.digest).unwrap();
+        signature[0] ^= 1;
+        let error = verify_rsa_pss(&image.public_key, &signature, &image.digest).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }
 }

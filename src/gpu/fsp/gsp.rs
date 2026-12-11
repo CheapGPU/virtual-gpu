@@ -6,6 +6,7 @@ use std::io::{self, ErrorKind};
 use crate::dma::DmaMappings;
 use crate::gpu::bar2::{Bar2, DIRECTORY_SHIFT, RPC_BAR_TYPE};
 use crate::gpu::pci::PciIdentity;
+use crate::gpu::Model;
 
 mod copy_channel;
 mod global_va;
@@ -85,7 +86,7 @@ const RISCV_CPUCTL: u64 = 0x111388;
 const CPUCTL_ACTIVE: u32 = 1 << 7;
 const CPUCTL_HALTED: u32 = 1 << 4;
 const COMMAND_QUEUE_HEAD: u64 = 0x110c00;
-// GB202 dev_vm.h places NV_VIRTUAL_FUNCTION_DOORBELL at 0x30090.
+// GB202 and the GH100 driver's GA100 HAL use NV_VIRTUAL_FUNCTION_DOORBELL.
 const USERMODE_DOORBELL: u64 = 0x00b8_0000 + 0x0003_0090;
 
 fn put_word(data: &mut [u8], offset: usize, value: u32) {
@@ -306,6 +307,7 @@ impl Queues {
 }
 
 pub(super) struct Gsp {
+    model: Model,
     queues: Queues,
     static_info: StaticInfo,
     pci_identity: PciIdentity,
@@ -324,6 +326,7 @@ impl Gsp {
     pub(super) fn boot(
         args: &[u8; 88],
         dma: &DmaMappings,
+        model: Model,
         pci_identity: PciIdentity,
         bar2: Bar2,
     ) -> io::Result<Self> {
@@ -341,12 +344,13 @@ impl Gsp {
         let status_write_index = queues.publish_status(dma, 0, consumed_commands, &event, None)?;
         log::debug!("GSP status queue initialized with GSP_INIT_DONE");
         Ok(Self {
+            model,
             queues,
             static_info,
             pci_identity,
             bar2,
             root_clients: HashMap::new(),
-            controls: rm_control::State::default(),
+            controls: rm_control::State::new(model),
             command_read_index: consumed_commands,
             command_sequence: 2,
             status_write_index,
@@ -393,7 +397,7 @@ impl Gsp {
                     .find_map(|client| client.copy_channel_for_token(value))
                 {
                     if let Err(error) = channel.service(&self.bar2, directory, dma) {
-                        log::debug!("GB202 copy channel rejected submission: {error}");
+                        log::debug!("GPU copy channel rejected submission: {error}");
                     }
                 }
             }
@@ -432,7 +436,7 @@ impl Gsp {
                 SET_GUEST_SYSTEM_INFO => rpc.guest_system_info_reply(self.status_sequence),
                 GET_GSP_STATIC_INFO => {
                     let (body, result) = if rpc.payload().len() == static_info::SIZE {
-                        (Some(self.static_info.encode()), NV_OK)
+                        (Some(self.static_info.encode(self.model)), NV_OK)
                     } else {
                         (None, NV_ERR_INVALID_DATA)
                     };
@@ -470,7 +474,7 @@ impl Gsp {
                 }
                 GSP_RM_ALLOC => {
                     let Some((reply, status, client)) =
-                        rm_alloc::reply(&rpc, previous_root, dma, self.status_sequence)
+                        rm_alloc::reply(&rpc, previous_root, dma, self.model, self.status_sequence)
                     else {
                         return Ok(());
                     };
@@ -543,7 +547,7 @@ impl Gsp {
             );
             if unload {
                 self.root_clients.clear();
-                self.controls = rm_control::State::default();
+                self.controls = rm_control::State::new(self.model);
                 self.running = false;
                 return Ok(());
             }
@@ -709,8 +713,14 @@ mod tests {
         pci_identity: PciIdentity,
     ) -> io::Result<Gsp> {
         let framebuffer = File::from(memfd_create("test-framebuffer", MemfdFlags::CLOEXEC)?);
-        framebuffer.set_len(crate::gpu::pci::GB202_BAR1_SIZE)?;
-        Gsp::boot(args, dma, pci_identity, Bar2::new(framebuffer))
+        framebuffer.set_len(crate::gpu::pci::NVIDIA_FRAMEBUFFER_SIZE)?;
+        Gsp::boot(
+            args,
+            dma,
+            Model::Gb202,
+            pci_identity,
+            Bar2::new(framebuffer),
+        )
     }
 
     fn rpc(function: u32, sequence: u32) -> [u8; PAGE] {
@@ -1234,7 +1244,7 @@ mod tests {
             GUEST_BAR_OFFSETS,
             &dma,
             &mut None,
-            &mut rm_control::State::default(),
+            &mut rm_control::State::new(Model::Gb202),
             7,
         )
         .unwrap();

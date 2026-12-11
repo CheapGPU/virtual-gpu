@@ -1,0 +1,75 @@
+/* SPDX-License-Identifier: MIT */
+
+use super::pci::PciIdentity;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Model {
+    Gb202,
+    Gh100,
+}
+
+impl Model {
+    pub fn identity(self) -> PciIdentity {
+        match self {
+            Self::Gb202 => PciIdentity::GB202,
+            Self::Gh100 => PciIdentity {
+                vendor: 0x10de,
+                device: 0x2330,
+                class: 0x030200,
+            },
+        }
+    }
+
+    pub(super) fn subsystem_id(self, identity: PciIdentity) -> u16 {
+        match self {
+            Self::Gb202 => identity.device,
+            Self::Gh100 => 0x16c0,
+        }
+    }
+
+    pub(super) fn boot_registers(self) -> [(u64, u32); 2] {
+        // PMC_BOOT_0 and PMC_BOOT_42 in NVIDIA's published nv_ref.h.
+        let (boot_0, boot_42) = match self {
+            Self::Gb202 => (0x1b20_00a1, 0x1b2a_1000),
+            Self::Gh100 => (0x1800_00a1, 0x180a_1000),
+        };
+        [(0, boot_0), (0xa00, boot_42)]
+    }
+
+    pub(super) fn fsp_boot_status_register(self) -> u64 {
+        // NV_THERM_I2CS_SCRATCH in each architecture's dev_therm.h.
+        match self {
+            Self::Gb202 => 0xad00bc,
+            Self::Gh100 => 0x0200bc,
+        }
+    }
+
+    pub(super) fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Gb202 => ("NVIDIA GeForce RTX 5090", "GeForce RTX 5090"),
+            Self::Gh100 => ("NVIDIA H100 80GB HBM3", "H100 80GB HBM3"),
+        }
+    }
+
+    pub(super) fn copy_engine_fault_id(self) -> u32 {
+        // NV_PFAULT_MMU_ENG_ID_CE4 in each chip's dev_fault.h.
+        match self {
+            Self::Gb202 => 69,
+            Self::Gh100 => 47,
+        }
+    }
+
+    pub(super) fn copy_channel_class(self) -> u32 {
+        match self {
+            Self::Gb202 => 0xca6f,
+            Self::Gh100 => 0xc86f,
+        }
+    }
+
+    pub(super) fn copy_object_class(self) -> u32 {
+        match self {
+            Self::Gb202 => 0xcab5,
+            Self::Gh100 => 0xc8b5,
+        }
+    }
+}

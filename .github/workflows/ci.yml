@@ -17,6 +17,11 @@ permissions:
 jobs:
   acceptance:
     runs-on: ubuntu-26.04
+    strategy:
+      # Collect each model's driver result even if the other model fails.
+      fail-fast: false
+      matrix:
+        model: [gb202, gh100]
     # Allow the stock-driver VM 20 minutes after runner setup.
     timeout-minutes: 30
     steps:
@@ -42,17 +47,20 @@ jobs:
           sudo udevadm trigger --action=change --settle /sys/class/misc/kvm
           test -r /dev/kvm && test -w /dev/kvm
       - name: Test the device model
+        if: matrix.model == 'gb202'
         run: make test
-      - name: Enumerate the RTX 5090 with the stock NVIDIA driver
+      - name: Enumerate ${{ matrix.model }} with the stock NVIDIA driver
         uses: ./
+        with:
+          model: ${{ matrix.model }}
       - name: Test PCI passthrough and group rejection
-        if: github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough
+        if: matrix.model == 'gb202' && github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough
         uses: ./
         with:
           profile: vfio-passthrough
           model: pci
       - name: Test GB202 PCI resources in the inner guest
-        if: github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough
+        if: matrix.model == 'gb202' && github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough
         uses: ./
         with:
           profile: vfio-passthrough

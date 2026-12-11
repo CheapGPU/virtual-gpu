@@ -4,15 +4,14 @@ use std::io;
 
 use crate::dma::DmaMappings;
 use crate::gpu::bar2::{Bar2, VirtualDirectory};
+use crate::gpu::Model;
 
 use super::{
     double_word, word, GMMU_V3_VA_SIZE, NV_ERR_INVALID_ADDRESS, NV_ERR_INVALID_ARGUMENT,
     NV_ERR_NOT_SUPPORTED, PAGE,
 };
 
-pub(super) const CLASS: u32 = 0xca6f;
 pub(super) const PARAMS_SIZE: usize = 368;
-pub(super) const COPY_OBJECT_CLASS: u32 = 0xcab5;
 pub(super) const COPY_OBJECT_PARAMS_SIZE: usize = 8;
 pub(super) const ENGINE_TYPE: u32 = 13;
 pub(super) const RUNLIST_ID: u32 = 1;
@@ -38,11 +37,17 @@ pub(super) struct CopyChannel {
     pub(super) notifier: u64,
     pub(super) object: Option<u32>,
     pub(super) enabled: bool,
+    model: Model,
     get: u32,
 }
 
 impl CopyChannel {
-    pub(super) fn from_params(handle: u32, params: &[u8], dma: &DmaMappings) -> Result<Self, u32> {
+    pub(super) fn from_params(
+        handle: u32,
+        params: &[u8],
+        dma: &DmaMappings,
+        model: Model,
+    ) -> Result<Self, u32> {
         // 580.196.07 alloc_channel.h and kernel_channel.c encode the
         // CPU-RM-assigned channel ID in the fixed USERD page and index fields.
         let flags = word(params, 20);
@@ -89,13 +94,15 @@ impl CopyChannel {
             notifier,
             object: None,
             enabled: false,
+            model,
             get: 0,
         })
     }
 
     pub(super) fn token(self) -> u32 {
-        // GB202 dev_vm.h encodes the ESCHED doorbell bit, runlist and channel.
-        (1 << 30) | (RUNLIST_ID << 16) | self.id
+        // GB202 sets SUBMIT_TO_ESCHED. GH100 uses the GA100 runlist/channel token.
+        let esched = u32::from(self.model == Model::Gb202) << 30;
+        esched | (RUNLIST_ID << 16) | self.id
     }
 
     pub(super) fn service(
@@ -116,6 +123,14 @@ impl CopyChannel {
             .ok_or_else(|| invalid("Copy channel pushbuffer range underflows"))?;
         let host_semaphore = self.fifo_va + u64::from(self.entries) * GP_ENTRY_SIZE;
         while self.get != put {
+            let next = (self.get + 1) & (self.entries - 1);
+            // Hopper's channelFillGpFifo writes into the current ring entry
+            // and points it at the next method block. The host semaphore
+            // carries that same next index.
+            let slot = match self.model {
+                Model::Gb202 => self.get,
+                Model::Gh100 => next,
+            };
             let mut entry = [0; 8];
             let address = self.fifo_va + u64::from(self.get) * GP_ENTRY_SIZE;
             bar2.read_virtual(directory, address, &mut entry, dma)?;
@@ -123,7 +138,7 @@ impl CopyChannel {
             let hi = word(&entry, 4);
             let bytes = (((hi >> 10) & 0x1f_ffff) as usize) * 4;
             let address = (u64::from(hi & 0xff) << 32) | u64::from(lo);
-            let expected = pushbuffer + u64::from(self.get) * FAST_SCRUB_SEGMENT_SIZE as u64;
+            let expected = pushbuffer + u64::from(slot) * FAST_SCRUB_SEGMENT_SIZE as u64;
             if hi & (1 << 9) != 0
                 || address != expected
                 || !(4..=FAST_SCRUB_SEGMENT_SIZE).contains(&bytes)
@@ -132,9 +147,8 @@ impl CopyChannel {
             }
             let mut segment = [0; FAST_SCRUB_SEGMENT_SIZE];
             bar2.read_virtual(directory, address, &mut segment[..bytes], dma)?;
-            let scrub = Scrub::decode(&segment[..bytes], host_semaphore, self.get)?;
-            scrub.execute(bar2, directory, dma)?;
-            let next = (self.get + 1) & (self.entries - 1);
+            let transfer = Transfer::decode(&segment[..bytes], host_semaphore, slot, self.model)?;
+            transfer.execute(bar2, directory, dma)?;
             bar2.write_framebuffer(self.userd + USERD_GP_GET, &next.to_le_bytes())?;
             self.get = next;
         }
@@ -143,25 +157,61 @@ impl CopyChannel {
 }
 
 #[derive(Clone, Copy)]
-struct Scrub {
-    start: u64,
+enum CopyAddress {
+    Framebuffer(u64),
+    System(u64),
+}
+
+impl CopyAddress {
+    fn physical(target: u32, address: u64) -> io::Result<Self> {
+        match target {
+            0 => Ok(Self::Framebuffer(address)),
+            1 | 2 => Ok(Self::System(address)),
+            _ => Err(invalid("Unsupported copy aperture")),
+        }
+    }
+
+    fn check(self, length: usize, write: bool, dma: &DmaMappings) -> io::Result<()> {
+        match self {
+            Self::Framebuffer(offset) => Bar2::check_clear_range(offset, length as u64),
+            Self::System(offset) if write => dma.check_write(offset, length),
+            Self::System(offset) => dma.check_read(offset, length),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Operation {
+    Clear(u64),
+    Copy(CopyAddress, CopyAddress),
+}
+
+#[derive(Clone, Copy)]
+struct Transfer {
+    operation: Operation,
     size: u64,
     host_semaphore: u64,
     index: u32,
     payload: Option<u32>,
 }
 
-impl Scrub {
-    fn decode(segment: &[u8], semaphore: u64, index: u32) -> io::Result<Self> {
-        let mut start = 0u64;
+impl Transfer {
+    fn decode(segment: &[u8], semaphore: u64, index: u32, model: Model) -> io::Result<Self> {
+        let mut source = 0u64;
+        let mut source_present = false;
+        let mut source_target = 0;
+        let mut destination = 0u64;
         let mut destination_present = false;
+        let mut destination_target = 0;
+        let mut remap_zero = false;
         let mut size = 0;
         let mut finish_semaphore = 0u64;
         let mut payload = None;
         let mut host_address = 0u64;
         let mut host_index = None;
         let mut object = false;
-        let mut launch = false;
+        let mut operation = None;
+        let mut legacy_semaphore = false;
         let mut release = false;
         let mut cursor = 0;
         while cursor < segment.len() {
@@ -180,45 +230,102 @@ impl Scrub {
             for _ in 0..count {
                 let value = word(segment, cursor);
                 cursor += 4;
-                if launch && !matches!(method, 0x05c | 0x060 | 0x064 | 0x068 | 0x06c) {
-                    return Err(invalid("Scrub methods must precede the launch"));
+                if operation.is_some() && !matches!(method, 0x010..=0x01c | 0x05c..=0x06c) {
+                    return Err(invalid("Copy methods must precede the launch"));
                 }
                 match method {
-                    0x000 if value & 0xffff == COPY_OBJECT_CLASS => object = true,
-                    0x264 | 0x6fc | 0x700 | 0x704 if value == 0 => {}
-                    0x708 if matches!(value, 4 | 5) => {}
-                    0x408 => start = (start & u64::from(u32::MAX)) | (u64::from(value) << 32),
+                    0x000 if value & 0xffff == model.copy_object_class() => object = true,
+                    0x260 if model == Model::Gh100 && value <= 2 => source_target = value,
+                    0x264 if value == 0 || (model == Model::Gh100 && value <= 2) => {
+                        destination_target = value;
+                    }
+                    0x6fc | 0x700 | 0x704 if value == 0 => {}
+                    0x708 if matches!(value, 4 | 5) => remap_zero = value == 4,
+                    0x400 if model == Model::Gh100 => {
+                        source = (source & u64::from(u32::MAX)) | (u64::from(value) << 32);
+                    }
+                    0x404 if model == Model::Gh100 => {
+                        source = (source & !u64::from(u32::MAX)) | u64::from(value);
+                        source_present = true;
+                    }
+                    0x408 => {
+                        destination =
+                            (destination & u64::from(u32::MAX)) | (u64::from(value) << 32);
+                    }
                     0x40c => {
-                        start = (start & !u64::from(u32::MAX)) | u64::from(value);
+                        destination = (destination & !u64::from(u32::MAX)) | u64::from(value);
                         destination_present = true;
                     }
                     0x418 => size = u64::from(value),
                     0x240 => finish_semaphore = u64::from(value) << 32,
                     0x244 => finish_semaphore |= u64::from(value),
                     0x248 => payload = Some(value),
-                    0x300 if object && destination_present && !release => {
-                        // Fast physical clear in local framebuffer. The stock
-                        // driver can request a one-word completion semaphore.
-                        const REQUIRED: u32 = (1 << 23) | (3 << 12) | (3 << 7);
-                        const SUPPORTED: u32 = REQUIRED | (1 << 26) | 0xf;
-                        if value & REQUIRED != REQUIRED
-                            || value & !SUPPORTED != 0
+                    0x300 if object && destination_present => {
+                        // clc8b5.h and clcab5.h share the pitch, semaphore,
+                        // physical addressing, remap, and scrub launch fields.
+                        const PITCH: u32 = 3 << 7;
+                        const SOURCE_PHYSICAL: u32 = 1 << 12;
+                        const DESTINATION_PHYSICAL: u32 = 1 << 13;
+                        const REMAP: u32 = 1 << 10;
+                        const FAST_SCRUB: u32 = 1 << 23;
+                        const OPTIONAL: u32 = (1 << 26) | 0xf;
+                        if value & PITCH != PITCH
                             || !matches!(value & 3, 1 | 2)
                             || (value & 8 != 0
                                 && (finish_semaphore != semaphore + 4 || payload.is_none()))
                         {
-                            return Err(invalid("Unsupported framebuffer scrub launch"));
+                            return Err(invalid("Unsupported copy launch"));
                         }
+                        let mode = value & !(OPTIONAL | PITCH);
+                        operation = Some(match (mode, destination_target) {
+                            (mode, 0)
+                                if mode == FAST_SCRUB | SOURCE_PHYSICAL | DESTINATION_PHYSICAL =>
+                            {
+                                Bar2::check_clear_range(destination, size)?;
+                                Operation::Clear(destination)
+                            }
+                            (mode, 0)
+                                if model == Model::Gh100
+                                    && mode == REMAP | DESTINATION_PHYSICAL
+                                    && remap_zero =>
+                            {
+                                Bar2::check_clear_range(destination, size)?;
+                                legacy_semaphore = true;
+                                Operation::Clear(destination)
+                            }
+                            (mode, _)
+                                if model == Model::Gh100
+                                    && mode == SOURCE_PHYSICAL | DESTINATION_PHYSICAL
+                                    && source_present
+                                    && (source_target == 0 || destination_target == 0)
+                                    && size != 0 =>
+                            {
+                                legacy_semaphore = true;
+                                Operation::Copy(
+                                    CopyAddress::physical(source_target, source)?,
+                                    CopyAddress::physical(destination_target, destination)?,
+                                )
+                            }
+                            _ => return Err(invalid("Unsupported copy launch mode")),
+                        });
                         if value & 8 == 0 {
                             payload = None;
                         }
-                        launch = true;
                     }
-                    0x05c => host_address = u64::from(value),
-                    0x060 => host_address |= u64::from(value) << 32,
-                    0x064 => host_index = Some(value),
-                    0x068 if value == 0 => {}
-                    0x06c if value == 1 && launch && !release => {
+                    0x05c if !legacy_semaphore => host_address = u64::from(value),
+                    0x060 if !legacy_semaphore => host_address |= u64::from(value) << 32,
+                    0x064 if !legacy_semaphore => host_index = Some(value),
+                    0x068 if !legacy_semaphore && value == 0 => {}
+                    0x010 if legacy_semaphore => host_address = u64::from(value) << 32,
+                    0x014 if legacy_semaphore => host_address |= u64::from(value),
+                    0x018 if legacy_semaphore => host_index = Some(value),
+                    0x06c | 0x01c
+                        if operation.is_some()
+                            && !release
+                            && ((method, value, legacy_semaphore) == (0x06c, 1, false)
+                                || (method, value, legacy_semaphore)
+                                    == (0x01c, 0x0110_0002, true)) =>
+                    {
                         if host_address != semaphore
                             || host_index != Some(index)
                             || cursor != segment.len()
@@ -227,17 +334,16 @@ impl Scrub {
                         }
                         release = true;
                     }
-                    _ => return Err(invalid("Unsupported scrub method")),
+                    _ => return Err(invalid("Unsupported copy method")),
                 }
                 method += 4;
             }
         }
-        if !launch || !release {
-            return Err(invalid("Scrub command has no launch or completion"));
-        }
-        Bar2::check_clear_range(start, size)?;
+        let operation = operation
+            .filter(|_| release)
+            .ok_or_else(|| invalid("Copy command has no launch or completion"))?;
         Ok(Self {
-            start,
+            operation,
             size,
             host_semaphore: semaphore,
             index,
@@ -253,7 +359,12 @@ impl Scrub {
     ) -> io::Result<()> {
         let semaphore_size = if self.payload.is_some() { 8 } else { 4 };
         bar2.check_virtual_write(directory, self.host_semaphore, semaphore_size, dma)?;
-        bar2.clear_framebuffer(self.start, self.size)?;
+        match self.operation {
+            Operation::Clear(destination) => bar2.clear_framebuffer(destination, self.size)?,
+            Operation::Copy(source, destination) => {
+                copy_physical(bar2, dma, source, destination, self.size as usize)?;
+            }
+        }
         if let Some(payload) = self.payload {
             bar2.write_virtual(
                 directory,
@@ -269,6 +380,43 @@ impl Scrub {
             dma,
         )
     }
+}
+
+fn copy_physical(
+    bar2: &Bar2,
+    dma: &DmaMappings,
+    source: CopyAddress,
+    destination: CopyAddress,
+    length: usize,
+) -> io::Result<()> {
+    source.check(length, false, dma)?;
+    destination.check(length, true, dma)?;
+    let backward = matches!(
+        (source, destination),
+        (CopyAddress::Framebuffer(source), CopyAddress::Framebuffer(destination))
+            if destination > source && destination - source < length as u64
+    );
+    let mut buffer = [0; 4096];
+    let mut copied = 0;
+    while copied < length {
+        let count = (length - copied).min(buffer.len());
+        let offset = if backward {
+            length - copied - count
+        } else {
+            copied
+        } as u64;
+        let bytes = &mut buffer[..count];
+        match source {
+            CopyAddress::Framebuffer(base) => bar2.read_framebuffer(base + offset, bytes)?,
+            CopyAddress::System(base) => dma.read_exact(base + offset, bytes)?,
+        }
+        match destination {
+            CopyAddress::Framebuffer(base) => bar2.write_framebuffer(base + offset, bytes)?,
+            CopyAddress::System(base) => dma.write_all(base + offset, bytes)?,
+        }
+        copied += count;
+    }
+    Ok(())
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -294,13 +442,59 @@ mod tests {
     use std::fs::File;
 
     use rustix::fs::{memfd_create, MemfdFlags};
+    use vfio_user::DmaMapFlags;
 
     use super::*;
 
     #[test]
     fn clears_only_the_requested_bytes_before_reporting_completion() {
+        check_scrub(Model::Gb202, 0);
+        check_scrub(Model::Gh100, 1);
+    }
+
+    #[test]
+    fn requires_a_writable_guest_mapping_for_framebuffer_copies() {
+        let file = File::from(memfd_create("copy-framebuffer", MemfdFlags::CLOEXEC).unwrap());
+        file.set_len(crate::gpu::pci::NVIDIA_FRAMEBUFFER_SIZE)
+            .unwrap();
+        let bar2 = Bar2::new(file);
+        bar2.write_framebuffer(0, b"copy").unwrap();
+
+        let file = File::from(memfd_create("copy-guest", MemfdFlags::CLOEXEC).unwrap());
+        file.set_len(8192).unwrap();
+        let mut dma = DmaMappings::default();
+        dma.map(
+            DmaMapFlags::READ,
+            0,
+            0x1000,
+            4096,
+            Some(file.try_clone().unwrap()),
+        )
+        .unwrap();
+        dma.map(
+            DmaMapFlags::READ | DmaMapFlags::WRITE,
+            4096,
+            0x2000,
+            4096,
+            Some(file),
+        )
+        .unwrap();
+        let source = CopyAddress::Framebuffer(0);
+        assert!(copy_physical(&bar2, &dma, source, CopyAddress::System(0x1000), 4).is_err());
+        assert!(copy_physical(&bar2, &dma, source, CopyAddress::System(0x2ffe), 4).is_err());
+
+        let mut bytes = [0; 4];
+        dma.read_exact(0x1000, &mut bytes).unwrap();
+        assert_eq!(bytes, [0; 4]);
+        copy_physical(&bar2, &dma, source, CopyAddress::System(0x2000), 4).unwrap();
+        dma.read_exact(0x2000, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"copy");
+    }
+
+    fn check_scrub(model: Model, slot: u32) {
         let file = File::from(memfd_create("scrub-framebuffer", MemfdFlags::CLOEXEC).unwrap());
-        file.set_len(crate::gpu::pci::GB202_BAR1_SIZE).unwrap();
+        file.set_len(crate::gpu::pci::NVIDIA_FRAMEBUFFER_SIZE)
+            .unwrap();
         let bar2 = Bar2::new(file);
         let dma = DmaMappings::default();
         let root = 0x1000;
@@ -317,15 +511,17 @@ mod tests {
             notifier: 0,
             object: Some(2),
             enabled: true,
+            model,
             get: 0,
         };
 
-        let push_va = channel.fifo_va - u64::from(channel.entries) * FAST_SCRUB_SEGMENT_SIZE as u64;
+        let push_va =
+            channel.fifo_va - u64::from(channel.entries - slot) * FAST_SCRUB_SEGMENT_SIZE as u64;
         let semaphore = channel.fifo_va + u64::from(channel.entries) * GP_ENTRY_SIZE;
         let destination = 0x0040_0000u64;
         let mut program = Vec::new();
         for (method, value) in [
-            (0x000, COPY_OBJECT_CLASS),
+            (0x000, channel.model.copy_object_class()),
             (0x264, 0),
             (0x408, 0),
             (0x40c, destination as u32 + 16),
@@ -336,7 +532,7 @@ mod tests {
             (0x300, 0x0080_318d),
             (0x05c, semaphore as u32),
             (0x060, 0),
-            (0x064, 0),
+            (0x064, slot),
             (0x068, 0),
             (0x06c, 1),
         ] {
@@ -377,7 +573,7 @@ mod tests {
         assert_eq!(&region[48..], &[0xa5; 16]);
         bar2.read_framebuffer(backing + semaphore, &mut completion)
             .unwrap();
-        assert_eq!(word(&completion, 0), 0);
+        assert_eq!(word(&completion, 0), slot);
         assert_eq!(word(&completion, 4), 7);
         let mut get = [0; 4];
         bar2.read_framebuffer(channel.userd + USERD_GP_GET, &mut get)

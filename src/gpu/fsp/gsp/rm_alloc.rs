@@ -2,6 +2,7 @@
 
 use crate::dma::DmaMappings;
 use crate::gpu::bar2::VirtualDirectory;
+use crate::gpu::Model;
 
 use super::copy_channel::{self, CopyChannel};
 use super::global_va::GlobalDirectory;
@@ -258,6 +259,7 @@ pub(super) fn reply(
     rpc: &Rpc,
     root_client: Option<RootClient>,
     dma: &DmaMappings,
+    model: Model,
     status_sequence: u32,
 ) -> Option<(Vec<u8>, u32, Option<RootClient>)> {
     let Some((header, parameters)) = rpc.payload().split_at_checked(HEADER_SIZE) else {
@@ -268,6 +270,8 @@ pub(super) fn reply(
         ));
     };
     let class = word(header, CLASS);
+    let channel_class = model.copy_channel_class();
+    let copy_object_class = model.copy_object_class();
     let parameter_size = match class {
         NV01_ROOT => ROOT_PARAMS_SIZE,
         NV01_MEMORY_VIRTUAL => VIRTUAL_MEMORY_PARAMS_SIZE,
@@ -276,9 +280,10 @@ pub(super) fn reply(
         NV40_I2C | NV04_DISPLAY_COMMON => 0,
         NV01_EVENT_KERNEL_CALLBACK_EX => CALLBACK_EVENT_PARAMS_SIZE,
         FERMI_VASPACE_A => VASPACE_PARAMS_SIZE,
-        copy_channel::CLASS => copy_channel::PARAMS_SIZE,
-        VOLTA_CHANNEL_GPFIFO_A => copy_channel::PARAMS_SIZE,
-        copy_channel::COPY_OBJECT_CLASS => copy_channel::COPY_OBJECT_PARAMS_SIZE,
+        class if class == channel_class || class == VOLTA_CHANNEL_GPFIFO_A => {
+            copy_channel::PARAMS_SIZE
+        }
+        class if class == copy_object_class => copy_channel::COPY_OBJECT_PARAMS_SIZE,
         _ => {
             let sequence = word(&rpc.data, RPC_SEQUENCE);
             log::debug!(
@@ -315,11 +320,10 @@ pub(super) fn reply(
                 allocate_vaspace(header, root_client)
             }
             FERMI_VASPACE_A => Err(super::NV_ERR_NOT_SUPPORTED),
-            copy_channel::CLASS | VOLTA_CHANNEL_GPFIFO_A => queue_parameters
-                .get(..copy_channel::PARAMS_SIZE)
-                .ok_or(NV_ERR_INVALID_DATA)
-                .and_then(|params| allocate_copy_channel(header, root_client, params, dma)),
-            copy_channel::COPY_OBJECT_CLASS => {
+            class if class == channel_class || class == VOLTA_CHANNEL_GPFIFO_A => {
+                allocate_copy_channel(header, root_client, queue_parameters, dma, model)
+            }
+            class if class == copy_object_class => {
                 allocate_copy_object(header, root_client, queue_parameters)
             }
             _ => unreachable!(),
@@ -350,7 +354,7 @@ pub(super) fn reply(
                 NV20_SUBDEVICE_0 => {
                     // The single GPU has subDeviceId zero.
                 }
-                copy_channel::CLASS | copy_channel::COPY_OBJECT_CLASS => {
+                class if class == channel_class || class == copy_object_class => {
                     params.copy_from_slice(&queue_parameters[..parameter_size]);
                 }
                 FERMI_VASPACE_A => {
@@ -531,6 +535,7 @@ fn allocate_copy_channel(
     root_client: Option<RootClient>,
     params: &[u8],
     dma: &DmaMappings,
+    model: Model,
 ) -> Result<RootClient, u32> {
     let mut client = root_client
         .filter(|root| root.handle == word(header, CLIENT))
@@ -540,7 +545,8 @@ fn allocate_copy_channel(
         .as_mut()
         .filter(|device| device.handle == word(header, PARENT))
         .ok_or(NV_ERR_INVALID_OBJECT_PARENT)?;
-    if word(header, CLASS) != copy_channel::CLASS || word(params, 128) != copy_channel::ENGINE_TYPE
+    if word(header, CLASS) != model.copy_channel_class()
+        || word(params, 128) != copy_channel::ENGINE_TYPE
     {
         return Err(NV_ERR_INVALID_CLASS);
     }
@@ -565,7 +571,7 @@ fn allocate_copy_channel(
     if device.server_directory.is_none() {
         return Err(NV_ERR_INVALID_STATE);
     }
-    device.copy_channel = Some(CopyChannel::from_params(handle, params, dma)?);
+    device.copy_channel = Some(CopyChannel::from_params(handle, params, dma, model)?);
     Ok(client)
 }
 
@@ -724,7 +730,13 @@ mod tests {
         root_client: Option<RootClient>,
         sequence: u32,
     ) -> Option<(Vec<u8>, u32, Option<RootClient>)> {
-        reply(rpc, root_client, &DmaMappings::default(), sequence)
+        reply(
+            rpc,
+            root_client,
+            &DmaMappings::default(),
+            Model::Gb202,
+            sequence,
+        )
     }
 
     #[test]
@@ -767,7 +779,7 @@ mod tests {
                 [0; 3],
                 &DmaMappings::default(),
                 &mut Some(root),
-                &mut rm_control::State::default(),
+                &mut rm_control::State::new(crate::gpu::Model::Gb202),
                 44,
             )
             .unwrap();
@@ -1047,7 +1059,7 @@ mod tests {
                 [0; 3],
                 &dma,
                 root,
-                &mut rm_control::State::default(),
+                &mut rm_control::State::new(crate::gpu::Model::Gb202),
                 25,
             )
             .unwrap()
