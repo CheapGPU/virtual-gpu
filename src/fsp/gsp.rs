@@ -7,6 +7,7 @@ use crate::bar2::{Bar2, DIRECTORY_SHIFT, RPC_BAR_TYPE};
 use crate::dma::DmaMappings;
 use crate::pci::PciIdentity;
 
+mod copy_channel;
 mod global_va;
 mod rm_alloc;
 mod rm_control;
@@ -83,6 +84,8 @@ const RISCV_CPUCTL: u64 = 0x111388;
 const CPUCTL_ACTIVE: u32 = 1 << 7;
 const CPUCTL_HALTED: u32 = 1 << 4;
 const COMMAND_QUEUE_HEAD: u64 = 0x110c00;
+// GB202 dev_vm.h places NV_VIRTUAL_FUNCTION_DOORBELL at 0x30090.
+const USERMODE_DOORBELL: u64 = 0x00b8_0000 + 0x0003_0090;
 
 fn put_word(data: &mut [u8], offset: usize, value: u32) {
     data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
@@ -382,6 +385,17 @@ impl Gsp {
                     log::debug!("GSP command queue unavailable: {error}");
                 }
             }
+            USERMODE_DOORBELL => {
+                if let Some((channel, directory)) = self
+                    .root_clients
+                    .values_mut()
+                    .find_map(|client| client.copy_channel_for_token(value))
+                {
+                    if let Err(error) = channel.service(&self.bar2, directory, dma) {
+                        log::debug!("GB202 copy channel rejected submission: {error}");
+                    }
+                }
+            }
             _ => return false,
         }
         true
@@ -455,14 +469,24 @@ impl Gsp {
                 }
                 GSP_RM_ALLOC => {
                     let Some((reply, status, client)) =
-                        rm_alloc::reply(&rpc, previous_root, self.status_sequence)
+                        rm_alloc::reply(&rpc, previous_root, dma, self.status_sequence)
                     else {
                         return Ok(());
                     };
-                    if client.is_some()
+                    let duplicate_channel = client.is_some_and(|new_client| {
+                        new_client.copy_channel().is_some_and(|channel| {
+                            self.root_clients.values().any(|existing| {
+                                existing.handle != new_client.handle
+                                    && existing
+                                        .copy_channel()
+                                        .is_some_and(|current| current.id == channel.id)
+                            })
+                        })
+                    });
+                    let no_client_capacity = client.is_some()
                         && previous_root.is_none()
-                        && self.root_clients.try_reserve(1).is_err()
-                    {
+                        && self.root_clients.try_reserve(1).is_err();
+                    if duplicate_channel || no_client_capacity {
                         let status = NV_ERR_INSUFFICIENT_RESOURCES;
                         (rpc.reply(&[], status, self.status_sequence), status)
                     } else {

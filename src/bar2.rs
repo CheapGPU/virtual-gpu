@@ -4,6 +4,8 @@ use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::FileExt;
 
+use rustix::fs::{fallocate, FallocateFlags};
+
 use crate::dma::DmaMappings;
 use crate::pci::GB202_BAR1_SIZE;
 
@@ -39,6 +41,32 @@ impl Address {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct VirtualDirectory {
+    address: Address,
+    shift: u8,
+}
+
+impl VirtualDirectory {
+    pub(crate) fn new(base: u64, system: bool, shift: u8) -> Self {
+        let address = if system {
+            Address::System(base)
+        } else {
+            Address::Video(base)
+        };
+        Self { address, shift }
+    }
+
+    fn limit(self) -> u64 {
+        let index_bits = match self.shift {
+            56 => 1,
+            21 => 8,
+            _ => 9,
+        };
+        1u64 << (self.shift + index_bits)
+    }
+}
+
 struct Page {
     base: Address,
     size: u64,
@@ -69,13 +97,78 @@ impl Bar2 {
             .write_all_at(&entry.to_le_bytes(), DIRECTORY_BASE)
     }
 
-    pub(crate) fn read(
+    pub(crate) fn read(&self, offset: u64, buffer: &mut [u8], dma: &DmaMappings) -> io::Result<()> {
+        Self::check_virtual_range(offset, buffer.len(), SIZE)?;
+        self.read_virtual(self.bar2_directory()?, offset, buffer, dma)
+    }
+
+    pub(crate) fn write(&self, offset: u64, buffer: &[u8], dma: &DmaMappings) -> io::Result<()> {
+        Self::check_virtual_range(offset, buffer.len(), SIZE)?;
+        self.write_virtual(self.bar2_directory()?, offset, buffer, dma)
+    }
+
+    fn bar2_directory(&self) -> io::Result<VirtualDirectory> {
+        Ok(VirtualDirectory {
+            address: Self::directory(self.root()?, PAGE)?,
+            shift: 47,
+        })
+    }
+
+    pub(crate) fn read_framebuffer(&self, address: u64, buffer: &mut [u8]) -> io::Result<()> {
+        check_framebuffer(address, buffer.len())?;
+        self.framebuffer.read_exact_at(buffer, address)
+    }
+
+    pub(crate) fn write_framebuffer(&self, address: u64, buffer: &[u8]) -> io::Result<()> {
+        check_framebuffer(address, buffer.len())?;
+        self.framebuffer.write_all_at(buffer, address)
+    }
+
+    pub(crate) fn clear_framebuffer(&self, address: u64, size: u64) -> io::Result<()> {
+        Self::check_clear_range(address, size)?;
+        fallocate(
+            &self.framebuffer,
+            FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,
+            address,
+            size,
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn check_clear_range(address: u64, size: u64) -> io::Result<()> {
+        if size == 0
+            || address
+                .checked_add(size)
+                .is_none_or(|end| end > DIRECTORY_BASE)
+        {
+            return Err(invalid("Scrub range exceeds the usable framebuffer"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_virtual_write(
         &self,
+        directory: VirtualDirectory,
+        address: u64,
+        size: usize,
+        dma: &DmaMappings,
+    ) -> io::Result<()> {
+        for (target, length) in self.accesses(directory, address, size, true, dma)? {
+            if let Address::Video(base) = target {
+                Self::check_virtual_range(base, length, DIRECTORY_BASE)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_virtual(
+        &self,
+        directory: VirtualDirectory,
         offset: u64,
         mut buffer: &mut [u8],
         dma: &DmaMappings,
     ) -> io::Result<()> {
-        for (destination, count) in self.accesses(offset, buffer.len(), false, dma)? {
+        for (destination, count) in self.accesses(directory, offset, buffer.len(), false, dma)? {
             let (segment, remainder) = buffer.split_at_mut(count);
             match destination {
                 Address::Video(address) => self.framebuffer.read_exact_at(segment, address)?,
@@ -86,13 +179,14 @@ impl Bar2 {
         Ok(())
     }
 
-    pub(crate) fn write(
+    pub(crate) fn write_virtual(
         &self,
+        directory: VirtualDirectory,
         offset: u64,
         mut buffer: &[u8],
         dma: &DmaMappings,
     ) -> io::Result<()> {
-        for (destination, count) in self.accesses(offset, buffer.len(), true, dma)? {
+        for (destination, count) in self.accesses(directory, offset, buffer.len(), true, dma)? {
             let (segment, remainder) = buffer.split_at(count);
             match destination {
                 Address::Video(address) => self.framebuffer.write_all_at(segment, address)?,
@@ -103,24 +197,29 @@ impl Bar2 {
         Ok(())
     }
 
+    fn check_virtual_range(offset: u64, length: usize, limit: u64) -> io::Result<()> {
+        if offset
+            .checked_add(length as u64)
+            .is_some_and(|end| end <= limit)
+        {
+            Ok(())
+        } else {
+            Err(invalid("GPU memory access exceeds the aperture"))
+        }
+    }
+
     fn accesses(
         &self,
+        directory: VirtualDirectory,
         mut offset: u64,
         mut count: usize,
         write: bool,
         dma: &DmaMappings,
     ) -> io::Result<Vec<(Address, usize)>> {
-        if !offset
-            .checked_add(count as u64)
-            .is_some_and(|end| end <= SIZE)
-        {
-            return Err(invalid("BAR2 access exceeds the aperture"));
-        }
-
-        let root = self.root()?;
+        Self::check_virtual_range(offset, count, directory.limit())?;
         let mut accesses = Vec::new();
         while count != 0 {
-            let page = self.walk(root, offset, dma)?;
+            let page = self.walk(directory, offset, dma)?;
             let page_offset = offset & (page.size - 1);
             let segment = count.min((page.size - page_offset) as usize);
             let address = page.base.offset(page_offset);
@@ -128,7 +227,7 @@ impl Bar2 {
                 if !page.writable {
                     return Err(io::Error::new(
                         ErrorKind::PermissionDenied,
-                        "Read-only BAR2 page",
+                        "Read-only GPU page",
                     ));
                 }
                 if let Address::System(address) = address {
@@ -145,17 +244,23 @@ impl Bar2 {
         Ok(accesses)
     }
 
-    fn walk(&self, root: u64, offset: u64, dma: &DmaMappings) -> io::Result<Page> {
-        // GMMU v3 PD4, PD3, PD2 and PD1 only use entry zero for this 32 MiB aperture.
-        let pd3 = Self::directory(root, PAGE)?;
-        let pd2 = Self::directory(self.read_entry(pd3, dma)?, PAGE)?;
-        let pd1 = Self::directory(self.read_entry(pd2, dma)?, PAGE)?;
-        let level_one = self.read_entry(pd1, dma)?;
-        if level_one & LEAF != 0 {
-            return Self::page(level_one, 1 << 29);
+    fn walk(
+        &self,
+        directory: VirtualDirectory,
+        offset: u64,
+        dma: &DmaMappings,
+    ) -> io::Result<Page> {
+        let mut table = directory.address;
+        let mut shift = directory.shift;
+        while shift > 21 {
+            let entry = self.read_entry(table.offset(((offset >> shift) & 511) * 8), dma)?;
+            if shift == 29 && entry & LEAF != 0 {
+                return Self::page(entry, 1 << 29);
+            }
+            table = Self::directory(entry, PAGE)?;
+            shift -= if shift == 29 { 8 } else { 9 };
         }
-        let pd0 = Self::directory(level_one, PAGE)?;
-        let dual = pd0.offset((offset >> 21) * 16);
+        let dual = table.offset(((offset >> 21) & 255) * 16);
         let big_directory = self.read_entry(dual, dma)?;
         if big_directory & LEAF != 0 {
             return Self::page(big_directory, 1 << 21);

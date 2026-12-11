@@ -3,6 +3,7 @@
 use crate::dma::DmaMappings;
 use crate::pci::{gb202_bar_sizes, PciIdentity, GB202_BAR0_SIZE, PCI_REVISION_ID};
 
+use super::copy_channel;
 use super::global_va::{self, GlobalDirectory};
 use super::rm_alloc::RootClient;
 use super::{
@@ -12,6 +13,7 @@ use super::{
 };
 
 const GET_CHIP_INFO: u32 = 0x2080_0a36;
+const GET_OEM_BOARD_INFO: u32 = 0x2080_013f;
 const GET_USER_REGISTER_ACCESS_MAP: u32 = 0x2080_0a41;
 const GET_CONSTRUCTED_FALCON_INFO: u32 = 0x2080_01b0;
 const NVLINK_GET_DEVICE_INFO: u32 = 0x2080_0a87;
@@ -25,6 +27,11 @@ const DISPLAY_GET_IP_VERSION: u32 = 0x2080_0a4b;
 const CONF_COMPUTE_GET_STATIC_INFO: u32 = 0x2080_0af3;
 const BIF_GET_STATIC_INFO: u32 = 0x2080_0aac;
 const CE_GET_FAULT_METHOD_BUFFER_SIZE: u32 = 0x2080_2a08;
+const CE_GET_PCE_MASK: u32 = 0x2080_2a02;
+const CE_UPDATE_CLASS_DB: u32 = 0x2080_2a06;
+const CE_UPDATE_PCE_LCE_MAPPINGS: u32 = 0x2080_2a0d;
+const CE_GET_HUB_PCE_MASK: u32 = 0x2080_2a0e;
+const CE_GET_PCE_CONFIG: u32 = 0x2080_2a0f;
 const INIT_USER_SHARED_DATA: u32 = 0x2080_0afe;
 const USER_SHARED_DATA_SET_DATA_POLL: u32 = 0x2080_0aff;
 const EVENT_SET_NOTIFICATION: u32 = 0x2080_0301;
@@ -32,12 +39,17 @@ const GMMU_GET_STATIC_INFO: u32 = 0x2080_0a59;
 const MEMSYS_L2_INVALIDATE_EVICT: u32 = 0x2080_0a6c;
 const PERF_GPU_BOOST_SYNC_GET_INFO: u32 = 0x2080_0a80;
 const GR_GET_FECS_TRACE_HW_ENABLE: u32 = 0x2080_0a38;
+const CHANNEL_SCHEDULE: u32 = 0xa06f_0103;
+const CHANNEL_WORK_SUBMIT_TOKEN: u32 = 0xc36f_0301;
 const GR_GET_INFO: u32 = 0x2080_0a2a;
+const GR_INFO_MAX_SUBCONTEXT_COUNT: usize = 0x2c;
+const LEGACY_SUBCONTEXT_COUNT: u32 = 2;
 const CCU_GET_SAMPLE_INFO: u32 = 0x2080_0ab2;
 const CCU_MAP: u32 = 0x2080_0ab3;
 const CCU_UNMAP: u32 = 0x2080_0ab4;
 const GPU_GET_VMMU_SEGMENT_SIZE: u32 = 0x2080_017e;
 const GMMU_COPY_RESERVED_GLOBAL_VA: u32 = 0x2080_0a9f;
+const VASPACE_COPY_RESERVED_PDES: u32 = 0x90f1_0106;
 
 // NVIDIA 580.196.07's rpc_gsp_rm_control_v03_00 and flat
 // NV2080_CTRL_INTERNAL_GPU_GET_CHIP_INFO_PARAMS layout.
@@ -64,10 +76,28 @@ const FALCON_INFO_SIZE: usize = 1284;
 const NVLINK_DEVICE_INFO_SIZE: usize = 1056;
 // ctrl2080internal.h defines a 32-bit count followed by 512 48-byte records.
 const DEVICE_INFO_TABLE_SIZE: usize = 24580;
-// Blackwell dev_top.h and GB202 dev_fault.h identify the first logical copy
-// engine. CPU-RM uses its entry to initialize the copy-engine MMU fault range.
+// Use GB202's first asynchronous logical copy engine. The architectural
+// engines 0 through 3 can be paired with graphics engines.
 const LOGICAL_COPY_ENGINE_TYPE: u32 = 0x13;
-const COPY_ENGINE_0_FAULT_ID: u32 = 65;
+const COPY_ENGINE_INSTANCE: u32 = 4;
+const COPY_ENGINE_FAULT_ID: u32 = 65 + COPY_ENGINE_INSTANCE;
+const COPY_ENGINE_DESCRIPTOR: u32 = 0x793c_eb00 | COPY_ENGINE_INSTANCE;
+const COPY_ENGINE_TYPE: u32 = copy_channel::ENGINE_TYPE;
+const COPY_ENGINE_INDEX: u32 = 15 + COPY_ENGINE_INSTANCE;
+const COPY_PBDMA_FAULT_ID: u32 = 85; // NV_PFAULT_MMU_ENG_ID_HOST0
+const COPY_RUNLIST_ID: u32 = copy_channel::RUNLIST_ID;
+// The runlist and channel RAM windows are selected by the virtual PTOP.
+const COPY_RUNLIST_PRI_BASE: u32 = 0x0030_0000;
+const COPY_CHRAM_PRI_BASE: u32 = 0x0031_0000;
+const COPY_RUNLIST_CHANNELS: u32 = copy_channel::CHANNEL_COUNT;
+const SCRUB_LCE_TYPE: u32 = 3;
+const SCRUB_PCE_MASK: u32 = 1;
+const SCRUB_LCE_MASK: u32 = 1 << COPY_ENGINE_INSTANCE;
+const GB202_COPY_ENGINE_MASK: u32 = (1 << 8) - 1;
+const CE_MAPPING_EXPOSE_MASK: usize = 144;
+const CE_MAPPING_FLAGS: usize = 148;
+const CE_MAPPING_SHIM: usize = 152;
+const CE_HUB_SHIM: usize = 132;
 // The FIFO ABI returns a 12-byte page header and space for 32 100-byte rows.
 const FIFO_DEVICE_INFO_SIZE: usize = 3212;
 const FIFO_DEVICE_ENTRY_SIZE: usize = 100;
@@ -181,6 +211,7 @@ pub(super) fn reply(
     let graphics_query = graphics_static_query(command);
     let params_size = match command {
         GET_CHIP_INFO => CHIP_INFO_SIZE,
+        GET_OEM_BOARD_INFO => 136,
         GET_USER_REGISTER_ACCESS_MAP => REGISTER_MAP_PARAMS_SIZE,
         GET_CONSTRUCTED_FALCON_INFO => FALCON_INFO_SIZE,
         NVLINK_GET_DEVICE_INFO => NVLINK_DEVICE_INFO_SIZE,
@@ -194,9 +225,16 @@ pub(super) fn reply(
         CONF_COMPUTE_GET_STATIC_INFO => CONF_COMPUTE_STATIC_INFO_SIZE,
         BIF_GET_STATIC_INFO => BIF_STATIC_INFO_SIZE,
         CE_GET_FAULT_METHOD_BUFFER_SIZE => CE_FAULT_METHOD_BUFFER_PARAMS_SIZE,
+        CE_GET_PCE_MASK => 8,
+        CE_UPDATE_CLASS_DB => 4,
+        CE_UPDATE_PCE_LCE_MAPPINGS => 156,
+        CE_GET_HUB_PCE_MASK => 136,
+        CE_GET_PCE_CONFIG => 28,
         INIT_USER_SHARED_DATA => USER_SHARED_DATA_PARAMS_SIZE,
         USER_SHARED_DATA_SET_DATA_POLL => USER_SHARED_DATA_POLL_PARAMS_SIZE,
         EVENT_SET_NOTIFICATION => EVENT_NOTIFICATION_PARAMS_SIZE,
+        CHANNEL_SCHEDULE => 3,
+        CHANNEL_WORK_SUBMIT_TOKEN => 4,
         GMMU_GET_STATIC_INFO => GMMU_STATIC_INFO_SIZE,
         MEMSYS_L2_INVALIDATE_EVICT => L2_INVALIDATE_EVICT_PARAMS_SIZE,
         PERF_GPU_BOOST_SYNC_GET_INFO => GPU_BOOST_SYNC_INFO_SIZE,
@@ -205,7 +243,7 @@ pub(super) fn reply(
         CCU_MAP => CCU_MAP_SIZE,
         CCU_UNMAP => CCU_UNMAP_SIZE,
         GPU_GET_VMMU_SEGMENT_SIZE => VMMU_SEGMENT_SIZE_PARAMS_SIZE,
-        GMMU_COPY_RESERVED_GLOBAL_VA => global_va::PARAMS_SIZE,
+        GMMU_COPY_RESERVED_GLOBAL_VA | VASPACE_COPY_RESERVED_PDES => global_va::PARAMS_SIZE,
         _ => {
             if let Some((size, _)) = graphics_query {
                 size
@@ -234,13 +272,42 @@ pub(super) fn reply(
             Some(root) if !root.has_subdevice(word(header, 4)) => NV_ERR_INVALID_OBJECT_HANDLE,
             Some(_) => graphics_status,
         }
+    } else if matches!(command, CHANNEL_SCHEDULE | CHANNEL_WORK_SUBMIT_TOKEN) {
+        let result = root_client
+            .as_mut()
+            .filter(|root| root.handle == word(header, 0))
+            .ok_or(NV_ERR_INVALID_CLIENT)
+            .and_then(|root| {
+                let channel = root.copy_channel_mut(word(header, 4))?;
+                if command == CHANNEL_SCHEDULE {
+                    match request_params {
+                        [0, 0, 0] => channel.enabled = false,
+                        [1, 0, 0] if channel.object.is_some() => channel.enabled = true,
+                        _ => return Err(NV_ERR_INVALID_ARGUMENT),
+                    }
+                }
+                Ok(())
+            });
+        result.err().unwrap_or(NV_OK)
+    } else if command == VASPACE_COPY_RESERVED_PDES {
+        let result = root_client
+            .as_mut()
+            .filter(|root| root.handle == word(header, 0))
+            .ok_or(NV_ERR_INVALID_CLIENT)
+            .and_then(|root| {
+                root.set_vaspace_directory(
+                    word(header, 4),
+                    GlobalDirectory::from_params(request_params, dma)?,
+                )
+            });
+        result.err().unwrap_or(NV_OK)
     } else if command == EVENT_SET_NOTIFICATION {
         let result = root_client
             .as_mut()
             .filter(|root| root.handle == word(header, 0))
             .ok_or(NV_ERR_INVALID_CLIENT)
             .and_then(|root| {
-                root.set_resume_notification(
+                root.set_notification(
                     word(header, 4),
                     word(request_params, 0),
                     word(request_params, 4),
@@ -254,21 +321,38 @@ pub(super) fn reply(
     } else {
         match command {
             // CPU-RM interprets this control status as an absent capability.
-            NVLINK_GET_DEVICE_INFO | DISPLAY_GET_IP_VERSION | GPU_GET_VMMU_SEGMENT_SIZE => {
-                NV_ERR_NOT_SUPPORTED
-            }
+            NVLINK_GET_DEVICE_INFO
+            | DISPLAY_GET_IP_VERSION
+            | GPU_GET_VMMU_SEGMENT_SIZE
+            | GET_OEM_BOARD_INFO => NV_ERR_NOT_SUPPORTED,
             FIFO_GET_DEVICE_INFO_TABLE => fifo_device_info_status(word(request_params, 0)),
-            FIFO_GET_NUM_CHANNELS if word(request_params, 0) != GRAPHICS_RUNLIST_ID => {
+            CE_GET_PCE_MASK if word(request_params, 0) != COPY_ENGINE_TYPE => {
+                NV_ERR_INVALID_ARGUMENT
+            }
+            CE_GET_HUB_PCE_MASK if word(request_params, CE_HUB_SHIM) != 0 => {
+                NV_ERR_INVALID_ARGUMENT
+            }
+            CE_GET_PCE_CONFIG if !matches!(word(request_params, 0), 1..=9) => {
+                NV_ERR_INVALID_ARGUMENT
+            }
+            CE_UPDATE_PCE_LCE_MAPPINGS => ce_mapping_status(request_params),
+            FIFO_GET_NUM_CHANNELS
+                if !matches!(
+                    word(request_params, 0),
+                    GRAPHICS_RUNLIST_ID | COPY_RUNLIST_ID
+                ) =>
+            {
                 NV_ERR_INVALID_ARGUMENT
             }
             INIT_USER_SHARED_DATA => user_shared_data_status(request_params, dma),
             CCU_MAP => ccu_map_status(request_params, &mut state.ccu_buffer, dma),
             CCU_UNMAP => match request_params {
-                [1, 0] => {
+                [1, 0 | 1] => {
                     state.ccu_buffer = None;
                     NV_OK
                 }
-                [0, 0] => NV_OK,
+                // Unmapping the absent MIG counter buffer is idempotent.
+                [0, 0 | 1] => NV_OK,
                 _ => NV_ERR_INVALID_ARGUMENT,
             },
             GR_GET_FECS_TRACE_HW_ENABLE
@@ -313,12 +397,48 @@ pub(super) fn reply(
             GET_DEVICE_INFO_TABLE => encode_device_info(params),
             FIFO_GET_DEVICE_INFO_TABLE => encode_fifo_device_info(params, word(request_params, 0)),
             FIFO_GET_NUM_CHANNELS => {
-                put_word(params, 0, GRAPHICS_RUNLIST_ID);
-                put_word(params, 4, GRAPHICS_RUNLIST_CHANNELS);
+                let runlist_id = word(request_params, 0);
+                let channels = match runlist_id {
+                    COPY_RUNLIST_ID => COPY_RUNLIST_CHANNELS,
+                    _ => GRAPHICS_RUNLIST_CHANNELS,
+                };
+                put_word(params, 0, runlist_id);
+                put_word(params, 4, channels);
             }
             INTR_GET_KERNEL_TABLE => encode_kernel_interrupt_table(params),
             BUS_GET_PCI_BAR_INFO => encode_pci_bar_info(params, bar_offsets),
             CE_GET_FAULT_METHOD_BUFFER_SIZE => put_word(params, 0, CE_FAULT_METHOD_BUFFER_BYTES),
+            CHANNEL_SCHEDULE => params.copy_from_slice(request_params),
+            CHANNEL_WORK_SUBMIT_TOKEN => {
+                let channel = root_client
+                    .as_ref()
+                    .and_then(RootClient::copy_channel)
+                    .unwrap();
+                put_word(params, 0, channel.token());
+            }
+            CE_GET_PCE_MASK => {
+                put_word(params, 0, COPY_ENGINE_TYPE);
+                put_word(params, 4, SCRUB_PCE_MASK);
+            }
+            CE_UPDATE_CLASS_DB => put_word(params, 0, GB202_COPY_ENGINE_MASK & !SCRUB_LCE_MASK),
+            CE_GET_HUB_PCE_MASK => {
+                put_word(params, 0, SCRUB_PCE_MASK);
+                put_word(params, 128, SCRUB_PCE_MASK);
+            }
+            CE_GET_PCE_CONFIG => {
+                params[..8].copy_from_slice(&request_params[..8]);
+                if word(request_params, 0) == SCRUB_LCE_TYPE {
+                    put_word(params, 8, SCRUB_PCE_MASK.count_ones());
+                    put_word(params, 12, SCRUB_LCE_MASK.count_ones());
+                    put_word(params, 16, SCRUB_PCE_MASK);
+                    put_word(params, 20, SCRUB_LCE_MASK);
+                    put_word(params, 24, SCRUB_PCE_MASK.count_ones());
+                }
+            }
+            CE_UPDATE_PCE_LCE_MAPPINGS => {
+                // The validated update retains the only PCE-to-LCE mapping.
+                params.copy_from_slice(request_params);
+            }
             INIT_USER_SHARED_DATA => {
                 params[0] = request_params[0];
                 params[USER_SHARED_DATA_PHYS_ADDR..]
@@ -354,7 +474,7 @@ pub(super) fn reply(
                 // Context-switch trace hardware is disabled for the default engine.
             }
             CCU_GET_SAMPLE_INFO => put_word(params, 0, CCU_SAMPLE_SIZE),
-            CCU_MAP | CCU_UNMAP | GMMU_COPY_RESERVED_GLOBAL_VA => {
+            CCU_MAP | CCU_UNMAP | GMMU_COPY_RESERVED_GLOBAL_VA | VASPACE_COPY_RESERVED_PDES => {
                 params.copy_from_slice(request_params);
             }
             MEMSYS_GET_STATIC_CONFIG => {
@@ -379,6 +499,13 @@ pub(super) fn reply(
                 for (index, entry) in params[..58 * 8].chunks_exact_mut(8).enumerate() {
                     put_word(entry, 0, index as u32);
                 }
+                // CPU-RM obtains the FIFO's subcontext capacity from GR info.
+                // The scrubber's legacy channel uses sync and async subcontexts.
+                put_word(
+                    params,
+                    GR_INFO_MAX_SUBCONTEXT_COUNT * 8 + 4,
+                    LEGACY_SUBCONTEXT_COUNT,
+                );
             }
             _ if graphics_query.is_some() => {
                 // These output-only records describe disabled capabilities and
@@ -411,6 +538,23 @@ fn graphics_static_query(command: u32) -> Option<(usize, u32)> {
         _ => return None,
     };
     Some(query)
+}
+
+fn ce_mapping_status(params: &[u8]) -> u32 {
+    if word(params, CE_MAPPING_SHIM) != 0 {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    match params[CE_MAPPING_FLAGS] {
+        0 => NV_OK,
+        // CPU-RM uses this flag for its local topology update even without
+        // NVLink. Only the PCE0 route to the fixture's CE4 can be applied.
+        1 if word(params, 0) == COPY_ENGINE_INSTANCE
+            && word(params, CE_MAPPING_EXPOSE_MASK) == SCRUB_LCE_MASK =>
+        {
+            NV_OK
+        }
+        _ => NV_ERR_INVALID_ARGUMENT,
+    }
 }
 
 fn ccu_map_status(params: &[u8], buffer: &mut Option<u64>, dma: &DmaMappings) -> u32 {
@@ -477,9 +621,11 @@ fn encode_register_map(params: &mut [u8]) {
 
 fn encode_device_info(params: &mut [u8]) {
     put_word(params, 0, 1); // numEntries
-    put_word(params, 4, COPY_ENGINE_0_FAULT_ID); // faultId
+    put_word(params, 4, COPY_ENGINE_FAULT_ID); // faultId
+    put_word(params, 8, COPY_ENGINE_INSTANCE); // instanceId
     put_word(params, 12, LOGICAL_COPY_ENGINE_TYPE); // typeEnum
     put_word(params, 24, 1); // isEngine
+    put_word(params, 32, COPY_RUNLIST_PRI_BASE); // runlistPriBase
 }
 
 fn fifo_device_info_status(base_index: u32) -> u32 {
@@ -495,9 +641,9 @@ fn encode_fifo_device_info(params: &mut [u8], base_index: u32) {
         return;
     }
 
-    // The graphics entry lets CPU-RM keep its graphics object for framebuffer
-    // accounting. Neither entry exposes host-driven scheduling or PBDMAs.
-    // CPU-RM expects the software entry to follow the hardware entries.
+    // Graphics participates in framebuffer accounting. The asynchronous
+    // copy engine has a separate runlist for the driver's scrubber channel.
+    // CPU-RM expects the software entry after the hardware entries.
     let engines = [
         (
             GRAPHICS_ENGINE_DESCRIPTOR,
@@ -505,6 +651,13 @@ fn encode_fifo_device_info(params: &mut [u8], base_index: u32) {
             GRAPHICS_ENGINE_INDEX,
             GRAPHICS_RUNLIST_ID,
             b"GR",
+        ),
+        (
+            COPY_ENGINE_DESCRIPTOR,
+            COPY_ENGINE_TYPE,
+            COPY_ENGINE_INDEX,
+            COPY_RUNLIST_ID,
+            b"CE",
         ),
         (
             SOFTWARE_ENGINE_DESCRIPTOR,
@@ -522,6 +675,16 @@ fn encode_fifo_device_info(params: &mut [u8], base_index: u32) {
         put_word(entry, 12, runlist);
         put_word(entry, 32, engine_index);
         entry[84..86].copy_from_slice(name);
+        if engine_type == COPY_ENGINE_TYPE {
+            put_word(entry, 16, COPY_ENGINE_FAULT_ID);
+            put_word(entry, 36, LOGICAL_COPY_ENGINE_TYPE);
+            put_word(entry, 40, COPY_ENGINE_INSTANCE);
+            put_word(entry, 44, COPY_RUNLIST_PRI_BASE);
+            put_word(entry, 48, 1); // IS_HOST_DRIVEN_ENGINE
+            put_word(entry, 56, COPY_CHRAM_PRI_BASE);
+            put_word(entry, 72, COPY_PBDMA_FAULT_ID);
+            put_word(entry, 80, 1); // PBDMA 0 fetches the copy runlist's commands.
+        }
     }
 }
 
@@ -777,7 +940,12 @@ mod tests {
     fn returns_discovery_parameters_with_exact_lengths() {
         for (command, size, pages, words) in [
             (0x2080_01b0, 1284, 1, &[][..]),
-            (0x2080_0a40, 24580, 7, &[1, 65, 0, 0x13, 0, 0, 1][..]),
+            (
+                0x2080_0a40,
+                24580,
+                7,
+                &[1, 69, 4, 0x13, 0, 0, 1, 0, 0x0030_0000][..],
+            ),
             (0x2080_0af3, 2, 1, &[][..]),
             (0x2080_0aac, 4, 1, &[][..]),
             (0x2080_2a08, 4, 1, &[4096][..]),
@@ -843,7 +1011,7 @@ mod tests {
     }
 
     #[test]
-    fn fifo_table_reports_graphics_before_software_and_validates_the_page_index() {
+    fn fifo_table_reports_the_standalone_copy_engine_and_validates_the_page_index() {
         let mut request = Rpc {
             data: vec![0; PAGE],
             length: 3284,
@@ -862,7 +1030,7 @@ mod tests {
         assert_eq!(word(&first, 56), 3284);
         assert_eq!(word(&first, 72), 9);
         assert_eq!(word(&first, 120), 0);
-        assert_eq!(word(&first, 124), 2);
+        assert_eq!(word(&first, 124), 3);
         assert_eq!(first[128], 0);
         assert_eq!(word(&first, 132), 0xd334_df00);
         assert_eq!(word(&first, 140), 1);
@@ -870,12 +1038,21 @@ mod tests {
         assert_eq!(word(&first, 180), 0);
         assert_eq!(word(&first, 212), 0);
         assert_eq!(&first[216..219], b"GR\0");
-        assert_eq!(word(&first, 232), 0x95a6_f500);
-        assert_eq!(word(&first, 240), 0x2d);
-        assert_eq!(word(&first, 280), 0);
-        assert_eq!(word(&first, 312), 0);
-        assert_eq!(&first[316..319], b"SW\0");
-        assert!(first[332..3332].iter().all(|&byte| byte == 0));
+        assert_eq!(word(&first, 232), 0x793c_eb04);
+        assert_eq!(word(&first, 240), 13);
+        assert_eq!(word(&first, 244), 1);
+        assert_eq!(word(&first, 248), 69);
+        assert_eq!(word(&first, 264), 19);
+        assert_eq!(word(&first, 280), 1);
+        assert_eq!(word(&first, 304), 85);
+        assert_eq!(word(&first, 312), 1);
+        assert_eq!(&first[316..319], b"CE\0");
+        assert_eq!(word(&first, 332), 0x95a6_f500);
+        assert_eq!(word(&first, 340), 0x2d);
+        assert_eq!(word(&first, 380), 0);
+        assert_eq!(word(&first, 412), 0);
+        assert_eq!(&first[416..419], b"SW\0");
+        assert!(first[432..3332].iter().all(|&byte| byte == 0));
 
         put_word(&mut request.data, 120, 32);
         let (later, status) = reply_without_dma(&request, 10).unwrap();
@@ -893,7 +1070,7 @@ mod tests {
     }
 
     #[test]
-    fn fifo_channel_count_is_only_available_for_the_graphics_runlist() {
+    fn fifo_channel_counts_distinguish_the_graphics_and_copy_runlists() {
         let mut request = Rpc {
             data: vec![0; PAGE],
             length: 80,
@@ -914,6 +1091,12 @@ mod tests {
         assert_eq!(word(&response, 124), 1);
 
         put_word(&mut request.data, 120, 1);
+        let (response, status) = reply_without_dma(&request, 17).unwrap();
+        assert_eq!(status, 0);
+        assert_eq!(word(&response, 120), 1);
+        assert_eq!(word(&response, 124), 8);
+
+        put_word(&mut request.data, 120, 2);
         let (response, status) = reply_without_dma(&request, 17).unwrap();
         assert_eq!(status, 0x1f);
         assert_eq!(word(&response, 64), 0);

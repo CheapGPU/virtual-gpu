@@ -1,5 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 
+use crate::bar2::VirtualDirectory;
+use crate::dma::DmaMappings;
+
+use super::copy_channel::{self, CopyChannel};
+use super::global_va::GlobalDirectory;
 use super::{
     put_word, word, Rpc, INTERNAL_CLIENT, INTERNAL_DEVICE, INTERNAL_SUBDEVICE,
     NV_ERR_INSUFFICIENT_RESOURCES, NV_ERR_INVALID_ARGUMENT, NV_ERR_INVALID_CLIENT,
@@ -22,15 +27,20 @@ const NV01_ROOT: u32 = 0;
 const NV01_EVENT_KERNEL_CALLBACK_EX: u32 = 0x7e;
 const NV01_DEVICE_0: u32 = 0x80;
 const NV20_SUBDEVICE_0: u32 = 0x2080;
+const FERMI_VASPACE_A: u32 = 0x90f1;
 const ROOT_PARAMS_SIZE: usize = 120;
 const DEVICE_PARAMS_SIZE: usize = 56;
 const SUBDEVICE_PARAMS_SIZE: usize = 4;
 const DEVICE_SHARE_CLIENT: usize = 4;
 const CALLBACK_EVENT_PARAMS_SIZE: usize = 24;
+const VASPACE_PARAMS_SIZE: usize = 56;
+const VASPACE_INDEX_GPU_DEVICE: u32 = 3;
 const EVENT_CLASS: usize = 8;
 const EVENT_NOTIFY_INDEX: usize = 12;
 const NV01_EVENT_CLIENT_RM: u32 = 0x0400_0000;
 const NV2080_NOTIFIERS_POWER_RESUME: u32 = 194;
+const NV2080_NOTIFIERS_FIFO_EVENT: u32 = 35;
+const NV01_EVENT_NONSTALL_INTR: u32 = 0x0800_0000;
 const NV_ERR_IN_USE: u32 = 0x17;
 const NV_ERR_INVALID_OBJECT_NEW: u32 = 0x34;
 const NV_ERR_INVALID_OBJECT_PARENT: u32 = 0x36;
@@ -46,6 +56,9 @@ pub(super) struct RootClient {
 struct Device {
     handle: u32,
     subdevice: Option<Subdevice>,
+    vaspace: Option<u32>,
+    server_directory: Option<GlobalDirectory>,
+    copy_channel: Option<CopyChannel>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +71,7 @@ struct Subdevice {
 struct CallbackEvent {
     handle: u32,
     notification: NotificationAction,
+    notifier: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +94,21 @@ impl RootClient {
             self.device = None;
             return Ok(());
         }
+        if device.vaspace == Some(handle) {
+            device.vaspace = None;
+            return Ok(());
+        }
+        if let Some(channel) = device.copy_channel.as_mut() {
+            if channel.handle == handle {
+                device.copy_channel = None;
+                return Ok(());
+            }
+            if channel.object == Some(handle) {
+                channel.object = None;
+                channel.enabled = false;
+                return Ok(());
+            }
+        }
         let subdevice = device
             .subdevice
             .as_mut()
@@ -98,7 +127,44 @@ impl RootClient {
         Err(NV_ERR_INVALID_OBJECT_HANDLE)
     }
 
-    pub(super) fn set_resume_notification(
+    pub(super) fn copy_channel(&self) -> Option<CopyChannel> {
+        self.device.and_then(|device| device.copy_channel)
+    }
+
+    pub(super) fn copy_channel_for_token(
+        &mut self,
+        token: u32,
+    ) -> Option<(&mut CopyChannel, VirtualDirectory)> {
+        let device = self.device.as_mut()?;
+        let directory = device.server_directory?.root()?;
+        let channel = device.copy_channel.as_mut()?;
+        (channel.enabled && channel.token() == token).then_some((channel, directory))
+    }
+
+    pub(super) fn copy_channel_mut(&mut self, handle: u32) -> Result<&mut CopyChannel, u32> {
+        self.device
+            .as_mut()
+            .and_then(|device| device.copy_channel.as_mut())
+            .filter(|channel| channel.handle == handle)
+            .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)
+    }
+
+    pub(super) fn set_vaspace_directory(
+        &mut self,
+        handle: u32,
+        directory: GlobalDirectory,
+    ) -> Result<(), u32> {
+        let device = self
+            .device
+            .as_mut()
+            .filter(|device| device.vaspace == Some(handle))
+            .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
+        // CPU-RM releases its alias after the device VA handoff.
+        device.server_directory = Some(directory);
+        Ok(())
+    }
+
+    pub(super) fn set_notification(
         &mut self,
         subdevice: u32,
         notifier: u32,
@@ -113,7 +179,7 @@ impl RootClient {
             .callback_event
             .as_mut()
             .ok_or(NV_ERR_INVALID_STATE)?;
-        if notifier != NV2080_NOTIFIERS_POWER_RESUME {
+        if notifier != event.notifier {
             return Err(NV_ERR_INVALID_ARGUMENT);
         }
 
@@ -164,6 +230,7 @@ pub(super) fn free(
 pub(super) fn reply(
     rpc: &Rpc,
     root_client: Option<RootClient>,
+    dma: &DmaMappings,
     status_sequence: u32,
 ) -> Option<(Vec<u8>, u32, Option<RootClient>)> {
     let Some((header, parameters)) = rpc.payload().split_at_checked(HEADER_SIZE) else {
@@ -179,6 +246,9 @@ pub(super) fn reply(
         NV01_DEVICE_0 => DEVICE_PARAMS_SIZE,
         NV20_SUBDEVICE_0 => SUBDEVICE_PARAMS_SIZE,
         NV01_EVENT_KERNEL_CALLBACK_EX => CALLBACK_EVENT_PARAMS_SIZE,
+        FERMI_VASPACE_A => VASPACE_PARAMS_SIZE,
+        copy_channel::CLASS => copy_channel::PARAMS_SIZE,
+        copy_channel::COPY_OBJECT_CLASS => copy_channel::COPY_OBJECT_PARAMS_SIZE,
         _ => {
             let sequence = word(&rpc.data, RPC_SEQUENCE);
             log::debug!(
@@ -188,9 +258,14 @@ pub(super) fn reply(
         }
     };
 
+    // The stock driver copies allocation parameters into the queue element
+    // after the fixed RPC record. That range is outside the record checksum,
+    // so validate every field that selects a resource or a memory range.
+    let queue_parameters = &rpc.data[super::RPC_OFFSET + super::RPC_HEADER_SIZE + HEADER_SIZE..];
     // The driver declares the full parameter structure and sends the fixed
     // header with the requested handles.
     let allocation = if !parameters.is_empty()
+        || queue_parameters.len() < parameter_size
         || word(header, PARAMS_SIZE) as usize != parameter_size
         || word(header, FLAGS) != 0
     {
@@ -200,12 +275,26 @@ pub(super) fn reply(
             NV01_ROOT => allocate_root(header, root_client),
             NV01_DEVICE_0 => allocate_device(header, root_client),
             NV20_SUBDEVICE_0 => allocate_subdevice(header, root_client),
-            NV01_EVENT_KERNEL_CALLBACK_EX => allocate_callback_event(header, root_client),
+            NV01_EVENT_KERNEL_CALLBACK_EX => {
+                let notify_index = word(queue_parameters, EVENT_NOTIFY_INDEX);
+                allocate_callback_event(header, root_client, notify_index)
+            }
+            FERMI_VASPACE_A if word(queue_parameters, 0) == VASPACE_INDEX_GPU_DEVICE => {
+                allocate_vaspace(header, root_client)
+            }
+            FERMI_VASPACE_A => Err(super::NV_ERR_NOT_SUPPORTED),
+            copy_channel::CLASS => queue_parameters
+                .get(..copy_channel::PARAMS_SIZE)
+                .ok_or(NV_ERR_INVALID_DATA)
+                .and_then(|params| allocate_copy_channel(header, root_client, params, dma)),
+            copy_channel::COPY_OBJECT_CLASS => {
+                allocate_copy_object(header, root_client, queue_parameters)
+            }
             _ => unreachable!(),
         }
     };
 
-    let mut body = [0; HEADER_SIZE + ROOT_PARAMS_SIZE];
+    let mut body = vec![0; HEADER_SIZE + parameter_size];
     body[..STATUS].copy_from_slice(&header[..STATUS]);
     match allocation {
         Ok(client) => {
@@ -220,15 +309,22 @@ pub(super) fn reply(
                 NV20_SUBDEVICE_0 => {
                     // The single GPU has subDeviceId zero.
                 }
+                copy_channel::CLASS | copy_channel::COPY_OBJECT_CLASS => {
+                    params.copy_from_slice(&queue_parameters[..parameter_size]);
+                }
+                FERMI_VASPACE_A => {
+                    // CPU-RM acquires this alias to publish the device's
+                    // shared page-directory descriptors.
+                    put_word(params, 0, VASPACE_INDEX_GPU_DEVICE);
+                }
                 NV01_EVENT_KERNEL_CALLBACK_EX => {
-                    // CPU-RM owns the suspend-resume callback. GSP registers
-                    // its notification metadata with the callback data left zero.
+                    // The callback pointer belongs to the guest kernel.
                     put_word(params, 0, client.handle);
                     put_word(params, EVENT_CLASS, NV01_EVENT_KERNEL_CALLBACK_EX);
                     put_word(
                         params,
                         EVENT_NOTIFY_INDEX,
-                        NV2080_NOTIFIERS_POWER_RESUME | NV01_EVENT_CLIENT_RM,
+                        word(queue_parameters, EVENT_NOTIFY_INDEX) | NV01_EVENT_CLIENT_RM,
                     );
                 }
                 _ => unreachable!(),
@@ -296,7 +392,113 @@ fn allocate_device(header: &[u8], root_client: Option<RootClient>) -> Result<Roo
             client.device = Some(Device {
                 handle,
                 subdevice: None,
+                vaspace: None,
+                server_directory: None,
+                copy_channel: None,
             });
+            Ok(client)
+        }
+    }
+}
+
+fn allocate_copy_channel(
+    header: &[u8],
+    root_client: Option<RootClient>,
+    params: &[u8],
+    dma: &DmaMappings,
+) -> Result<RootClient, u32> {
+    let mut client = root_client
+        .filter(|root| root.handle == word(header, CLIENT))
+        .ok_or(NV_ERR_INVALID_CLIENT)?;
+    let device = client
+        .device
+        .as_mut()
+        .filter(|device| device.handle == word(header, PARENT))
+        .ok_or(NV_ERR_INVALID_OBJECT_PARENT)?;
+    let handle = word(header, OBJECT);
+    if handle == 0
+        || handle == client.handle
+        || handle == device.handle
+        || device.vaspace == Some(handle)
+        || device.subdevice.is_some_and(|subdevice| {
+            subdevice.handle == handle
+                || subdevice
+                    .callback_event
+                    .is_some_and(|event| event.handle == handle)
+        })
+    {
+        return Err(NV_ERR_INVALID_OBJECT_NEW);
+    }
+    if device.copy_channel.is_some() {
+        return Err(NV_ERR_INSUFFICIENT_RESOURCES);
+    }
+    if device.server_directory.is_none() {
+        return Err(NV_ERR_INVALID_STATE);
+    }
+    device.copy_channel = Some(CopyChannel::from_params(handle, params, dma)?);
+    Ok(client)
+}
+
+fn allocate_copy_object(
+    header: &[u8],
+    root_client: Option<RootClient>,
+    params: &[u8],
+) -> Result<RootClient, u32> {
+    let mut client = root_client
+        .filter(|root| root.handle == word(header, CLIENT))
+        .ok_or(NV_ERR_INVALID_CLIENT)?;
+    let handle = word(header, OBJECT);
+    let parent = word(header, PARENT);
+    let device = client.device.as_ref().ok_or(NV_ERR_INVALID_OBJECT_PARENT)?;
+    if handle == 0
+        || handle == client.handle
+        || handle == device.handle
+        || handle == parent
+        || device.vaspace == Some(handle)
+        || device
+            .subdevice
+            .is_some_and(|subdevice| subdevice.handle == handle)
+    {
+        return Err(NV_ERR_INVALID_OBJECT_NEW);
+    }
+    let channel = client.copy_channel_mut(parent)?;
+    if channel.object.is_some() {
+        return Err(NV_ERR_IN_USE);
+    }
+    if word(params, 0) != 1 || word(params, 4) != copy_channel::ENGINE_TYPE {
+        return Err(NV_ERR_INVALID_ARGUMENT);
+    }
+    channel.object = Some(handle);
+    Ok(client)
+}
+
+fn allocate_vaspace(header: &[u8], root_client: Option<RootClient>) -> Result<RootClient, u32> {
+    let mut client = root_client
+        .filter(|root| root.handle == word(header, CLIENT))
+        .ok_or(NV_ERR_INVALID_CLIENT)?;
+    let device = client
+        .device
+        .as_mut()
+        .filter(|device| device.handle == word(header, PARENT))
+        .ok_or(NV_ERR_INVALID_OBJECT_PARENT)?;
+    let handle = word(header, OBJECT);
+    if handle == 0
+        || handle == client.handle
+        || handle == device.handle
+        || device.subdevice.is_some_and(|subdevice| {
+            subdevice.handle == handle
+                || subdevice
+                    .callback_event
+                    .is_some_and(|event| event.handle == handle)
+        })
+    {
+        return Err(NV_ERR_INVALID_OBJECT_NEW);
+    }
+    match device.vaspace {
+        Some(vaspace) if vaspace == handle => Err(NV_ERR_IN_USE),
+        Some(_) => Err(NV_ERR_INSUFFICIENT_RESOURCES),
+        None => {
+            device.vaspace = Some(handle);
             Ok(client)
         }
     }
@@ -312,7 +514,11 @@ fn allocate_subdevice(header: &[u8], root_client: Option<RootClient>) -> Result<
         .filter(|device| device.handle == word(header, PARENT))
         .ok_or(NV_ERR_INVALID_OBJECT_PARENT)?;
     let handle = word(header, OBJECT);
-    if handle == 0 || handle == client.handle || handle == device.handle {
+    if handle == 0
+        || handle == client.handle
+        || handle == device.handle
+        || device.vaspace == Some(handle)
+    {
         return Err(NV_ERR_INVALID_OBJECT_NEW);
     }
     match device.subdevice {
@@ -331,7 +537,15 @@ fn allocate_subdevice(header: &[u8], root_client: Option<RootClient>) -> Result<
 fn allocate_callback_event(
     header: &[u8],
     root_client: Option<RootClient>,
+    notify_index: u32,
 ) -> Result<RootClient, u32> {
+    let notifier = notify_index & !(NV01_EVENT_CLIENT_RM | NV01_EVENT_NONSTALL_INTR);
+    if !matches!(
+        notifier,
+        NV2080_NOTIFIERS_POWER_RESUME | NV2080_NOTIFIERS_FIFO_EVENT
+    ) {
+        return Err(NV_ERR_INVALID_ARGUMENT);
+    }
     let mut client = root_client
         .filter(|root| root.handle == word(header, CLIENT))
         .ok_or(NV_ERR_INVALID_CLIENT)?;
@@ -346,6 +560,7 @@ fn allocate_callback_event(
         || handle == client.handle
         || handle == device.handle
         || handle == subdevice.handle
+        || device.vaspace == Some(handle)
     {
         return Err(NV_ERR_INVALID_OBJECT_NEW);
     }
@@ -356,6 +571,7 @@ fn allocate_callback_event(
             subdevice.callback_event = Some(CallbackEvent {
                 handle,
                 notification: NotificationAction::Disabled,
+                notifier,
             });
             Ok(client)
         }
@@ -365,9 +581,16 @@ fn allocate_callback_event(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dma::DmaMappings;
     use crate::fsp::gsp::{rm_control, PAGE};
     use crate::pci::PciIdentity;
+
+    fn reply_for_test(
+        rpc: &Rpc,
+        root_client: Option<RootClient>,
+        sequence: u32,
+    ) -> Option<(Vec<u8>, u32, Option<RootClient>)> {
+        reply(rpc, root_client, &DmaMappings::default(), sequence)
+    }
 
     #[test]
     fn graphics_queries_require_the_owning_client_and_subdevice() {
@@ -381,6 +604,9 @@ mod tests {
                     handle: subdevice,
                     callback_event: None,
                 }),
+                vaspace: None,
+                server_directory: None,
+                copy_channel: None,
             }),
         };
         let mut request = Rpc {
@@ -442,7 +668,7 @@ mod tests {
                 handle,
                 device: None,
             });
-            let (response, status, new_root) = reply(&request, current, 21).unwrap();
+            let (response, status, new_root) = reply_for_test(&request, current, 21).unwrap();
             assert_eq!(status, expected);
             assert_eq!(word(&response, 56), 64);
             assert_eq!(word(&response, 64), expected);
@@ -453,7 +679,7 @@ mod tests {
         }
 
         put_word(&mut request.data, 92, 0xffff);
-        assert!(reply(&request, None, 21).is_none());
+        assert!(reply_for_test(&request, None, 21).is_none());
     }
 
     #[test]
@@ -475,7 +701,7 @@ mod tests {
         put_word(&mut request.data, 92, 0x80);
         put_word(&mut request.data, 100, 56);
 
-        let (response, status, updated) = reply(&request, root, 22).unwrap();
+        let (response, status, updated) = reply_for_test(&request, root, 22).unwrap();
         assert_eq!(status, 0);
         assert_eq!(word(&response, 56), 120);
         assert_eq!(word(&response, 64), 0);
@@ -491,7 +717,10 @@ mod tests {
                 handle: client,
                 device: Some(Device {
                     handle: device,
-                    subdevice: None
+                    subdevice: None,
+                    vaspace: None,
+                    server_directory: None,
+                    copy_channel: None,
                 }),
             })
         );
@@ -508,7 +737,7 @@ mod tests {
         ] {
             let previous = word(&request.data, offset);
             put_word(&mut request.data, offset, value);
-            let (response, status, updated) = reply(&request, current, 22).unwrap();
+            let (response, status, updated) = reply_for_test(&request, current, 22).unwrap();
             assert_eq!(status, expected_status);
             assert_eq!(word(&response, 56), 64);
             assert_eq!(word(&response, 64), expected_status);
@@ -531,6 +760,9 @@ mod tests {
             device: Some(Device {
                 handle: parent,
                 subdevice: None,
+                vaspace: None,
+                server_directory: None,
+                copy_channel: None,
             }),
             ..root
         };
@@ -545,7 +777,7 @@ mod tests {
         put_word(&mut request.data, 92, 0x2080);
         put_word(&mut request.data, 100, 4);
 
-        let (response, status, updated) = reply(&request, Some(with_device), 23).unwrap();
+        let (response, status, updated) = reply_for_test(&request, Some(with_device), 23).unwrap();
         assert_eq!(status, 0);
         assert_eq!(word(&response, 56), 68);
         assert_eq!(word(&response, 64), 0);
@@ -578,7 +810,7 @@ mod tests {
         ] {
             let previous = word(&request.data, offset);
             put_word(&mut request.data, offset, value);
-            let (response, status, updated) = reply(&request, current, 23).unwrap();
+            let (response, status, updated) = reply_for_test(&request, current, 23).unwrap();
             assert_eq!(status, expected_status);
             assert_eq!(word(&response, 56), 64);
             assert_eq!(word(&response, 64), expected_status);
@@ -602,6 +834,9 @@ mod tests {
                     handle: subdevice,
                     callback_event: None,
                 }),
+                vaspace: None,
+                server_directory: None,
+                copy_channel: None,
             }),
         });
         let mut request = Rpc {
@@ -614,8 +849,9 @@ mod tests {
         put_word(&mut request.data, 88, event);
         put_word(&mut request.data, 92, 0x7e);
         put_word(&mut request.data, 100, 24);
+        put_word(&mut request.data, 124, NV2080_NOTIFIERS_POWER_RESUME);
 
-        let (response, status, updated) = reply(&request, current, 24).unwrap();
+        let (response, status, updated) = reply_for_test(&request, current, 24).unwrap();
         assert_eq!(status, 0);
         assert_eq!(word(&response, 56), 88);
         assert_eq!(word(&response, 88), event);
@@ -630,7 +866,8 @@ mod tests {
             allocated.callback_event,
             Some(CallbackEvent {
                 handle: event,
-                notification: NotificationAction::Disabled
+                notification: NotificationAction::Disabled,
+                notifier: NV2080_NOTIFIERS_POWER_RESUME,
             })
         );
 
@@ -644,7 +881,7 @@ mod tests {
         ] {
             let previous = word(&request.data, offset);
             put_word(&mut request.data, offset, value);
-            let (response, status, updated) = reply(&request, root, 24).unwrap();
+            let (response, status, updated) = reply_for_test(&request, root, 24).unwrap();
             assert_eq!(status, expected_status);
             assert_eq!(word(&response, 64), expected_status);
             assert_eq!(word(&response, 96), expected_status);
@@ -729,8 +966,12 @@ mod tests {
                     callback_event: Some(CallbackEvent {
                         handle: 4,
                         notification: NotificationAction::Repeat,
+                        notifier: NV2080_NOTIFIERS_POWER_RESUME,
                     }),
                 }),
+                vaspace: None,
+                server_directory: None,
+                copy_channel: None,
             }),
         });
         let mut request = Rpc {

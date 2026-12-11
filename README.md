@@ -79,14 +79,16 @@ and marks unavailable register groups. `GET_USER_REGISTER_ACCESS_MAP` returns
 a bitmap with all user-mode register permissions denied.
 `GET_CONSTRUCTED_FALCON_INFO` reports the model's empty list of constructed
 Falcon engines. `NVLINK_GET_NVLINK_DEVICE_INFO` reports that NVLink is
-unavailable on this model. `GET_DEVICE_INFO_TABLE` reports the first logical
+unavailable on this model. `GET_DEVICE_INFO_TABLE` describes the asynchronous
 copy engine so the driver can classify its MMU fault ID.
-`FIFO_GET_DEVICE_INFO_TABLE` identifies the graphics engine
-for framebuffer accounting and the software engine. The model reports one
-logical graphics channel for framebuffer budgeting. Both entries report no
-host-driven runlists or push-buffer DMA engines. `INTR_GET_KERNEL_TABLE`
+`FIFO_GET_DEVICE_INFO_TABLE` reports the engines for framebuffer accounting,
+memory clearing and software operations. The copy engine has its own runlist
+and pushbuffer DMA logic. Its GPFIFO channel can clear ranges of framebuffer
+memory and publish semaphore completion after the clear.
+`INTR_GET_KERNEL_TABLE`
 describes the polled GSP and assigns idle replayable-fault and access-counter
-sources to the UVM-owned interrupt subtree.
+sources to the UVM-owned interrupt subtree. The CPU software interrupt vector
+is routed through QEMU's PCI INTx eventfd.
 The static graphics queries require an allocated subdevice. They report the
 fixture's empty execution topology and disabled graphics capabilities.
 `MEMSYS_GET_STATIC_CONFIG` reports an uncompressed framebuffer configuration

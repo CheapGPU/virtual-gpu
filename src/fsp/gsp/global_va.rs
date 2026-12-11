@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 
+use crate::bar2::VirtualDirectory;
 use crate::dma::DmaMappings;
 use crate::pci::GB202_BAR1_SIZE;
 
@@ -18,7 +19,7 @@ const VIDEO: u32 = 1;
 const SYSTEM_NONCOHERENT: u32 = 3;
 const SYSTEM_COHERENT: u32 = 4;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Level {
     address: u64,
     size: u64,
@@ -26,13 +27,21 @@ struct Level {
     shift: u8,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct GlobalDirectory {
     start: u64,
     levels: [Option<Level>; MAX_LEVELS],
 }
 
 impl GlobalDirectory {
+    pub(super) fn root(self) -> Option<VirtualDirectory> {
+        self.levels
+            .into_iter()
+            .flatten()
+            .find(|level| level.shift == 56)
+            .map(|root| VirtualDirectory::new(root.address, root.aperture != VIDEO, root.shift))
+    }
+
     pub(super) fn from_params(params: &[u8], dma: &DmaMappings) -> Result<Self, u32> {
         let start = double_word(params, 16);
         let limit = double_word(params, 24);

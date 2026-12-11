@@ -1,17 +1,18 @@
 /* SPDX-License-Identifier: MIT */
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 
 use rustix::fs::{fallocate, memfd_create, FallocateFlags, MemfdFlags};
 use vfio_bindings::bindings::vfio::{
     vfio_region_info, vfio_region_sparse_mmap_area, VFIO_IRQ_INFO_AUTOMASKED,
-    VFIO_IRQ_INFO_EVENTFD, VFIO_IRQ_INFO_MASKABLE, VFIO_IRQ_SET_ACTION_TRIGGER,
-    VFIO_IRQ_SET_DATA_EVENTFD, VFIO_PCI_CONFIG_REGION_INDEX, VFIO_PCI_ERR_IRQ_INDEX,
-    VFIO_PCI_INTX_IRQ_INDEX, VFIO_PCI_NUM_IRQS, VFIO_PCI_NUM_REGIONS, VFIO_PCI_REQ_IRQ_INDEX,
-    VFIO_REGION_INFO_FLAG_MMAP, VFIO_REGION_INFO_FLAG_READ, VFIO_REGION_INFO_FLAG_WRITE,
+    VFIO_IRQ_INFO_EVENTFD, VFIO_IRQ_INFO_MASKABLE, VFIO_IRQ_SET_ACTION_MASK,
+    VFIO_IRQ_SET_ACTION_TRIGGER, VFIO_IRQ_SET_ACTION_UNMASK, VFIO_IRQ_SET_DATA_EVENTFD,
+    VFIO_PCI_CONFIG_REGION_INDEX, VFIO_PCI_ERR_IRQ_INDEX, VFIO_PCI_INTX_IRQ_INDEX,
+    VFIO_PCI_NUM_IRQS, VFIO_PCI_NUM_REGIONS, VFIO_PCI_REQ_IRQ_INDEX, VFIO_REGION_INFO_FLAG_MMAP,
+    VFIO_REGION_INFO_FLAG_READ, VFIO_REGION_INFO_FLAG_WRITE,
 };
 use vfio_user::{DmaMapFlags, DmaUnmapFlags, IrqInfo, ServerBackend, ServerRegion, SparseArea};
 
@@ -30,6 +31,73 @@ const PRAMIN_START: u64 = 0x700000;
 const PRAMIN_SIZE: u64 = 2 * 1024 * 1024;
 const PRAMIN_BASE_GRANULARITY: u64 = 1 << 16;
 pub(crate) const PCI_REVISION_ID: u8 = 0;
+// GB202 uses the Turing software interrupt HAL and the physical function
+// interrupt tree at NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET.
+const INTR_BASE: u64 = 0x00b8_0000;
+const SOFTWARE_VECTOR: u32 = 129;
+const SOFTWARE_LEAF: u64 = (SOFTWARE_VECTOR / 32) as u64 * 4;
+const SOFTWARE_BIT: u32 = 1 << (SOFTWARE_VECTOR % 32);
+const SOFTWARE_SUBTREE: u32 = 1 << (SOFTWARE_VECTOR / 64);
+const INTR_LEAF: u64 = INTR_BASE + 0x1000 + SOFTWARE_LEAF;
+const INTR_LEAF_EN_SET: u64 = INTR_BASE + 0x1200 + SOFTWARE_LEAF;
+const INTR_LEAF_EN_CLEAR: u64 = INTR_BASE + 0x1400 + SOFTWARE_LEAF;
+const INTR_TOP: u64 = INTR_BASE + 0x1600;
+const INTR_TOP_EN_SET: u64 = INTR_BASE + 0x1608;
+const INTR_TOP_EN_CLEAR: u64 = INTR_BASE + 0x1610;
+const INTR_LEAF_TRIGGER: u64 = INTR_BASE + 0x1640;
+
+#[derive(Default)]
+struct SoftwareInterrupt {
+    top_enabled: bool,
+    leaf_enabled: bool,
+    pending: bool,
+    delivered: bool,
+    masked: bool,
+}
+
+impl SoftwareInterrupt {
+    fn asserted(&self) -> bool {
+        self.pending && self.leaf_enabled && self.top_enabled
+    }
+
+    fn read(&self, offset: u64) -> Option<u32> {
+        Some(match offset {
+            INTR_TOP => u32::from(self.asserted()) * SOFTWARE_SUBTREE,
+            INTR_TOP_EN_SET | INTR_TOP_EN_CLEAR => u32::from(self.top_enabled) * SOFTWARE_SUBTREE,
+            INTR_LEAF => u32::from(self.pending) * SOFTWARE_BIT,
+            INTR_LEAF_EN_SET | INTR_LEAF_EN_CLEAR => u32::from(self.leaf_enabled) * SOFTWARE_BIT,
+            _ => return None,
+        })
+    }
+
+    fn write(&mut self, offset: u64, value: u32) -> bool {
+        match offset {
+            INTR_TOP_EN_SET => self.top_enabled |= value & SOFTWARE_SUBTREE != 0,
+            INTR_TOP_EN_CLEAR => self.top_enabled &= value & SOFTWARE_SUBTREE == 0,
+            INTR_LEAF_EN_SET => self.leaf_enabled |= value & SOFTWARE_BIT != 0,
+            INTR_LEAF_EN_CLEAR => self.leaf_enabled &= value & SOFTWARE_BIT == 0,
+            INTR_LEAF if value & SOFTWARE_BIT != 0 => {
+                self.pending = false;
+                self.delivered = false;
+            }
+            INTR_LEAF => {}
+            INTR_LEAF_TRIGGER if value == SOFTWARE_VECTOR => self.pending = true,
+            INTR_LEAF_TRIGGER => {}
+            _ => return false,
+        }
+        true
+    }
+
+    fn signal(&mut self, fd: Option<&File>) -> io::Result<()> {
+        if self.asserted() && !self.masked && !self.delivered {
+            if let Some(mut fd) = fd {
+                fd.write_all(&1u64.to_ne_bytes())?;
+                self.delivered = true;
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct PciIdentity {
@@ -166,6 +234,7 @@ pub struct Device {
     fsp: Option<Mailbox>,
     dma: DmaMappings,
     interrupts: [Option<File>; VFIO_PCI_NUM_IRQS as usize],
+    software_interrupt: SoftwareInterrupt,
 }
 
 impl Device {
@@ -178,6 +247,7 @@ impl Device {
             fsp: None,
             dma: DmaMappings::default(),
             interrupts: Default::default(),
+            software_interrupt: SoftwareInterrupt::default(),
         };
         for bar in profile.bars().iter().filter(|bar| bar.file_backed) {
             let fd = memfd_create("vfio-gpu-bar", MemfdFlags::CLOEXEC)?;
@@ -319,6 +389,12 @@ impl ServerBackend for Device {
                 });
         }
         // Dedicated FSP registers take precedence over the wide PRAMIN window.
+        if region == 0 && data.len() == 4 && self.fsp.is_some() {
+            if let Some(value) = self.software_interrupt.read(offset) {
+                data.copy_from_slice(&value.to_le_bytes());
+                return Ok(());
+            }
+        }
         if let (0, Some(fsp), 4) = (region, &mut self.fsp, data.len()) {
             if let Some(value) = fsp.read(offset) {
                 data.copy_from_slice(&value.to_le_bytes());
@@ -368,7 +444,13 @@ impl ServerBackend for Device {
                 });
         }
         if let (0, Some(fsp), Ok(bytes)) = (region, &mut self.fsp, data.try_into()) {
-            if fsp.write(offset, u32::from_le_bytes(bytes), &self.dma) {
+            let value = u32::from_le_bytes(bytes);
+            if self.software_interrupt.write(offset, value) {
+                return self
+                    .software_interrupt
+                    .signal(self.interrupts[VFIO_PCI_INTX_IRQ_INDEX as usize].as_ref());
+            }
+            if fsp.write(offset, value, &self.dma) {
                 return Ok(());
             }
         }
@@ -408,6 +490,7 @@ impl ServerBackend for Device {
         }
         if let Some(fsp) = &mut self.fsp {
             self.bar0_window_base = 0;
+            self.software_interrupt = SoftwareInterrupt::default();
             fsp.reset();
         } else if let Some(file) = &self.bars[0] {
             file.write_all_at(b"VFIO", 0)?;
@@ -439,6 +522,15 @@ impl ServerBackend for Device {
                 *current = fds.into_iter().next();
             }
         }
+        if index == VFIO_PCI_INTX_IRQ_INDEX && self.fsp.is_some() {
+            if flags & VFIO_IRQ_SET_ACTION_MASK != 0 {
+                self.software_interrupt.masked = true;
+            } else if flags & VFIO_IRQ_SET_ACTION_UNMASK != 0 {
+                self.software_interrupt.masked = false;
+            }
+            self.software_interrupt
+                .signal(self.interrupts[index as usize].as_ref())?;
+        }
         Ok(())
     }
 }
@@ -446,6 +538,50 @@ impl ServerBackend for Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gb202_signals_the_armed_software_vector_and_clears_it_on_acknowledgement() {
+        use std::io::Read;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        let mut device = Device::new(Profile::Gb202, PciIdentity::GB202).unwrap();
+        let (output, mut input) = UnixStream::pair().unwrap();
+        input.set_nonblocking(true).unwrap();
+        device
+            .set_irqs(
+                VFIO_PCI_INTX_IRQ_INDEX,
+                VFIO_IRQ_SET_ACTION_TRIGGER | VFIO_IRQ_SET_DATA_EVENTFD,
+                0,
+                1,
+                vec![File::from(OwnedFd::from(output))],
+            )
+            .unwrap();
+        let mut signal = [0; 8];
+        for (register, value) in [
+            (INTR_LEAF_TRIGGER, SOFTWARE_VECTOR),
+            (INTR_LEAF_EN_SET, SOFTWARE_BIT),
+            (INTR_TOP_EN_SET, SOFTWARE_SUBTREE),
+        ] {
+            device
+                .region_write(0, register, &value.to_le_bytes())
+                .unwrap();
+        }
+        input.read_exact(&mut signal).unwrap();
+        assert_eq!(u64::from_ne_bytes(signal), 1);
+        let mut leaf = [0; 4];
+        device.region_read(0, INTR_LEAF, &mut leaf).unwrap();
+        assert_eq!(u32::from_le_bytes(leaf), SOFTWARE_BIT);
+        device
+            .region_write(0, INTR_LEAF, &SOFTWARE_BIT.to_le_bytes())
+            .unwrap();
+        device.region_read(0, INTR_TOP, &mut leaf).unwrap();
+        assert_eq!(u32::from_le_bytes(leaf), 0);
+        assert_eq!(
+            input.read(&mut signal).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+        );
+    }
 
     #[test]
     fn pci_fixture_reset_restores_the_bar_signature() {
