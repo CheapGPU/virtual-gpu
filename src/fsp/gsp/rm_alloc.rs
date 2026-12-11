@@ -5,7 +5,7 @@ use super::{
     NV_OK, RPC_SEQUENCE,
 };
 
-// NVIDIA 580.196.07's rpc_gsp_rm_alloc_v03_00, cl0000.h, and cl0080.h.
+// NVIDIA 580.196.07's rpc_gsp_rm_alloc_v03_00 and the RM class headers.
 const HEADER_SIZE: usize = 32;
 const CLIENT: usize = 0;
 const PARENT: usize = 4;
@@ -16,8 +16,10 @@ const PARAMS_SIZE: usize = 20;
 const FLAGS: usize = 24;
 const NV01_ROOT: u32 = 0;
 const NV01_DEVICE_0: u32 = 0x80;
+const NV20_SUBDEVICE_0: u32 = 0x2080;
 const ROOT_PARAMS_SIZE: usize = 120;
 const DEVICE_PARAMS_SIZE: usize = 56;
+const SUBDEVICE_PARAMS_SIZE: usize = 4;
 const DEVICE_SHARE_CLIENT: usize = 4;
 const NV_ERR_IN_USE: u32 = 0x17;
 const NV_ERR_INSUFFICIENT_RESOURCES: u32 = 0x1a;
@@ -28,7 +30,13 @@ const NV_ERR_INVALID_OBJECT_PARENT: u32 = 0x36;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RootClient {
     pub(super) handle: u32,
-    pub(super) device: Option<u32>,
+    device: Option<Device>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Device {
+    handle: u32,
+    subdevice: Option<u32>,
 }
 
 pub(super) fn reply(
@@ -47,6 +55,7 @@ pub(super) fn reply(
     let parameter_size = match class {
         NV01_ROOT => ROOT_PARAMS_SIZE,
         NV01_DEVICE_0 => DEVICE_PARAMS_SIZE,
+        NV20_SUBDEVICE_0 => SUBDEVICE_PARAMS_SIZE,
         _ => {
             let sequence = word(&rpc.data, RPC_SEQUENCE);
             log::debug!(
@@ -63,10 +72,13 @@ pub(super) fn reply(
         || word(header, FLAGS) != 0
     {
         Err(NV_ERR_INVALID_DATA)
-    } else if class == NV01_ROOT {
-        allocate_root(header, root_client)
     } else {
-        allocate_device(header, root_client)
+        match class {
+            NV01_ROOT => allocate_root(header, root_client),
+            NV01_DEVICE_0 => allocate_device(header, root_client),
+            NV20_SUBDEVICE_0 => allocate_subdevice(header, root_client),
+            _ => unreachable!(),
+        }
     };
 
     let mut body = [0; HEADER_SIZE + ROOT_PARAMS_SIZE];
@@ -75,11 +87,16 @@ pub(super) fn reply(
         Ok(client) => {
             put_word(&mut body, PARAMS_SIZE, parameter_size as u32);
             let params = &mut body[HEADER_SIZE..HEADER_SIZE + parameter_size];
-            if class == NV01_ROOT {
-                put_word(params, 0, client.handle);
-            } else {
-                // The fixture exposes one device at index zero with default VA options.
-                put_word(params, DEVICE_SHARE_CLIENT, client.handle);
+            match class {
+                NV01_ROOT => put_word(params, 0, client.handle),
+                NV01_DEVICE_0 => {
+                    // The fixture exposes device zero with default VA options.
+                    put_word(params, DEVICE_SHARE_CLIENT, client.handle);
+                }
+                NV20_SUBDEVICE_0 => {
+                    // The single GPU has subDeviceId zero.
+                }
+                _ => unreachable!(),
             }
             Some((
                 rpc.reply(
@@ -138,10 +155,36 @@ fn allocate_device(header: &[u8], root_client: Option<RootClient>) -> Result<Roo
         return Err(NV_ERR_INVALID_OBJECT_NEW);
     }
     match client.device {
-        Some(device) if device == handle => Err(NV_ERR_IN_USE),
+        Some(device) if device.handle == handle => Err(NV_ERR_IN_USE),
         Some(_) => Err(NV_ERR_INSUFFICIENT_RESOURCES),
         None => {
-            client.device = Some(handle);
+            client.device = Some(Device {
+                handle,
+                subdevice: None,
+            });
+            Ok(client)
+        }
+    }
+}
+
+fn allocate_subdevice(header: &[u8], root_client: Option<RootClient>) -> Result<RootClient, u32> {
+    let mut client = root_client
+        .filter(|root| root.handle == word(header, CLIENT))
+        .ok_or(NV_ERR_INVALID_CLIENT)?;
+    let device = client
+        .device
+        .as_mut()
+        .filter(|device| device.handle == word(header, PARENT))
+        .ok_or(NV_ERR_INVALID_OBJECT_PARENT)?;
+    let handle = word(header, OBJECT);
+    if handle == 0 || handle == client.handle || handle == device.handle {
+        return Err(NV_ERR_INVALID_OBJECT_NEW);
+    }
+    match device.subdevice {
+        Some(subdevice) if subdevice == handle => Err(NV_ERR_IN_USE),
+        Some(_) => Err(NV_ERR_INSUFFICIENT_RESOURCES),
+        None => {
+            device.subdevice = Some(handle);
             Ok(client)
         }
     }
@@ -189,7 +232,7 @@ mod tests {
             put_word(&mut request.data, offset, previous);
         }
 
-        put_word(&mut request.data, 92, 0x2080);
+        put_word(&mut request.data, 92, 0xffff);
         assert!(reply(&request, None, 21).is_none());
     }
 
@@ -226,7 +269,10 @@ mod tests {
             updated,
             Some(RootClient {
                 handle: client,
-                device: Some(device)
+                device: Some(Device {
+                    handle: device,
+                    subdevice: None
+                }),
             })
         );
 
@@ -243,6 +289,68 @@ mod tests {
             let previous = word(&request.data, offset);
             put_word(&mut request.data, offset, value);
             let (response, status, updated) = reply(&request, current, 22).unwrap();
+            assert_eq!(status, expected_status);
+            assert_eq!(word(&response, 56), 64);
+            assert_eq!(word(&response, 64), expected_status);
+            assert_eq!(word(&response, 96), expected_status);
+            assert_eq!(updated, None);
+            put_word(&mut request.data, offset, previous);
+        }
+    }
+
+    #[test]
+    fn allocates_the_subdevice_under_the_live_device() {
+        let client = 0xc123_0001;
+        let parent = 0xc123_0002;
+        let subdevice = 0xc123_0003;
+        let root = RootClient {
+            handle: client,
+            device: None,
+        };
+        let with_device = RootClient {
+            device: Some(Device {
+                handle: parent,
+                subdevice: None,
+            }),
+            ..root
+        };
+        let mut request = Rpc {
+            data: vec![0; PAGE],
+            length: 64,
+        };
+        put_word(&mut request.data, 60, 103);
+        put_word(&mut request.data, 80, client);
+        put_word(&mut request.data, 84, parent);
+        put_word(&mut request.data, 88, subdevice);
+        put_word(&mut request.data, 92, 0x2080);
+        put_word(&mut request.data, 100, 4);
+
+        let (response, status, updated) = reply(&request, Some(with_device), 23).unwrap();
+        assert_eq!(status, 0);
+        assert_eq!(word(&response, 56), 68);
+        assert_eq!(word(&response, 64), 0);
+        assert_eq!(word(&response, 84), parent);
+        assert_eq!(word(&response, 88), subdevice);
+        assert_eq!(word(&response, 96), 0);
+        assert_eq!(word(&response, 100), 4);
+        assert_eq!(word(&response, 112), 0);
+        assert_eq!(updated.unwrap().device.unwrap().subdevice, Some(subdevice));
+
+        for (offset, value, current, expected_status) in [
+            (80, client, None, 0x23),
+            (80, client + 7, Some(with_device), 0x23),
+            (84, parent, Some(root), 0x36),
+            (84, client, Some(with_device), 0x36),
+            (88, 0, Some(with_device), 0x34),
+            (88, client, Some(with_device), 0x34),
+            (88, parent, Some(with_device), 0x34),
+            (88, subdevice, updated, 0x17),
+            (88, subdevice + 1, updated, 0x1a),
+            (100, 3, Some(with_device), 0x25),
+        ] {
+            let previous = word(&request.data, offset);
+            put_word(&mut request.data, offset, value);
+            let (response, status, updated) = reply(&request, current, 23).unwrap();
             assert_eq!(status, expected_status);
             assert_eq!(word(&response, 56), 64);
             assert_eq!(word(&response, 64), expected_status);
