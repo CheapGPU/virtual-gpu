@@ -5,8 +5,8 @@ use std::io;
 
 use crate::dma::DmaMappings;
 use crate::gpu::bar2::Bar2;
-use crate::gpu::pci::PciIdentity;
 use crate::gpu::Model;
+use crate::pci::PciIdentity;
 
 mod boot;
 mod gsp;
@@ -205,7 +205,7 @@ mod tests {
         let framebuffer =
             File::from(memfd_create("test-framebuffer", MemfdFlags::CLOEXEC).unwrap());
         framebuffer
-            .set_len(crate::gpu::pci::NVIDIA_FRAMEBUFFER_SIZE)
+            .set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE)
             .unwrap();
         Mailbox::new(Model::Gb202, PciIdentity::GB202, framebuffer)
     }

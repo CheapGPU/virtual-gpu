@@ -455,8 +455,7 @@ mod tests {
     #[test]
     fn requires_a_writable_guest_mapping_for_framebuffer_copies() {
         let file = File::from(memfd_create("copy-framebuffer", MemfdFlags::CLOEXEC).unwrap());
-        file.set_len(crate::gpu::pci::NVIDIA_FRAMEBUFFER_SIZE)
-            .unwrap();
+        file.set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE).unwrap();
         let bar2 = Bar2::new(file);
         bar2.write_framebuffer(0, b"copy").unwrap();
 
@@ -493,8 +492,7 @@ mod tests {
 
     fn check_scrub(model: Model, slot: u32) {
         let file = File::from(memfd_create("scrub-framebuffer", MemfdFlags::CLOEXEC).unwrap());
-        file.set_len(crate::gpu::pci::NVIDIA_FRAMEBUFFER_SIZE)
-            .unwrap();
+        file.set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE).unwrap();
         let bar2 = Bar2::new(file);
         let dma = DmaMappings::default();
         let root = 0x1000;

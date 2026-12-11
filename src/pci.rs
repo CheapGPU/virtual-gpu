@@ -11,8 +11,8 @@ use vfio_bindings::bindings::vfio::{
     VFIO_IRQ_INFO_EVENTFD, VFIO_IRQ_INFO_MASKABLE, VFIO_IRQ_SET_ACTION_MASK,
     VFIO_IRQ_SET_ACTION_TRIGGER, VFIO_IRQ_SET_ACTION_UNMASK, VFIO_IRQ_SET_DATA_EVENTFD,
     VFIO_PCI_CONFIG_REGION_INDEX, VFIO_PCI_ERR_IRQ_INDEX, VFIO_PCI_INTX_IRQ_INDEX,
-    VFIO_PCI_NUM_IRQS, VFIO_PCI_NUM_REGIONS, VFIO_PCI_REQ_IRQ_INDEX, VFIO_REGION_INFO_FLAG_MMAP,
-    VFIO_REGION_INFO_FLAG_READ, VFIO_REGION_INFO_FLAG_WRITE,
+    VFIO_PCI_MSI_IRQ_INDEX, VFIO_PCI_NUM_IRQS, VFIO_PCI_NUM_REGIONS, VFIO_PCI_REQ_IRQ_INDEX,
+    VFIO_REGION_INFO_FLAG_MMAP, VFIO_REGION_INFO_FLAG_READ, VFIO_REGION_INFO_FLAG_WRITE,
 };
 use vfio_user::{DmaMapFlags, DmaUnmapFlags, IrqInfo, ServerBackend, ServerRegion, SparseArea};
 
@@ -20,8 +20,10 @@ use crate::dma::DmaMappings;
 use crate::gpu::bar2;
 use crate::gpu::fsp::Mailbox;
 use crate::gpu::Model;
+use crate::nvswitch::Ls10;
 
 const CONFIG_SIZE: usize = 256;
+const MEMORY_64: u32 = 0x04;
 const PREFETCHABLE_MEMORY_64: u32 = 0x0c;
 pub(crate) const NVIDIA_BAR0_SIZE: u64 = 16 * 1024 * 1024;
 pub(crate) const NVIDIA_FRAMEBUFFER_SIZE: u64 = 256 * 1024 * 1024;
@@ -123,6 +125,7 @@ impl PciIdentity {
 pub enum Profile {
     Fixture,
     Nvidia(Model),
+    Ls10,
 }
 
 struct Bar {
@@ -169,6 +172,12 @@ impl Profile {
                 file_backed: true,
             }],
             Self::Nvidia(_) => &NVIDIA_BARS,
+            Self::Ls10 => &[Bar {
+                index: 0,
+                len: Ls10::BAR0_SIZE,
+                flags: MEMORY_64,
+                file_backed: false,
+            }],
         }
     }
 }
@@ -198,13 +207,19 @@ impl PciConfig {
         config.writable[0x0c..0x0e].fill(0xff);
         config.writable[0x3c] = 0xff;
 
+        if matches!(profile, Profile::Ls10) {
+            config.bytes[6] = 0x10; // PCI_STATUS_CAP_LIST.
+            config.bytes[0x34] = 0x40;
+            config.bytes[0x40] = 0x05; // MSI, with one 64-bit message address.
+            config.bytes[0x42] = 0x80;
+            config.writable[0x42] = 0x01;
+            config.writable[0x44..0x4e].fill(0xff);
+            config.writable[0x44] = 0xfc;
+        }
+
         for bar in profile.bars() {
             let first = 0x10 + bar.index * 4;
-            let width = if bar.flags == PREFETCHABLE_MEMORY_64 {
-                8
-            } else {
-                4
-            };
+            let width = if bar.flags & MEMORY_64 != 0 { 8 } else { 4 };
             config.bytes[first..first + 4].copy_from_slice(&bar.flags.to_le_bytes());
             // PCI BAR sizing uses the writable address bits on readback.
             let mask = (!(bar.len - 1)).to_le_bytes();
@@ -236,6 +251,7 @@ pub struct Device {
     bars: [Option<File>; 6],
     bar0_window_base: u32,
     fsp: Option<Mailbox>,
+    ls10: Option<Ls10>,
     dma: DmaMappings,
     interrupts: [Option<File>; VFIO_PCI_NUM_IRQS as usize],
     software_interrupt: SoftwareInterrupt,
@@ -249,6 +265,7 @@ impl Device {
             bars: Default::default(),
             bar0_window_base: 0,
             fsp: None,
+            ls10: matches!(profile, Profile::Ls10).then(Ls10::new),
             dma: DmaMappings::default(),
             interrupts: Default::default(),
             software_interrupt: SoftwareInterrupt::default(),
@@ -309,13 +326,14 @@ impl Device {
             .collect()
     }
 
-    pub fn irqs() -> Vec<IrqInfo> {
+    pub fn irqs(&self) -> Vec<IrqInfo> {
         (0..VFIO_PCI_NUM_IRQS)
             .map(|index| {
                 let count = if matches!(
                     index,
                     VFIO_PCI_INTX_IRQ_INDEX | VFIO_PCI_ERR_IRQ_INDEX | VFIO_PCI_REQ_IRQ_INDEX
-                ) {
+                ) || (index == VFIO_PCI_MSI_IRQ_INDEX && self.ls10.is_some())
+                {
                     1
                 } else {
                     0
@@ -381,6 +399,10 @@ impl ServerBackend for Device {
             return self.config.read(offset, data);
         }
         self.check_bar(region, offset, data.len())?;
+        if let Some(ls10) = &mut self.ls10 {
+            ls10.read(offset, data);
+            return Ok(());
+        }
         if let Some(file) = self.bars.get(region as usize).and_then(Option::as_ref) {
             return file.read_exact_at(data, offset);
         }
@@ -435,6 +457,10 @@ impl ServerBackend for Device {
             return self.config.write(offset, data);
         }
         self.check_bar(region, offset, data.len())?;
+        if let Some(ls10) = &mut self.ls10 {
+            ls10.write(offset, data, &self.dma);
+            return Ok(());
+        }
         if let Some(file) = self.bars.get(region as usize).and_then(Option::as_ref) {
             return file.write_all_at(data, offset);
         }
@@ -485,6 +511,9 @@ impl ServerBackend for Device {
     }
 
     fn reset(&mut self) -> io::Result<()> {
+        if let Some(ls10) = &mut self.ls10 {
+            *ls10 = Ls10::new();
+        }
         for bar in self.profile.bars() {
             if let Some(file) = &self.bars[bar.index] {
                 let clear = FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE;

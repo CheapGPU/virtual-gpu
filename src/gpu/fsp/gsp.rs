@@ -5,8 +5,8 @@ use std::io::{self, ErrorKind};
 
 use crate::dma::DmaMappings;
 use crate::gpu::bar2::{Bar2, DIRECTORY_SHIFT, RPC_BAR_TYPE};
-use crate::gpu::pci::PciIdentity;
 use crate::gpu::Model;
+use crate::pci::PciIdentity;
 
 mod copy_channel;
 mod global_va;
@@ -713,7 +713,7 @@ mod tests {
         pci_identity: PciIdentity,
     ) -> io::Result<Gsp> {
         let framebuffer = File::from(memfd_create("test-framebuffer", MemfdFlags::CLOEXEC)?);
-        framebuffer.set_len(crate::gpu::pci::NVIDIA_FRAMEBUFFER_SIZE)?;
+        framebuffer.set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE)?;
         Gsp::boot(
             args,
             dma,

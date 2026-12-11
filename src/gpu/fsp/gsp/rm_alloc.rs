@@ -723,7 +723,7 @@ fn allocate_callback_event(
 mod tests {
     use super::*;
     use crate::gpu::fsp::gsp::{rm_control, PAGE};
-    use crate::gpu::pci::PciIdentity;
+    use crate::pci::PciIdentity;
 
     fn reply_for_test(
         rpc: &Rpc,

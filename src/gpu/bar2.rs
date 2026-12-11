@@ -7,7 +7,7 @@ use std::os::unix::fs::FileExt;
 use rustix::fs::{fallocate, FallocateFlags};
 
 use crate::dma::DmaMappings;
-use crate::gpu::pci::NVIDIA_FRAMEBUFFER_SIZE;
+use crate::pci::NVIDIA_FRAMEBUFFER_SIZE;
 
 pub(crate) const SIZE: u64 = 32 * 1024 * 1024;
 const PAGE: u64 = 4096;
