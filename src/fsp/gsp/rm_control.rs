@@ -63,6 +63,10 @@ const FALCON_INFO_SIZE: usize = 1284;
 const NVLINK_DEVICE_INFO_SIZE: usize = 1056;
 // ctrl2080internal.h defines a 32-bit count followed by 512 48-byte records.
 const DEVICE_INFO_TABLE_SIZE: usize = 24580;
+// Blackwell dev_top.h and GB202 dev_fault.h identify the first logical copy
+// engine. CPU-RM uses its entry to initialize the copy-engine MMU fault range.
+const LOGICAL_COPY_ENGINE_TYPE: u32 = 0x13;
+const COPY_ENGINE_0_FAULT_ID: u32 = 65;
 // The FIFO ABI returns a 12-byte page header and space for 32 100-byte rows.
 const FIFO_DEVICE_INFO_SIZE: usize = 3212;
 const FIFO_DEVICE_ENTRY_SIZE: usize = 100;
@@ -292,6 +296,7 @@ pub(super) fn reply(
         match command {
             GET_CHIP_INFO => encode_chip_info(params, pci),
             GET_USER_REGISTER_ACCESS_MAP => encode_register_map(params),
+            GET_DEVICE_INFO_TABLE => encode_device_info(params),
             FIFO_GET_DEVICE_INFO_TABLE => encode_fifo_device_info(params, word(request_params, 0)),
             FIFO_GET_NUM_CHANNELS => {
                 put_word(params, 0, GRAPHICS_RUNLIST_ID);
@@ -351,9 +356,8 @@ pub(super) fn reply(
                 // The single-function fixture has no Gen4 capability, C2C link,
                 // or GCX PMU configuration-space restore.
             }
-            GET_CONSTRUCTED_FALCON_INFO | GET_DEVICE_INFO_TABLE => {
-                // The model exposes neither constructed Falcon engines nor
-                // PTOP device entries. The zeroed count describes each table.
+            GET_CONSTRUCTED_FALCON_INFO => {
+                // No constructed Falcon engines are exposed to CPU-RM.
             }
             _ => unreachable!(),
         }
@@ -421,6 +425,13 @@ fn encode_register_map(params: &mut [u8]) {
     put_word(params, 0, BITMAP_SIZE);
     put_word(params, 4, COMPRESSED_REGISTER_MAP.len() as u32);
     params[8..8 + COMPRESSED_REGISTER_MAP.len()].copy_from_slice(COMPRESSED_REGISTER_MAP);
+}
+
+fn encode_device_info(params: &mut [u8]) {
+    put_word(params, 0, 1); // numEntries
+    put_word(params, 4, COPY_ENGINE_0_FAULT_ID); // faultId
+    put_word(params, 12, LOGICAL_COPY_ENGINE_TYPE); // typeEnum
+    put_word(params, 24, 1); // isEngine
 }
 
 fn fifo_device_info_status(base_index: u32) -> u32 {
@@ -716,12 +727,12 @@ mod tests {
 
     #[test]
     fn returns_discovery_parameters_with_exact_lengths() {
-        for (command, size, pages, first_word) in [
-            (0x2080_01b0, 1284, 1, 0),
-            (0x2080_0a40, 24580, 7, 0),
-            (0x2080_0af3, 2, 1, 0),
-            (0x2080_0aac, 4, 1, 0),
-            (0x2080_2a08, 4, 1, 4096),
+        for (command, size, pages, words) in [
+            (0x2080_01b0, 1284, 1, &[][..]),
+            (0x2080_0a40, 24580, 7, &[1, 65, 0, 0x13, 0, 0, 1][..]),
+            (0x2080_0af3, 2, 1, &[][..]),
+            (0x2080_0aac, 4, 1, &[][..]),
+            (0x2080_2a08, 4, 1, &[4096][..]),
         ] {
             let mut request = Rpc {
                 data: vec![0; pages * PAGE],
@@ -744,10 +755,14 @@ mod tests {
             assert_eq!(word(&response, 88), command);
             assert_eq!(word(&response, 92), 0);
             assert_eq!(word(&response, 96), size as u32);
-            assert_eq!(word(&response, 120), first_word);
-            assert!(response[124..(120 + size).next_multiple_of(8)]
-                .iter()
-                .all(|&byte| byte == 0));
+            for (index, &expected) in words.iter().enumerate() {
+                assert_eq!(word(&response, 120 + 4 * index), expected);
+            }
+            assert!(
+                response[120 + 4 * words.len()..(120 + size).next_multiple_of(8)]
+                    .iter()
+                    .all(|&byte| byte == 0)
+            );
         }
     }
 

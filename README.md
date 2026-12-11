@@ -79,8 +79,9 @@ and marks unavailable register groups. `GET_USER_REGISTER_ACCESS_MAP` returns
 a bitmap with all user-mode register permissions denied.
 `GET_CONSTRUCTED_FALCON_INFO` reports the model's empty list of constructed
 Falcon engines. `NVLINK_GET_NVLINK_DEVICE_INFO` reports that NVLink is
-unavailable on this model. `GET_DEVICE_INFO_TABLE` returns an empty PTOP
-device table. `FIFO_GET_DEVICE_INFO_TABLE` identifies the graphics engine
+unavailable on this model. `GET_DEVICE_INFO_TABLE` reports the first logical
+copy engine so the driver can classify its MMU fault ID.
+`FIFO_GET_DEVICE_INFO_TABLE` identifies the graphics engine
 for framebuffer accounting and the software engine. The model reports one
 logical graphics channel for framebuffer budgeting. Both entries report no
 host-driven runlists or push-buffer DMA engines. `INTR_GET_KERNEL_TABLE`
