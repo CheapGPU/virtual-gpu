@@ -3,13 +3,14 @@
 use crate::pci::{PciIdentity, GB202_BAR0_SIZE, PCI_REVISION_ID};
 
 use super::{
-    put_word, word, Rpc, INTERNAL_CLIENT, INTERNAL_SUBDEVICE, NV_ERR_INVALID_DATA, NV_OK,
-    RPC_SEQUENCE,
+    put_word, word, Rpc, INTERNAL_CLIENT, INTERNAL_SUBDEVICE, NV_ERR_INVALID_DATA,
+    NV_ERR_NOT_SUPPORTED, NV_OK, RPC_SEQUENCE,
 };
 
 const GET_CHIP_INFO: u32 = 0x2080_0a36;
 const GET_USER_REGISTER_ACCESS_MAP: u32 = 0x2080_0a41;
 const GET_CONSTRUCTED_FALCON_INFO: u32 = 0x2080_01b0;
+const NVLINK_GET_DEVICE_INFO: u32 = 0x2080_0a87;
 const NV_ERR_INVALID_CLIENT: u32 = 0x23;
 const NV_ERR_INVALID_OBJECT_HANDLE: u32 = 0x33;
 
@@ -30,6 +31,8 @@ const REGISTER_BASES: usize = 24;
 const REGISTER_MAP_PARAMS_SIZE: usize = 8204;
 // ctrl2080gpu.h defines a 32-bit count followed by 64 five-word records.
 const FALCON_INFO_SIZE: usize = 1284;
+// ctrl2080internal.h defines a 32-byte prefix followed by 64 16-byte records.
+const NVLINK_DEVICE_INFO_SIZE: usize = 1056;
 const BITMAP_SIZE: u32 = (GB202_BAR0_SIZE / 32) as u32;
 // One bit per 32-bit register, all cleared. Regenerate with
 // `head -c 524288 /dev/zero | gzip -n > gb202-register-access-map.gz`.
@@ -47,6 +50,7 @@ pub(super) fn reply(rpc: &Rpc, pci: PciIdentity, status_sequence: u32) -> Option
         GET_CHIP_INFO => CHIP_INFO_SIZE,
         GET_USER_REGISTER_ACCESS_MAP => REGISTER_MAP_PARAMS_SIZE,
         GET_CONSTRUCTED_FALCON_INFO => FALCON_INFO_SIZE,
+        NVLINK_GET_DEVICE_INFO => NVLINK_DEVICE_INFO_SIZE,
         _ => {
             let sequence = word(&rpc.data, RPC_SEQUENCE);
             log::debug!("GSP awaiting handler for RM control {command:#010x}, sequence {sequence}");
@@ -67,6 +71,10 @@ pub(super) fn reply(rpc: &Rpc, pci: PciIdentity, status_sequence: u32) -> Option
         NV_ERR_INVALID_CLIENT
     } else if word(header, 4) != INTERNAL_SUBDEVICE {
         NV_ERR_INVALID_OBJECT_HANDLE
+    } else if command == NVLINK_GET_DEVICE_INFO {
+        // The model has no NVLink hardware. The driver interprets this control
+        // status as absence in knvlinkIsPresent_IMPL.
+        NV_ERR_NOT_SUPPORTED
     } else {
         NV_OK
     };
@@ -161,5 +169,31 @@ mod tests {
         assert_eq!(word(&response, 92), 0);
         assert_eq!(word(&response, 96), 1284);
         assert_eq!(&response[120..1404], &[0; 1284]);
+    }
+
+    #[test]
+    fn reports_nvlink_unavailable_in_the_control_status() {
+        let mut request = Rpc {
+            data: vec![0; PAGE],
+            length: 1128,
+        };
+        put_word(&mut request.data, 60, 76);
+        put_word(&mut request.data, 72, 7);
+        put_word(&mut request.data, 80, 0xc1e0_0000);
+        put_word(&mut request.data, 84, 0xabcd_2080);
+        put_word(&mut request.data, 88, 0x2080_0a87);
+        put_word(&mut request.data, 96, 1056);
+        request.data[120..1176].fill(0xff);
+
+        let (response, status) = reply(&request, PciIdentity::GB202, 8).unwrap();
+        assert_eq!(status, 0x56);
+        assert_eq!(word(&response, 56), 1128);
+        assert_eq!(word(&response, 60), 76);
+        assert_eq!(word(&response, 64), 0);
+        assert_eq!(word(&response, 72), 7);
+        assert_eq!(word(&response, 88), 0x2080_0a87);
+        assert_eq!(word(&response, 92), 0x56);
+        assert_eq!(word(&response, 96), 1056);
+        assert_eq!(&response[120..1176], &[0; 1056]);
     }
 }
