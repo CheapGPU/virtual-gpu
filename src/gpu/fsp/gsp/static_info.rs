@@ -2,8 +2,8 @@
 
 use sha2::{Digest, Sha384};
 
-use crate::bar2::{DIRECTORY_BASE, RESERVED_SIZE};
-use crate::pci::GB202_BAR1_SIZE;
+use crate::gpu::bar2::{DIRECTORY_BASE, RESERVED_SIZE};
+use crate::gpu::pci::GB202_BAR1_SIZE;
 
 use super::{double_word, invalid, put_word, INTERNAL_CLIENT, INTERNAL_DEVICE, INTERNAL_SUBDEVICE};
 
@@ -81,6 +81,7 @@ impl StaticInfo {
 
         // Give each PCI function in the guest a deterministic, fixture-local GID.
         let mut gid = Sha384::new();
+        // Preserve the GB202 UUID across repository and executable renames.
         gid.update(b"vfio-gpu:gb202:");
         gid.update(self.pci_address.to_le_bytes());
         put_word(&mut data, GID_FLAGS, 2); // Binary GID, as used by CPU RM.

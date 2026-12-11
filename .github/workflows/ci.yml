@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      vfio_passthrough:
+        description: Also run the nested VFIO passthrough tests
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  acceptance:
+    runs-on: ubuntu-26.04
+    # Allow the stock-driver VM 20 minutes after runner setup.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install dependencies
+        run: |
+          # Match the guest's Ubuntu archive on this disposable hosted runner.
+          sudo sed -i 's|^URIs: .*|URIs: https://azure.archive.ubuntu.com/ubuntu|' \
+            /etc/apt/sources.list.d/ubuntu.sources
+          grep -qx 'URIs: https://azure.archive.ubuntu.com/ubuntu' /etc/apt/sources.list.d/ubuntu.sources
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential curl python3 \
+            qemu-system-x86 qemu-utils xorriso
+      - name: Enable KVM access for the runner user
+        run: |
+          test -c /dev/kvm
+          # Keep access when udev updates the device between the two scenarios.
+          printf 'SUBSYSTEM=="misc", KERNEL=="kvm", GROUP:="%s", MODE:="0660"\n' "$(id -gn)" \
+            | sudo tee /etc/udev/rules.d/99-virtual-gpu-kvm.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --action=change --settle /sys/class/misc/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+      - name: Test the device model
+        run: make test
+      - name: Enumerate the RTX 5090 with the stock NVIDIA driver
+        uses: ./
+      - name: Test PCI passthrough and group rejection
+        if: github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough
+        uses: ./
+        with:
+          profile: vfio-passthrough
+          model: pci
+      - name: Test GB202 PCI resources in the inner guest
+        if: github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough
+        uses: ./
+        with:
+          profile: vfio-passthrough
+          model: gb202

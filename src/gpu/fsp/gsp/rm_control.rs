@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 use crate::dma::DmaMappings;
-use crate::pci::{gb202_bar_sizes, PciIdentity, GB202_BAR0_SIZE, PCI_REVISION_ID};
+use crate::gpu::pci::{gb202_bar_sizes, PciIdentity, GB202_BAR0_SIZE, PCI_REVISION_ID};
 
 use super::copy_channel;
 use super::global_va::{self, GlobalDirectory};

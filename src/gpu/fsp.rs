@@ -3,9 +3,9 @@
 use std::fs::File;
 use std::io;
 
-use crate::bar2::Bar2;
 use crate::dma::DmaMappings;
-use crate::pci::PciIdentity;
+use crate::gpu::bar2::Bar2;
+use crate::gpu::pci::PciIdentity;
 
 mod boot;
 mod gsp;
@@ -201,7 +201,9 @@ mod tests {
     fn mailbox() -> Mailbox {
         let framebuffer =
             File::from(memfd_create("test-framebuffer", MemfdFlags::CLOEXEC).unwrap());
-        framebuffer.set_len(crate::pci::GB202_BAR1_SIZE).unwrap();
+        framebuffer
+            .set_len(crate::gpu::pci::GB202_BAR1_SIZE)
+            .unwrap();
         Mailbox::new(PciIdentity::GB202, framebuffer)
     }
 
