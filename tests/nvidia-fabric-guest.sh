@@ -1,7 +1,8 @@
 #!/bin/sh
 set -eu
 
-export DEBIAN_FRONTEND=noninteractive
+export LC_ALL=C DEBIAN_FRONTEND=noninteractive
+model=$1
 version=580.196.07
 kernel=$(uname -r)
 package_version="$version-0ubuntu0.26.04.1"
@@ -19,13 +20,41 @@ rm /usr/sbin/policy-rc.d
 
 test "$(modinfo -F version nvidia)" = "$version"
 modprobe nvidia
-test "$(find /sys/bus/pci/drivers/nvidia-nvswitch -maxdepth 1 -name '*:*' | wc -l)" -eq 4
+
+case "$model" in
+    hgx-h100)
+        gpu_name='NVIDIA H100 80GB HBM3'
+        ready=HGX_H100_FABRIC_READY
+        test "$(find /sys/bus/pci/drivers/nvidia-nvswitch -maxdepth 1 -name '*:*' | wc -l)" -eq 4
+        ;;
+    hgx-b200)
+        gpu_name='NVIDIA B200'
+        ready=HGX_B200_FABRIC_READY
+        apt-get install -qy --no-install-recommends curl infiniband-diags
+        nvlsm_package=nvlsm_2025.12.211-1_amd64.deb
+        nvlsm_sha=a1986f8f6ab8e5bf3ad0128b3757789761a8c63aadc7a918013414f33e80577e
+        nvlsm_deb=$(mktemp)
+        curl -fsSL --retry 2 -o "$nvlsm_deb" \
+            "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2604/x86_64/$nvlsm_package"
+        printf '%s  %s\n' "$nvlsm_sha" "$nvlsm_deb" | sha256sum --check
+        dpkg-deb -x "$nvlsm_deb" /
+        rm "$nvlsm_deb"
+        modprobe mlx5_ib
+        modprobe ib_umad
+        udevadm settle --timeout=15
+        test "$(find /sys/class/infiniband -maxdepth 1 -name 'mlx5_*' | wc -l)" -eq 2
+        ;;
+    *) exit 1 ;;
+esac
 
 report_failure() {
     if [ -n "${inventory:-}" ]; then printf '%s\n' "$inventory"; fi
     journalctl -b -u nvidia-fabricmanager --no-pager -n 40
     if [ -r /var/log/fabricmanager.log ]; then
         tail -n 45 /var/log/fabricmanager.log
+    fi
+    if [ -r /var/log/nvlsm.log ]; then
+        tail -n 45 /var/log/nvlsm.log
     fi
     dmesg --color=never | grep -Ei 'NVSwitch:|nvidia-nvswitch|NVRM:' | tail -n 30
 }
@@ -38,14 +67,14 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
     systemctl is-active --quiet nvidia-fabricmanager
     inventory=$(timeout --kill-after=5 120 nvidia-smi \
         --query-gpu=pci.bus_id,name,fabric.state,fabric.status --format=csv,noheader) || exit 1
-    if printf '%s\n' "$inventory" | awk -F ',[[:space:]]*' '
+    if printf '%s\n' "$inventory" | awk -v name="$gpu_name" -F ',[[:space:]]*' '
         NF == 4 && $1 ~ /^[[:xdigit:]]+:[[:xdigit:]]+:[[:xdigit:]]+\.[[:xdigit:]]+$/ &&
-            $2 == "NVIDIA H100 80GB HBM3" && $3 == "Completed" && $4 == "Success" {
+            $2 == name && $3 == "Completed" && $4 == "Success" {
             if (!seen[$1]++) registered++
         }
         END { exit !(NR == 8 && registered == 8) }
     '; then
-        printf '%s\n' "$inventory" 'HGX_H100_FABRIC_READY 8'
+        printf '%s\n' "$inventory" "$ready 8"
         exit 0
     fi
     sleep 2

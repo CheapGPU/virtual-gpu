@@ -70,6 +70,7 @@ const NV_ERR_INVALID_ADDRESS: u32 = 0x1e;
 const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
 const NV_ERR_INVALID_CLIENT: u32 = 0x23;
 const NV_ERR_INVALID_DATA: u32 = 0x25;
+const NV_ERR_INVALID_STATE: u32 = 0x40;
 const NV_ERR_INVALID_OBJECT_HANDLE: u32 = 0x33;
 const NV_ERR_NOT_SUPPORTED: u32 = 0x56;
 // Fixture-local handles in the NVIDIA internal client namespace.

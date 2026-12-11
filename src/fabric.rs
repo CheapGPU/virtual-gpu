@@ -14,7 +14,7 @@ pub(crate) const GPU_LINK_MASK: u32 = (1 << GPU_LINKS) - 1;
 // GPU modules and switches are numbered from zero. Each row maps GPU links to switch ports.
 // NVIDIA Fabric Manager User Guide, HGX H100 GPU baseboard NVLink topology.
 // https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html#the-nvidia-hgx-h100-gpu-baseboard
-const PORTS: [[(u8, u8); GPU_LINKS]; GPU_COUNT] = [
+const H100_PORTS: [[(u8, u8); GPU_LINKS]; GPU_COUNT] = [
     [
         (1, 36),
         (1, 37),
@@ -177,8 +177,205 @@ const PORTS: [[(u8, u8); GPU_LINKS]; GPU_COUNT] = [
     ],
 ];
 
+// HGX B200/B300 GPU baseboard NVLink topology. NVSwitch ports start at 1.
+// https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html#the-nvidia-hgx-b200-b300-gpu-baseboard-1
+const B200_PORTS: [[(u8, u8); GPU_LINKS]; GPU_COUNT] = [
+    [
+        (1, 2),
+        (1, 10),
+        (0, 3),
+        (1, 12),
+        (1, 6),
+        (0, 2),
+        (1, 4),
+        (0, 4),
+        (0, 1),
+        (1, 14),
+        (0, 7),
+        (1, 16),
+        (0, 5),
+        (0, 6),
+        (1, 8),
+        (0, 8),
+        (1, 1),
+        (0, 10),
+    ],
+    [
+        (1, 3),
+        (1, 20),
+        (0, 9),
+        (1, 18),
+        (1, 7),
+        (0, 12),
+        (1, 5),
+        (0, 14),
+        (0, 11),
+        (1, 24),
+        (0, 13),
+        (1, 22),
+        (0, 15),
+        (0, 16),
+        (1, 9),
+        (0, 18),
+        (1, 11),
+        (0, 20),
+    ],
+    [
+        (1, 13),
+        (1, 26),
+        (0, 19),
+        (1, 28),
+        (1, 17),
+        (0, 22),
+        (1, 15),
+        (0, 24),
+        (0, 17),
+        (1, 30),
+        (0, 23),
+        (1, 32),
+        (0, 21),
+        (0, 26),
+        (1, 19),
+        (0, 28),
+        (1, 21),
+        (0, 30),
+    ],
+    [
+        (1, 23),
+        (1, 36),
+        (0, 25),
+        (1, 34),
+        (1, 27),
+        (0, 32),
+        (1, 25),
+        (0, 34),
+        (0, 27),
+        (1, 40),
+        (0, 29),
+        (1, 38),
+        (0, 31),
+        (0, 36),
+        (1, 29),
+        (0, 38),
+        (1, 31),
+        (0, 40),
+    ],
+    [
+        (1, 33),
+        (1, 42),
+        (0, 35),
+        (1, 44),
+        (1, 37),
+        (0, 42),
+        (1, 35),
+        (0, 44),
+        (0, 33),
+        (1, 46),
+        (0, 39),
+        (1, 48),
+        (0, 37),
+        (0, 46),
+        (1, 39),
+        (0, 48),
+        (1, 41),
+        (0, 50),
+    ],
+    [
+        (1, 43),
+        (1, 52),
+        (0, 41),
+        (1, 50),
+        (1, 47),
+        (0, 52),
+        (1, 45),
+        (0, 54),
+        (0, 43),
+        (1, 56),
+        (0, 45),
+        (1, 54),
+        (0, 47),
+        (0, 56),
+        (1, 49),
+        (0, 58),
+        (1, 51),
+        (0, 60),
+    ],
+    [
+        (1, 53),
+        (1, 58),
+        (0, 51),
+        (1, 60),
+        (1, 57),
+        (0, 62),
+        (1, 55),
+        (0, 64),
+        (0, 49),
+        (1, 62),
+        (0, 55),
+        (1, 64),
+        (0, 53),
+        (0, 66),
+        (1, 59),
+        (0, 68),
+        (1, 61),
+        (0, 70),
+    ],
+    [
+        (1, 63),
+        (1, 68),
+        (0, 57),
+        (1, 66),
+        (1, 67),
+        (0, 72),
+        (1, 65),
+        (0, 65),
+        (0, 59),
+        (1, 72),
+        (0, 61),
+        (1, 70),
+        (0, 63),
+        (0, 67),
+        (1, 69),
+        (0, 69),
+        (1, 71),
+        (0, 71),
+    ],
+];
+
+#[derive(Clone, Copy, Default)]
+pub(crate) enum Hgx {
+    #[default]
+    H100,
+    B200,
+}
+
+impl Hgx {
+    fn ports(self) -> &'static [[(u8, u8); GPU_LINKS]; GPU_COUNT] {
+        match self {
+            Self::H100 => &H100_PORTS,
+            Self::B200 => &B200_PORTS,
+        }
+    }
+
+    pub(crate) fn switch_count(self) -> usize {
+        match self {
+            Self::H100 => SWITCH_COUNT,
+            Self::B200 => 2,
+        }
+    }
+
+    fn nvlink_version(self) -> u32 {
+        // NV2080_CTRL_NVLINK_CAPS_NVLINK_VERSION in ctrl2080nvlink.h.
+        match self {
+            Self::H100 => 7,
+            Self::B200 => 8,
+        }
+    }
+}
+
 #[derive(Default)]
-pub(crate) struct HgxH100 {
+pub(crate) struct HgxFabric {
+    layout: Hgx,
     enabled_gpu_links: [AtomicU32; GPU_COUNT],
     switches_ready: AtomicU8,
     inband_switches: [Mutex<inband::SwitchInband>; SWITCH_COUNT],
@@ -187,17 +384,24 @@ pub(crate) struct HgxH100 {
 
 #[derive(Clone)]
 pub(crate) struct GpuEndpoint {
-    board: Arc<HgxH100>,
+    board: Arc<HgxFabric>,
     module: u8,
 }
 
 #[derive(Clone)]
 pub(crate) struct SwitchEndpoint {
-    board: Arc<HgxH100>,
+    board: Arc<HgxFabric>,
     position: u8,
 }
 
-impl HgxH100 {
+impl HgxFabric {
+    pub(crate) fn new(layout: Hgx) -> Self {
+        Self {
+            layout,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn gpu(self: &Arc<Self>, module: usize) -> GpuEndpoint {
         assert!(module < GPU_COUNT);
         GpuEndpoint {
@@ -207,7 +411,7 @@ impl HgxH100 {
     }
 
     pub(crate) fn switch(self: &Arc<Self>, position: usize) -> SwitchEndpoint {
-        assert!(position < SWITCH_COUNT);
+        assert!(position < self.layout.switch_count());
         SwitchEndpoint {
             board: Arc::clone(self),
             position: position as u8,
@@ -225,12 +429,16 @@ impl GpuEndpoint {
         self.module
     }
 
+    pub(crate) fn nvlink_version(&self) -> u32 {
+        self.board.layout.nvlink_version()
+    }
+
     pub(crate) fn sid(&self) -> u64 {
         gpu_sid(self.module)
     }
 
     pub(crate) fn remote_switch(&self, link: usize) -> Option<(u64, u8)> {
-        let &(switch, port) = PORTS[usize::from(self.module)].get(link)?;
+        let &(switch, port) = self.board.layout.ports()[usize::from(self.module)].get(link)?;
         (self.trained_links() & (1 << link) != 0).then_some((switch_sid(switch), port))
     }
 
@@ -238,7 +446,7 @@ impl GpuEndpoint {
         let enabled =
             self.board.enabled_gpu_links[usize::from(self.module)].load(Ordering::Acquire);
         let ready = self.board.switches_ready.load(Ordering::Acquire);
-        PORTS[usize::from(self.module)]
+        self.board.layout.ports()[usize::from(self.module)]
             .iter()
             .enumerate()
             .filter(|&(link, &(switch, _))| {
@@ -262,27 +470,36 @@ impl SwitchEndpoint {
     }
 
     pub(crate) fn remote_gpu(&self, link: u8) -> Option<(u64, u8)> {
-        PORTS.iter().enumerate().find_map(|(module, ports)| {
-            ports
-                .iter()
-                .position(|&port| port == (self.position, link))
-                .map(|gpu_link| (gpu_sid(module as u8), gpu_link as u8))
-        })
+        self.board
+            .layout
+            .ports()
+            .iter()
+            .enumerate()
+            .find_map(|(module, ports)| {
+                ports
+                    .iter()
+                    .position(|&port| port == (self.position, link))
+                    .map(|gpu_link| (gpu_sid(module as u8), gpu_link as u8))
+            })
     }
 
-    pub(crate) fn port_mask(&self) -> u64 {
-        PORTS
+    pub(crate) fn port_mask(&self) -> u128 {
+        self.board
+            .layout
+            .ports()
             .iter()
             .flatten()
             .filter(|&&(switch, _)| switch == self.position)
             .fold(0, |mask, &(_, port)| mask | (1 << port))
     }
 
-    pub(crate) fn trained_ports(&self) -> u64 {
+    pub(crate) fn trained_ports(&self) -> u128 {
         if !is_ready(&self.board.switches_ready, self.position) {
             return 0;
         }
-        PORTS
+        self.board
+            .layout
+            .ports()
             .iter()
             .enumerate()
             .flat_map(|(module, links)| {
@@ -327,7 +544,7 @@ mod tests {
 
     #[test]
     fn each_link_trains_only_when_both_ends_are_ready() {
-        let board = Arc::new(HgxH100::default());
+        let board = Arc::new(HgxFabric::default());
         let gpu = board.gpu(0);
         let switch = board.switch(0);
         gpu.enable_links(GPU_LINK_MASK);

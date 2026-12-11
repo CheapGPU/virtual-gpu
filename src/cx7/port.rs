@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 use super::command::{bits, half, set_bits, word, STATUS_BAD_OP, STATUS_BAD_PARAM};
-use crate::fabric::management::{Port, HOST_GUID, HOST_PORT_GUID, PREFIX};
+use crate::fabric::management::{Port, PREFIX};
 
 // A single local management port, waiting for the subnet manager to assign LIDs.
 const LOCAL_MTU: u64 = 4096;
@@ -39,9 +39,9 @@ pub(super) fn query(opcode: u16, input: &[u8], output: &mut [u8], port: &Port) -
             set_bits(value, 0x101, 1, 1); // Subnet management interface.
             set_bits(value, 0x110, 4, 5); // Physical state LinkUp.
             set_bits(value, 0x11c, 4, u64::from(port.state));
-            set_bits(value, 0x140, 64, HOST_GUID); // System image GUID.
-            set_bits(value, 0x180, 64, HOST_PORT_GUID);
-            set_bits(value, 0x1c0, 64, HOST_GUID);
+            set_bits(value, 0x140, 64, port.node_guid); // System image GUID.
+            set_bits(value, 0x180, 64, port.port_guid);
+            set_bits(value, 0x1c0, 64, port.node_guid);
             set_bits(value, 0x200, 32, u64::from(port.cap_flags));
             set_bits(value, 0x220, 32, u64::from(SM_PORT_CAP));
             set_bits(value, 0x300, 16, u64::from(port.lid));
@@ -57,7 +57,7 @@ pub(super) fn query(opcode: u16, input: &[u8], output: &mut [u8], port: &Port) -
             }
             if index == 0 {
                 value[..8].copy_from_slice(&PREFIX.to_be_bytes());
-                value[8..16].copy_from_slice(&HOST_PORT_GUID.to_be_bytes());
+                value[8..16].copy_from_slice(&port.port_guid.to_be_bytes());
             }
         }
         0x765 if value.len() >= 4 => {

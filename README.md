@@ -10,9 +10,9 @@ The [GB202 model](docs/gb202.md) presents a GeForce RTX 5090. The
 [LS10 model](docs/nvswitch.md) presents a third-generation NVSwitch.
 The `driver` test boots one Ubuntu 26.04 VM and installs the stock NVIDIA
 580.196.07 driver. It checks `nvidia-smi -L` for GPU models and opens
-`/dev/nvidia-nvswitch0` for LS10. The [HGX H100 test](docs/nvswitch.md#hgx-h100)
-also runs NVIDIA Fabric Manager with eight H100 GPUs and four LS10 switches in
-one VM. The [CX7 Bridge test](docs/cx7-bridge.md) uses the stock Linux `mlx5`
+`/dev/nvidia-nvswitch0` for LS10. The [HGX H100](docs/nvswitch.md#hgx-h100)
+and [HGX B200](docs/nvswitch.md#hgx-b200) tests run NVIDIA Fabric Manager
+with eight GPUs in one VM. The [CX7 Bridge test](docs/cx7-bridge.md) uses the stock Linux `mlx5`
 drivers to expose an InfiniBand management port. It checks that the NVIDIA
 Fabric Manager startup precheck recognizes it and that NVLSM discovers and
 programs the virtual switch. The test reads the forwarding entries back
@@ -35,7 +35,7 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu
 The smoke test checks the Ubuntu image against its pinned checksum. The VM
 installs packages from the Ubuntu Azure HTTPS archive. Add `--model gb100`
 for the B200 driver test, `--model gh100` for H100, `--model ls10` for standalone NVSwitch, or
-`--model hgx-h100` for H100 Fabric Manager. Use `--model cx7-bridge` for the
+`--model hgx-h100` or `--model hgx-b200` for Fabric Manager. Use `--model cx7-bridge` for the
 ConnectX-7 management function. To run a nested test,
 use `--profile vfio-passthrough --model gb202` for the RTX 5090 layout, or
 `--profile vfio-passthrough --model pci` for the configurable PCI fixture.
@@ -51,7 +51,7 @@ to `/dev/kvm`. See the [CI workflow](.github/workflows/ci.yml) for an Ubuntu
 - uses: CheapGPU/virtual-gpu@main
 ```
 
-Select `model: hgx-h100` to test Fabric Manager. Use `model: gb100` for a
+Select `model: hgx-h100` or `model: hgx-b200` to test Fabric Manager. Use `model: gb100` for a
 single B200, `model: gh100` for a single H100, `model: ls10` for a standalone NVSwitch, or `model: cx7-bridge`
 for the ConnectX-7 management function.
 

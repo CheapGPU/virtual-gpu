@@ -46,3 +46,27 @@ This scenario covers NVLink discovery, switch routing configuration, and
 GPU registration. It models the management traffic needed for those
 operations. GPU compute and NVLink peer memory transfers are outside its
 current capabilities.
+
+## HGX B200
+
+The HGX B200 model connects eight B200 GPUs to two fourth-generation NVSwitches
+over the [NVIDIA HGX B200 baseboard topology](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html#the-nvidia-hgx-b200-b300-gpu-baseboard).
+Each virtual CX7 Bridge exposes one switch to the stock Linux mlx5 driver.
+The switches share a management subnet through their service ports.
+
+```sh
+scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model hgx-b200
+```
+
+The test uses one Ubuntu 26.04 VM with 8 GiB of RAM and four vCPUs. The
+packaged Fabric Manager 580.196.07 service runs with NVLSM 2025.12.211 and
+its Fabric Manager plugin. The test requires eight distinct B200 devices
+reporting fabric state `Completed` and status `Success` in `nvidia-smi`.
+Use `model: hgx-b200` in the GitHub Action.
+
+For a custom QEMU setup, run `build/virtual-gpu --hgx-b200 SOCKET_DIRECTORY`
+with an existing directory. Attach `card1.sock` through `card8.sock` as the
+GPUs and `card9.sock` and `card10.sock` as the CX7 Bridge functions, each
+behind a separate PCIe root port. This profile exercises subnet discovery,
+routing configuration, and GPU registration. GPU compute and NVLink peer
+memory transfers are outside its current capabilities.
