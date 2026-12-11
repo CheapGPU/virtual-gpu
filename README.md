@@ -59,7 +59,7 @@ This profile presents `10de:2b85` (GeForce RTX 5090), the GB202 boot
 identification registers, a 16 MiB BAR0, and 64-bit prefetchable BAR1 and
 BAR3 windows of 256 MiB and 32 MiB. It is intended for testing PCI resource
 assignment, reset, and driver probing. For full NVIDIA driver initialization,
-the FSP and GSP device behavior is tracked in [issue #4](https://github.com/CheapGPU/vfio-test-card/issues/4).
+the FSP and GSP device behavior is tracked in [issue #2](https://github.com/CheapGPU/vfio-gpu/issues/2).
 
 ## PCI identities
 
