@@ -13,6 +13,7 @@ const GET_CONSTRUCTED_FALCON_INFO: u32 = 0x2080_01b0;
 const NVLINK_GET_DEVICE_INFO: u32 = 0x2080_0a87;
 const GET_DEVICE_INFO_TABLE: u32 = 0x2080_0a40;
 const FIFO_GET_DEVICE_INFO_TABLE: u32 = 0x2080_1112;
+const INTR_GET_KERNEL_TABLE: u32 = 0x2080_0a5c;
 const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
 const NV_ERR_INVALID_CLIENT: u32 = 0x23;
 const NV_ERR_INVALID_OBJECT_HANDLE: u32 = 0x33;
@@ -40,6 +41,11 @@ const NVLINK_DEVICE_INFO_SIZE: usize = 1056;
 const DEVICE_INFO_TABLE_SIZE: usize = 24580;
 // The FIFO ABI returns a 12-byte page header and space for 32 100-byte rows.
 const FIFO_DEVICE_INFO_SIZE: usize = 3212;
+// The interrupt ABI contains a count, 128 16-byte rows and seven aligned u64 masks.
+const KERNEL_INTERRUPT_TABLE_SIZE: usize = 2112;
+// NVIDIA 580.196.07's MC_ENGINE_IDX_GSP and NV_INTR_VECTOR_INVALID.
+const GSP_ENGINE_INDEX: u16 = 50;
+const INVALID_INTERRUPT_VECTOR: u32 = u32::MAX;
 const FIFO_DEVICES_PER_PAGE: u32 = 32;
 const FIFO_MAX_DEVICES: u32 = 256;
 // ENG_SW and RM_ENGINE_TYPE_SW in NVIDIA 580.196.07.
@@ -65,6 +71,7 @@ pub(super) fn reply(rpc: &Rpc, pci: PciIdentity, status_sequence: u32) -> Option
         NVLINK_GET_DEVICE_INFO => NVLINK_DEVICE_INFO_SIZE,
         GET_DEVICE_INFO_TABLE => DEVICE_INFO_TABLE_SIZE,
         FIFO_GET_DEVICE_INFO_TABLE => FIFO_DEVICE_INFO_SIZE,
+        INTR_GET_KERNEL_TABLE => KERNEL_INTERRUPT_TABLE_SIZE,
         _ => {
             let sequence = word(&rpc.data, RPC_SEQUENCE);
             log::debug!("GSP awaiting handler for RM control {command:#010x}, sequence {sequence}");
@@ -103,6 +110,7 @@ pub(super) fn reply(rpc: &Rpc, pci: PciIdentity, status_sequence: u32) -> Option
             GET_CHIP_INFO => encode_chip_info(params, pci),
             GET_USER_REGISTER_ACCESS_MAP => encode_register_map(params),
             FIFO_GET_DEVICE_INFO_TABLE => encode_fifo_device_info(params, word(request_params, 0)),
+            INTR_GET_KERNEL_TABLE => encode_kernel_interrupt_table(params),
             GET_CONSTRUCTED_FALCON_INFO | GET_DEVICE_INFO_TABLE => {
                 // The model exposes neither constructed Falcon engines nor
                 // PTOP device entries. The zeroed count describes each table.
@@ -150,6 +158,15 @@ fn encode_fifo_device_info(params: &mut [u8], base_index: u32) {
     put_word(entry, 0, SOFTWARE_ENGINE_DESCRIPTOR);
     put_word(entry, 8, SOFTWARE_ENGINE_TYPE);
     entry[84..86].copy_from_slice(b"SW");
+}
+
+fn encode_kernel_interrupt_table(params: &mut [u8]) {
+    // The driver requires a nonempty table. The GSP works through polled
+    // queues, so its entry has no PMC interrupt or routed vectors.
+    put_word(params, 0, 1);
+    params[4..6].copy_from_slice(&GSP_ENGINE_INDEX.to_le_bytes());
+    put_word(params, 12, INVALID_INTERRUPT_VECTOR);
+    put_word(params, 16, INVALID_INTERRUPT_VECTOR);
 }
 
 #[cfg(test)]
@@ -280,5 +297,33 @@ mod tests {
             assert_eq!(word(&invalid, 64), 0);
             assert_eq!(word(&invalid, 92), 0x1f);
         }
+    }
+
+    #[test]
+    fn kernel_interrupt_table_reports_gsp_without_routed_vectors() {
+        let mut request = Rpc {
+            data: vec![0; PAGE],
+            length: 2184,
+        };
+        put_word(&mut request.data, 60, 76);
+        put_word(&mut request.data, 72, 10);
+        put_word(&mut request.data, 80, 0xc1e0_0000);
+        put_word(&mut request.data, 84, 0xabcd_2080);
+        put_word(&mut request.data, 88, 0x2080_0a5c);
+        put_word(&mut request.data, 96, 2112);
+        request.data[120..2232].fill(0xff);
+
+        let (response, status) = reply(&request, PciIdentity::GB202, 11).unwrap();
+        assert_eq!(status, 0);
+        assert_eq!(word(&response, 56), 2184);
+        assert_eq!(word(&response, 72), 10);
+        assert_eq!(word(&response, 88), 0x2080_0a5c);
+        assert_eq!(word(&response, 96), 2112);
+        assert_eq!(word(&response, 120), 1);
+        assert_eq!(&response[124..126], &50u16.to_le_bytes());
+        assert_eq!(word(&response, 128), 0);
+        assert_eq!(word(&response, 132), u32::MAX);
+        assert_eq!(word(&response, 136), u32::MAX);
+        assert!(response[140..2232].iter().all(|&byte| byte == 0));
     }
 }
