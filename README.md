@@ -109,6 +109,10 @@ logs replies and the first unhandled request. Full driver initialization and
 execution of the NVIDIA firmware are tracked in
 [issue #2](https://github.com/CheapGPU/vfio-gpu/issues/2).
 
+The BAR0 PRAMIN window aliases a selectable 64 KiB segment of the BAR1
+framebuffer. The driver uses that window to write and read its BAR2 bootstrap
+page tables before submitting the root entry to GSP.
+
 Run `make test` for the DMA mapping, boot queue, mailbox register, and reset tests.
 
 ## PCI identities

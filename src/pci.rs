@@ -22,6 +22,11 @@ const CONFIG_SIZE: usize = 256;
 const PREFETCHABLE_MEMORY_64: u32 = 0x0c;
 pub(crate) const GB202_BAR0_SIZE: u64 = 16 * 1024 * 1024;
 pub(crate) const GB202_BAR1_SIZE: u64 = 256 * 1024 * 1024;
+// NVIDIA's GB202 XAL window register and GM107 PRAMIN aperture.
+const BAR0_WINDOW_BASE_REGISTER: u64 = 0x10fd40;
+const BAR0_WINDOW_BASE_MASK: u32 = (1 << 23) - 1;
+const PRAMIN_START: u64 = 0x700000;
+const PRAMIN_SIZE: u64 = 1 << 16;
 pub(crate) const PCI_REVISION_ID: u8 = 0;
 
 #[derive(Clone, Copy)]
@@ -154,6 +159,7 @@ pub struct Device {
     profile: Profile,
     config: PciConfig,
     bars: [Option<File>; 6],
+    bar0_window_base: u32,
     fsp: Option<Mailbox>,
     dma: DmaMappings,
     interrupts: [Option<File>; VFIO_PCI_NUM_IRQS as usize],
@@ -165,6 +171,7 @@ impl Device {
             profile,
             config: PciConfig::new(identity, profile.bars()),
             bars: Default::default(),
+            bar0_window_base: 0,
             fsp: matches!(profile, Profile::Gb202).then(|| Mailbox::new(identity)),
             dma: DmaMappings::default(),
             interrupts: Default::default(),
@@ -261,6 +268,17 @@ impl Device {
         checked_offset(size, offset, len)?;
         Ok(())
     }
+
+    fn pramin_framebuffer_offset(&self, offset: u64, len: usize) -> io::Result<Option<u64>> {
+        if !(PRAMIN_START..PRAMIN_START + PRAMIN_SIZE).contains(&offset) {
+            return Ok(None);
+        }
+        let relative = offset - PRAMIN_START;
+        checked_offset(PRAMIN_SIZE, relative, len)?;
+        let framebuffer_offset = u64::from(self.bar0_window_base) * PRAMIN_SIZE + relative;
+        self.check_bar(1, framebuffer_offset, len)?;
+        Ok(Some(framebuffer_offset))
+    }
 }
 
 fn checked_offset(size: u64, offset: u64, len: usize) -> io::Result<usize> {
@@ -284,6 +302,15 @@ impl ServerBackend for Device {
         self.check_bar(region, offset, data.len())?;
         if let Some(file) = self.bars.get(region as usize).and_then(Option::as_ref) {
             return file.read_exact_at(data, offset);
+        }
+        if let (0, Some(framebuffer)) = (region, &self.bars[1]) {
+            if offset == BAR0_WINDOW_BASE_REGISTER && data.len() == size_of::<u32>() {
+                data.copy_from_slice(&self.bar0_window_base.to_le_bytes());
+                return Ok(());
+            }
+            if let Some(offset) = self.pramin_framebuffer_offset(offset, data.len())? {
+                return framebuffer.read_exact_at(data, offset);
+            }
         }
 
         data.fill(0);
@@ -316,6 +343,15 @@ impl ServerBackend for Device {
         if let Some(file) = self.bars.get(region as usize).and_then(Option::as_ref) {
             return file.write_all_at(data, offset);
         }
+        if let (0, Some(framebuffer)) = (region, &self.bars[1]) {
+            if let (BAR0_WINDOW_BASE_REGISTER, Ok(bytes)) = (offset, data.try_into()) {
+                self.bar0_window_base = u32::from_le_bytes(bytes) & BAR0_WINDOW_BASE_MASK;
+                return Ok(());
+            }
+            if let Some(offset) = self.pramin_framebuffer_offset(offset, data.len())? {
+                return framebuffer.write_all_at(data, offset);
+            }
+        }
         if let (0, Some(fsp), Ok(bytes)) = (region, &mut self.fsp, data.try_into()) {
             fsp.write(offset, u32::from_le_bytes(bytes), &self.dma);
         }
@@ -345,6 +381,7 @@ impl ServerBackend for Device {
             }
         }
         if let Some(fsp) = &mut self.fsp {
+            self.bar0_window_base = 0;
             fsp.reset();
         } else if let Some(file) = &self.bars[0] {
             file.write_all_at(b"VFIO", 0)?;
@@ -399,10 +436,36 @@ mod tests {
         let mut device = Device::new(Profile::Gb202, PciIdentity::GB202).unwrap();
         device.region_write(1, 0, b"BAR1").unwrap();
         device.region_write(3, 0, b"BAR3").unwrap();
+        device
+            .region_write(0, BAR0_WINDOW_BASE_REGISTER, &1u32.to_le_bytes())
+            .unwrap();
+        device.region_write(0, PRAMIN_START, b"PDE3").unwrap();
+        let mut directory = [0; 4];
+        device.region_read(1, PRAMIN_SIZE, &mut directory).unwrap();
+        assert_eq!(&directory, b"PDE3");
+        device.region_read(0, PRAMIN_START, &mut directory).unwrap();
+        assert_eq!(&directory, b"PDE3");
+        assert!(device
+            .region_read(0, PRAMIN_START + PRAMIN_SIZE - 3, &mut directory)
+            .is_err());
+        let beyond_framebuffer = (GB202_BAR1_SIZE / PRAMIN_SIZE) as u32;
+        device
+            .region_write(
+                0,
+                BAR0_WINDOW_BASE_REGISTER,
+                &beyond_framebuffer.to_le_bytes(),
+            )
+            .unwrap();
+        assert!(device.region_write(0, PRAMIN_START, b"BAD!").is_err());
         device.reset().unwrap();
-        for region in [1, 3] {
+        for (region, offset) in [
+            (1, 0),
+            (1, PRAMIN_SIZE),
+            (3, 0),
+            (0, BAR0_WINDOW_BASE_REGISTER),
+        ] {
             let mut data = [0xff; 4];
-            device.region_read(region, 0, &mut data).unwrap();
+            device.region_read(region, offset, &mut data).unwrap();
             assert_eq!(data, [0; 4]);
         }
     }
