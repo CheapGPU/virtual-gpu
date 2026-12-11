@@ -15,12 +15,18 @@ const STATUS: usize = 16;
 const PARAMS_SIZE: usize = 20;
 const FLAGS: usize = 24;
 const NV01_ROOT: u32 = 0;
+const NV01_EVENT_KERNEL_CALLBACK_EX: u32 = 0x7e;
 const NV01_DEVICE_0: u32 = 0x80;
 const NV20_SUBDEVICE_0: u32 = 0x2080;
 const ROOT_PARAMS_SIZE: usize = 120;
 const DEVICE_PARAMS_SIZE: usize = 56;
 const SUBDEVICE_PARAMS_SIZE: usize = 4;
 const DEVICE_SHARE_CLIENT: usize = 4;
+const CALLBACK_EVENT_PARAMS_SIZE: usize = 24;
+const EVENT_CLASS: usize = 8;
+const EVENT_NOTIFY_INDEX: usize = 12;
+const NV01_EVENT_CLIENT_RM: u32 = 0x0400_0000;
+const NV2080_NOTIFIERS_POWER_RESUME: u32 = 194;
 const NV_ERR_IN_USE: u32 = 0x17;
 const NV_ERR_INSUFFICIENT_RESOURCES: u32 = 0x1a;
 const NV_ERR_INVALID_CLIENT: u32 = 0x23;
@@ -36,7 +42,13 @@ pub(super) struct RootClient {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Device {
     handle: u32,
-    subdevice: Option<u32>,
+    subdevice: Option<Subdevice>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Subdevice {
+    handle: u32,
+    callback_event: Option<u32>,
 }
 
 pub(super) fn reply(
@@ -56,6 +68,7 @@ pub(super) fn reply(
         NV01_ROOT => ROOT_PARAMS_SIZE,
         NV01_DEVICE_0 => DEVICE_PARAMS_SIZE,
         NV20_SUBDEVICE_0 => SUBDEVICE_PARAMS_SIZE,
+        NV01_EVENT_KERNEL_CALLBACK_EX => CALLBACK_EVENT_PARAMS_SIZE,
         _ => {
             let sequence = word(&rpc.data, RPC_SEQUENCE);
             log::debug!(
@@ -77,6 +90,7 @@ pub(super) fn reply(
             NV01_ROOT => allocate_root(header, root_client),
             NV01_DEVICE_0 => allocate_device(header, root_client),
             NV20_SUBDEVICE_0 => allocate_subdevice(header, root_client),
+            NV01_EVENT_KERNEL_CALLBACK_EX => allocate_callback_event(header, root_client),
             _ => unreachable!(),
         }
     };
@@ -95,6 +109,17 @@ pub(super) fn reply(
                 }
                 NV20_SUBDEVICE_0 => {
                     // The single GPU has subDeviceId zero.
+                }
+                NV01_EVENT_KERNEL_CALLBACK_EX => {
+                    // CPU-RM owns the suspend-resume callback. GSP registers
+                    // its notification metadata with the callback data left zero.
+                    put_word(params, 0, client.handle);
+                    put_word(params, EVENT_CLASS, NV01_EVENT_KERNEL_CALLBACK_EX);
+                    put_word(
+                        params,
+                        EVENT_NOTIFY_INDEX,
+                        NV2080_NOTIFIERS_POWER_RESUME | NV01_EVENT_CLIENT_RM,
+                    );
                 }
                 _ => unreachable!(),
             }
@@ -181,10 +206,44 @@ fn allocate_subdevice(header: &[u8], root_client: Option<RootClient>) -> Result<
         return Err(NV_ERR_INVALID_OBJECT_NEW);
     }
     match device.subdevice {
-        Some(subdevice) if subdevice == handle => Err(NV_ERR_IN_USE),
+        Some(subdevice) if subdevice.handle == handle => Err(NV_ERR_IN_USE),
         Some(_) => Err(NV_ERR_INSUFFICIENT_RESOURCES),
         None => {
-            device.subdevice = Some(handle);
+            device.subdevice = Some(Subdevice {
+                handle,
+                callback_event: None,
+            });
+            Ok(client)
+        }
+    }
+}
+
+fn allocate_callback_event(
+    header: &[u8],
+    root_client: Option<RootClient>,
+) -> Result<RootClient, u32> {
+    let mut client = root_client
+        .filter(|root| root.handle == word(header, CLIENT))
+        .ok_or(NV_ERR_INVALID_CLIENT)?;
+    let device = client.device.as_mut().ok_or(NV_ERR_INVALID_OBJECT_PARENT)?;
+    let subdevice = device
+        .subdevice
+        .as_mut()
+        .filter(|subdevice| subdevice.handle == word(header, PARENT))
+        .ok_or(NV_ERR_INVALID_OBJECT_PARENT)?;
+    let handle = word(header, OBJECT);
+    if handle == 0
+        || handle == client.handle
+        || handle == device.handle
+        || handle == subdevice.handle
+    {
+        return Err(NV_ERR_INVALID_OBJECT_NEW);
+    }
+    match subdevice.callback_event {
+        Some(event) if event == handle => Err(NV_ERR_IN_USE),
+        Some(_) => Err(NV_ERR_INSUFFICIENT_RESOURCES),
+        None => {
+            subdevice.callback_event = Some(handle);
             Ok(client)
         }
     }
@@ -334,7 +393,15 @@ mod tests {
         assert_eq!(word(&response, 96), 0);
         assert_eq!(word(&response, 100), 4);
         assert_eq!(word(&response, 112), 0);
-        assert_eq!(updated.unwrap().device.unwrap().subdevice, Some(subdevice));
+        assert_eq!(
+            updated
+                .unwrap()
+                .device
+                .unwrap()
+                .subdevice
+                .map(|object| object.handle),
+            Some(subdevice)
+        );
 
         for (offset, value, current, expected_status) in [
             (80, client, None, 0x23),
@@ -353,6 +420,65 @@ mod tests {
             let (response, status, updated) = reply(&request, current, 23).unwrap();
             assert_eq!(status, expected_status);
             assert_eq!(word(&response, 56), 64);
+            assert_eq!(word(&response, 64), expected_status);
+            assert_eq!(word(&response, 96), expected_status);
+            assert_eq!(updated, None);
+            put_word(&mut request.data, offset, previous);
+        }
+    }
+
+    #[test]
+    fn registers_resume_event_metadata_under_the_live_subdevice() {
+        let client = 0xc123_0001;
+        let device = 0xc123_0002;
+        let subdevice = 0xc123_0003;
+        let event = 0xc123_0004;
+        let current = Some(RootClient {
+            handle: client,
+            device: Some(Device {
+                handle: device,
+                subdevice: Some(Subdevice {
+                    handle: subdevice,
+                    callback_event: None,
+                }),
+            }),
+        });
+        let mut request = Rpc {
+            data: vec![0; PAGE],
+            length: 64,
+        };
+        put_word(&mut request.data, 60, 103);
+        put_word(&mut request.data, 80, client);
+        put_word(&mut request.data, 84, subdevice);
+        put_word(&mut request.data, 88, event);
+        put_word(&mut request.data, 92, 0x7e);
+        put_word(&mut request.data, 100, 24);
+
+        let (response, status, updated) = reply(&request, current, 24).unwrap();
+        assert_eq!(status, 0);
+        assert_eq!(word(&response, 56), 88);
+        assert_eq!(word(&response, 88), event);
+        assert_eq!(word(&response, 100), 24);
+        assert_eq!(word(&response, 112), client);
+        assert_eq!(word(&response, 116), 0);
+        assert_eq!(word(&response, 120), 0x7e);
+        assert_eq!(word(&response, 124), 0x0400_00c2);
+        assert_eq!(&response[128..136], &[0; 8]);
+        let allocated = updated.unwrap().device.unwrap().subdevice.unwrap();
+        assert_eq!(allocated.callback_event, Some(event));
+
+        for (offset, value, root, expected_status) in [
+            (80, client + 1, current, 0x23),
+            (84, device, current, 0x36),
+            (88, device, current, 0x34),
+            (88, event, updated, 0x17),
+            (88, event + 1, updated, 0x1a),
+            (100, 23, current, 0x25),
+        ] {
+            let previous = word(&request.data, offset);
+            put_word(&mut request.data, offset, value);
+            let (response, status, updated) = reply(&request, root, 24).unwrap();
+            assert_eq!(status, expected_status);
             assert_eq!(word(&response, 64), expected_status);
             assert_eq!(word(&response, 96), expected_status);
             assert_eq!(updated, None);

@@ -98,7 +98,8 @@ and accepts teardown. The fixture preserves the driver's cleared data.
 polling mask and reports active telemetry polling as unsupported.
 `GSP_RM_ALLOC` creates the initial `NV01_ROOT` client, its `NV01_DEVICE_0`
 device, and the device's `NV20_SUBDEVICE_0` using the driver-supplied handles.
-Device reset clears the allocation tree. With
+It records the subdevice's `NV01_EVENT_KERNEL_CALLBACK_EX` resume event as
+notification metadata. Device reset clears the allocation tree. With
 `RUST_LOG=vfio_gpu::fsp=debug`, the endpoint
 logs replies and the first unhandled request. Full driver initialization and
 execution of the NVIDIA firmware are tracked in
