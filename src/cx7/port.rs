@@ -1,22 +1,18 @@
 /* SPDX-License-Identifier: MIT */
 
 use super::command::{bits, half, set_bits, word, STATUS_BAD_OP, STATUS_BAD_PARAM};
-use crate::fabric::management;
+use crate::fabric::management::{Port, HOST_GUID, HOST_PORT_GUID, PREFIX};
 
 // A single local management port, waiting for the subnet manager to assign LIDs.
-const NODE_GUID: u64 = 0x0200_0000_0000_0001;
-const PORT_GUID: u64 = management::HOST_PORT_GUID;
-const LINK_LOCAL_PREFIX: u64 = 0xfe80_0000_0000_0000;
-const DEFAULT_PKEY: u16 = 0xffff;
 const LOCAL_MTU: u64 = 4096;
 const SM_PORT_CAP: u32 = 1 << 1;
 
-pub(super) fn mad(input: &[u8], output: &mut [u8], cap_flags: u32) -> u8 {
+pub(super) fn mad(input: &[u8], output: &mut [u8], port: &mut Port) -> u8 {
     if input.len() != 272 || output.len() != 272 || input[11] != 1 {
         return STATUS_BAD_PARAM;
     }
     let request = &input[16..];
-    if let Some(reply) = management::local_smp(request.try_into().unwrap(), cap_flags) {
+    if let Some(reply) = port.smp(request.try_into().unwrap()) {
         output[16..].copy_from_slice(&reply);
         return 0;
     }
@@ -33,7 +29,7 @@ pub(super) fn mad(input: &[u8], output: &mut [u8], cap_flags: u32) -> u8 {
     0
 }
 
-pub(super) fn query(opcode: u16, input: &[u8], output: &mut [u8], cap_flags: u32) -> u8 {
+pub(super) fn query(opcode: u16, input: &[u8], output: &mut [u8], port: &Port) -> u8 {
     if input.len() < 16 || bits(input, 0x40, 1) != 0 || bits(input, 0x4c, 4) > 1 {
         return STATUS_BAD_PARAM;
     }
@@ -42,12 +38,17 @@ pub(super) fn query(opcode: u16, input: &[u8], output: &mut [u8], cap_flags: u32
         0x762 if value.len() == 512 => {
             set_bits(value, 0x101, 1, 1); // Subnet management interface.
             set_bits(value, 0x110, 4, 5); // Physical state LinkUp.
-            set_bits(value, 0x11c, 4, 2); // Logical state Init.
-            set_bits(value, 0x140, 64, NODE_GUID); // System image GUID.
-            set_bits(value, 0x180, 64, PORT_GUID);
-            set_bits(value, 0x1c0, 64, NODE_GUID);
-            set_bits(value, 0x200, 32, u64::from(cap_flags));
+            set_bits(value, 0x11c, 4, u64::from(port.state));
+            set_bits(value, 0x140, 64, HOST_GUID); // System image GUID.
+            set_bits(value, 0x180, 64, HOST_PORT_GUID);
+            set_bits(value, 0x1c0, 64, HOST_GUID);
+            set_bits(value, 0x200, 32, u64::from(port.cap_flags));
             set_bits(value, 0x220, 32, u64::from(SM_PORT_CAP));
+            set_bits(value, 0x300, 16, u64::from(port.lid));
+            set_bits(value, 0x318, 3, u64::from(port.lmc));
+            set_bits(value, 0x31b, 5, u64::from(port.subnet_timeout));
+            set_bits(value, 0x320, 16, u64::from(port.sm_lid));
+            set_bits(value, 0x330, 4, u64::from(port.sm_sl));
         }
         0x764 if value.len() >= 16 && half(input, 14) != 0xffff => {
             let index = half(input, 14);
@@ -55,18 +56,15 @@ pub(super) fn query(opcode: u16, input: &[u8], output: &mut [u8], cap_flags: u32
                 return STATUS_BAD_PARAM;
             }
             if index == 0 {
-                value[..8].copy_from_slice(&LINK_LOCAL_PREFIX.to_be_bytes());
-                value[8..16].copy_from_slice(&PORT_GUID.to_be_bytes());
+                value[..8].copy_from_slice(&PREFIX.to_be_bytes());
+                value[8..16].copy_from_slice(&HOST_PORT_GUID.to_be_bytes());
             }
         }
-        0x765 if value.len() >= 4 && half(input, 14) != 0xffff => {
-            let index = half(input, 14);
-            if index >= 128 {
+        0x765 if value.len() >= 4 => {
+            let Some(key) = port.pkey(half(input, 14) as usize) else {
                 return STATUS_BAD_PARAM;
-            }
-            if index == 0 {
-                value[2..4].copy_from_slice(&DEFAULT_PKEY.to_be_bytes());
-            }
+            };
+            value[2..4].copy_from_slice(&key.to_be_bytes());
         }
         _ => return STATUS_BAD_PARAM,
     }

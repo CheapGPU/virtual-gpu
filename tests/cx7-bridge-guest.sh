@@ -106,14 +106,39 @@ printf '%s\n' 'sweep on' >&3
 
 deadline=$(($(date +%s) + 40))
 nvlsm_log=/var/log/nvlsm.log
+discovered=
 while [ "$(date +%s)" -lt "$deadline" ] && kill -0 "$nvlsm_pid" 2>/dev/null; do
     # Port 0 discovery confirms that NVLSM processed SwitchInfo and then
     # queried the port successfully.
     if [ -r "$nvlsm_log" ] &&
         grep -Fq 'osm_si_rcv_process: Switch GUID 0x0200000000000100,' "$nvlsm_log" &&
         grep -Em1 'osm_pi_rcv_process: Discovered port num 0 with GUID 0x0?200000000000100 for parent node GUID' "$nvlsm_log"; then
+        discovered=yes
         printf '%s\n' 'CX7_NVLSM_DISCOVERED 0x0200000000000100'
-        exit 0
+        break
+    fi
+    sleep 1
+done
+test -n "$discovered"
+
+# Read LIDs and forwarding entries from the device through a separate stock
+# management client. The default port LIDs are unassigned and the LFT is empty.
+while [ "$(date +%s)" -lt "$deadline" ] && kill -0 "$nvlsm_pid" 2>/dev/null; do
+    host_port=$(smpquery -t 1000 -C "$ib_device" -P 1 -D portinfo 0 1)
+    switch_port=$(smpquery -t 1000 -C "$ib_device" -P 1 -D portinfo 0,1 0)
+    host_lid=$(printf '%s\n' "$host_port" | sed -n 's/^Lid:[.[:space:]]*//p')
+    switch_lid=$(printf '%s\n' "$switch_port" | sed -n 's/^Lid:[.[:space:]]*//p')
+    if [ -n "$host_lid" ] && [ -n "$switch_lid" ] &&
+        [ "$((host_lid))" -gt 0 ] && [ "$((switch_lid))" -gt 0 ] &&
+        [ "$((host_lid))" -ne "$((switch_lid))" ]; then
+        host_hex=$(printf '0x%04x' "$((host_lid))")
+        switch_hex=$(printf '0x%04x' "$((switch_lid))")
+        routes=$(ibroute -t 1000 -C "$ib_device" -P 1 -D -n 0,1)
+        if printf '%s\n' "$routes" | grep -Eq "^$host_hex +001([[:space:]]|$)" &&
+            printf '%s\n' "$routes" | grep -Eq "^$switch_hex +000([[:space:]]|$)"; then
+            printf '%s\n' "$routes" 'CX7_NVLSM_CONFIGURED 0x0200000000000100'
+            exit 0
+        fi
     fi
     sleep 1
 done

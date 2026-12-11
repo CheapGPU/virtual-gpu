@@ -29,9 +29,14 @@ through the NVLSM console in NVLink mode. Its test configuration omits the
 Fabric Manager IPC plugin, whose packaged configuration requires a signal
 from Fabric Manager to begin the sweep.
 
-The sweep uses the stock driver's management queues to obtain `NodeInfo`
-and `SwitchInfo` over a one-hop directed route. The test passes when NVLSM
-records switch GUID `0x0200000000000100` and discovers its port 0.
-The management model covers read-only discovery. Configuring routing tables
-and validating a full HGX B200 topology are subsequent milestones.
+The sweep uses the stock driver's management queues to discover switch GUID
+`0x0200000000000100`, assign LIDs, and program a linear forwarding table.
+The test uses Ubuntu's `smpquery` and `ibroute` to read the configuration back
+over the same directed route. It verifies the host LID routes to external
+port 1 and the switch LID routes to management port 0.
+
+The model handles `PortInfo`, `SwitchInfo`, `P_KeyTable`, and
+`LinearForwardingTable` reads and writes for this topology. A full HGX B200
+test also needs GB100 GPU initialization, two switches, and the Fabric
+Manager and NVLSM service handshake.
 See the [NVIDIA Fabric Manager guide](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html#additional-steps-for-nvidia-hgx-b200-b300-systems).
