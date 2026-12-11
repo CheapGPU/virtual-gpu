@@ -59,8 +59,10 @@ identification registers, a 16 MiB BAR0, and 64-bit prefetchable BAR1 and
 BAR3 windows of 256 MiB and 32 MiB. It is intended for testing PCI resource
 assignment, reset, and driver probing. The FSP mailbox receives management
 packets from the stock driver and returns a response through its message
-queue. For a complete Chain of Trust request, the model probes the GSP boot
-arguments through QEMU's file-backed DMA mappings. The request reports an
+queue. For a Chain of Trust request, the model reads the full FMC image and
+GSP boot arguments through QEMU's file-backed DMA mappings. The COT digest
+selects the exact length of supported NVIDIA 580.196.07 GB202 images. The
+model checks the SHA-384 digest of the bytes it read. The request reports an
 invalid FSP state until the model implements FMC authentication and GSP startup.
 
 Run `make test` for the DMA mapping, mailbox register, and reset tests. Full NVIDIA driver

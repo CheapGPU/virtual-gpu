@@ -9,5 +9,6 @@ license = "MIT"
 env_logger = { version = "0.11", default-features = false }
 log = "0.4"
 rustix = { version = "1", features = ["fs", "process"] }
+sha2 = "0.10.9"
 vfio-bindings = "=0.7.0"
 vfio_user = "=0.1.8"

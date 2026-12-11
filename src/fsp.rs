@@ -2,6 +2,8 @@
 
 use crate::dma::DmaMappings;
 
+mod boot;
+
 // NVIDIA 580.196.07's dev_fsp_pri.h, GB202 dev_therm_addendum.h,
 // fsp_mctp_format.h, fsp_nvdm_format.h and kern_fsp_retval.h define the mailbox.
 const EMEM_CONTROL: u64 = 0x8f2ac0;
@@ -19,10 +21,6 @@ const MCTP_SEQUENCE_AND_TAG: u32 = 0x3700_0000;
 const MCTP_NVIDIA_PCI_HEADER: u32 = 0x10de7e;
 const NVDM_CHAIN_OF_TRUST: u32 = 0x14;
 const NVDM_RESPONSE: u32 = 0x15;
-// NVIDIA 580.196.07's kern_fsp_cot_payload.h places the GSP boot-argument
-// address in the final two words of the packed payload.
-const COT_PAYLOAD_BYTES: usize = 860;
-const COT_LAST_WORD: usize = (8 + COT_PAYLOAD_BYTES) / size_of::<u32>() - 1;
 const FSP_NOT_SUPPORTED: u32 = 0xa0;
 const FSP_INVALID_STATE: u32 = 0x9e;
 
@@ -117,7 +115,15 @@ impl Mailbox {
 
         let command = message >> 24;
         let status = if command == NVDM_CHAIN_OF_TRUST {
-            self.check_boot_arguments(dma);
+            let words = (self.command_tail / word_size + 1) as usize;
+            match boot::BootInputs::read(&self.emem[2..words], dma) {
+                Ok(inputs) => log::debug!(
+                    "COT boot inputs read: FMC {} bytes with matching SHA-384, GSP arguments {} bytes",
+                    inputs.fmc.len(),
+                    inputs.gsp_arguments.len()
+                ),
+                Err(error) => log::debug!("COT boot inputs unavailable: {error}"),
+            }
             FSP_INVALID_STATE
         } else {
             FSP_NOT_SUPPORTED
@@ -133,26 +139,6 @@ impl Mailbox {
         self.command_head = self.command_tail;
         self.message_head = 0;
         self.message_tail = size_of_val(&response) as u32 - word_size;
-    }
-
-    fn check_boot_arguments(&self, dma: &DmaMappings) {
-        if self.command_tail as usize != COT_LAST_WORD * size_of::<u32>()
-            || (self.emem[2] >> 16) as usize != COT_PAYLOAD_BYTES
-        {
-            return;
-        }
-        let address =
-            u64::from(self.emem[COT_LAST_WORD - 1]) | (u64::from(self.emem[COT_LAST_WORD]) << 32);
-        // The NVIDIA driver uses all bits set when there are no boot arguments.
-        if address == u64::MAX {
-            return;
-        }
-        // GSP_FMC_BOOT_PARAMS begins with a 32-bit initialization field.
-        let mut init_params = [0; size_of::<u32>()];
-        match dma.read_exact(address, &mut init_params) {
-            Ok(()) => log::debug!("COT GSP boot arguments are readable through DMA"),
-            Err(error) => log::debug!("COT GSP boot arguments are unavailable: {error}"),
-        }
     }
 }
 
