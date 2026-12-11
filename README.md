@@ -13,8 +13,9 @@ The `driver` test boots one Ubuntu 26.04 VM and installs the stock NVIDIA
 also runs NVIDIA Fabric Manager with eight H100 GPUs and four LS10 switches in
 one VM. The [CX7 Bridge test](docs/cx7-bridge.md) uses the stock Linux `mlx5`
 drivers to expose an InfiniBand management port. It checks that the NVIDIA
-Fabric Manager startup precheck recognizes it and that NVLSM discovers the
-virtual switch through it.
+Fabric Manager startup precheck recognizes it and that NVLSM discovers and
+programs the virtual switch. The test reads the forwarding entries back
+through the same management port.
 The `vfio-passthrough` test uses an outer VM to assign a device to an inner VM with Linux VFIO and
 libvirt. It covers assignment, release, reattachment, and IOMMU group rejection.
 

@@ -6,7 +6,7 @@ use std::io;
 
 use crate::cx7::MSI_X_VECTORS;
 use crate::dma::DmaMappings;
-use crate::fabric::management::{switch_smp, MAD_SIZE};
+use crate::fabric::management::{ManagementSwitch, MAD_SIZE};
 
 use super::{bits, dword, word, CompletionQueue, Events, MemoryKey, QueuePair, Rdma, PAGE};
 
@@ -29,6 +29,7 @@ impl Rdma {
         dma: &DmaMappings,
         events: &mut Events,
         interrupts: &[Option<File>; MSI_X_VECTORS],
+        switch: &mut ManagementSwitch,
     ) -> io::Result<()> {
         let uar = (offset / PAGE as u64) as u32;
         if !events.has_uar(uar) {
@@ -89,7 +90,7 @@ impl Rdma {
             let syndrome = match packet {
                 Ok(packet) => {
                     log::debug!("CX7 management MAD class {:#04x} method {:#04x} attribute {:#06x} hop {}/{}", packet[1], packet[3], u16::from_be_bytes([packet[16], packet[17]]), packet[6], packet[7]);
-                    if let Some(reply) = switch_smp(&packet) {
+                    if let Some(reply) = switch.smp(&packet) {
                         let recv_cq = self.completion_queues.get_mut(&qp.recv_cq).unwrap();
                         let needed = if qp.send_cq == qp.recv_cq { 2 } else { 1 };
                         if recv_cq.available(dma)? >= needed
