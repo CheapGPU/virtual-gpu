@@ -11,6 +11,7 @@ pub(super) const SIZE: usize = 1792;
 // x86-64 GspSystemInfo and GspStaticConfigInfo layouts from NVIDIA 580.196.07's
 // gsp_static_config.h and the SDK headers defining its nested structures.
 const SYSTEM_INFO_SIZE: usize = 936;
+const SYSTEM_BAR_OFFSETS: [usize; 3] = [0, 8, 16];
 const SYSTEM_PCI_ADDRESS: usize = 32;
 const GID_FLAGS: usize = 28;
 const GID_LENGTH: usize = 32;
@@ -30,6 +31,7 @@ const SHORT_NAME: &str = "GeForce RTX 5090";
 
 pub(super) struct StaticInfo {
     pci_address: u64,
+    pub(super) bar_offsets: [u64; 3],
 }
 
 impl StaticInfo {
@@ -39,6 +41,7 @@ impl StaticInfo {
         }
         Ok(Self {
             pci_address: double_word(payload, SYSTEM_PCI_ADDRESS),
+            bar_offsets: SYSTEM_BAR_OFFSETS.map(|offset| double_word(payload, offset)),
         })
     }
 

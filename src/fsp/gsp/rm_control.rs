@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 
-use crate::pci::{PciIdentity, GB202_BAR0_SIZE, PCI_REVISION_ID};
+use crate::pci::{gb202_bar_sizes, PciIdentity, GB202_BAR0_SIZE, PCI_REVISION_ID};
 
 use super::{
     put_word, word, Rpc, INTERNAL_CLIENT, INTERNAL_SUBDEVICE, NV_ERR_INVALID_DATA,
@@ -15,6 +15,7 @@ const GET_DEVICE_INFO_TABLE: u32 = 0x2080_0a40;
 const FIFO_GET_DEVICE_INFO_TABLE: u32 = 0x2080_1112;
 const INTR_GET_KERNEL_TABLE: u32 = 0x2080_0a5c;
 const MEMSYS_GET_STATIC_CONFIG: u32 = 0x2080_0a1c;
+const BUS_GET_PCI_BAR_INFO: u32 = 0x2080_1803;
 const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
 const NV_ERR_INVALID_CLIENT: u32 = 0x23;
 const NV_ERR_INVALID_OBJECT_HANDLE: u32 = 0x33;
@@ -51,6 +52,10 @@ const INVALID_INTERRUPT_VECTOR: u32 = u32::MAX;
 const MEMSYS_STATIC_CONFIG_SIZE: usize = 40;
 const MEMSYS_DISABLE_COMPBIT_BACKING: usize = 3;
 const MEMSYS_DISABLE_POST_L2_COMPRESSION: usize = 4;
+// ctrl2080bus.h defines an aligned header and space for eight 24-byte rows.
+const PCI_BAR_INFO_SIZE: usize = 200;
+const PCI_BAR_INFO_HEADER_SIZE: usize = 8;
+const PCI_BAR_INFO_ROW_SIZE: usize = 24;
 const FIFO_DEVICES_PER_PAGE: u32 = 32;
 const FIFO_MAX_DEVICES: u32 = 256;
 // ENG_SW and RM_ENGINE_TYPE_SW in NVIDIA 580.196.07.
@@ -61,7 +66,12 @@ const BITMAP_SIZE: u32 = (GB202_BAR0_SIZE / 32) as u32;
 // `head -c 524288 /dev/zero | gzip -n > gb202-register-access-map.gz`.
 const COMPRESSED_REGISTER_MAP: &[u8] = include_bytes!("gb202-register-access-map.gz");
 
-pub(super) fn reply(rpc: &Rpc, pci: PciIdentity, status_sequence: u32) -> Option<(Vec<u8>, u32)> {
+pub(super) fn reply(
+    rpc: &Rpc,
+    pci: PciIdentity,
+    bar_offsets: [u64; 3],
+    status_sequence: u32,
+) -> Option<(Vec<u8>, u32)> {
     let Some((header, request_params)) = rpc.payload().split_at_checked(HEADER_SIZE) else {
         return Some((
             rpc.reply(&[], NV_ERR_INVALID_DATA, status_sequence),
@@ -78,6 +88,7 @@ pub(super) fn reply(rpc: &Rpc, pci: PciIdentity, status_sequence: u32) -> Option
         FIFO_GET_DEVICE_INFO_TABLE => FIFO_DEVICE_INFO_SIZE,
         INTR_GET_KERNEL_TABLE => KERNEL_INTERRUPT_TABLE_SIZE,
         MEMSYS_GET_STATIC_CONFIG => MEMSYS_STATIC_CONFIG_SIZE,
+        BUS_GET_PCI_BAR_INFO => PCI_BAR_INFO_SIZE,
         _ => {
             let sequence = word(&rpc.data, RPC_SEQUENCE);
             log::debug!("GSP awaiting handler for RM control {command:#010x}, sequence {sequence}");
@@ -117,6 +128,7 @@ pub(super) fn reply(rpc: &Rpc, pci: PciIdentity, status_sequence: u32) -> Option
             GET_USER_REGISTER_ACCESS_MAP => encode_register_map(params),
             FIFO_GET_DEVICE_INFO_TABLE => encode_fifo_device_info(params, word(request_params, 0)),
             INTR_GET_KERNEL_TABLE => encode_kernel_interrupt_table(params),
+            BUS_GET_PCI_BAR_INFO => encode_pci_bar_info(params, bar_offsets),
             MEMSYS_GET_STATIC_CONFIG => {
                 // The BAR1-backed framebuffer has no compression backing or
                 // physical DRAM and L2 cache configuration to advertise.
@@ -181,6 +193,17 @@ fn encode_kernel_interrupt_table(params: &mut [u8]) {
     put_word(params, 16, INVALID_INTERRUPT_VECTOR);
 }
 
+fn encode_pci_bar_info(params: &mut [u8], bar_offsets: [u64; 3]) {
+    let sizes = gb202_bar_sizes();
+    put_word(params, 0, sizes.len() as u32);
+    let rows = params[PCI_BAR_INFO_HEADER_SIZE..].chunks_exact_mut(PCI_BAR_INFO_ROW_SIZE);
+    for (row, (size, offset)) in rows.zip(sizes.into_iter().zip(bar_offsets)) {
+        put_word(row, 4, (size >> 20) as u32);
+        row[8..16].copy_from_slice(&size.to_le_bytes());
+        row[16..24].copy_from_slice(&offset.to_le_bytes());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::PAGE;
@@ -193,22 +216,22 @@ mod tests {
             length: 160,
         };
         put_word(&mut request.data, 88, 0x2080_0a35);
-        assert!(reply(&request, PciIdentity::GB202, 0).is_none());
+        assert!(reply(&request, PciIdentity::GB202, [0; 3], 0).is_none());
 
         put_word(&mut request.data, 88, 0x2080_0a36);
         put_word(&mut request.data, 96, 87);
-        let (response, _) = reply(&request, PciIdentity::GB202, 0).unwrap();
+        let (response, _) = reply(&request, PciIdentity::GB202, [0; 3], 0).unwrap();
         assert_eq!(word(&response, 64), 0x25);
         assert_eq!(word(&response, 56), 32);
 
         put_word(&mut request.data, 96, 88);
-        let (response, _) = reply(&request, PciIdentity::GB202, 0).unwrap();
+        let (response, _) = reply(&request, PciIdentity::GB202, [0; 3], 0).unwrap();
         assert_eq!(word(&response, 64), 0);
         assert_eq!(word(&response, 92), 0x23);
         assert_eq!(&response[120..208], &[0; 88]);
 
         put_word(&mut request.data, 80, 0xc1e0_0000);
-        let (response, _) = reply(&request, PciIdentity::GB202, 0).unwrap();
+        let (response, _) = reply(&request, PciIdentity::GB202, [0; 3], 0).unwrap();
         assert_eq!(word(&response, 64), 0);
         assert_eq!(word(&response, 92), 0x33);
     }
@@ -228,7 +251,7 @@ mod tests {
             put_word(&mut request.data, 96, size as u32);
             request.data[120..120 + size].fill(0xff);
 
-            let (response, status) = reply(&request, PciIdentity::GB202, 6).unwrap();
+            let (response, status) = reply(&request, PciIdentity::GB202, [0; 3], 6).unwrap();
             assert_eq!(status, 0);
             assert_eq!(word(&response, 40), pages as u32);
             assert_eq!(word(&response, 56), (72 + size) as u32);
@@ -255,7 +278,7 @@ mod tests {
         put_word(&mut request.data, 96, 1056);
         request.data[120..1176].fill(0xff);
 
-        let (response, status) = reply(&request, PciIdentity::GB202, 8).unwrap();
+        let (response, status) = reply(&request, PciIdentity::GB202, [0; 3], 8).unwrap();
         assert_eq!(status, 0x56);
         assert_eq!(word(&response, 56), 1128);
         assert_eq!(word(&response, 60), 76);
@@ -282,7 +305,7 @@ mod tests {
         request.data[120..3332].fill(0xff);
 
         put_word(&mut request.data, 120, 0);
-        let (first, status) = reply(&request, PciIdentity::GB202, 10).unwrap();
+        let (first, status) = reply(&request, PciIdentity::GB202, [0; 3], 10).unwrap();
         assert_eq!(status, 0);
         assert_eq!(word(&first, 56), 3284);
         assert_eq!(word(&first, 72), 9);
@@ -297,14 +320,14 @@ mod tests {
         assert!(first[232..3332].iter().all(|&byte| byte == 0));
 
         put_word(&mut request.data, 120, 32);
-        let (later, status) = reply(&request, PciIdentity::GB202, 10).unwrap();
+        let (later, status) = reply(&request, PciIdentity::GB202, [0; 3], 10).unwrap();
         assert_eq!(status, 0);
         assert_eq!(word(&later, 120), 32);
         assert!(later[124..3332].iter().all(|&byte| byte == 0));
 
         for base in [1, 256] {
             put_word(&mut request.data, 120, base);
-            let (invalid, status) = reply(&request, PciIdentity::GB202, 10).unwrap();
+            let (invalid, status) = reply(&request, PciIdentity::GB202, [0; 3], 10).unwrap();
             assert_eq!(status, 0x1f);
             assert_eq!(word(&invalid, 64), 0);
             assert_eq!(word(&invalid, 92), 0x1f);
@@ -325,7 +348,7 @@ mod tests {
         put_word(&mut request.data, 96, 2112);
         request.data[120..2232].fill(0xff);
 
-        let (response, status) = reply(&request, PciIdentity::GB202, 11).unwrap();
+        let (response, status) = reply(&request, PciIdentity::GB202, [0; 3], 11).unwrap();
         assert_eq!(status, 0);
         assert_eq!(word(&response, 56), 2184);
         assert_eq!(word(&response, 72), 10);
@@ -353,7 +376,7 @@ mod tests {
         put_word(&mut request.data, 96, 40);
         request.data[120..160].fill(0xff);
 
-        let (response, status) = reply(&request, PciIdentity::GB202, 12).unwrap();
+        let (response, status) = reply(&request, PciIdentity::GB202, [0; 3], 12).unwrap();
         assert_eq!(status, 0);
         assert_eq!(word(&response, 56), 112);
         assert_eq!(word(&response, 72), 11);

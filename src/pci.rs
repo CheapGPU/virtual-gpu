@@ -56,6 +56,32 @@ struct Bar {
     file_backed: bool,
 }
 
+// In NVIDIA RM aperture order: registers, framebuffer, instance memory.
+const GB202_BARS: [Bar; 3] = [
+    Bar {
+        index: 0,
+        len: GB202_BAR0_SIZE,
+        flags: 0,
+        file_backed: false,
+    },
+    Bar {
+        index: 1,
+        len: GB202_BAR1_SIZE,
+        flags: PREFETCHABLE_MEMORY_64,
+        file_backed: true,
+    },
+    Bar {
+        index: 3,
+        len: 32 * 1024 * 1024,
+        flags: PREFETCHABLE_MEMORY_64,
+        file_backed: true,
+    },
+];
+
+pub(crate) fn gb202_bar_sizes() -> [u64; 3] {
+    GB202_BARS.map(|bar| bar.len)
+}
+
 impl Profile {
     fn bars(self) -> &'static [Bar] {
         match self {
@@ -65,26 +91,7 @@ impl Profile {
                 flags: 0,
                 file_backed: true,
             }],
-            Self::Gb202 => &[
-                Bar {
-                    index: 0,
-                    len: GB202_BAR0_SIZE,
-                    flags: 0,
-                    file_backed: false,
-                },
-                Bar {
-                    index: 1,
-                    len: GB202_BAR1_SIZE,
-                    flags: PREFETCHABLE_MEMORY_64,
-                    file_backed: true,
-                },
-                Bar {
-                    index: 3,
-                    len: 32 * 1024 * 1024,
-                    flags: PREFETCHABLE_MEMORY_64,
-                    file_backed: true,
-                },
-            ],
+            Self::Gb202 => &GB202_BARS,
         }
     }
 }

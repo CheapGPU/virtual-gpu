@@ -358,9 +358,12 @@ impl Gsp {
                     (rpc.reply(&[], result, self.status_sequence), result)
                 }
                 GSP_RM_CONTROL => {
-                    let Some(response) =
-                        rm_control::reply(&rpc, self.pci_identity, self.status_sequence)
-                    else {
+                    let Some(response) = rm_control::reply(
+                        &rpc,
+                        self.pci_identity,
+                        self.static_info.bar_offsets,
+                        self.status_sequence,
+                    ) else {
                         return Ok(());
                     };
                     response
@@ -521,6 +524,7 @@ mod tests {
     const TABLE: usize = 2 * PAGE;
     const COMMAND: usize = 3 * PAGE;
     const STATUS: usize = 7 * PAGE;
+    const GUEST_BAR_OFFSETS: [u64; 3] = [0xc100_0000, 0x8_0000_0000, 0x8_1000_0000];
 
     fn rpc(function: u32, sequence: u32) -> [u8; PAGE] {
         let mut bytes = [0; PAGE];
@@ -570,6 +574,9 @@ mod tests {
         let mut system = rpc(72, 0);
         put_word(&mut system, 32, 0);
         put_word(&mut system, 56, 32 + 936);
+        for (bytes, offset) in system[80..104].chunks_exact_mut(8).zip(GUEST_BAR_OFFSETS) {
+            bytes.copy_from_slice(&offset.to_le_bytes());
+        }
         system[112..120].copy_from_slice(&0x0100u64.to_le_bytes());
         let sum = checksum(&system[..1016]);
         put_word(&mut system, 32, sum);
@@ -742,6 +749,50 @@ mod tests {
     }
 
     #[test]
+    fn reports_pci_bar_sizes_and_guest_offsets_in_rm_order() {
+        let (args, file, dma) = boot_memory(DmaMapFlags::READ | DmaMapFlags::WRITE);
+        let mut gsp = Gsp::boot(&args, &dma, PciIdentity::GB202).unwrap();
+        file.write_all_at(&1u32.to_le_bytes(), (COMMAND + 32) as u64)
+            .unwrap();
+
+        let mut request = rpc(76, 2);
+        put_word(&mut request, 32, 0);
+        put_word(&mut request, 56, 272);
+        put_word(&mut request, 72, 2);
+        put_word(&mut request, 80, INTERNAL_CLIENT);
+        put_word(&mut request, 84, INTERNAL_SUBDEVICE);
+        put_word(&mut request, 88, 0x2080_1803);
+        put_word(&mut request, 96, 200);
+        request[120..320].fill(0xff);
+        let sum = checksum(&request[..320]);
+        put_word(&mut request, 32, sum);
+        file.write_all_at(&request, (6 * PAGE) as u64).unwrap();
+        file.write_all_at(&0u32.to_le_bytes(), (COMMAND + 16) as u64)
+            .unwrap();
+        gsp.write(COMMAND_QUEUE_HEAD, 0, &dma);
+
+        let mut reply = [0; 320];
+        file.read_exact_at(&mut reply, (STATUS + 2 * PAGE) as u64)
+            .unwrap();
+        assert_eq!(word(&reply, 56), 272);
+        assert_eq!(word(&reply, 64), NV_OK);
+        assert_eq!(word(&reply, 88), 0x2080_1803);
+        assert_eq!(word(&reply, 92), NV_OK);
+        assert_eq!(checksum(&reply), 0);
+        let params = &reply[120..];
+        assert_eq!(word(params, 0), 3);
+        assert_eq!(word(params, 4), 0);
+        let rows = params[8..80].chunks_exact(24);
+        for (row, (mib, offset)) in rows.zip([16u32, 256, 32].into_iter().zip(GUEST_BAR_OFFSETS)) {
+            assert_eq!(word(row, 0), 0);
+            assert_eq!(word(row, 4), mib);
+            assert_eq!(double_word(row, 8), u64::from(mib) << 20);
+            assert_eq!(double_word(row, 16), offset);
+        }
+        assert!(params[80..].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
     fn acknowledges_only_writable_trace_crash_buffers() {
         let buffer = BASE + (PAGES * PAGE) as u64;
         let cases = [
@@ -865,7 +916,8 @@ mod tests {
         put_word(&mut request.data, 84, INTERNAL_SUBDEVICE);
         put_word(&mut request.data, 88, 0x2080_0a41);
         put_word(&mut request.data, 96, 8204);
-        let (reply, status) = rm_control::reply(&request, PciIdentity::GB202, 7).unwrap();
+        let (reply, status) =
+            rm_control::reply(&request, PciIdentity::GB202, GUEST_BAR_OFFSETS, 7).unwrap();
         assert_eq!(status, 0);
 
         file.write_all_at(&1u32.to_le_bytes(), (COMMAND + 32) as u64)
