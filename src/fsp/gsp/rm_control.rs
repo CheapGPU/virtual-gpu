@@ -17,6 +17,7 @@ const INTR_GET_KERNEL_TABLE: u32 = 0x2080_0a5c;
 const MEMSYS_GET_STATIC_CONFIG: u32 = 0x2080_0a1c;
 const BUS_GET_PCI_BAR_INFO: u32 = 0x2080_1803;
 const DISPLAY_GET_IP_VERSION: u32 = 0x2080_0a4b;
+const CONF_COMPUTE_GET_STATIC_INFO: u32 = 0x2080_0af3;
 const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
 const NV_ERR_INVALID_CLIENT: u32 = 0x23;
 const NV_ERR_INVALID_OBJECT_HANDLE: u32 = 0x33;
@@ -59,6 +60,8 @@ const PCI_BAR_INFO_HEADER_SIZE: usize = 8;
 const PCI_BAR_INFO_ROW_SIZE: usize = 24;
 // ctrl2080internal.h defines one u32 display IP version.
 const DISPLAY_IP_VERSION_SIZE: usize = 4;
+// ctrl2080internal.h defines two NvBool flags for trusted BAR1 and PCIe access.
+const CONF_COMPUTE_STATIC_INFO_SIZE: usize = 2;
 const FIFO_DEVICES_PER_PAGE: u32 = 32;
 const FIFO_MAX_DEVICES: u32 = 256;
 // ENG_SW and RM_ENGINE_TYPE_SW in NVIDIA 580.196.07.
@@ -93,6 +96,7 @@ pub(super) fn reply(
         MEMSYS_GET_STATIC_CONFIG => MEMSYS_STATIC_CONFIG_SIZE,
         BUS_GET_PCI_BAR_INFO => PCI_BAR_INFO_SIZE,
         DISPLAY_GET_IP_VERSION => DISPLAY_IP_VERSION_SIZE,
+        CONF_COMPUTE_GET_STATIC_INFO => CONF_COMPUTE_STATIC_INFO_SIZE,
         _ => {
             let sequence = word(&rpc.data, RPC_SEQUENCE);
             log::debug!("GSP awaiting handler for RM control {command:#010x}, sequence {sequence}");
@@ -138,6 +142,9 @@ pub(super) fn reply(
                 // physical DRAM and L2 cache configuration to advertise.
                 params[MEMSYS_DISABLE_COMPBIT_BACKING] = 1;
                 params[MEMSYS_DISABLE_POST_L2_COMPRESSION] = 1;
+            }
+            CONF_COMPUTE_GET_STATIC_INFO => {
+                // No protected memory is accessible through BAR1 or PCIe.
             }
             GET_CONSTRUCTED_FALCON_INFO | GET_DEVICE_INFO_TABLE => {
                 // The model exposes neither constructed Falcon engines nor
@@ -241,8 +248,12 @@ mod tests {
     }
 
     #[test]
-    fn returns_empty_discovery_tables_with_the_full_parameter_area() {
-        for (command, size, pages) in [(0x2080_01b0, 1284, 1), (0x2080_0a40, 24580, 7)] {
+    fn returns_zeroed_discovery_parameters_with_exact_lengths() {
+        for (command, size, pages) in [
+            (0x2080_01b0, 1284, 1),
+            (0x2080_0a40, 24580, 7),
+            (0x2080_0af3, 2, 1),
+        ] {
             let mut request = Rpc {
                 data: vec![0; pages * PAGE],
                 length: 72 + size,
@@ -264,7 +275,9 @@ mod tests {
             assert_eq!(word(&response, 88), command);
             assert_eq!(word(&response, 92), 0);
             assert_eq!(word(&response, 96), size as u32);
-            assert!(response[120..120 + size].iter().all(|&byte| byte == 0));
+            assert!(response[120..(120 + size).next_multiple_of(8)]
+                .iter()
+                .all(|&byte| byte == 0));
         }
     }
 
