@@ -20,6 +20,7 @@ use crate::fsp::Mailbox;
 
 const CONFIG_SIZE: usize = 256;
 const PREFETCHABLE_MEMORY_64: u32 = 0x0c;
+pub(crate) const GB202_BAR0_SIZE: u64 = 16 * 1024 * 1024;
 pub(crate) const GB202_BAR1_SIZE: u64 = 256 * 1024 * 1024;
 pub(crate) const PCI_REVISION_ID: u8 = 0;
 
@@ -67,7 +68,7 @@ impl Profile {
             Self::Gb202 => &[
                 Bar {
                     index: 0,
-                    len: 16 * 1024 * 1024,
+                    len: GB202_BAR0_SIZE,
                     flags: 0,
                     file_backed: false,
                 },

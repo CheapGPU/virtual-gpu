@@ -1,13 +1,14 @@
 /* SPDX-License-Identifier: MIT */
 
-use crate::pci::{PciIdentity, PCI_REVISION_ID};
+use crate::pci::{PciIdentity, GB202_BAR0_SIZE, PCI_REVISION_ID};
 
 use super::{
-    put_word, word, Rpc, INTERNAL_CLIENT, INTERNAL_SUBDEVICE, NV_ERR_INVALID_DATA, NV_OK, PAGE,
+    put_word, word, Rpc, INTERNAL_CLIENT, INTERNAL_SUBDEVICE, NV_ERR_INVALID_DATA, NV_OK,
     RPC_SEQUENCE,
 };
 
 const GET_CHIP_INFO: u32 = 0x2080_0a36;
+const GET_USER_REGISTER_ACCESS_MAP: u32 = 0x2080_0a41;
 const NV_ERR_INVALID_CLIENT: u32 = 0x23;
 const NV_ERR_INVALID_OBJECT_HANDLE: u32 = 0x33;
 
@@ -24,12 +25,14 @@ const PCI_DEVICE: usize = 12;
 const PCI_SUBSYSTEM: usize = 16;
 const PCI_REVISION: usize = 20;
 const REGISTER_BASES: usize = 24;
+// The flat access map parameters contain two 4096-byte arrays and three u32s.
+const REGISTER_MAP_PARAMS_SIZE: usize = 8204;
+const BITMAP_SIZE: u32 = (GB202_BAR0_SIZE / 32) as u32;
+// One bit per 32-bit register, all cleared. Regenerate with
+// `head -c 524288 /dev/zero | gzip -n > gb202-register-access-map.gz`.
+const COMPRESSED_REGISTER_MAP: &[u8] = include_bytes!("gb202-register-access-map.gz");
 
-pub(super) fn reply(
-    rpc: &Rpc,
-    pci: PciIdentity,
-    status_sequence: u32,
-) -> Option<([u8; PAGE], u32)> {
+pub(super) fn reply(rpc: &Rpc, pci: PciIdentity, status_sequence: u32) -> Option<(Vec<u8>, u32)> {
     let Some((header, params)) = rpc.payload().split_at_checked(HEADER_SIZE) else {
         return Some((
             rpc.reply(&[], NV_ERR_INVALID_DATA, status_sequence),
@@ -37,13 +40,17 @@ pub(super) fn reply(
         ));
     };
     let command = word(header, COMMAND);
-    if command != GET_CHIP_INFO {
-        let sequence = word(&rpc.data, RPC_SEQUENCE);
-        log::debug!("GSP awaiting handler for RM control {command:#010x}, sequence {sequence}");
-        return None;
-    }
-    if params.len() != CHIP_INFO_SIZE
-        || word(header, PARAMS_SIZE) as usize != CHIP_INFO_SIZE
+    let params_size = match command {
+        GET_CHIP_INFO => CHIP_INFO_SIZE,
+        GET_USER_REGISTER_ACCESS_MAP => REGISTER_MAP_PARAMS_SIZE,
+        _ => {
+            let sequence = word(&rpc.data, RPC_SEQUENCE);
+            log::debug!("GSP awaiting handler for RM control {command:#010x}, sequence {sequence}");
+            return None;
+        }
+    };
+    if params.len() != params_size
+        || word(header, PARAMS_SIZE) as usize != params_size
         || word(header, RPC_FLAGS) & RPC_FLAGS_SERIALIZED != 0
     {
         return Some((
@@ -59,25 +66,41 @@ pub(super) fn reply(
     } else {
         NV_OK
     };
-    let mut body = [0; HEADER_SIZE + CHIP_INFO_SIZE];
+    let mut body = vec![0; HEADER_SIZE + params_size];
     // Preserve the request's fields and leave the reserved word clear.
     body[..32].copy_from_slice(&header[..32]);
     put_word(&mut body, CONTROL_STATUS, status);
     if status == NV_OK {
-        let chip_info = &mut body[HEADER_SIZE..];
-        let pci_id = pci.device_vendor_id();
-        put_word(chip_info, PCI_DEVICE, pci_id);
-        // The fixture mirrors its device and vendor in the subsystem IDs.
-        put_word(chip_info, PCI_SUBSYSTEM, pci_id);
-        put_word(chip_info, PCI_REVISION, u32::from(PCI_REVISION_ID));
-        // Physical RM uses all ones to mark each unavailable register group.
-        chip_info[REGISTER_BASES..].fill(0xff);
+        let params = &mut body[HEADER_SIZE..];
+        match command {
+            GET_CHIP_INFO => encode_chip_info(params, pci),
+            GET_USER_REGISTER_ACCESS_MAP => encode_register_map(params),
+            _ => unreachable!(),
+        }
     }
     Some((rpc.reply(&body, NV_OK, status_sequence), status))
 }
 
+fn encode_chip_info(params: &mut [u8], pci: PciIdentity) {
+    let pci_id = pci.device_vendor_id();
+    put_word(params, PCI_DEVICE, pci_id);
+    // The fixture mirrors its device and vendor in the subsystem IDs.
+    put_word(params, PCI_SUBSYSTEM, pci_id);
+    put_word(params, PCI_REVISION, u32::from(PCI_REVISION_ID));
+    // Physical RM uses all ones to mark each unavailable register group.
+    params[REGISTER_BASES..].fill(0xff);
+}
+
+fn encode_register_map(params: &mut [u8]) {
+    // The model exposes no registers through the user-mode RM interface.
+    put_word(params, 0, BITMAP_SIZE);
+    put_word(params, 4, COMPRESSED_REGISTER_MAP.len() as u32);
+    params[8..8 + COMPRESSED_REGISTER_MAP.len()].copy_from_slice(COMPRESSED_REGISTER_MAP);
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::PAGE;
     use super::*;
 
     #[test]

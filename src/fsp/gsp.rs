@@ -229,17 +229,31 @@ impl Queues {
         dma: &DmaMappings,
         slot: usize,
         command_read_index: usize,
-        record: &[u8; PAGE],
+        record: &[u8],
     ) -> io::Result<usize> {
         let header = self.pages[self.status_page];
         let entries = self.status_entries();
-        let next = (slot + 1) % entries.len();
-        dma.check_write(entries[slot], PAGE)?;
+        let pages = record.len() / PAGE;
+        let read_index = self.status_read_index(dma)?;
+        let available = (read_index + entries.len() - slot - 1) % entries.len();
+        if pages > available {
+            return Err(io::Error::new(
+                ErrorKind::WouldBlock,
+                "GSP status queue is full",
+            ));
+        }
+        let next = (slot + pages) % entries.len();
+        let slots = entries.iter().cycle().skip(slot).take(pages);
+        for &address in slots.clone() {
+            dma.check_write(address, PAGE)?;
+        }
         dma.check_write(header, TX_HEADER_SIZE + size_of::<u32>())?;
 
         // The model owns both headers on the status page. Publish both
-        // indices in one header write after the record is available.
-        dma.write_all(entries[slot], record)?;
+        // indices in one header write after every page of the record is available.
+        for (&address, page) in slots.zip(record.chunks_exact(PAGE)) {
+            dma.write_all(address, page)?;
+        }
         let mut tx = [0; TX_HEADER_SIZE + size_of::<u32>()];
         put_word(&mut tx, 4, ((entries.len() + 1) * PAGE) as u32);
         put_word(&mut tx, 8, PAGE as u32);
@@ -356,14 +370,6 @@ impl Gsp {
                     return Ok(());
                 }
             };
-            let next_status = (self.status_write_index + 1) % self.queues.status_entries().len();
-            if next_status == self.queues.status_read_index(dma)? {
-                return Err(io::Error::new(
-                    ErrorKind::WouldBlock,
-                    "GSP status queue is full",
-                ));
-            }
-
             let next_command =
                 (self.command_read_index + rpc.pages()) % self.queues.command_entries().len();
             self.status_write_index =
@@ -398,7 +404,7 @@ impl Rpc {
         &self.data[RPC_OFFSET + RPC_HEADER_SIZE..RPC_OFFSET + self.length]
     }
 
-    fn guest_system_info_reply(&self, status_sequence: u32) -> ([u8; PAGE], u32) {
+    fn guest_system_info_reply(&self, status_sequence: u32) -> (Vec<u8>, u32) {
         let payload = self.payload();
         let (body, status) = if payload.len() != GUEST_SYSTEM_INFO_SIZE {
             (&[][..], NV_ERR_INVALID_DATA)
@@ -433,12 +439,12 @@ impl Rpc {
         NV_OK
     }
 
-    fn reply(&self, body: &[u8], status: u32, status_sequence: u32) -> [u8; PAGE] {
+    fn reply(&self, body: &[u8], status: u32, status_sequence: u32) -> Vec<u8> {
         // Keep the driver's function and RPC sequence. The status ring uses
         // its own sequence, including the startup event.
-        let mut reply = [0; PAGE];
         let payload = RPC_OFFSET + RPC_HEADER_SIZE;
         let length = RPC_HEADER_SIZE + body.len();
+        let mut reply = vec![0; (RPC_OFFSET + length).next_multiple_of(PAGE)];
         reply[RPC_OFFSET..payload].copy_from_slice(&self.data[RPC_OFFSET..payload]);
         reply[payload..RPC_OFFSET + length].copy_from_slice(body);
         put_word(&mut reply, RPC_OFFSET + 8, length as u32);
@@ -449,9 +455,10 @@ impl Rpc {
     }
 }
 
-fn prepare_status_record(record: &mut [u8; PAGE], length: usize, sequence: u32) {
+fn prepare_status_record(record: &mut [u8], length: usize, sequence: u32) {
+    let pages = record.len() / PAGE;
     put_word(record, 36, sequence);
-    put_word(record, 40, 1);
+    put_word(record, 40, pages as u32);
     let sum = checksum(&record[..(RPC_OFFSET + length).next_multiple_of(8)]);
     put_word(record, 32, sum);
 }
@@ -828,6 +835,69 @@ mod tests {
         assert_eq!(word(&reply, 140), 0);
         assert_eq!(&reply[144..], &[0xff; 64]);
         assert_eq!(checksum(&reply), 0);
+    }
+
+    #[test]
+    fn publishes_the_register_access_map_across_the_status_ring_boundary() {
+        let (args, file, mut dma) = boot_memory(DmaMapFlags::READ | DmaMapFlags::WRITE);
+        let offset = (PAGES * PAGE) as u64;
+        file.set_len(offset + (2 * PAGE) as u64).unwrap();
+        dma.map(
+            DmaMapFlags::READ | DmaMapFlags::WRITE,
+            offset,
+            BASE + offset,
+            (2 * PAGE) as u64,
+            Some(file.try_clone().unwrap()),
+        )
+        .unwrap();
+        let mut queues = Queues::read(&args, &dma).unwrap();
+        queues
+            .pages
+            .extend([BASE + offset, BASE + offset + PAGE as u64]);
+
+        let mut request = Rpc {
+            data: vec![0; 3 * PAGE],
+            length: 8276,
+        };
+        put_word(&mut request.data, 60, 76);
+        put_word(&mut request.data, 72, 10);
+        put_word(&mut request.data, 80, INTERNAL_CLIENT);
+        put_word(&mut request.data, 84, INTERNAL_SUBDEVICE);
+        put_word(&mut request.data, 88, 0x2080_0a41);
+        put_word(&mut request.data, 96, 8204);
+        let (reply, status) = rm_control::reply(&request, PciIdentity::GB202, 7).unwrap();
+        assert_eq!(status, 0);
+
+        file.write_all_at(&1u32.to_le_bytes(), (COMMAND + 32) as u64)
+            .unwrap();
+        assert!(
+            matches!(queues.publish_status(&dma, 3, 1, &reply), Err(err) if err.kind() == ErrorKind::WouldBlock)
+        );
+        let mut flags = [0xff; 44];
+        file.read_exact_at(&mut flags, offset + PAGE as u64)
+            .unwrap();
+        assert_eq!(flags, [0; 44]);
+
+        file.write_all_at(&3u32.to_le_bytes(), (COMMAND + 32) as u64)
+            .unwrap();
+        assert_eq!(queues.publish_status(&dma, 3, 1, &reply).unwrap(), 2);
+        let mut header = [0; 36];
+        file.read_exact_at(&mut header, STATUS as u64).unwrap();
+        assert_eq!(word(&header, 16), 2);
+        assert_eq!(word(&header, 32), 1);
+        let mut wire = vec![0; 3 * PAGE];
+        for (page, physical_page) in wire.chunks_exact_mut(PAGE).zip([11, 8, 9]) {
+            file.read_exact_at(page, (physical_page * PAGE) as u64)
+                .unwrap();
+        }
+        assert_eq!(word(&wire, 36), 7);
+        assert_eq!(word(&wire, 40), 3);
+        assert_eq!(word(&wire, 72), 10);
+        assert_eq!(checksum(&wire[..8328]), 0);
+        assert_eq!(word(&wire, 120), 524288);
+        assert_ne!(word(&wire, 124), 0);
+        assert_eq!(&wire[128..130], &[0x1f, 0x8b]);
+        assert_eq!(&wire[4224..8324], &[0; 4100]);
     }
 
     #[test]
