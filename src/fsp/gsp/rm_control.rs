@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 
+use crate::dma::DmaMappings;
 use crate::pci::{gb202_bar_sizes, PciIdentity, GB202_BAR0_SIZE, PCI_REVISION_ID};
 
 use super::{
-    put_word, word, Rpc, INTERNAL_CLIENT, INTERNAL_SUBDEVICE, NV_ERR_INVALID_DATA,
-    NV_ERR_NOT_SUPPORTED, NV_OK, RPC_SEQUENCE,
+    double_word, put_word, word, Rpc, INTERNAL_CLIENT, INTERNAL_SUBDEVICE, NV_ERR_INVALID_ADDRESS,
+    NV_ERR_INVALID_DATA, NV_ERR_NOT_SUPPORTED, NV_OK, RPC_SEQUENCE,
 };
 
 const GET_CHIP_INFO: u32 = 0x2080_0a36;
@@ -21,6 +22,7 @@ const DISPLAY_GET_IP_VERSION: u32 = 0x2080_0a4b;
 const CONF_COMPUTE_GET_STATIC_INFO: u32 = 0x2080_0af3;
 const BIF_GET_STATIC_INFO: u32 = 0x2080_0aac;
 const CE_GET_FAULT_METHOD_BUFFER_SIZE: u32 = 0x2080_2a08;
+const INIT_USER_SHARED_DATA: u32 = 0x2080_0afe;
 const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
 const NV_ERR_INVALID_CLIENT: u32 = 0x23;
 const NV_ERR_INVALID_OBJECT_HANDLE: u32 = 0x33;
@@ -75,6 +77,11 @@ const CE_FAULT_METHOD_BUFFER_PARAMS_SIZE: usize = 4;
 // CPU-RM requires a positive guest allocation per runqueue. The fixture
 // reserves one base page per buffer to keep that allocation bounded.
 const CE_FAULT_METHOD_BUFFER_BYTES: u32 = 4096;
+// ctrl2080internal.h and cl00de.h in NVIDIA 580.196.07.
+const USER_SHARED_DATA_PARAMS_SIZE: usize = 16;
+const USER_SHARED_DATA_PHYS_ADDR: usize = 8;
+const USER_SHARED_DATA_SIZE: usize = 2608;
+const USER_SHARED_DATA_ALIGNMENT: u64 = 8;
 const FIFO_DEVICES_PER_PAGE: u32 = 32;
 const FIFO_MAX_DEVICES: u32 = 256;
 // NVIDIA 580.196.07's ENG_GR(0), RM_ENGINE_TYPE_GR0 and MC_ENGINE_IDX_GR0.
@@ -96,6 +103,7 @@ pub(super) fn reply(
     rpc: &Rpc,
     pci: PciIdentity,
     bar_offsets: [u64; 3],
+    dma: &DmaMappings,
     status_sequence: u32,
 ) -> Option<(Vec<u8>, u32)> {
     let Some((header, request_params)) = rpc.payload().split_at_checked(HEADER_SIZE) else {
@@ -120,6 +128,7 @@ pub(super) fn reply(
         CONF_COMPUTE_GET_STATIC_INFO => CONF_COMPUTE_STATIC_INFO_SIZE,
         BIF_GET_STATIC_INFO => BIF_STATIC_INFO_SIZE,
         CE_GET_FAULT_METHOD_BUFFER_SIZE => CE_FAULT_METHOD_BUFFER_PARAMS_SIZE,
+        INIT_USER_SHARED_DATA => USER_SHARED_DATA_PARAMS_SIZE,
         _ => {
             let sequence = word(&rpc.data, RPC_SEQUENCE);
             log::debug!("GSP awaiting handler for RM control {command:#010x}, sequence {sequence}");
@@ -148,6 +157,7 @@ pub(super) fn reply(
             FIFO_GET_NUM_CHANNELS if word(request_params, 0) != GRAPHICS_RUNLIST_ID => {
                 NV_ERR_INVALID_ARGUMENT
             }
+            INIT_USER_SHARED_DATA => user_shared_data_status(request_params, dma),
             _ => NV_OK,
         }
     };
@@ -168,6 +178,11 @@ pub(super) fn reply(
             INTR_GET_KERNEL_TABLE => encode_kernel_interrupt_table(params),
             BUS_GET_PCI_BAR_INFO => encode_pci_bar_info(params, bar_offsets),
             CE_GET_FAULT_METHOD_BUFFER_SIZE => put_word(params, 0, CE_FAULT_METHOD_BUFFER_BYTES),
+            INIT_USER_SHARED_DATA => {
+                params[0] = request_params[0];
+                params[USER_SHARED_DATA_PHYS_ADDR..]
+                    .copy_from_slice(&request_params[USER_SHARED_DATA_PHYS_ADDR..]);
+            }
             MEMSYS_GET_STATIC_CONFIG => {
                 // The BAR1-backed framebuffer has no compression backing or
                 // physical DRAM and L2 cache configuration to advertise.
@@ -189,6 +204,23 @@ pub(super) fn reply(
         }
     }
     Some((rpc.reply(&body, NV_OK, status_sequence), status))
+}
+
+fn user_shared_data_status(params: &[u8], dma: &DmaMappings) -> u32 {
+    let address = double_word(params, USER_SHARED_DATA_PHYS_ADDR);
+    match params[0] {
+        0 if address == 0 => NV_OK,
+        1 if address != 0
+            && address.is_multiple_of(USER_SHARED_DATA_ALIGNMENT)
+            && dma.check_write(address, USER_SHARED_DATA_SIZE).is_ok() =>
+        {
+            // CPU-RM already zeroed the data. The fixture produces no telemetry
+            // and holds no mapping beyond this validation.
+            NV_OK
+        }
+        1 => NV_ERR_INVALID_ADDRESS,
+        _ => NV_ERR_INVALID_ARGUMENT,
+    }
 }
 
 fn encode_chip_info(params: &mut [u8], pci: PciIdentity) {
@@ -273,8 +305,80 @@ fn encode_pci_bar_info(params: &mut [u8], bar_offsets: [u64; 3]) {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+
+    use rustix::fs::{memfd_create, MemfdFlags};
+    use vfio_user::DmaMapFlags;
+
     use super::super::PAGE;
     use super::*;
+
+    fn reply_without_dma(rpc: &Rpc, sequence: u32) -> Option<(Vec<u8>, u32)> {
+        reply(
+            rpc,
+            PciIdentity::GB202,
+            [0; 3],
+            &DmaMappings::default(),
+            sequence,
+        )
+    }
+
+    #[test]
+    fn user_shared_data_init_requires_the_complete_writable_buffer() {
+        let file = File::from(memfd_create("gsp-user-data-test", MemfdFlags::CLOEXEC).unwrap());
+        file.set_len(PAGE as u64).unwrap();
+        let writable = 0x1_0020_0000u64;
+        let read_only = writable + PAGE as u64;
+        let too_short = read_only + PAGE as u64;
+        let mut dma = DmaMappings::default();
+        for (address, access, size) in [
+            (writable, DmaMapFlags::WRITE, 2608),
+            (read_only, DmaMapFlags::READ, 2608),
+            (too_short, DmaMapFlags::WRITE, 2607),
+        ] {
+            dma.map(access, 0, address, size, Some(file.try_clone().unwrap()))
+                .unwrap();
+        }
+
+        let mut request = Rpc {
+            data: vec![0; PAGE],
+            length: 88,
+        };
+        put_word(&mut request.data, 60, 76);
+        put_word(&mut request.data, 72, 18);
+        put_word(&mut request.data, 80, INTERNAL_CLIENT);
+        put_word(&mut request.data, 84, INTERNAL_SUBDEVICE);
+        put_word(&mut request.data, 88, 0x2080_0afe);
+        put_word(&mut request.data, 96, 16);
+
+        for (init, address, expected) in [
+            (1, writable, 0),
+            (0, 0, 0),
+            (1, read_only, 0x1e),
+            (1, too_short, 0x1e),
+            (1, writable + 1, 0x1e),
+            (1, 0, 0x1e),
+            (0, writable, 0x1f),
+            (2, writable, 0x1f),
+        ] {
+            request.data[120..128].fill(0xff);
+            request.data[120] = init;
+            request.data[128..136].copy_from_slice(&address.to_le_bytes());
+
+            let (response, status) = reply(&request, PciIdentity::GB202, [0; 3], &dma, 19).unwrap();
+            assert_eq!(status, expected, "init {init}, address {address:#x}");
+            assert_eq!(word(&response, 56), 88);
+            assert_eq!(word(&response, 64), 0);
+            assert_eq!(word(&response, 92), expected);
+            assert_eq!(&response[121..128], &[0; 7]);
+            if expected == 0 {
+                assert_eq!(response[120], init);
+                assert_eq!(double_word(&response, 128), address);
+            } else {
+                assert_eq!(&response[120..136], &[0; 16]);
+            }
+        }
+    }
 
     #[test]
     fn rejects_malformed_chip_info_and_preserves_unknown_controls() {
@@ -283,22 +387,22 @@ mod tests {
             length: 160,
         };
         put_word(&mut request.data, 88, 0x2080_0a35);
-        assert!(reply(&request, PciIdentity::GB202, [0; 3], 0).is_none());
+        assert!(reply_without_dma(&request, 0).is_none());
 
         put_word(&mut request.data, 88, 0x2080_0a36);
         put_word(&mut request.data, 96, 87);
-        let (response, _) = reply(&request, PciIdentity::GB202, [0; 3], 0).unwrap();
+        let (response, _) = reply_without_dma(&request, 0).unwrap();
         assert_eq!(word(&response, 64), 0x25);
         assert_eq!(word(&response, 56), 32);
 
         put_word(&mut request.data, 96, 88);
-        let (response, _) = reply(&request, PciIdentity::GB202, [0; 3], 0).unwrap();
+        let (response, _) = reply_without_dma(&request, 0).unwrap();
         assert_eq!(word(&response, 64), 0);
         assert_eq!(word(&response, 92), 0x23);
         assert_eq!(&response[120..208], &[0; 88]);
 
         put_word(&mut request.data, 80, 0xc1e0_0000);
-        let (response, _) = reply(&request, PciIdentity::GB202, [0; 3], 0).unwrap();
+        let (response, _) = reply_without_dma(&request, 0).unwrap();
         assert_eq!(word(&response, 64), 0);
         assert_eq!(word(&response, 92), 0x33);
     }
@@ -324,7 +428,7 @@ mod tests {
             put_word(&mut request.data, 96, size as u32);
             request.data[120..120 + size].fill(0xff);
 
-            let (response, status) = reply(&request, PciIdentity::GB202, [0; 3], 6).unwrap();
+            let (response, status) = reply_without_dma(&request, 6).unwrap();
             assert_eq!(status, 0);
             assert_eq!(word(&response, 40), pages as u32);
             assert_eq!(word(&response, 56), (72 + size) as u32);
@@ -355,7 +459,7 @@ mod tests {
             put_word(&mut request.data, 96, size as u32);
             request.data[120..120 + size].fill(0xff);
 
-            let (response, status) = reply(&request, PciIdentity::GB202, [0; 3], 8).unwrap();
+            let (response, status) = reply_without_dma(&request, 8).unwrap();
             assert_eq!(status, 0x56);
             assert_eq!(word(&response, 56), (72 + size) as u32);
             assert_eq!(word(&response, 60), 76);
@@ -383,7 +487,7 @@ mod tests {
         request.data[120..3332].fill(0xff);
 
         put_word(&mut request.data, 120, 0);
-        let (first, status) = reply(&request, PciIdentity::GB202, [0; 3], 10).unwrap();
+        let (first, status) = reply_without_dma(&request, 10).unwrap();
         assert_eq!(status, 0);
         assert_eq!(word(&first, 56), 3284);
         assert_eq!(word(&first, 72), 9);
@@ -404,14 +508,14 @@ mod tests {
         assert!(first[332..3332].iter().all(|&byte| byte == 0));
 
         put_word(&mut request.data, 120, 32);
-        let (later, status) = reply(&request, PciIdentity::GB202, [0; 3], 10).unwrap();
+        let (later, status) = reply_without_dma(&request, 10).unwrap();
         assert_eq!(status, 0);
         assert_eq!(word(&later, 120), 32);
         assert!(later[124..3332].iter().all(|&byte| byte == 0));
 
         for base in [1, 256] {
             put_word(&mut request.data, 120, base);
-            let (invalid, status) = reply(&request, PciIdentity::GB202, [0; 3], 10).unwrap();
+            let (invalid, status) = reply_without_dma(&request, 10).unwrap();
             assert_eq!(status, 0x1f);
             assert_eq!(word(&invalid, 64), 0);
             assert_eq!(word(&invalid, 92), 0x1f);
@@ -431,7 +535,7 @@ mod tests {
         put_word(&mut request.data, 96, 8);
 
         put_word(&mut request.data, 124, u32::MAX);
-        let (response, status) = reply(&request, PciIdentity::GB202, [0; 3], 17).unwrap();
+        let (response, status) = reply_without_dma(&request, 17).unwrap();
         assert_eq!(status, 0);
         assert_eq!(word(&response, 56), 80);
         assert_eq!(word(&response, 64), 0);
@@ -440,7 +544,7 @@ mod tests {
         assert_eq!(word(&response, 124), 1);
 
         put_word(&mut request.data, 120, 1);
-        let (response, status) = reply(&request, PciIdentity::GB202, [0; 3], 17).unwrap();
+        let (response, status) = reply_without_dma(&request, 17).unwrap();
         assert_eq!(status, 0x1f);
         assert_eq!(word(&response, 64), 0);
         assert_eq!(word(&response, 92), 0x1f);
@@ -461,7 +565,7 @@ mod tests {
         put_word(&mut request.data, 96, 2112);
         request.data[120..2232].fill(0xff);
 
-        let (response, status) = reply(&request, PciIdentity::GB202, [0; 3], 11).unwrap();
+        let (response, status) = reply_without_dma(&request, 11).unwrap();
         assert_eq!(status, 0);
         assert_eq!(word(&response, 56), 2184);
         assert_eq!(word(&response, 72), 10);
@@ -489,7 +593,7 @@ mod tests {
         put_word(&mut request.data, 96, 40);
         request.data[120..160].fill(0xff);
 
-        let (response, status) = reply(&request, PciIdentity::GB202, [0; 3], 12).unwrap();
+        let (response, status) = reply_without_dma(&request, 12).unwrap();
         assert_eq!(status, 0);
         assert_eq!(word(&response, 56), 112);
         assert_eq!(word(&response, 72), 11);

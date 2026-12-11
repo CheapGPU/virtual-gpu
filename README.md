@@ -91,7 +91,9 @@ that the model's display engine is disabled. `CONF_COMPUTE_GET_STATIC_INFO`
 clears both trusted-access flags for protected memory. `BIF_GET_STATIC_INFO`
 reports a single-function device with no Gen4 capability, C2C link, or GCX
 PMU configuration-space restore. `CE_GET_FAULT_METHOD_BUFFER_SIZE` reports a
-4 KiB fault method buffer for the driver's guest allocations. With
+4 KiB fault method buffer for the driver's guest allocations.
+`INIT_USER_SHARED_DATA` validates the driver's writable telemetry buffer
+and accepts teardown. The fixture preserves the driver's cleared data. With
 `RUST_LOG=vfio_gpu::fsp=debug`, the endpoint
 logs replies and the first unhandled request. Full driver initialization and
 execution of the NVIDIA firmware are tracked in

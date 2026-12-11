@@ -362,6 +362,7 @@ impl Gsp {
                         &rpc,
                         self.pci_identity,
                         self.static_info.bar_offsets,
+                        dma,
                         self.status_sequence,
                     ) else {
                         return Ok(());
@@ -917,7 +918,7 @@ mod tests {
         put_word(&mut request.data, 88, 0x2080_0a41);
         put_word(&mut request.data, 96, 8204);
         let (reply, status) =
-            rm_control::reply(&request, PciIdentity::GB202, GUEST_BAR_OFFSETS, 7).unwrap();
+            rm_control::reply(&request, PciIdentity::GB202, GUEST_BAR_OFFSETS, &dma, 7).unwrap();
         assert_eq!(status, 0);
 
         file.write_all_at(&1u32.to_le_bytes(), (COMMAND + 32) as u64)
