@@ -9,6 +9,7 @@ use super::{
 
 const GET_CHIP_INFO: u32 = 0x2080_0a36;
 const GET_USER_REGISTER_ACCESS_MAP: u32 = 0x2080_0a41;
+const GET_CONSTRUCTED_FALCON_INFO: u32 = 0x2080_01b0;
 const NV_ERR_INVALID_CLIENT: u32 = 0x23;
 const NV_ERR_INVALID_OBJECT_HANDLE: u32 = 0x33;
 
@@ -27,6 +28,8 @@ const PCI_REVISION: usize = 20;
 const REGISTER_BASES: usize = 24;
 // The flat access map parameters contain two 4096-byte arrays and three u32s.
 const REGISTER_MAP_PARAMS_SIZE: usize = 8204;
+// ctrl2080gpu.h defines a 32-bit count followed by 64 five-word records.
+const FALCON_INFO_SIZE: usize = 1284;
 const BITMAP_SIZE: u32 = (GB202_BAR0_SIZE / 32) as u32;
 // One bit per 32-bit register, all cleared. Regenerate with
 // `head -c 524288 /dev/zero | gzip -n > gb202-register-access-map.gz`.
@@ -43,6 +46,7 @@ pub(super) fn reply(rpc: &Rpc, pci: PciIdentity, status_sequence: u32) -> Option
     let params_size = match command {
         GET_CHIP_INFO => CHIP_INFO_SIZE,
         GET_USER_REGISTER_ACCESS_MAP => REGISTER_MAP_PARAMS_SIZE,
+        GET_CONSTRUCTED_FALCON_INFO => FALCON_INFO_SIZE,
         _ => {
             let sequence = word(&rpc.data, RPC_SEQUENCE);
             log::debug!("GSP awaiting handler for RM control {command:#010x}, sequence {sequence}");
@@ -75,6 +79,10 @@ pub(super) fn reply(rpc: &Rpc, pci: PciIdentity, status_sequence: u32) -> Option
         match command {
             GET_CHIP_INFO => encode_chip_info(params, pci),
             GET_USER_REGISTER_ACCESS_MAP => encode_register_map(params),
+            GET_CONSTRUCTED_FALCON_INFO => {
+                // The zero-initialized count describes the model's empty list
+                // of constructed Falcon engines. The table is unused.
+            }
             _ => unreachable!(),
         }
     }
@@ -128,5 +136,30 @@ mod tests {
         let (response, _) = reply(&request, PciIdentity::GB202, 0).unwrap();
         assert_eq!(word(&response, 64), 0);
         assert_eq!(word(&response, 92), 0x33);
+    }
+
+    #[test]
+    fn returns_an_empty_falcon_table_with_the_full_parameter_area() {
+        let mut request = Rpc {
+            data: vec![0; PAGE],
+            length: 1356,
+        };
+        put_word(&mut request.data, 60, 76);
+        put_word(&mut request.data, 72, 5);
+        put_word(&mut request.data, 80, 0xc1e0_0000);
+        put_word(&mut request.data, 84, 0xabcd_2080);
+        put_word(&mut request.data, 88, 0x2080_01b0);
+        put_word(&mut request.data, 96, 1284);
+        request.data[120..1404].fill(0xff);
+
+        let (response, status) = reply(&request, PciIdentity::GB202, 6).unwrap();
+        assert_eq!(status, 0);
+        assert_eq!(word(&response, 56), 1356);
+        assert_eq!(word(&response, 60), 76);
+        assert_eq!(word(&response, 72), 5);
+        assert_eq!(word(&response, 88), 0x2080_01b0);
+        assert_eq!(word(&response, 92), 0);
+        assert_eq!(word(&response, 96), 1284);
+        assert_eq!(&response[120..1404], &[0; 1284]);
     }
 }

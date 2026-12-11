@@ -76,10 +76,11 @@ writable DMA buffer. The model leaves the buffer empty because it generates
 no firmware trace records. `GSP_RM_CONTROL` supports the internal
 `GET_CHIP_INFO` command, which returns the fixture's PCI and subsystem IDs
 and marks unavailable register groups. `GET_USER_REGISTER_ACCESS_MAP` returns
-a bitmap with all user-mode register permissions denied. With
-`RUST_LOG=vfio_gpu::fsp=debug`, the endpoint logs replies and the first
-unhandled request. Full driver initialization and execution of the NVIDIA
-firmware are tracked in
+a bitmap with all user-mode register permissions denied.
+`GET_CONSTRUCTED_FALCON_INFO` reports the model's empty list of constructed
+Falcon engines. With `RUST_LOG=vfio_gpu::fsp=debug`, the endpoint logs
+replies and the first unhandled request. Full driver initialization and
+execution of the NVIDIA firmware are tracked in
 [issue #2](https://github.com/CheapGPU/vfio-gpu/issues/2).
 
 Run `make test` for the DMA mapping, boot queue, mailbox register, and reset tests.
