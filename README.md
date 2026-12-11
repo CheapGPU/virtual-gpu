@@ -109,9 +109,13 @@ logs replies and the first unhandled request. Full driver initialization and
 execution of the NVIDIA firmware are tracked in
 [issue #2](https://github.com/CheapGPU/vfio-gpu/issues/2).
 
-The BAR0 PRAMIN window aliases a selectable 64 KiB segment of the BAR1
-framebuffer. The driver uses that window to write and read its BAR2 bootstrap
-page tables before submitting the root entry to GSP.
+The BAR0 PRAMIN window aliases 2 MiB of the BAR1 framebuffer at a base selected
+in 64 KiB increments. The driver uses that window to write and read its BAR2 bootstrap
+page tables before submitting the root entry to GSP. `UPDATE_BAR_PDE` publishes
+that entry in a reserved framebuffer region. PCI BAR3 uses the resulting GMMU
+v3 tables to translate accesses to framebuffer space or mapped guest memory.
+`INTERNAL_MEMSYS_L2_INVALIDATE_EVICT` accepts the documented cache maintenance
+flags. The fixture reads and writes backing storage directly.
 
 Run `make test` for the DMA mapping, boot queue, mailbox register, and reset tests.
 

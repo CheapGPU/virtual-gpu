@@ -2,6 +2,7 @@
 
 use sha2::{Digest, Sha384};
 
+use crate::bar2::{DIRECTORY_BASE, RESERVED_SIZE};
 use crate::pci::GB202_BAR1_SIZE;
 
 use super::{double_word, invalid, put_word, INTERNAL_CLIENT, INTERNAL_DEVICE, INTERNAL_SUBDEVICE};
@@ -18,10 +19,14 @@ const GID_LENGTH: usize = 32;
 const GID_DATA: usize = 36;
 const FB_REGION_COUNT: usize = 344;
 const FIRST_FB_REGION_LIMIT: usize = 360;
+const RESERVED_FB_REGION_BASE: usize = 408;
+const RESERVED_FB_REGION_LIMIT: usize = 416;
+const RESERVED_FB_REGION_SIZE: usize = 424;
 const FB_LENGTH: usize = 1352;
 const GPU_NAME: usize = 1388;
 const GPU_SHORT_NAME: usize = 1452;
 const GPU_NAME_UTF16: usize = 1516;
+const BAR2_DIRECTORY_BASE: usize = 1672;
 const INTERNAL_CLIENT_OFFSET: usize = 1728;
 const INTERNAL_DEVICE_OFFSET: usize = 1732;
 const INTERNAL_SUBDEVICE_OFFSET: usize = 1736;
@@ -48,11 +53,19 @@ impl StaticInfo {
     pub(super) fn encode(&self) -> [u8; SIZE] {
         let mut data = [0; SIZE];
 
-        // Report one plain framebuffer region backed by the fixture's BAR1.
-        put_word(&mut data, FB_REGION_COUNT, 1);
+        // Describe the whole framebuffer, including GSP's reserved region.
+        put_word(&mut data, FB_REGION_COUNT, 2);
         data[FIRST_FB_REGION_LIMIT..FIRST_FB_REGION_LIMIT + 8]
+            .copy_from_slice(&(DIRECTORY_BASE - 1).to_le_bytes());
+        data[RESERVED_FB_REGION_BASE..RESERVED_FB_REGION_BASE + 8]
+            .copy_from_slice(&DIRECTORY_BASE.to_le_bytes());
+        data[RESERVED_FB_REGION_LIMIT..RESERVED_FB_REGION_LIMIT + 8]
             .copy_from_slice(&(GB202_BAR1_SIZE - 1).to_le_bytes());
+        data[RESERVED_FB_REGION_SIZE..RESERVED_FB_REGION_SIZE + 8]
+            .copy_from_slice(&RESERVED_SIZE.to_le_bytes());
         data[FB_LENGTH..FB_LENGTH + 8].copy_from_slice(&GB202_BAR1_SIZE.to_le_bytes());
+        data[BAR2_DIRECTORY_BASE..BAR2_DIRECTORY_BASE + 8]
+            .copy_from_slice(&DIRECTORY_BASE.to_le_bytes());
 
         data[GPU_NAME..GPU_NAME + NAME.len()].copy_from_slice(NAME.as_bytes());
         data[GPU_SHORT_NAME..GPU_SHORT_NAME + SHORT_NAME.len()]

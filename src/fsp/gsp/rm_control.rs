@@ -28,6 +28,8 @@ const INIT_USER_SHARED_DATA: u32 = 0x2080_0afe;
 const USER_SHARED_DATA_SET_DATA_POLL: u32 = 0x2080_0aff;
 const EVENT_SET_NOTIFICATION: u32 = 0x2080_0301;
 const GMMU_GET_STATIC_INFO: u32 = 0x2080_0a59;
+const MEMSYS_L2_INVALIDATE_EVICT: u32 = 0x2080_0a6c;
+const PERF_GPU_BOOST_SYNC_GET_INFO: u32 = 0x2080_0a80;
 
 // NVIDIA 580.196.07's rpc_gsp_rm_control_v03_00 and flat
 // NV2080_CTRL_INTERNAL_GPU_GET_CHIP_INFO_PARAMS layout.
@@ -95,6 +97,11 @@ const NOTIFICATION_INFO_END: usize = 18;
 // ctrl2080internal.h defines two pairs of fault buffer and shadow metadata sizes.
 const GMMU_STATIC_INFO_SIZE: usize = 16;
 const NON_REPLAYABLE_FAULT_BUFFER_SIZE: usize = 8;
+// ctrl2080internal.h defines one flag word with six valid action bits.
+const L2_INVALIDATE_EVICT_PARAMS_SIZE: usize = 4;
+const L2_INVALIDATE_EVICT_FLAGS: u32 = 0x3f;
+// ctrl2080internal.h aligns the u64 hysteresis interval and two NvBool flags to 8.
+const GPU_BOOST_SYNC_INFO_SIZE: usize = 16;
 const FIFO_DEVICES_PER_PAGE: u32 = 32;
 const FIFO_MAX_DEVICES: u32 = 256;
 // NVIDIA 580.196.07's ENG_GR(0), RM_ENGINE_TYPE_GR0 and MC_ENGINE_IDX_GR0.
@@ -146,6 +153,8 @@ pub(super) fn reply(
         USER_SHARED_DATA_SET_DATA_POLL => USER_SHARED_DATA_POLL_PARAMS_SIZE,
         EVENT_SET_NOTIFICATION => EVENT_NOTIFICATION_PARAMS_SIZE,
         GMMU_GET_STATIC_INFO => GMMU_STATIC_INFO_SIZE,
+        MEMSYS_L2_INVALIDATE_EVICT => L2_INVALIDATE_EVICT_PARAMS_SIZE,
+        PERF_GPU_BOOST_SYNC_GET_INFO => GPU_BOOST_SYNC_INFO_SIZE,
         _ => {
             let sequence = word(&rpc.data, RPC_SEQUENCE);
             log::debug!("GSP awaiting handler for RM control {command:#010x}, sequence {sequence}");
@@ -188,6 +197,11 @@ pub(super) fn reply(
                 NV_ERR_INVALID_ARGUMENT
             }
             INIT_USER_SHARED_DATA => user_shared_data_status(request_params, dma),
+            MEMSYS_L2_INVALIDATE_EVICT
+                if word(request_params, 0) & !L2_INVALIDATE_EVICT_FLAGS != 0 =>
+            {
+                NV_ERR_INVALID_ARGUMENT
+            }
             // The fixture can keep polling off but has no periodic data source.
             USER_SHARED_DATA_SET_DATA_POLL if double_word(request_params, 0) != 0 => {
                 NV_ERR_NOT_SUPPORTED
@@ -234,6 +248,14 @@ pub(super) fn reply(
                 // storage with no confidential-compute shadow metadata.
                 put_word(params, 0, PAGE as u32);
                 put_word(params, NON_REPLAYABLE_FAULT_BUFFER_SIZE, PAGE as u32);
+            }
+            MEMSYS_L2_INVALIDATE_EVICT => {
+                // BAR2 walks the current page tables and writes backing storage
+                // directly, so there are no stale L2 lines to evict.
+                params.copy_from_slice(request_params);
+            }
+            PERF_GPU_BOOST_SYNC_GET_INFO => {
+                // The single-GPU fixture has no SLI boost synchronization.
             }
             MEMSYS_GET_STATIC_CONFIG => {
                 // The BAR1-backed framebuffer has no compression backing or

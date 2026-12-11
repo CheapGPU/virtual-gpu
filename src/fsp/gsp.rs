@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::io::{self, ErrorKind};
 
+use crate::bar2::{Bar2, DIRECTORY_SHIFT, RPC_BAR_TYPE};
 use crate::dma::DmaMappings;
 use crate::pci::PciIdentity;
 
@@ -34,6 +35,7 @@ const RPC_SIGNATURE: u32 = 0x4350_5256;
 const MAX_RPC_PAGES: usize = 16;
 const SET_GUEST_SYSTEM_INFO: u32 = 1;
 const GET_GSP_STATIC_INFO: u32 = 65;
+const UPDATE_BAR_PDE: u32 = 70;
 const GSP_SET_SYSTEM_INFO: u32 = 72;
 const SET_REGISTRY: u32 = 73;
 const GSP_RM_CONTROL: u32 = 76;
@@ -47,6 +49,8 @@ const GUEST_SYSTEM_INFO_SIZE: usize = 6 * size_of::<u32>() + 3 * 256;
 // rpc_init_gsp_trace_crash_buffer_v03_00 has an aligned u64 address, a
 // u32 size, and four bytes of trailing padding.
 const TRACE_CRASH_BUFFER_REQUEST_SIZE: usize = 16;
+// UpdateBarPde_v15_00 packs the type before two aligned u64s.
+const UPDATE_BAR_PDE_SIZE: usize = 24;
 const VGX_VERSION: (u32, u32) = (0x2b, 0x13);
 const NV_OK: u32 = 0;
 const NV_ERR_INVALID_ADDRESS: u32 = 0x1e;
@@ -235,6 +239,7 @@ impl Queues {
         slot: usize,
         command_read_index: usize,
         record: &[u8],
+        bar2_update: Option<(&Bar2, u64)>,
     ) -> io::Result<usize> {
         let header = self.pages[self.status_page];
         let entries = self.status_entries();
@@ -268,7 +273,19 @@ impl Queues {
         put_word(&mut tx, 24, RX_HEADER_OFFSET as u32);
         put_word(&mut tx, 28, PAGE as u32);
         put_word(&mut tx, RX_HEADER_OFFSET, command_read_index as u32);
-        dma.write_all(header, &tx)?;
+        let previous_root = if let Some((bar2, entry)) = bar2_update {
+            let previous = bar2.root()?;
+            bar2.write_root(entry)?;
+            Some((bar2, previous))
+        } else {
+            None
+        };
+        if let Err(error) = dma.write_all(header, &tx) {
+            if let Some((bar2, previous)) = previous_root {
+                bar2.write_root(previous)?;
+            }
+            return Err(error);
+        }
         Ok(next)
     }
 }
@@ -277,6 +294,7 @@ pub(super) struct Gsp {
     queues: Queues,
     static_info: StaticInfo,
     pci_identity: PciIdentity,
+    bar2: Bar2,
     root_client: Option<rm_alloc::RootClient>,
     command_read_index: usize,
     command_sequence: u32,
@@ -290,6 +308,7 @@ impl Gsp {
         args: &[u8; 88],
         dma: &DmaMappings,
         pci_identity: PciIdentity,
+        bar2: Bar2,
     ) -> io::Result<Self> {
         let queues = Queues::read(args, dma)?;
         let (consumed_commands, static_info) = queues.read_boot_commands(dma)?;
@@ -302,12 +321,13 @@ impl Gsp {
         put_word(&mut event, RPC_OFFSET + 8, RPC_HEADER_SIZE as u32);
         put_word(&mut event, RPC_OFFSET + 12, GSP_INIT_DONE);
         prepare_status_record(&mut event, RPC_HEADER_SIZE, 0);
-        let status_write_index = queues.publish_status(dma, 0, consumed_commands, &event)?;
+        let status_write_index = queues.publish_status(dma, 0, consumed_commands, &event, None)?;
         log::debug!("GSP status queue initialized with GSP_INIT_DONE");
         Ok(Self {
             queues,
             static_info,
             pci_identity,
+            bar2,
             root_client: None,
             command_read_index: consumed_commands,
             command_sequence: 2,
@@ -326,7 +346,11 @@ impl Gsp {
         }
     }
 
-    pub(super) fn write(&mut self, offset: u64, value: u32, dma: &DmaMappings) {
+    pub(super) fn bar2(&self) -> &Bar2 {
+        &self.bar2
+    }
+
+    pub(super) fn write(&mut self, offset: u64, value: u32, dma: &DmaMappings) -> bool {
         match offset {
             FALCON_OS => self.os_version = value,
             COMMAND_QUEUE_HEAD => {
@@ -334,8 +358,9 @@ impl Gsp {
                     log::debug!("GSP command queue unavailable: {error}");
                 }
             }
-            _ => {}
+            _ => return false,
         }
+        true
     }
 
     fn service_commands(&mut self, dma: &DmaMappings) -> io::Result<()> {
@@ -350,6 +375,7 @@ impl Gsp {
             let function = rpc.function();
             let rpc_sequence = word(&rpc.data, RPC_SEQUENCE);
             let mut root_client = self.root_client;
+            let mut bar2_update = None;
             let (reply, result) = match function {
                 SET_GUEST_SYSTEM_INFO => rpc.guest_system_info_reply(self.status_sequence),
                 GET_GSP_STATIC_INFO => {
@@ -364,6 +390,17 @@ impl Gsp {
                 INIT_GSP_TRACE_CRASH_BUFFER => {
                     let result = rpc.trace_crash_buffer_status(dma);
                     (rpc.reply(&[], result, self.status_sequence), result)
+                }
+                UPDATE_BAR_PDE => {
+                    let result = self.bar2_entry(rpc.payload(), dma);
+                    let status = match result {
+                        Ok(entry) => {
+                            bar2_update = Some((&self.bar2, entry));
+                            NV_OK
+                        }
+                        Err(status) => status,
+                    };
+                    (rpc.reply(&[], status, self.status_sequence), status)
                 }
                 GSP_RM_CONTROL => {
                     let Some(response) = rm_control::reply(
@@ -396,9 +433,13 @@ impl Gsp {
             };
             let next_command =
                 (self.command_read_index + rpc.pages()) % self.queues.command_entries().len();
-            self.status_write_index =
-                self.queues
-                    .publish_status(dma, self.status_write_index, next_command, &reply)?;
+            self.status_write_index = self.queues.publish_status(
+                dma,
+                self.status_write_index,
+                next_command,
+                &reply,
+                bar2_update,
+            )?;
             self.root_client = root_client;
             self.command_read_index = next_command;
             self.command_sequence = self.command_sequence.wrapping_add(1);
@@ -408,6 +449,20 @@ impl Gsp {
             );
         }
         Ok(())
+    }
+
+    fn bar2_entry(&self, params: &[u8], dma: &DmaMappings) -> Result<u64, u32> {
+        if params.len() != UPDATE_BAR_PDE_SIZE {
+            return Err(NV_ERR_INVALID_DATA);
+        }
+        if word(params, 0) != RPC_BAR_TYPE || double_word(params, 16) != DIRECTORY_SHIFT {
+            return Err(NV_ERR_INVALID_ARGUMENT);
+        }
+        let entry = double_word(params, 8);
+        self.bar2
+            .validate_root(entry, dma)
+            .map_err(|_| NV_ERR_INVALID_ADDRESS)?;
+        Ok(entry)
     }
 }
 
@@ -548,6 +603,16 @@ mod tests {
     const STATUS: usize = 7 * PAGE;
     const GUEST_BAR_OFFSETS: [u64; 3] = [0xc100_0000, 0x8_0000_0000, 0x8_1000_0000];
 
+    fn boot_test_gsp(
+        args: &[u8; 88],
+        dma: &DmaMappings,
+        pci_identity: PciIdentity,
+    ) -> io::Result<Gsp> {
+        let framebuffer = File::from(memfd_create("test-framebuffer", MemfdFlags::CLOEXEC)?);
+        framebuffer.set_len(crate::pci::GB202_BAR1_SIZE)?;
+        Gsp::boot(args, dma, pci_identity, Bar2::new(framebuffer))
+    }
+
     fn rpc(function: u32, sequence: u32) -> [u8; PAGE] {
         let mut bytes = [0; PAGE];
         put_word(&mut bytes, 36, sequence);
@@ -628,7 +693,7 @@ mod tests {
     #[test]
     fn publishes_the_gsp_status_queue_with_a_valid_init_event() {
         let (args, file, dma) = boot_memory(DmaMapFlags::READ | DmaMapFlags::WRITE);
-        let gsp = Gsp::boot(&args, &dma, PciIdentity::GB202).unwrap();
+        let gsp = boot_test_gsp(&args, &dma, PciIdentity::GB202).unwrap();
         assert_eq!(gsp.read(0x1100f4), Some(0x400));
         assert_eq!(gsp.read(0x111388), Some(0x80));
 
@@ -667,7 +732,7 @@ mod tests {
     #[test]
     fn answers_guest_system_info_after_the_driver_makes_room_for_the_reply() {
         let (args, file, dma) = boot_memory(DmaMapFlags::READ | DmaMapFlags::WRITE);
-        let mut gsp = Gsp::boot(&args, &dma, PciIdentity::GB202).unwrap();
+        let mut gsp = boot_test_gsp(&args, &dma, PciIdentity::GB202).unwrap();
         enqueue_guest_system_info(&file, 0x2b);
 
         let mut header = [0; 36];
@@ -706,7 +771,7 @@ mod tests {
     #[test]
     fn guest_system_info_rejects_an_unsupported_version() {
         let (args, file, dma) = boot_memory(DmaMapFlags::READ | DmaMapFlags::WRITE);
-        let mut gsp = Gsp::boot(&args, &dma, PciIdentity::GB202).unwrap();
+        let mut gsp = boot_test_gsp(&args, &dma, PciIdentity::GB202).unwrap();
         enqueue_guest_system_info(&file, 0x2c);
         file.write_all_at(&1u32.to_le_bytes(), (COMMAND + 32) as u64)
             .unwrap();
@@ -723,7 +788,7 @@ mod tests {
     #[test]
     fn returns_the_gb202_static_info_through_the_status_queue() {
         let (args, file, dma) = boot_memory(DmaMapFlags::READ | DmaMapFlags::WRITE);
-        let mut gsp = Gsp::boot(&args, &dma, PciIdentity::GB202).unwrap();
+        let mut gsp = boot_test_gsp(&args, &dma, PciIdentity::GB202).unwrap();
 
         // Consume INIT_DONE, complete SET_GUEST_SYSTEM_INFO, then consume its reply.
         file.write_all_at(&1u32.to_le_bytes(), (COMMAND + 32) as u64)
@@ -756,9 +821,13 @@ mod tests {
         assert_eq!(checksum(&reply), 0);
 
         let info = &reply[80..];
-        assert_eq!(word(info, 344), 1);
-        assert_eq!(double_word(info, 360), 256 * 1024 * 1024 - 1);
+        assert_eq!(word(info, 344), 2);
+        assert_eq!(double_word(info, 360), crate::bar2::DIRECTORY_BASE - 1);
+        assert_eq!(double_word(info, 408), crate::bar2::DIRECTORY_BASE);
+        assert_eq!(double_word(info, 416), 256 * 1024 * 1024 - 1);
+        assert_eq!(double_word(info, 424), crate::bar2::RESERVED_SIZE);
         assert_eq!(double_word(info, 1352), 256 * 1024 * 1024);
+        assert_eq!(double_word(info, 1672), crate::bar2::DIRECTORY_BASE);
         assert_eq!(&info[1388..1412], b"NVIDIA GeForce RTX 5090\0");
         assert_eq!(word(info, 32), 16);
         assert_ne!(&info[36..52], &[0; 16]);
@@ -773,7 +842,7 @@ mod tests {
     #[test]
     fn reports_pci_bar_sizes_and_guest_offsets_in_rm_order() {
         let (args, file, dma) = boot_memory(DmaMapFlags::READ | DmaMapFlags::WRITE);
-        let mut gsp = Gsp::boot(&args, &dma, PciIdentity::GB202).unwrap();
+        let mut gsp = boot_test_gsp(&args, &dma, PciIdentity::GB202).unwrap();
         file.write_all_at(&1u32.to_le_bytes(), (COMMAND + 32) as u64)
             .unwrap();
 
@@ -817,7 +886,7 @@ mod tests {
     #[test]
     fn allocates_the_root_client_only_after_publishing_the_reply() {
         let (args, file, dma) = boot_memory(DmaMapFlags::READ | DmaMapFlags::WRITE);
-        let mut gsp = Gsp::boot(&args, &dma, PciIdentity::GB202).unwrap();
+        let mut gsp = boot_test_gsp(&args, &dma, PciIdentity::GB202).unwrap();
         let client = 0xc123_0001;
         let mut request = rpc(103, 2);
         put_word(&mut request, 32, 0);
@@ -857,6 +926,41 @@ mod tests {
     }
 
     #[test]
+    fn commits_the_bar2_directory_when_its_reply_has_queue_space() {
+        let (args, file, dma) = boot_memory(DmaMapFlags::READ | DmaMapFlags::WRITE);
+        let mut gsp = boot_test_gsp(&args, &dma, PciIdentity::GB202).unwrap();
+        let entry = 0x1002u64;
+        let mut request = rpc(70, 2);
+        put_word(&mut request, 32, 0);
+        put_word(&mut request, 56, 56);
+        put_word(&mut request, 72, 2);
+        put_word(&mut request, 80, 1);
+        request[88..96].copy_from_slice(&entry.to_le_bytes());
+        request[96..104].copy_from_slice(&56u64.to_le_bytes());
+        let sum = checksum(&request[..104]);
+        put_word(&mut request, 32, sum);
+        file.write_all_at(&request, (6 * PAGE) as u64).unwrap();
+        file.write_all_at(&0u32.to_le_bytes(), (COMMAND + 16) as u64)
+            .unwrap();
+
+        assert_eq!(
+            gsp.service_commands(&dma).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        assert_eq!(gsp.bar2.root().unwrap(), 0);
+        file.write_all_at(&1u32.to_le_bytes(), (COMMAND + 32) as u64)
+            .unwrap();
+        gsp.service_commands(&dma).unwrap();
+        assert_eq!(gsp.bar2.root().unwrap(), entry);
+        let mut reply = [0; 80];
+        file.read_exact_at(&mut reply, (STATUS + 2 * PAGE) as u64)
+            .unwrap();
+        assert_eq!(word(&reply, 60), 70);
+        assert_eq!(word(&reply, 64), NV_OK);
+        assert_eq!(checksum(&reply), 0);
+    }
+
+    #[test]
     fn acknowledges_only_writable_trace_crash_buffers() {
         let buffer = BASE + (PAGES * PAGE) as u64;
         let cases = [
@@ -879,7 +983,7 @@ mod tests {
                 Some(file.try_clone().unwrap()),
             )
             .unwrap();
-            let mut gsp = Gsp::boot(&args, &dma, PciIdentity::GB202).unwrap();
+            let mut gsp = boot_test_gsp(&args, &dma, PciIdentity::GB202).unwrap();
             file.write_all_at(&1u32.to_le_bytes(), (COMMAND + 32) as u64)
                 .unwrap();
 
@@ -916,7 +1020,7 @@ mod tests {
             device: 0x1234,
             ..PciIdentity::GB202
         };
-        let mut gsp = Gsp::boot(&args, &dma, pci_identity).unwrap();
+        let mut gsp = boot_test_gsp(&args, &dma, pci_identity).unwrap();
         file.write_all_at(&1u32.to_le_bytes(), (COMMAND + 32) as u64)
             .unwrap();
 
@@ -994,7 +1098,7 @@ mod tests {
         file.write_all_at(&1u32.to_le_bytes(), (COMMAND + 32) as u64)
             .unwrap();
         assert!(
-            matches!(queues.publish_status(&dma, 3, 1, &reply), Err(err) if err.kind() == ErrorKind::WouldBlock)
+            matches!(queues.publish_status(&dma, 3, 1, &reply, None), Err(err) if err.kind() == ErrorKind::WouldBlock)
         );
         let mut flags = [0xff; 44];
         file.read_exact_at(&mut flags, offset + PAGE as u64)
@@ -1003,7 +1107,7 @@ mod tests {
 
         file.write_all_at(&3u32.to_le_bytes(), (COMMAND + 32) as u64)
             .unwrap();
-        assert_eq!(queues.publish_status(&dma, 3, 1, &reply).unwrap(), 2);
+        assert_eq!(queues.publish_status(&dma, 3, 1, &reply, None).unwrap(), 2);
         let mut header = [0; 36];
         file.read_exact_at(&mut header, STATUS as u64).unwrap();
         assert_eq!(word(&header, 16), 2);
@@ -1027,7 +1131,7 @@ mod tests {
     fn rejects_a_read_only_status_queue_without_publishing_state() {
         let (args, file, dma) = boot_memory(DmaMapFlags::READ);
         assert!(
-            matches!(Gsp::boot(&args, &dma, PciIdentity::GB202), Err(e) if e.kind() == ErrorKind::PermissionDenied)
+            matches!(boot_test_gsp(&args, &dma, PciIdentity::GB202), Err(e) if e.kind() == ErrorKind::PermissionDenied)
         );
         let mut status = [0xff; 2 * PAGE];
         file.read_exact_at(&mut status, STATUS as u64).unwrap();
@@ -1040,7 +1144,7 @@ mod tests {
         file.write_all_at(&1u32.to_le_bytes(), (5 * PAGE + 32) as u64)
             .unwrap();
         assert!(
-            matches!(Gsp::boot(&args, &dma, PciIdentity::GB202), Err(e) if e.kind() == ErrorKind::InvalidData)
+            matches!(boot_test_gsp(&args, &dma, PciIdentity::GB202), Err(e) if e.kind() == ErrorKind::InvalidData)
         );
         let mut status = [0xff; 2 * PAGE];
         file.read_exact_at(&mut status, STATUS as u64).unwrap();
