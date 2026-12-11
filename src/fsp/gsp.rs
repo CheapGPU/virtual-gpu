@@ -6,6 +6,7 @@ use std::io::{self, ErrorKind};
 use crate::dma::DmaMappings;
 use crate::pci::PciIdentity;
 
+mod rm_alloc;
 mod rm_control;
 mod static_info;
 use static_info::StaticInfo;
@@ -36,6 +37,7 @@ const GET_GSP_STATIC_INFO: u32 = 65;
 const GSP_SET_SYSTEM_INFO: u32 = 72;
 const SET_REGISTRY: u32 = 73;
 const GSP_RM_CONTROL: u32 = 76;
+const GSP_RM_ALLOC: u32 = 103;
 const INIT_GSP_TRACE_CRASH_BUFFER: u32 = 228;
 const GSP_INIT_DONE: u32 = 0x1001;
 
@@ -272,6 +274,7 @@ pub(super) struct Gsp {
     queues: Queues,
     static_info: StaticInfo,
     pci_identity: PciIdentity,
+    root_client: Option<u32>,
     command_read_index: usize,
     command_sequence: u32,
     status_write_index: usize,
@@ -302,6 +305,7 @@ impl Gsp {
             queues,
             static_info,
             pci_identity,
+            root_client: None,
             command_read_index: consumed_commands,
             command_sequence: 2,
             status_write_index,
@@ -342,6 +346,7 @@ impl Gsp {
             )?;
             let function = rpc.function();
             let rpc_sequence = word(&rpc.data, RPC_SEQUENCE);
+            let mut new_root = None;
             let (reply, result) = match function {
                 SET_GUEST_SYSTEM_INFO => rpc.guest_system_info_reply(self.status_sequence),
                 GET_GSP_STATIC_INFO => {
@@ -369,6 +374,15 @@ impl Gsp {
                     };
                     response
                 }
+                GSP_RM_ALLOC => {
+                    let Some((reply, status, root)) =
+                        rm_alloc::reply(&rpc, self.root_client, self.status_sequence)
+                    else {
+                        return Ok(());
+                    };
+                    new_root = root;
+                    (reply, status)
+                }
                 _ => {
                     log::debug!("GSP awaiting handler for RPC {function}, sequence {rpc_sequence}");
                     return Ok(());
@@ -379,6 +393,9 @@ impl Gsp {
             self.status_write_index =
                 self.queues
                     .publish_status(dma, self.status_write_index, next_command, &reply)?;
+            if new_root.is_some() {
+                self.root_client = new_root;
+            }
             self.command_read_index = next_command;
             self.command_sequence = self.command_sequence.wrapping_add(1);
             self.status_sequence = self.status_sequence.wrapping_add(1);
@@ -791,6 +808,48 @@ mod tests {
             assert_eq!(double_word(row, 16), offset);
         }
         assert!(params[80..].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn allocates_the_root_client_only_after_publishing_the_reply() {
+        let (args, file, dma) = boot_memory(DmaMapFlags::READ | DmaMapFlags::WRITE);
+        let mut gsp = Gsp::boot(&args, &dma, PciIdentity::GB202).unwrap();
+        let client = 0xc123_0001;
+        let mut request = rpc(103, 2);
+        put_word(&mut request, 32, 0);
+        put_word(&mut request, 56, 64);
+        put_word(&mut request, 72, 2);
+        put_word(&mut request, 80, client);
+        put_word(&mut request, 100, 120);
+        let sum = checksum(&request[..112]);
+        put_word(&mut request, 32, sum);
+        file.write_all_at(&request, (6 * PAGE) as u64).unwrap();
+        file.write_all_at(&0u32.to_le_bytes(), (COMMAND + 16) as u64)
+            .unwrap();
+
+        // INIT_DONE fills the available status slot until the driver consumes it.
+        assert_eq!(
+            gsp.service_commands(&dma).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        assert_eq!(gsp.root_client, None);
+        file.write_all_at(&1u32.to_le_bytes(), (COMMAND + 32) as u64)
+            .unwrap();
+        gsp.service_commands(&dma).unwrap();
+        assert_eq!(gsp.root_client, Some(client));
+
+        let mut reply = [0; 232];
+        file.read_exact_at(&mut reply, (STATUS + 2 * PAGE) as u64)
+            .unwrap();
+        assert_eq!(word(&reply, 56), 184);
+        assert_eq!(word(&reply, 60), 103);
+        assert_eq!(word(&reply, 64), 0);
+        assert_eq!(word(&reply, 72), 2);
+        assert_eq!(word(&reply, 96), 0);
+        assert_eq!(word(&reply, 100), 120);
+        assert_eq!(word(&reply, 112), client);
+        assert!(reply[116..].iter().all(|&byte| byte == 0));
+        assert_eq!(checksum(&reply), 0);
     }
 
     #[test]
