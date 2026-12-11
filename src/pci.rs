@@ -11,11 +11,13 @@ use vfio_bindings::bindings::vfio::{
     VFIO_IRQ_INFO_EVENTFD, VFIO_IRQ_INFO_MASKABLE, VFIO_IRQ_SET_ACTION_MASK,
     VFIO_IRQ_SET_ACTION_TRIGGER, VFIO_IRQ_SET_ACTION_UNMASK, VFIO_IRQ_SET_DATA_EVENTFD,
     VFIO_PCI_CONFIG_REGION_INDEX, VFIO_PCI_ERR_IRQ_INDEX, VFIO_PCI_INTX_IRQ_INDEX,
-    VFIO_PCI_MSI_IRQ_INDEX, VFIO_PCI_NUM_IRQS, VFIO_PCI_NUM_REGIONS, VFIO_PCI_REQ_IRQ_INDEX,
-    VFIO_REGION_INFO_FLAG_MMAP, VFIO_REGION_INFO_FLAG_READ, VFIO_REGION_INFO_FLAG_WRITE,
+    VFIO_PCI_MSIX_IRQ_INDEX, VFIO_PCI_MSI_IRQ_INDEX, VFIO_PCI_NUM_IRQS, VFIO_PCI_NUM_REGIONS,
+    VFIO_PCI_REQ_IRQ_INDEX, VFIO_REGION_INFO_FLAG_MMAP, VFIO_REGION_INFO_FLAG_READ,
+    VFIO_REGION_INFO_FLAG_WRITE,
 };
 use vfio_user::{DmaMapFlags, DmaUnmapFlags, IrqInfo, ServerBackend, ServerRegion, SparseArea};
 
+use crate::cx7::{Cx7, MSI_X_PBA, MSI_X_TABLE, MSI_X_VECTORS};
 use crate::dma::DmaMappings;
 use crate::fabric::{GpuEndpoint, SwitchEndpoint};
 use crate::gpu::bar2;
@@ -127,6 +129,7 @@ pub enum Profile {
     Fixture,
     Nvidia(Model),
     Ls10,
+    Cx7,
 }
 
 struct Bar {
@@ -173,6 +176,12 @@ impl Profile {
                 file_backed: true,
             }],
             Self::Nvidia(_) => &NVIDIA_BARS,
+            Self::Cx7 => &[Bar {
+                index: 0,
+                len: Cx7::BAR0_SIZE,
+                flags: MEMORY_64,
+                file_backed: false,
+            }],
             Self::Ls10 => &[Bar {
                 index: 0,
                 len: Ls10::BAR0_SIZE,
@@ -183,9 +192,13 @@ impl Profile {
     }
 }
 
+const VPD_CAP: usize = 0x40;
+const MSIX_CAP: usize = 0x48;
+
 struct PciConfig {
     bytes: [u8; CONFIG_SIZE],
     writable: [u8; CONFIG_SIZE],
+    vpd: Option<Vec<u8>>,
 }
 
 impl PciConfig {
@@ -193,6 +206,7 @@ impl PciConfig {
         let mut config = Self {
             bytes: [0; CONFIG_SIZE],
             writable: [0; CONFIG_SIZE],
+            vpd: matches!(profile, Profile::Cx7).then(cx7_vpd),
         };
         let device_vendor = identity.device_vendor_id().to_le_bytes();
         config.bytes[..4].copy_from_slice(&device_vendor);
@@ -216,6 +230,20 @@ impl PciConfig {
             config.writable[0x42] = 0x01;
             config.writable[0x44..0x4e].fill(0xff);
             config.writable[0x44] = 0xfc;
+        }
+
+        if config.vpd.is_some() {
+            config.bytes[6] = 0x10; // PCI_STATUS_CAP_LIST.
+            config.bytes[0x34] = VPD_CAP as u8;
+            config.bytes[VPD_CAP..VPD_CAP + 2].copy_from_slice(&[0x03, MSIX_CAP as u8]);
+            config.writable[VPD_CAP + 2..VPD_CAP + 4].copy_from_slice(&[0xfc, 0xff]);
+            config.bytes[MSIX_CAP] = 0x11; // MSI-X capability.
+            config.bytes[MSIX_CAP + 2] = (MSI_X_VECTORS - 1) as u8;
+            config.writable[MSIX_CAP + 3] = 0xc0;
+            config.bytes[MSIX_CAP + 4..MSIX_CAP + 8]
+                .copy_from_slice(&(MSI_X_TABLE as u32).to_le_bytes());
+            config.bytes[MSIX_CAP + 8..MSIX_CAP + 12]
+                .copy_from_slice(&(MSI_X_PBA as u32).to_le_bytes());
         }
 
         for bar in profile.bars() {
@@ -242,8 +270,45 @@ impl PciConfig {
             let mask = self.writable[index];
             self.bytes[index] = (self.bytes[index] & !mask) | (value & mask);
         }
+        if let Some(vpd) = &self.vpd {
+            let address = VPD_CAP + 2;
+            if offset < address + 2 && offset + data.len() > address {
+                let request =
+                    u16::from_le_bytes(self.bytes[address..address + 2].try_into().unwrap());
+                // RO VPD fetches a dword and sets the completion flag. Writes
+                // are unsupported because this function has no writeable VPD.
+                if request & 0x8000 == 0 {
+                    let offset = usize::from(request);
+                    let payload = vpd.get(offset..offset + 4).unwrap_or(&[0xff; 4]);
+                    self.bytes[VPD_CAP + 4..VPD_CAP + 8].copy_from_slice(payload);
+                    self.bytes[address + 1] |= 0x80;
+                }
+            }
+        }
         Ok(())
     }
+}
+
+// PCI VPD: identifier, read-only keyword data, checksum, end tag.
+fn cx7_vpd() -> Vec<u8> {
+    let name = b"Virtual ConnectX-7 NVLink Management";
+    let marker = b"MLX:MN=MLNX:SMDL=SW_MNG";
+    let mut vpd = vec![0x82, name.len() as u8, 0];
+    vpd.extend_from_slice(name);
+    vpd.extend_from_slice(&[
+        0x90,
+        (marker.len() + 7) as u8,
+        0,
+        b'V',
+        b'A',
+        marker.len() as u8,
+    ]);
+    vpd.extend_from_slice(marker);
+    vpd.extend_from_slice(b"RV\x01");
+    let checksum = vpd.iter().fold(0u8, |sum, byte| sum.wrapping_sub(*byte));
+    vpd.extend_from_slice(&[checksum, 0x78]);
+    vpd.resize(vpd.len().next_multiple_of(4), 0xff);
+    vpd
 }
 
 pub struct Device {
@@ -253,6 +318,7 @@ pub struct Device {
     bar0_window_base: u32,
     fsp: Option<Mailbox>,
     ls10: Option<Ls10>,
+    cx7: Option<Cx7>,
     dma: DmaMappings,
     interrupts: [Option<File>; VFIO_PCI_NUM_IRQS as usize],
     software_interrupt: SoftwareInterrupt,
@@ -267,6 +333,7 @@ impl Device {
             bar0_window_base: 0,
             fsp: None,
             ls10: matches!(profile, Profile::Ls10).then(Ls10::new),
+            cx7: matches!(profile, Profile::Cx7).then(Cx7::default),
             dma: DmaMappings::default(),
             interrupts: Default::default(),
             software_interrupt: SoftwareInterrupt::default(),
@@ -338,7 +405,9 @@ impl Device {
     pub fn irqs(&self) -> Vec<IrqInfo> {
         (0..VFIO_PCI_NUM_IRQS)
             .map(|index| {
-                let count = if matches!(
+                let count = if index == VFIO_PCI_MSIX_IRQ_INDEX && self.cx7.is_some() {
+                    MSI_X_VECTORS as u32
+                } else if matches!(
                     index,
                     VFIO_PCI_INTX_IRQ_INDEX | VFIO_PCI_ERR_IRQ_INDEX | VFIO_PCI_REQ_IRQ_INDEX
                 ) || (index == VFIO_PCI_MSI_IRQ_INDEX && self.ls10.is_some())
@@ -408,6 +477,10 @@ impl ServerBackend for Device {
             return self.config.read(offset, data);
         }
         self.check_bar(region, offset, data.len())?;
+        if let Some(cx7) = &self.cx7 {
+            cx7.read(offset, data);
+            return Ok(());
+        }
         if let Some(ls10) = &mut self.ls10 {
             ls10.read(offset, data);
             return Ok(());
@@ -466,6 +539,9 @@ impl ServerBackend for Device {
             return self.config.write(offset, data);
         }
         self.check_bar(region, offset, data.len())?;
+        if let Some(cx7) = &mut self.cx7 {
+            return cx7.write(offset, data, &self.dma);
+        }
         if let Some(ls10) = &mut self.ls10 {
             ls10.write(offset, data, &self.dma);
             return Ok(());
@@ -520,6 +596,9 @@ impl ServerBackend for Device {
     }
 
     fn reset(&mut self) -> io::Result<()> {
+        if let Some(cx7) = &mut self.cx7 {
+            cx7.reset();
+        }
         if let Some(ls10) = &mut self.ls10 {
             ls10.reset();
         }
@@ -547,6 +626,12 @@ impl ServerBackend for Device {
         count: u32,
         fds: Vec<File>,
     ) -> io::Result<()> {
+        if let (VFIO_PCI_MSIX_IRQ_INDEX, Some(cx7)) = (index, &mut self.cx7) {
+            if flags & VFIO_IRQ_SET_ACTION_TRIGGER != 0 {
+                return cx7.set_interrupts(start, count, fds);
+            }
+            return Ok(());
+        }
         if flags & VFIO_IRQ_SET_ACTION_TRIGGER != 0 {
             let current = self.interrupts.get_mut(index as usize).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "Invalid PCI interrupt index")

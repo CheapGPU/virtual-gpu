@@ -10,12 +10,14 @@ use std::process::ExitCode;
 use std::sync::{mpsc, Arc};
 use std::thread;
 
+mod cx7;
 mod dma;
 mod fabric;
 mod gpu;
 mod nvswitch;
 mod pci;
 
+use cx7::Cx7;
 use fabric::{HgxH100, GPU_COUNT, SWITCH_COUNT};
 use gpu::Model;
 use nvswitch::Ls10;
@@ -96,6 +98,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             return run_hgx_h100(Path::new(directory));
         }
         [flag, socket] if flag == "--ls10" => (socket, Profile::Ls10, Ls10::IDENTITY),
+        [flag, socket] if flag == "--cx7-bridge" => (socket, Profile::Cx7, Cx7::IDENTITY),
         [socket, vendor, device, class] => {
             let identity = PciIdentity {
                 vendor: parse_hex(vendor)?,
@@ -112,7 +115,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Usage: virtual-gpu SOCKET VENDOR_ID DEVICE_ID CLASS_CODE\n       virtual-gpu --gb202|--gh100|--ls10 SOCKET\n       virtual-gpu --hgx-h100 SOCKET_DIRECTORY",
+                "Usage: virtual-gpu SOCKET VENDOR_ID DEVICE_ID CLASS_CODE\n       virtual-gpu --gb202|--gh100|--ls10|--cx7-bridge SOCKET\n       virtual-gpu --hgx-h100 SOCKET_DIRECTORY",
             )
             .into());
         }

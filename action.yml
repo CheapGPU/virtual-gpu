@@ -1,11 +1,11 @@
 name: Virtual GPU
-description: Test virtual GPUs and NVSwitch with QEMU on a CPU-only Linux runner
+description: Test virtual GPUs, NVSwitch, and CX7 Bridge with QEMU on a CPU-only Linux runner
 inputs:
   profile:
     description: Test scenario (driver or vfio-passthrough)
     default: driver
   model:
-    description: Device model (gb202, gh100, ls10, hgx-h100, or pci)
+    description: Device model (gb202, gh100, ls10, hgx-h100, cx7-bridge, or pci)
     default: gb202
   vendor-id:
     description: PCI vendor ID as four hex digits for the pci model
