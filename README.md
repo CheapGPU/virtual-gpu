@@ -102,7 +102,8 @@ It records the subdevice's `NV01_EVENT_KERNEL_CALLBACK_EX` resume event as
 notification metadata. `EVENT_SET_NOTIFICATION` sets the registered resume
 notifier's action on that subdevice. An active action must be disabled before
 it can be enabled again. Device reset clears the allocation tree and notification
-state. With
+state. `INTERNAL_GMMU_GET_STATIC_INFO` reports one page of storage per fault
+buffer with no confidential-compute shadow metadata. With
 `RUST_LOG=vfio_gpu::fsp=debug`, the endpoint
 logs replies and the first unhandled request. Full driver initialization and
 execution of the NVIDIA firmware are tracked in

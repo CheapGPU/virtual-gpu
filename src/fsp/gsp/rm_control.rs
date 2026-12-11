@@ -7,7 +7,7 @@ use super::rm_alloc::RootClient;
 use super::{
     double_word, put_word, word, Rpc, INTERNAL_CLIENT, INTERNAL_SUBDEVICE, NV_ERR_INVALID_ADDRESS,
     NV_ERR_INVALID_ARGUMENT, NV_ERR_INVALID_CLIENT, NV_ERR_INVALID_DATA,
-    NV_ERR_INVALID_OBJECT_HANDLE, NV_ERR_NOT_SUPPORTED, NV_OK, RPC_SEQUENCE,
+    NV_ERR_INVALID_OBJECT_HANDLE, NV_ERR_NOT_SUPPORTED, NV_OK, PAGE, RPC_SEQUENCE,
 };
 
 const GET_CHIP_INFO: u32 = 0x2080_0a36;
@@ -27,6 +27,7 @@ const CE_GET_FAULT_METHOD_BUFFER_SIZE: u32 = 0x2080_2a08;
 const INIT_USER_SHARED_DATA: u32 = 0x2080_0afe;
 const USER_SHARED_DATA_SET_DATA_POLL: u32 = 0x2080_0aff;
 const EVENT_SET_NOTIFICATION: u32 = 0x2080_0301;
+const GMMU_GET_STATIC_INFO: u32 = 0x2080_0a59;
 
 // NVIDIA 580.196.07's rpc_gsp_rm_control_v03_00 and flat
 // NV2080_CTRL_INTERNAL_GPU_GET_CHIP_INFO_PARAMS layout.
@@ -91,6 +92,9 @@ const EVENT_NOTIFICATION_PARAMS_SIZE: usize = 20;
 const NOTIFICATION_STATE_END: usize = 9;
 const NOTIFICATION_INFO32: usize = 12;
 const NOTIFICATION_INFO_END: usize = 18;
+// ctrl2080internal.h defines two pairs of fault buffer and shadow metadata sizes.
+const GMMU_STATIC_INFO_SIZE: usize = 16;
+const NON_REPLAYABLE_FAULT_BUFFER_SIZE: usize = 8;
 const FIFO_DEVICES_PER_PAGE: u32 = 32;
 const FIFO_MAX_DEVICES: u32 = 256;
 // NVIDIA 580.196.07's ENG_GR(0), RM_ENGINE_TYPE_GR0 and MC_ENGINE_IDX_GR0.
@@ -141,6 +145,7 @@ pub(super) fn reply(
         INIT_USER_SHARED_DATA => USER_SHARED_DATA_PARAMS_SIZE,
         USER_SHARED_DATA_SET_DATA_POLL => USER_SHARED_DATA_POLL_PARAMS_SIZE,
         EVENT_SET_NOTIFICATION => EVENT_NOTIFICATION_PARAMS_SIZE,
+        GMMU_GET_STATIC_INFO => GMMU_STATIC_INFO_SIZE,
         _ => {
             let sequence = word(&rpc.data, RPC_SEQUENCE);
             log::debug!("GSP awaiting handler for RM control {command:#010x}, sequence {sequence}");
@@ -223,6 +228,12 @@ pub(super) fn reply(
                     .copy_from_slice(&request_params[..NOTIFICATION_STATE_END]);
                 params[NOTIFICATION_INFO32..NOTIFICATION_INFO_END]
                     .copy_from_slice(&request_params[NOTIFICATION_INFO32..NOTIFICATION_INFO_END]);
+            }
+            GMMU_GET_STATIC_INFO => {
+                // Reserve one page per ring. This gives CPU-RM positive backing
+                // storage with no confidential-compute shadow metadata.
+                put_word(params, 0, PAGE as u32);
+                put_word(params, NON_REPLAYABLE_FAULT_BUFFER_SIZE, PAGE as u32);
             }
             MEMSYS_GET_STATIC_CONFIG => {
                 // The BAR1-backed framebuffer has no compression backing or
