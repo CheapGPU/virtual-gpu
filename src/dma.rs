@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: MIT */
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::FileExt;
-use std::sync::Arc;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::sync::{Arc, Weak};
 
+use rustix::fs::{fcntl_getfl, OFlags};
 use vfio_user::{DmaMapFlags, DmaUnmapFlags};
 
 #[derive(Clone)]
@@ -16,8 +17,18 @@ struct Mapping {
     file: Option<Arc<File>>,
 }
 
+#[derive(Eq, Hash, PartialEq)]
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+    status_flags: u32,
+}
+
 #[derive(Default)]
-pub struct DmaMappings(BTreeMap<u64, Mapping>);
+pub struct DmaMappings {
+    ranges: BTreeMap<u64, Mapping>,
+    files: HashMap<FileIdentity, Weak<File>>,
+}
 
 fn range_last(address: u64, size: u64) -> Option<u64> {
     address.checked_add(size.checked_sub(1)?)
@@ -30,12 +41,12 @@ impl DmaMappings {
         file_offset: u64,
         address: u64,
         size: u64,
-        mut file: Option<File>,
+        file: Option<File>,
     ) -> io::Result<()> {
         let last = range_last(address, size)
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "Invalid DMA mapping range"))?;
         if self
-            .0
+            .ranges
             .range(..=last)
             .next_back()
             .is_some_and(|(_, mapping)| mapping.last >= address)
@@ -47,37 +58,66 @@ impl DmaMappings {
         }
 
         let readable = flags.contains(DmaMapFlags::READ);
-        if !readable {
-            file = None;
-        }
-        if let Some(file) = &file {
-            let metadata = file.metadata()?;
-            if !metadata.is_file()
-                || !file_offset
-                    .checked_add(size)
-                    .is_some_and(|end| end <= metadata.len())
-            {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "DMA mapping exceeds its backing file",
-                ));
-            }
-        }
-        self.0.insert(
+        let file = if readable {
+            file.map(|file| self.share_file(file, file_offset, size))
+                .transpose()?
+        } else {
+            None
+        };
+        self.ranges.insert(
             address,
             Mapping {
                 last,
                 file_offset: file.as_ref().map_or(0, |_| file_offset),
                 readable,
-                file: file.map(Arc::new),
+                file,
             },
         );
         Ok(())
     }
 
+    fn share_file(&mut self, file: File, offset: u64, size: u64) -> io::Result<Arc<File>> {
+        let metadata = file.metadata()?;
+        if !metadata.is_file()
+            || !offset
+                .checked_add(size)
+                .is_some_and(|end| end <= metadata.len())
+        {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "DMA mapping exceeds its backing file",
+            ));
+        }
+        let flags = fcntl_getfl(&file)?;
+        if flags.contains(OFlags::PATH)
+            || !matches!(flags & OFlags::ACCMODE, OFlags::RDONLY | OFlags::RDWR)
+        {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "DMA backing file is not open for reads",
+            ));
+        }
+
+        // QEMU duplicates its RAM descriptor for each range. Coalesce those
+        // descriptors without relaxing either the file or the range permissions.
+        let identity = FileIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            status_flags: flags.bits(),
+        };
+        let cached = self.files.entry(identity).or_default();
+        if let Some(shared) = cached.upgrade() {
+            return Ok(shared);
+        }
+        let shared = Arc::new(file);
+        *cached = Arc::downgrade(&shared);
+        Ok(shared)
+    }
+
     pub fn unmap(&mut self, flags: DmaUnmapFlags, address: u64, size: u64) -> io::Result<()> {
         if flags == DmaUnmapFlags::UNMAP_ALL && address == 0 && size == 0 {
-            self.0.clear();
+            self.ranges.clear();
+            self.files.clear();
             return Ok(());
         }
         if !flags.is_empty() {
@@ -90,20 +130,20 @@ impl DmaMappings {
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "Invalid DMA unmap range"))?;
         // QEMU's IOMMU listener can invalidate a range across several mappings and holes.
         let first = self
-            .0
+            .ranges
             .range(..address)
             .next_back()
             .filter(|(_, mapping)| mapping.last >= address)
             .map_or(address, |(&start, _)| start);
         let removed: Vec<_> = self
-            .0
+            .ranges
             .range(first..=last)
             .map(|(&start, _)| start)
             .collect();
         for start in removed {
-            let mapping = self.0.remove(&start).unwrap();
+            let mapping = self.ranges.remove(&start).unwrap();
             if start < address {
-                self.0.insert(
+                self.ranges.insert(
                     start,
                     Mapping {
                         last: address - 1,
@@ -113,7 +153,7 @@ impl DmaMappings {
             }
             if mapping.last > last {
                 let right = last + 1;
-                self.0.insert(
+                self.ranges.insert(
                     right,
                     Mapping {
                         file_offset: mapping.file_offset + (right - start),
@@ -122,6 +162,7 @@ impl DmaMappings {
                 );
             }
         }
+        self.files.retain(|_, file| file.strong_count() != 0);
         Ok(())
     }
 
@@ -131,7 +172,7 @@ impl DmaMappings {
         }
         let last = range_last(address, data.len() as u64);
         let (&start, mapping) = self
-            .0
+            .ranges
             .range(..=address)
             .next_back()
             .filter(|(_, mapping)| last.is_some_and(|last| last <= mapping.last))
@@ -152,9 +193,62 @@ impl DmaMappings {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::OpenOptions;
+    use std::os::fd::AsRawFd;
+
     use rustix::fs::{memfd_create, MemfdFlags};
 
     use super::*;
+
+    #[test]
+    fn duplicate_backing_descriptors_keep_independent_offsets_and_lifetimes() {
+        let file = File::from(memfd_create("guest-memory", MemfdFlags::CLOEXEC).unwrap());
+        file.set_len(8192).unwrap();
+        file.write_all_at(b"left", 0).unwrap();
+        file.write_all_at(b"tail", 4096).unwrap();
+        let mut dma = DmaMappings::default();
+        dma.map(
+            DmaMapFlags::READ,
+            0,
+            0x10000,
+            4096,
+            Some(file.try_clone().unwrap()),
+        )
+        .unwrap();
+        dma.map(DmaMapFlags::READ, 4096, 0x11000, 4096, Some(file))
+            .unwrap();
+        let first = dma.ranges[&0x10000].file.as_ref().unwrap();
+        let second = dma.ranges[&0x11000].file.as_ref().unwrap();
+        assert_eq!(first.as_raw_fd(), second.as_raw_fd());
+        let backing = Arc::downgrade(first);
+
+        let mut bytes = [0; 4];
+        dma.read_exact(0x10000, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"left");
+        dma.unmap(DmaUnmapFlags::empty(), 0x10000, 4096).unwrap();
+        assert!(dma.read_exact(0x10000, &mut bytes).is_err());
+        dma.read_exact(0x11000, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"tail");
+        dma.unmap(DmaUnmapFlags::empty(), 0x11000, 4096).unwrap();
+        assert!(backing.upgrade().is_none());
+    }
+
+    #[test]
+    fn a_shared_file_cannot_make_a_write_only_descriptor_readable() {
+        let file = File::from(memfd_create("guest-memory", MemfdFlags::CLOEXEC).unwrap());
+        file.set_len(4096).unwrap();
+        let write_only = OpenOptions::new()
+            .write(true)
+            .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .unwrap();
+        let mut dma = DmaMappings::default();
+        dma.map(DmaMapFlags::READ, 0, 0x10000, 4096, Some(file))
+            .unwrap();
+        let error = dma
+            .map(DmaMapFlags::READ, 0, 0x11000, 4096, Some(write_only))
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    }
 
     #[test]
     fn dma_read_honors_file_offset_bounds_and_unmap() {
