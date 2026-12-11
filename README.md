@@ -5,10 +5,10 @@ device runs in a userspace process. QEMU presents it to a Linux VM over
 [vfio-user](https://www.qemu.org/docs/master/interop/vfio-user.html), and that VM
 can use Linux `vfio-pci` and libvirt to assign it to an inner guest.
 
-The card has configurable PCI vendor, device, and class codes, and a 4 KiB
-memory BAR. Use it to test PCI discovery, IOMMU group handling, and device
-assignment and release. GPU drivers, CUDA, graphics, DMA, and NVLink/Fabric
-Manager are outside the device model.
+The card has configurable PCI vendor, device, and class codes, a 4 KiB
+memory BAR, and one PCI INTx line. Use it to test PCI discovery, IOMMU group
+handling, and device assignment and release. GPU drivers, CUDA, graphics,
+DMA, and NVLink/Fabric Manager are outside the device model.
 
 ## Build
 
@@ -80,9 +80,9 @@ scripts/smoke-test.sh --vendor 10de --device 2b85 --class-code 030000
 
 The script downloads a pinned Ubuntu 26.04 minimal image and boots a temporary
 VM. The VM installs libvirt and runs two attach, boot, and release cycles for a
-card alone in its IOMMU group. It also checks that VFIO rejects a second card
-whose IOMMU group contains an active network device. All VFIO operations run
-inside the temporary VM.
+card alone in its IOMMU group. It checks that the inner guest gets an IRQ in
+each cycle and that VFIO rejects a second card whose IOMMU group contains an
+active network device. All VFIO operations run inside the temporary VM.
 
 To test another PCI identity, supply its codes to the smoke test.
 

@@ -60,6 +60,10 @@ for pci in /sys/bus/pci/devices/*; do
     read -r d < "\$pci/device"
     read -r c < "\$pci/class"
     if [ "\$v:\$d:\$c" = "0x$vendor:0x$device:0x$class" ]; then
+        read -r irq < "\$pci/irq"
+        if [ "\$irq" -gt 0 ]; then
+            echo "VFIO_TEST_CARD_GUEST_IRQ irq=\$irq"
+        fi
         echo "VFIO_TEST_CARD_GUEST_FOUND $vendor:$device class=$class"
     fi
 done
@@ -136,7 +140,8 @@ for cycle in 1 2; do
         elapsed=$((elapsed + 1))
         sleep 1
     done
-    if ! grep -F "VFIO_TEST_CARD_GUEST_FOUND $vendor:$device class=$class" "$positive_logs"; then
+    if ! grep -F "VFIO_TEST_CARD_GUEST_FOUND $vendor:$device class=$class" "$positive_logs" ||
+        ! grep -E '^VFIO_TEST_CARD_GUEST_IRQ irq=[1-9][0-9]*' "$positive_logs"; then
         cat "$positive_logs"
         exit 1
     fi
