@@ -118,7 +118,7 @@ impl Mailbox {
             let words = (self.command_tail / word_size + 1) as usize;
             match boot::BootInputs::read(&self.emem[2..words], dma) {
                 Ok(inputs) => log::debug!(
-                    "COT boot inputs read: FMC {} bytes with matching SHA-384, GSP arguments {} bytes",
+                    "COT boot inputs read: verified FMC P-384 signature ({} bytes), GSP arguments {} bytes",
                     inputs.fmc.len(),
                     inputs.gsp_arguments.len()
                 ),

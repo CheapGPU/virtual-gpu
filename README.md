@@ -62,8 +62,10 @@ packets from the stock driver and returns a response through its message
 queue. For a Chain of Trust request, the model reads the full FMC image and
 GSP boot arguments through QEMU's file-backed DMA mappings. The COT digest
 selects the exact length of supported NVIDIA 580.196.07 GB202 images. The
-model checks the SHA-384 digest of the bytes it read. The request reports an
-invalid FSP state until the model implements FMC authentication and GSP startup.
+model checks the SHA-384 digest of the bytes it read and verifies the P-384
+signature with the published NVIDIA public key paired with that image. The
+request reports an invalid FSP state until FMC execution and GSP startup
+are implemented.
 
 Run `make test` for the DMA mapping, mailbox register, and reset tests. Full NVIDIA driver
 initialization is tracked in [issue #2](https://github.com/CheapGPU/vfio-gpu/issues/2).
