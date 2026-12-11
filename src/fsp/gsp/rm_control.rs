@@ -13,12 +13,14 @@ const GET_CONSTRUCTED_FALCON_INFO: u32 = 0x2080_01b0;
 const NVLINK_GET_DEVICE_INFO: u32 = 0x2080_0a87;
 const GET_DEVICE_INFO_TABLE: u32 = 0x2080_0a40;
 const FIFO_GET_DEVICE_INFO_TABLE: u32 = 0x2080_1112;
+const FIFO_GET_NUM_CHANNELS: u32 = 0x2080_0a61;
 const INTR_GET_KERNEL_TABLE: u32 = 0x2080_0a5c;
 const MEMSYS_GET_STATIC_CONFIG: u32 = 0x2080_0a1c;
 const BUS_GET_PCI_BAR_INFO: u32 = 0x2080_1803;
 const DISPLAY_GET_IP_VERSION: u32 = 0x2080_0a4b;
 const CONF_COMPUTE_GET_STATIC_INFO: u32 = 0x2080_0af3;
 const BIF_GET_STATIC_INFO: u32 = 0x2080_0aac;
+const CE_GET_FAULT_METHOD_BUFFER_SIZE: u32 = 0x2080_2a08;
 const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
 const NV_ERR_INVALID_CLIENT: u32 = 0x23;
 const NV_ERR_INVALID_OBJECT_HANDLE: u32 = 0x33;
@@ -46,6 +48,9 @@ const NVLINK_DEVICE_INFO_SIZE: usize = 1056;
 const DEVICE_INFO_TABLE_SIZE: usize = 24580;
 // The FIFO ABI returns a 12-byte page header and space for 32 100-byte rows.
 const FIFO_DEVICE_INFO_SIZE: usize = 3212;
+const FIFO_DEVICE_ENTRY_SIZE: usize = 100;
+// ctrl2080internal.h defines a u32 runlist ID and a u32 channel count.
+const FIFO_NUM_CHANNELS_PARAMS_SIZE: usize = 8;
 // The interrupt ABI contains a count, 128 16-byte rows and seven aligned u64 masks.
 const KERNEL_INTERRUPT_TABLE_SIZE: usize = 2112;
 // NVIDIA 580.196.07's MC_ENGINE_IDX_GSP and NV_INTR_VECTOR_INVALID.
@@ -65,8 +70,20 @@ const DISPLAY_IP_VERSION_SIZE: usize = 4;
 const CONF_COMPUTE_STATIC_INFO_SIZE: usize = 2;
 // ctrl2080internal.h defines four NvBool bus-interface flags.
 const BIF_STATIC_INFO_SIZE: usize = 4;
+// ctrl2080ce.h defines one u32 size in bytes.
+const CE_FAULT_METHOD_BUFFER_PARAMS_SIZE: usize = 4;
+// CPU-RM requires a positive guest allocation per runqueue. The fixture
+// reserves one base page per buffer to keep that allocation bounded.
+const CE_FAULT_METHOD_BUFFER_BYTES: u32 = 4096;
 const FIFO_DEVICES_PER_PAGE: u32 = 32;
 const FIFO_MAX_DEVICES: u32 = 256;
+// NVIDIA 580.196.07's ENG_GR(0), RM_ENGINE_TYPE_GR0 and MC_ENGINE_IDX_GR0.
+const GRAPHICS_ENGINE_DESCRIPTOR: u32 = 0xd334_df00;
+const GRAPHICS_ENGINE_TYPE: u32 = 1;
+const GRAPHICS_ENGINE_INDEX: u32 = 84;
+const GRAPHICS_RUNLIST_ID: u32 = 0;
+// One logical channel is enough for the fixture's framebuffer accounting.
+const GRAPHICS_RUNLIST_CHANNELS: u32 = 1;
 // ENG_SW and RM_ENGINE_TYPE_SW in NVIDIA 580.196.07.
 const SOFTWARE_ENGINE_DESCRIPTOR: u32 = 0x95a6_f500;
 const SOFTWARE_ENGINE_TYPE: u32 = 0x2d;
@@ -95,12 +112,14 @@ pub(super) fn reply(
         NVLINK_GET_DEVICE_INFO => NVLINK_DEVICE_INFO_SIZE,
         GET_DEVICE_INFO_TABLE => DEVICE_INFO_TABLE_SIZE,
         FIFO_GET_DEVICE_INFO_TABLE => FIFO_DEVICE_INFO_SIZE,
+        FIFO_GET_NUM_CHANNELS => FIFO_NUM_CHANNELS_PARAMS_SIZE,
         INTR_GET_KERNEL_TABLE => KERNEL_INTERRUPT_TABLE_SIZE,
         MEMSYS_GET_STATIC_CONFIG => MEMSYS_STATIC_CONFIG_SIZE,
         BUS_GET_PCI_BAR_INFO => PCI_BAR_INFO_SIZE,
         DISPLAY_GET_IP_VERSION => DISPLAY_IP_VERSION_SIZE,
         CONF_COMPUTE_GET_STATIC_INFO => CONF_COMPUTE_STATIC_INFO_SIZE,
         BIF_GET_STATIC_INFO => BIF_STATIC_INFO_SIZE,
+        CE_GET_FAULT_METHOD_BUFFER_SIZE => CE_FAULT_METHOD_BUFFER_PARAMS_SIZE,
         _ => {
             let sequence = word(&rpc.data, RPC_SEQUENCE);
             log::debug!("GSP awaiting handler for RM control {command:#010x}, sequence {sequence}");
@@ -126,6 +145,9 @@ pub(super) fn reply(
             // CPU-RM interprets this control status as an absent engine.
             NVLINK_GET_DEVICE_INFO | DISPLAY_GET_IP_VERSION => NV_ERR_NOT_SUPPORTED,
             FIFO_GET_DEVICE_INFO_TABLE => fifo_device_info_status(word(request_params, 0)),
+            FIFO_GET_NUM_CHANNELS if word(request_params, 0) != GRAPHICS_RUNLIST_ID => {
+                NV_ERR_INVALID_ARGUMENT
+            }
             _ => NV_OK,
         }
     };
@@ -139,8 +161,13 @@ pub(super) fn reply(
             GET_CHIP_INFO => encode_chip_info(params, pci),
             GET_USER_REGISTER_ACCESS_MAP => encode_register_map(params),
             FIFO_GET_DEVICE_INFO_TABLE => encode_fifo_device_info(params, word(request_params, 0)),
+            FIFO_GET_NUM_CHANNELS => {
+                put_word(params, 0, GRAPHICS_RUNLIST_ID);
+                put_word(params, 4, GRAPHICS_RUNLIST_CHANNELS);
+            }
             INTR_GET_KERNEL_TABLE => encode_kernel_interrupt_table(params),
             BUS_GET_PCI_BAR_INFO => encode_pci_bar_info(params, bar_offsets),
+            CE_GET_FAULT_METHOD_BUFFER_SIZE => put_word(params, 0, CE_FAULT_METHOD_BUFFER_BYTES),
             MEMSYS_GET_STATIC_CONFIG => {
                 // The BAR1-backed framebuffer has no compression backing or
                 // physical DRAM and L2 cache configuration to advertise.
@@ -194,13 +221,34 @@ fn encode_fifo_device_info(params: &mut [u8], base_index: u32) {
         return;
     }
 
-    // CPU-RM expects a final software entry when counting the hardware engines.
-    // Leave host-driven and PBDMA fields clear for this software-only entry.
-    put_word(params, 4, 1);
-    let entry = &mut params[12..112];
-    put_word(entry, 0, SOFTWARE_ENGINE_DESCRIPTOR);
-    put_word(entry, 8, SOFTWARE_ENGINE_TYPE);
-    entry[84..86].copy_from_slice(b"SW");
+    // The graphics entry lets CPU-RM keep its graphics object for framebuffer
+    // accounting. Neither entry exposes host-driven scheduling or PBDMAs.
+    // CPU-RM expects the software entry to follow the hardware entries.
+    let engines = [
+        (
+            GRAPHICS_ENGINE_DESCRIPTOR,
+            GRAPHICS_ENGINE_TYPE,
+            GRAPHICS_ENGINE_INDEX,
+            GRAPHICS_RUNLIST_ID,
+            b"GR",
+        ),
+        (
+            SOFTWARE_ENGINE_DESCRIPTOR,
+            SOFTWARE_ENGINE_TYPE,
+            0,
+            0,
+            b"SW",
+        ),
+    ];
+    put_word(params, 4, engines.len() as u32);
+    let entries = params[12..].chunks_exact_mut(FIFO_DEVICE_ENTRY_SIZE);
+    for (entry, (descriptor, engine_type, engine_index, runlist, name)) in entries.zip(engines) {
+        put_word(entry, 0, descriptor);
+        put_word(entry, 8, engine_type);
+        put_word(entry, 12, runlist);
+        put_word(entry, 32, engine_index);
+        entry[84..86].copy_from_slice(name);
+    }
 }
 
 fn encode_kernel_interrupt_table(params: &mut [u8]) {
@@ -256,12 +304,13 @@ mod tests {
     }
 
     #[test]
-    fn returns_zeroed_discovery_parameters_with_exact_lengths() {
-        for (command, size, pages) in [
-            (0x2080_01b0, 1284, 1),
-            (0x2080_0a40, 24580, 7),
-            (0x2080_0af3, 2, 1),
-            (0x2080_0aac, 4, 1),
+    fn returns_discovery_parameters_with_exact_lengths() {
+        for (command, size, pages, first_word) in [
+            (0x2080_01b0, 1284, 1, 0),
+            (0x2080_0a40, 24580, 7, 0),
+            (0x2080_0af3, 2, 1, 0),
+            (0x2080_0aac, 4, 1, 0),
+            (0x2080_2a08, 4, 1, 4096),
         ] {
             let mut request = Rpc {
                 data: vec![0; pages * PAGE],
@@ -284,7 +333,8 @@ mod tests {
             assert_eq!(word(&response, 88), command);
             assert_eq!(word(&response, 92), 0);
             assert_eq!(word(&response, 96), size as u32);
-            assert!(response[120..(120 + size).next_multiple_of(8)]
+            assert_eq!(word(&response, 120), first_word);
+            assert!(response[124..(120 + size).next_multiple_of(8)]
                 .iter()
                 .all(|&byte| byte == 0));
         }
@@ -319,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn fifo_table_reports_one_software_engine_and_validates_the_page_index() {
+    fn fifo_table_reports_graphics_before_software_and_validates_the_page_index() {
         let mut request = Rpc {
             data: vec![0; PAGE],
             length: 3284,
@@ -338,14 +388,20 @@ mod tests {
         assert_eq!(word(&first, 56), 3284);
         assert_eq!(word(&first, 72), 9);
         assert_eq!(word(&first, 120), 0);
-        assert_eq!(word(&first, 124), 1);
+        assert_eq!(word(&first, 124), 2);
         assert_eq!(first[128], 0);
-        assert_eq!(word(&first, 132), 0x95a6_f500);
-        assert_eq!(word(&first, 140), 0x2d);
+        assert_eq!(word(&first, 132), 0xd334_df00);
+        assert_eq!(word(&first, 140), 1);
+        assert_eq!(word(&first, 164), 84);
         assert_eq!(word(&first, 180), 0);
         assert_eq!(word(&first, 212), 0);
-        assert_eq!(&first[216..219], b"SW\0");
-        assert!(first[232..3332].iter().all(|&byte| byte == 0));
+        assert_eq!(&first[216..219], b"GR\0");
+        assert_eq!(word(&first, 232), 0x95a6_f500);
+        assert_eq!(word(&first, 240), 0x2d);
+        assert_eq!(word(&first, 280), 0);
+        assert_eq!(word(&first, 312), 0);
+        assert_eq!(&first[316..319], b"SW\0");
+        assert!(first[332..3332].iter().all(|&byte| byte == 0));
 
         put_word(&mut request.data, 120, 32);
         let (later, status) = reply(&request, PciIdentity::GB202, [0; 3], 10).unwrap();
@@ -360,6 +416,35 @@ mod tests {
             assert_eq!(word(&invalid, 64), 0);
             assert_eq!(word(&invalid, 92), 0x1f);
         }
+    }
+
+    #[test]
+    fn fifo_channel_count_is_only_available_for_the_graphics_runlist() {
+        let mut request = Rpc {
+            data: vec![0; PAGE],
+            length: 80,
+        };
+        put_word(&mut request.data, 60, 76);
+        put_word(&mut request.data, 80, 0xc1e0_0000);
+        put_word(&mut request.data, 84, 0xabcd_2080);
+        put_word(&mut request.data, 88, 0x2080_0a61);
+        put_word(&mut request.data, 96, 8);
+
+        put_word(&mut request.data, 124, u32::MAX);
+        let (response, status) = reply(&request, PciIdentity::GB202, [0; 3], 17).unwrap();
+        assert_eq!(status, 0);
+        assert_eq!(word(&response, 56), 80);
+        assert_eq!(word(&response, 64), 0);
+        assert_eq!(word(&response, 92), 0);
+        assert_eq!(word(&response, 120), 0);
+        assert_eq!(word(&response, 124), 1);
+
+        put_word(&mut request.data, 120, 1);
+        let (response, status) = reply(&request, PciIdentity::GB202, [0; 3], 17).unwrap();
+        assert_eq!(status, 0x1f);
+        assert_eq!(word(&response, 64), 0);
+        assert_eq!(word(&response, 92), 0x1f);
+        assert_eq!(&response[120..128], &[0; 8]);
     }
 
     #[test]
