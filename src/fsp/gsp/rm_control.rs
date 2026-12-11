@@ -18,6 +18,7 @@ const MEMSYS_GET_STATIC_CONFIG: u32 = 0x2080_0a1c;
 const BUS_GET_PCI_BAR_INFO: u32 = 0x2080_1803;
 const DISPLAY_GET_IP_VERSION: u32 = 0x2080_0a4b;
 const CONF_COMPUTE_GET_STATIC_INFO: u32 = 0x2080_0af3;
+const BIF_GET_STATIC_INFO: u32 = 0x2080_0aac;
 const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
 const NV_ERR_INVALID_CLIENT: u32 = 0x23;
 const NV_ERR_INVALID_OBJECT_HANDLE: u32 = 0x33;
@@ -62,6 +63,8 @@ const PCI_BAR_INFO_ROW_SIZE: usize = 24;
 const DISPLAY_IP_VERSION_SIZE: usize = 4;
 // ctrl2080internal.h defines two NvBool flags for trusted BAR1 and PCIe access.
 const CONF_COMPUTE_STATIC_INFO_SIZE: usize = 2;
+// ctrl2080internal.h defines four NvBool bus-interface flags.
+const BIF_STATIC_INFO_SIZE: usize = 4;
 const FIFO_DEVICES_PER_PAGE: u32 = 32;
 const FIFO_MAX_DEVICES: u32 = 256;
 // ENG_SW and RM_ENGINE_TYPE_SW in NVIDIA 580.196.07.
@@ -97,6 +100,7 @@ pub(super) fn reply(
         BUS_GET_PCI_BAR_INFO => PCI_BAR_INFO_SIZE,
         DISPLAY_GET_IP_VERSION => DISPLAY_IP_VERSION_SIZE,
         CONF_COMPUTE_GET_STATIC_INFO => CONF_COMPUTE_STATIC_INFO_SIZE,
+        BIF_GET_STATIC_INFO => BIF_STATIC_INFO_SIZE,
         _ => {
             let sequence = word(&rpc.data, RPC_SEQUENCE);
             log::debug!("GSP awaiting handler for RM control {command:#010x}, sequence {sequence}");
@@ -145,6 +149,10 @@ pub(super) fn reply(
             }
             CONF_COMPUTE_GET_STATIC_INFO => {
                 // No protected memory is accessible through BAR1 or PCIe.
+            }
+            BIF_GET_STATIC_INFO => {
+                // The single-function fixture has no Gen4 capability, C2C link,
+                // or GCX PMU configuration-space restore.
             }
             GET_CONSTRUCTED_FALCON_INFO | GET_DEVICE_INFO_TABLE => {
                 // The model exposes neither constructed Falcon engines nor
@@ -253,6 +261,7 @@ mod tests {
             (0x2080_01b0, 1284, 1),
             (0x2080_0a40, 24580, 7),
             (0x2080_0af3, 2, 1),
+            (0x2080_0aac, 4, 1),
         ] {
             let mut request = Rpc {
                 data: vec![0; pages * PAGE],

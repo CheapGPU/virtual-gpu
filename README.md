@@ -86,7 +86,9 @@ describes the polled GSP with no routed interrupt vectors.
 `MEMSYS_GET_STATIC_CONFIG` reports an uncompressed framebuffer configuration
 with no physical memory or cache topology. `DISPLAY_GET_IP_VERSION` reports
 that the model's display engine is disabled. `CONF_COMPUTE_GET_STATIC_INFO`
-clears both trusted-access flags for protected memory. With
+clears both trusted-access flags for protected memory. `BIF_GET_STATIC_INFO`
+reports a single-function device with no Gen4 capability, C2C link, or GCX
+PMU configuration-space restore. With
 `RUST_LOG=vfio_gpu::fsp=debug`, the endpoint
 logs replies and the first unhandled request. Full driver initialization and
 execution of the NVIDIA firmware are tracked in
