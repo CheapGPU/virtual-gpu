@@ -2,7 +2,7 @@
 
 use crate::dma::DmaMappings;
 use crate::gpu::bar2::VirtualDirectory;
-use crate::gpu::pci::GB202_BAR1_SIZE;
+use crate::gpu::pci::NVIDIA_FRAMEBUFFER_SIZE;
 
 use super::{
     double_word, word, GMMU_V3_VA_SIZE, NV_ERR_INVALID_ADDRESS, NV_ERR_INVALID_ARGUMENT, PAGE,
@@ -82,7 +82,7 @@ impl GlobalDirectory {
                 VIDEO
                     if address
                         .checked_add(size)
-                        .is_some_and(|end| end <= GB202_BAR1_SIZE) => {}
+                        .is_some_and(|end| end <= NVIDIA_FRAMEBUFFER_SIZE) => {}
                 SYSTEM_NONCOHERENT | SYSTEM_COHERENT
                     if dma.check_read(address, size as usize).is_ok() => {}
                 VIDEO | SYSTEM_NONCOHERENT | SYSTEM_COHERENT => {

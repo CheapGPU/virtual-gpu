@@ -6,6 +6,7 @@ use std::io;
 use crate::dma::DmaMappings;
 use crate::gpu::bar2::Bar2;
 use crate::gpu::pci::PciIdentity;
+use crate::gpu::Model;
 
 mod boot;
 mod gsp;
@@ -18,7 +19,6 @@ const COMMAND_HEAD: u64 = 0x8f2c00;
 const COMMAND_TAIL: u64 = 0x8f2c04;
 const MESSAGE_HEAD: u64 = 0x8f2c80;
 const MESSAGE_TAIL: u64 = 0x8f2c84;
-const BOOT_STATUS: u64 = 0xad00bc;
 const EMEM_OFFSET: u32 = 0xfffc;
 const AUTO_INCREMENT_WRITE: u32 = 1 << 24;
 const AUTO_INCREMENT_READ: u32 = 1 << 25;
@@ -32,6 +32,7 @@ const FSP_NOT_SUPPORTED: u32 = 0xa0;
 const FSP_INVALID_STATE: u32 = 0x9e;
 
 pub struct Mailbox {
+    model: Model,
     pci_identity: PciIdentity,
     framebuffer: File,
     emem: [u32; 256],
@@ -44,8 +45,9 @@ pub struct Mailbox {
 }
 
 impl Mailbox {
-    pub fn new(pci_identity: PciIdentity, framebuffer: File) -> Self {
+    pub fn new(model: Model, pci_identity: PciIdentity, framebuffer: File) -> Self {
         Self {
+            model,
             pci_identity,
             framebuffer,
             emem: [0; 256],
@@ -80,7 +82,7 @@ impl Mailbox {
         Some(match offset {
             // The modeled mailbox is ready after reset. FMC authentication
             // and GSP startup are later device states.
-            BOOT_STATUS => 0xff,
+            offset if offset == self.model.fsp_boot_status_register() => 0xff,
             EMEM_CONTROL => self.control,
             EMEM_DATA => self.emem_word(AUTO_INCREMENT_READ).copied().unwrap_or(0),
             COMMAND_HEAD => self.command_head,
@@ -178,15 +180,16 @@ impl Mailbox {
         if self.gsp.as_ref().is_some_and(gsp::Gsp::is_running) {
             return Err(io::Error::other("GSP has already started"));
         }
-        let inputs = boot::BootInputs::read(payload, dma)?;
+        let inputs = boot::BootInputs::read(self.model, payload, dma)?;
         log::debug!(
-            "COT boot inputs read: verified FMC P-384 signature ({} bytes), GSP arguments {} bytes",
+            "COT boot inputs read: verified FMC signature ({} bytes), GSP arguments {} bytes",
             inputs.fmc.len(),
             inputs.gsp_arguments.len()
         );
         gsp::Gsp::boot(
             &inputs.gsp_arguments,
             dma,
+            self.model,
             self.pci_identity,
             Bar2::new(self.framebuffer.try_clone()?),
         )
@@ -202,9 +205,9 @@ mod tests {
         let framebuffer =
             File::from(memfd_create("test-framebuffer", MemfdFlags::CLOEXEC).unwrap());
         framebuffer
-            .set_len(crate::gpu::pci::GB202_BAR1_SIZE)
+            .set_len(crate::gpu::pci::NVIDIA_FRAMEBUFFER_SIZE)
             .unwrap();
-        Mailbox::new(PciIdentity::GB202, framebuffer)
+        Mailbox::new(Model::Gb202, PciIdentity::GB202, framebuffer)
     }
 
     fn send_command(mailbox: &mut Mailbox, header: u32, command: u32) {
@@ -234,8 +237,9 @@ mod tests {
     #[test]
     fn mailbox_reports_unsupported_capability_and_incomplete_boot() {
         let mut mailbox = mailbox();
-        mailbox.write(BOOT_STATUS, 0, &DmaMappings::default());
-        assert_eq!(mailbox.read(BOOT_STATUS), Some(0xff));
+        let boot_status = Model::Gb202.fsp_boot_status_register();
+        mailbox.write(boot_status, 0, &DmaMappings::default());
+        assert_eq!(mailbox.read(boot_status), Some(0xff));
         send_command(&mut mailbox, 0xe2000000, 0x16);
         expect_response(&mut mailbox, 0x16, 0xa0);
         send_command(&mut mailbox, 0xe2000000, 0x14);

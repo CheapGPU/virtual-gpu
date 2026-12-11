@@ -1,6 +1,12 @@
 #!/bin/sh
 set -eu
 
+case "$1" in
+  gb202) expected='NVIDIA GeForce RTX 5090' ;;
+  gh100) expected='NVIDIA H100 80GB HBM3' ;;
+  *) printf 'Unknown NVIDIA model: %s\n' "$1" >&2; exit 2 ;;
+esac
+
 export DEBIAN_FRONTEND=noninteractive
 kernel=$(uname -r)
 version=580.196.07
@@ -17,10 +23,10 @@ devices=$(timeout 90 nvidia-smi -L) || result=$?
 printf '%s\n' "$devices"
 printf 'nvidia-smi -L exit status: %s\n' "$result"
 if [ "$result" -ne 0 ] || ! printf '%s\n' "$devices" |
-    grep -qE '^GPU [0-9]+: NVIDIA GeForce RTX 5090([[:space:]]|$)'; then
+    grep -qE "^GPU [0-9]+: $expected([[:space:]]|$)"; then
     dmesg --color=never |
         grep -E 'NVRM: (Xid|.*FSP boot|.*WaitForGfwBootOk|.*RmInitAdapter|.*rm_init_adapter)' |
         tail -n 12
-    echo "Expected the stock NVIDIA driver to list an RTX 5090" >&2
+    printf 'Expected the stock NVIDIA driver to list %s\n' "$expected" >&2
     exit 1
 fi

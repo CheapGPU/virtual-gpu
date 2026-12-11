@@ -7,13 +7,13 @@ use std::os::unix::fs::FileExt;
 use rustix::fs::{fallocate, FallocateFlags};
 
 use crate::dma::DmaMappings;
-use crate::gpu::pci::GB202_BAR1_SIZE;
+use crate::gpu::pci::NVIDIA_FRAMEBUFFER_SIZE;
 
 pub(crate) const SIZE: u64 = 32 * 1024 * 1024;
 const PAGE: u64 = 4096;
 // GSP's root page sits in a reserved framebuffer region aligned to large pages.
 pub(crate) const RESERVED_SIZE: u64 = 2 * 1024 * 1024;
-pub(crate) const DIRECTORY_BASE: u64 = GB202_BAR1_SIZE - RESERVED_SIZE;
+pub(crate) const DIRECTORY_BASE: u64 = NVIDIA_FRAMEBUFFER_SIZE - RESERVED_SIZE;
 pub(crate) const DIRECTORY_SHIFT: u64 = 56;
 pub(crate) const RPC_BAR_TYPE: u32 = 1;
 
@@ -333,7 +333,7 @@ fn aperture(entry: u64) -> u64 {
 fn check_framebuffer(address: u64, len: usize) -> io::Result<()> {
     if address
         .checked_add(len as u64)
-        .is_some_and(|end| end <= GB202_BAR1_SIZE)
+        .is_some_and(|end| end <= NVIDIA_FRAMEBUFFER_SIZE)
     {
         return Ok(());
     }
@@ -354,7 +354,7 @@ mod tests {
     #[test]
     fn translates_bar2_to_framebuffer_and_guest_dma() {
         let framebuffer = File::from(memfd_create("bar2-test", MemfdFlags::CLOEXEC).unwrap());
-        framebuffer.set_len(GB202_BAR1_SIZE).unwrap();
+        framebuffer.set_len(NVIDIA_FRAMEBUFFER_SIZE).unwrap();
         let system = File::from(memfd_create("bar2-dma-test", MemfdFlags::CLOEXEC).unwrap());
         system.set_len(PAGE).unwrap();
         let system_address = 0x1_0000_0000;

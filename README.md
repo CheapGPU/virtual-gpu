@@ -4,9 +4,10 @@ Run GPU driver and management software tests in QEMU on a CPU-only Linux host.
 Virtual GPU implements PCI device models in userspace and connects them to QEMU
 through [vfio-user](https://www.qemu.org/docs/master/system/devices/vfio-user.html).
 
-The [GB202 model](docs/gb202.md) presents a GeForce RTX 5090. The `driver` test
+The [GB202 model](docs/gb202.md) presents a GeForce RTX 5090 and the
+[GH100 model](docs/gh100.md) presents an H100 80GB HBM3. The `driver` test
 boots one VM with Ubuntu 26.04, installs the stock NVIDIA 580.196.07 driver,
-and requires `nvidia-smi -L` to enumerate the device. The `vfio-passthrough`
+and requires `nvidia-smi -L` to enumerate the selected device. The `vfio-passthrough`
 test uses an outer VM to assign a device to an inner VM with Linux VFIO and
 libvirt. It covers assignment, release, reattachment, and IOMMU group rejection.
 
@@ -23,7 +24,8 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu
 ```
 
 The smoke test checks the Ubuntu image against its pinned checksum. The VM
-installs packages from the Ubuntu Azure HTTPS archive. To run a nested test,
+installs packages from the Ubuntu Azure HTTPS archive. Add `--model gh100`
+to run the H100 driver test. To run a nested test,
 use `--profile vfio-passthrough --model gb202` for the RTX 5090 layout, or
 `--profile vfio-passthrough --model pci` for the configurable PCI fixture.
 Use `--vendor`, `--device`, and `--class-code` with that fixture.
@@ -36,6 +38,14 @@ to `/dev/kvm`. See the [CI workflow](.github/workflows/ci.yml) for an Ubuntu
 
 ```yaml
 - uses: CheapGPU/virtual-gpu@main
+```
+
+Select the H100 for driver tests with `model: gh100`.
+
+```yaml
+- uses: CheapGPU/virtual-gpu@main
+  with:
+    model: gh100
 ```
 
 For an explicit nested VFIO test with a configurable PCI identity:
@@ -82,12 +92,13 @@ interface in that order.
 | GPU example | Vendor ID | Device ID | Class code |
 | --- | --- | --- | --- |
 | NVIDIA GeForce RTX 5090 | `10de` | `2b85` | `030000` (VGA controller) |
+| NVIDIA H100 80GB HBM3 | `10de` | `2330` | `030200` (3D controller) |
 | NVIDIA T4 | `10de` | `1eb8` | `030200` (3D controller) |
 | AMD Radeon RX 7900 XTX | `1002` | `744c` | `030000` (VGA controller) |
 | AMD Radeon RX 6800 XT | `1002` | `73bf` | `030000` (VGA controller) |
 
 Look up more devices in the
-[NVIDIA Linux driver table](https://download.nvidia.com/XFree86/Linux-x86_64/580.119.02/README/supportedchips.html)
+[NVIDIA Linux driver table](https://download.nvidia.com/XFree86/Linux-x86_64/580.196.07/README/supportedchips.html)
 or the [AMD GPUOpen device table](https://github.com/GPUOpen-Tools/device_info/blob/dff4582fe929ae85e6224a5b4a8761eec4872d18/device_info.cpp).
 
 Multiple models can share a device ID. For a specific card, read its vendor

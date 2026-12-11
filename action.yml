@@ -5,7 +5,7 @@ inputs:
     description: Test scenario (driver or vfio-passthrough)
     default: driver
   model:
-    description: Device model (gb202 or pci)
+    description: Device model (gb202, gh100, or pci)
     default: gb202
   vendor-id:
     description: PCI vendor ID as four hex digits for the pci model

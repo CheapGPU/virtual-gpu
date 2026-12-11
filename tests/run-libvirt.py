@@ -32,8 +32,8 @@ def stop(process):
             process.wait()
 
 
-def start_card(stack, work, gpu_binary, socket, identity, gb202):
-    arguments = ["--gb202", socket] if gb202 else [socket, *identity]
+def start_card(stack, work, gpu_binary, socket, identity, model):
+    arguments = [socket, *identity] if model == "pci" else [f"--{model}", socket]
     process = subprocess.Popen([gpu_binary, *arguments], cwd=work)
     stack.callback(stop, process)
     deadline = time.monotonic() + 5
@@ -77,12 +77,12 @@ def prepare_disks(work, image, script, arguments):
     )
 
 
-def run(work, image, gpu_binary, identity, gb202, driver):
+def run(work, image, gpu_binary, identity, model, driver):
     if driver:
-        prepare_disks(work, image, "gb202-driver-guest.sh", [])
+        prepare_disks(work, image, "nvidia-driver-guest.sh", [model])
     else:
         prepare_disks(work, image, "libvirt-guest.sh",
-                      [*identity, "gb202" if gb202 else "generic"])
+                      [*identity, "gb202" if model == "gb202" else "generic"])
 
     qemu = [
         "qemu-system-x86_64",
@@ -101,7 +101,7 @@ def run(work, image, gpu_binary, identity, gb202, driver):
     with contextlib.ExitStack() as stack:
         for i in ((1,) if driver else (1, 2)):
             socket = f"card{i}.sock"
-            start_card(stack, work, gpu_binary, socket, identity, gb202)
+            start_card(stack, work, gpu_binary, socket, identity, model)
             bus = f"root{i}"
             qemu += ["-device", f"pcie-root-port,id={bus},chassis={i},slot={i}"]
             if i == 2:
@@ -134,24 +134,25 @@ def main():
     parser.add_argument("--gpu-binary", type=pathlib.Path, required=True,
                         help="path to the virtual-gpu executable")
     parser.add_argument("--profile", choices=("driver", "vfio-passthrough"), default="driver")
-    parser.add_argument("--model", choices=("gb202", "pci"), default="gb202")
+    parser.add_argument("--model", choices=("gb202", "gh100", "pci"), default="gb202")
     parser.add_argument("--vendor", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--device", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--class-code", type=lambda x: pci_hex(x, 6))
     args = parser.parse_args()
     driver = args.profile == "driver"
-    gb202 = args.model == "gb202"
-    if driver and not gb202:
-        parser.error("the driver profile requires the gb202 model")
-    if gb202 and any((args.vendor, args.device, args.class_code)):
-        parser.error("the gb202 model supplies its own PCI identity")
-    identity = (["10de", "2b85", "030000"] if gb202 else
+    if driver and args.model == "pci":
+        parser.error("the driver profile requires an NVIDIA GPU model")
+    if not driver and args.model == "gh100":
+        parser.error("the gh100 model supports the driver profile")
+    if args.model != "pci" and any((args.vendor, args.device, args.class_code)):
+        parser.error(f"the {args.model} model supplies its own PCI identity")
+    identity = (["10de", "2b85", "030000"] if args.model == "gb202" else
                 [args.vendor or "10de", args.device or "1ff2", args.class_code or "030200"])
     image = args.image.resolve(strict=True)
     gpu_binary = args.gpu_binary.resolve(strict=True)
     scratch = ROOT / ".work"
     with tempfile.TemporaryDirectory(prefix="vm-", dir=scratch) as tmp:
-        run(pathlib.Path(tmp), image, gpu_binary, identity, gb202, driver)
+        run(pathlib.Path(tmp), image, gpu_binary, identity, args.model, driver)
 
 
 if __name__ == "__main__":

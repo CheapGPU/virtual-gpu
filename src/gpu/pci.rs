@@ -19,11 +19,12 @@ use vfio_user::{DmaMapFlags, DmaUnmapFlags, IrqInfo, ServerBackend, ServerRegion
 use crate::dma::DmaMappings;
 use crate::gpu::bar2;
 use crate::gpu::fsp::Mailbox;
+use crate::gpu::Model;
 
 const CONFIG_SIZE: usize = 256;
 const PREFETCHABLE_MEMORY_64: u32 = 0x0c;
-pub(crate) const GB202_BAR0_SIZE: u64 = 16 * 1024 * 1024;
-pub(crate) const GB202_BAR1_SIZE: u64 = 256 * 1024 * 1024;
+pub(crate) const NVIDIA_BAR0_SIZE: u64 = 16 * 1024 * 1024;
+pub(crate) const NVIDIA_FRAMEBUFFER_SIZE: u64 = 256 * 1024 * 1024;
 // NVIDIA's GB202 XAL window register and GM107 PRAMIN aperture.
 const BAR0_WINDOW_BASE_REGISTER: u64 = 0x10fd40;
 const BAR0_WINDOW_BASE_MASK: u32 = (1 << 23) - 1;
@@ -121,7 +122,7 @@ impl PciIdentity {
 #[derive(Clone, Copy)]
 pub enum Profile {
     Fixture,
-    Gb202,
+    Nvidia(Model),
 }
 
 struct Bar {
@@ -132,16 +133,16 @@ struct Bar {
 }
 
 // In NVIDIA RM aperture order: registers, framebuffer, instance memory.
-const GB202_BARS: [Bar; 3] = [
+const NVIDIA_BARS: [Bar; 3] = [
     Bar {
         index: 0,
-        len: GB202_BAR0_SIZE,
+        len: NVIDIA_BAR0_SIZE,
         flags: 0,
         file_backed: false,
     },
     Bar {
         index: 1,
-        len: GB202_BAR1_SIZE,
+        len: NVIDIA_FRAMEBUFFER_SIZE,
         flags: PREFETCHABLE_MEMORY_64,
         file_backed: true,
     },
@@ -154,8 +155,8 @@ const GB202_BARS: [Bar; 3] = [
     },
 ];
 
-pub(crate) fn gb202_bar_sizes() -> [u64; 3] {
-    GB202_BARS.map(|bar| bar.len)
+pub(crate) fn nvidia_bar_sizes() -> [u64; 3] {
+    NVIDIA_BARS.map(|bar| bar.len)
 }
 
 impl Profile {
@@ -167,7 +168,7 @@ impl Profile {
                 flags: 0,
                 file_backed: true,
             }],
-            Self::Gb202 => &GB202_BARS,
+            Self::Nvidia(_) => &NVIDIA_BARS,
         }
     }
 }
@@ -178,7 +179,7 @@ struct PciConfig {
 }
 
 impl PciConfig {
-    fn new(identity: PciIdentity, bars: &[Bar]) -> Self {
+    fn new(identity: PciIdentity, profile: Profile) -> Self {
         let mut config = Self {
             bytes: [0; CONFIG_SIZE],
             writable: [0; CONFIG_SIZE],
@@ -188,13 +189,16 @@ impl PciConfig {
         config.bytes[8] = PCI_REVISION_ID;
         config.bytes[0x09..0x0c].copy_from_slice(&identity.class.to_le_bytes()[..3]);
         config.bytes[0x2c..0x30].copy_from_slice(&device_vendor);
+        if let Profile::Nvidia(model) = profile {
+            config.bytes[0x2e..0x30].copy_from_slice(&model.subsystem_id(identity).to_le_bytes());
+        }
         config.bytes[0x3d] = 1; // INTA.
 
         config.writable[4..6].copy_from_slice(&0x07ffu16.to_le_bytes());
         config.writable[0x0c..0x0e].fill(0xff);
         config.writable[0x3c] = 0xff;
 
-        for bar in bars {
+        for bar in profile.bars() {
             let first = 0x10 + bar.index * 4;
             let width = if bar.flags == PREFETCHABLE_MEMORY_64 {
                 8
@@ -241,7 +245,7 @@ impl Device {
     pub fn new(profile: Profile, identity: PciIdentity) -> io::Result<Self> {
         let mut device = Self {
             profile,
-            config: PciConfig::new(identity, profile.bars()),
+            config: PciConfig::new(identity, profile),
             bars: Default::default(),
             bar0_window_base: 0,
             fsp: None,
@@ -255,8 +259,8 @@ impl Device {
             file.set_len(bar.len)?;
             device.bars[bar.index] = Some(file);
         }
-        if let Some(framebuffer) = &device.bars[1] {
-            device.fsp = Some(Mailbox::new(identity, framebuffer.try_clone()?));
+        if let (Profile::Nvidia(model), Some(framebuffer)) = (profile, &device.bars[1]) {
+            device.fsp = Some(Mailbox::new(model, identity, framebuffer.try_clone()?));
         }
         device.reset()?;
         Ok(device)
@@ -412,9 +416,8 @@ impl ServerBackend for Device {
         }
 
         data.fill(0);
-        if region == 0 && self.fsp.is_some() {
-            // PMC_BOOT_0 and PMC_BOOT_42 from NVIDIA's published nv_ref.h.
-            for (address, value) in [(0, 0x1b2000a1u32), (0xa00, 0x1b2a1000)] {
+        if let (0, Profile::Nvidia(model)) = (region, self.profile) {
+            for (address, value) in model.boot_registers() {
                 for (index, byte) in value.to_le_bytes().into_iter().enumerate() {
                     if let Some(position) = (address + index as u64).checked_sub(offset) {
                         if let Some(target) = data.get_mut(position as usize) {
@@ -545,7 +548,7 @@ mod tests {
         use std::os::fd::OwnedFd;
         use std::os::unix::net::UnixStream;
 
-        let mut device = Device::new(Profile::Gb202, PciIdentity::GB202).unwrap();
+        let mut device = Device::new(Profile::Nvidia(Model::Gb202), PciIdentity::GB202).unwrap();
         let (output, mut input) = UnixStream::pair().unwrap();
         input.set_nonblocking(true).unwrap();
         device
@@ -595,7 +598,7 @@ mod tests {
 
     #[test]
     fn gb202_reset_clears_framebuffer_and_pramin_window() {
-        let mut device = Device::new(Profile::Gb202, PciIdentity::GB202).unwrap();
+        let mut device = Device::new(Profile::Nvidia(Model::Gb202), PciIdentity::GB202).unwrap();
         device.region_write(1, 0, b"BAR1").unwrap();
         device
             .region_write(0, BAR0_WINDOW_BASE_REGISTER, &1u32.to_le_bytes())
@@ -631,7 +634,7 @@ mod tests {
         assert!(device
             .region_read(0, PRAMIN_START + PRAMIN_SIZE - 3, &mut directory)
             .is_err());
-        let beyond_framebuffer = (GB202_BAR1_SIZE / PRAMIN_BASE_GRANULARITY) as u32;
+        let beyond_framebuffer = (NVIDIA_FRAMEBUFFER_SIZE / PRAMIN_BASE_GRANULARITY) as u32;
         device
             .region_write(
                 0,

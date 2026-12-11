@@ -11,7 +11,7 @@ use std::process::ExitCode;
 mod dma;
 mod gpu;
 
-use gpu::{Device, PciIdentity, Profile};
+use gpu::{Device, Model, PciIdentity, Profile};
 
 fn parse_hex<T>(value: &OsStr) -> io::Result<T>
 where
@@ -35,7 +35,16 @@ where
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let (socket, profile, identity) = match args.as_slice() {
-        [flag, socket] if flag == "--gb202" => (socket, Profile::Gb202, PciIdentity::GB202),
+        [flag, socket] if flag == "--gb202" => (
+            socket,
+            Profile::Nvidia(Model::Gb202),
+            Model::Gb202.identity(),
+        ),
+        [flag, socket] if flag == "--gh100" => (
+            socket,
+            Profile::Nvidia(Model::Gh100),
+            Model::Gh100.identity(),
+        ),
         [socket, vendor, device, class] => {
             let identity = PciIdentity {
                 vendor: parse_hex(vendor)?,
@@ -52,7 +61,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Usage: virtual-gpu SOCKET VENDOR_ID DEVICE_ID CLASS_CODE\n       virtual-gpu --gb202 SOCKET",
+                "Usage: virtual-gpu SOCKET VENDOR_ID DEVICE_ID CLASS_CODE\n       virtual-gpu --gb202|--gh100 SOCKET",
             )
             .into());
         }

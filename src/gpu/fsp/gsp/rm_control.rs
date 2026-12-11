@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 
 use crate::dma::DmaMappings;
-use crate::gpu::pci::{gb202_bar_sizes, PciIdentity, GB202_BAR0_SIZE, PCI_REVISION_ID};
+use crate::gpu::pci::{nvidia_bar_sizes, PciIdentity, NVIDIA_BAR0_SIZE, PCI_REVISION_ID};
+use crate::gpu::Model;
 
 use super::copy_channel;
 use super::global_va::{self, GlobalDirectory};
@@ -40,6 +41,7 @@ const USER_SHARED_DATA_SET_DATA_POLL: u32 = 0x2080_0aff;
 const EVENT_SET_NOTIFICATION: u32 = 0x2080_0301;
 const GMMU_GET_STATIC_INFO: u32 = 0x2080_0a59;
 const MEMSYS_L2_INVALIDATE_EVICT: u32 = 0x2080_0a6c;
+const BUS_FLUSH_WITH_SYSMEMBAR: u32 = 0x2080_0a70;
 const PERF_GPU_BOOST_SYNC_GET_INFO: u32 = 0x2080_0a80;
 const GR_GET_FECS_TRACE_HW_ENABLE: u32 = 0x2080_0a38;
 const CHANNEL_SCHEDULE: u32 = 0xa06f_0103;
@@ -70,7 +72,7 @@ const REGISTER_BASES: usize = 24;
 const USERMODE_REGISTER_BASE_INDEX: usize = 4;
 // Published GB100 dev_vm.h places the host virtual-function window at
 // 0xb80000 and its user-mode register block at offset 0x30000.
-const GB202_USERMODE_REGISTER_BASE: u32 = 0x00bb_0000;
+const USERMODE_REGISTER_BASE: u32 = 0x00bb_0000;
 // The flat access map parameters contain two 4096-byte arrays and three u32s.
 const REGISTER_MAP_PARAMS_SIZE: usize = 8204;
 // ctrl2080gpu.h defines a 32-bit count followed by 64 five-word records.
@@ -83,7 +85,6 @@ const DEVICE_INFO_TABLE_SIZE: usize = 24580;
 // engines 0 through 3 can be paired with graphics engines.
 const LOGICAL_COPY_ENGINE_TYPE: u32 = 0x13;
 const COPY_ENGINE_INSTANCE: u32 = 4;
-const COPY_ENGINE_FAULT_ID: u32 = 65 + COPY_ENGINE_INSTANCE;
 const COPY_ENGINE_DESCRIPTOR: u32 = 0x793c_eb00 | COPY_ENGINE_INSTANCE;
 const COPY_ENGINE_TYPE: u32 = copy_channel::ENGINE_TYPE;
 const COPY_ENGINE_INDEX: u32 = 15 + COPY_ENGINE_INSTANCE;
@@ -185,15 +186,26 @@ const GRAPHICS_RUNLIST_CHANNELS: u32 = 8;
 // ENG_SW and RM_ENGINE_TYPE_SW in NVIDIA 580.196.07.
 const SOFTWARE_ENGINE_DESCRIPTOR: u32 = 0x95a6_f500;
 const SOFTWARE_ENGINE_TYPE: u32 = 0x2d;
-const BITMAP_SIZE: u32 = (GB202_BAR0_SIZE / 32) as u32;
+const BITMAP_SIZE: u32 = (NVIDIA_BAR0_SIZE / 32) as u32;
 // One bit per 32-bit register, all cleared. Regenerate with
 // `head -c 524288 /dev/zero | gzip -n > gb202-register-access-map.gz`.
 const COMPRESSED_REGISTER_MAP: &[u8] = include_bytes!("gb202-register-access-map.gz");
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(super) struct State {
+    model: Model,
     ccu_buffer: Option<u64>,
     global_directory: Option<GlobalDirectory>,
+}
+
+impl State {
+    pub(super) fn new(model: Model) -> Self {
+        Self {
+            model,
+            ccu_buffer: None,
+            global_directory: None,
+        }
+    }
 }
 
 pub(super) fn reply(
@@ -243,6 +255,7 @@ pub(super) fn reply(
         CHANNEL_WORK_SUBMIT_TOKEN => 4,
         GMMU_GET_STATIC_INFO => GMMU_STATIC_INFO_SIZE,
         MEMSYS_L2_INVALIDATE_EVICT => L2_INVALIDATE_EVICT_PARAMS_SIZE,
+        BUS_FLUSH_WITH_SYSMEMBAR => 0,
         PERF_GPU_BOOST_SYNC_GET_INFO => GPU_BOOST_SYNC_INFO_SIZE,
         GR_GET_FECS_TRACE_HW_ENABLE => FECS_TRACE_HW_ENABLE_SIZE,
         CCU_GET_SAMPLE_INFO => CCU_SAMPLE_INFO_SIZE,
@@ -353,7 +366,7 @@ pub(super) fn reply(
             CE_GET_PCE_CONFIG if !matches!(word(request_params, 0), 1..=9) => {
                 NV_ERR_INVALID_ARGUMENT
             }
-            CE_UPDATE_PCE_LCE_MAPPINGS => ce_mapping_status(request_params),
+            CE_UPDATE_PCE_LCE_MAPPINGS => ce_mapping_status(request_params, state.model),
             FIFO_GET_NUM_CHANNELS
                 if !matches!(
                     word(request_params, 0),
@@ -403,6 +416,10 @@ pub(super) fn reply(
             _ => NV_OK,
         }
     };
+    if !matches!(status, NV_OK | NV_ERR_NOT_SUPPORTED) {
+        let sequence = word(&rpc.data, RPC_SEQUENCE);
+        log::debug!("GSP RM control {command:#010x}, sequence {sequence}, returned {status:#x}");
+    }
     let mut body = vec![0; HEADER_SIZE + params_size];
     // Preserve the request's fields and leave the reserved word clear.
     body[..32].copy_from_slice(&header[..32]);
@@ -410,10 +427,12 @@ pub(super) fn reply(
     if status == NV_OK {
         let params = &mut body[HEADER_SIZE..];
         match command {
-            GET_CHIP_INFO => encode_chip_info(params, pci),
+            GET_CHIP_INFO => encode_chip_info(params, pci, state.model),
             GET_USER_REGISTER_ACCESS_MAP => encode_register_map(params),
-            GET_DEVICE_INFO_TABLE => encode_device_info(params),
-            FIFO_GET_DEVICE_INFO_TABLE => encode_fifo_device_info(params, word(request_params, 0)),
+            GET_DEVICE_INFO_TABLE => encode_device_info(params, state.model),
+            FIFO_GET_DEVICE_INFO_TABLE => {
+                encode_fifo_device_info(params, word(request_params, 0), state.model);
+            }
             FIFO_GET_NUM_CHANNELS => {
                 let runlist_id = word(request_params, 0);
                 let channels = match runlist_id {
@@ -439,10 +458,25 @@ pub(super) fn reply(
                 put_word(params, 0, COPY_ENGINE_TYPE);
                 put_word(params, 4, SCRUB_PCE_MASK);
             }
-            CE_UPDATE_CLASS_DB => put_word(params, 0, GB202_COPY_ENGINE_MASK & !SCRUB_LCE_MASK),
+            CE_UPDATE_CLASS_DB => {
+                let engine_mask = match state.model {
+                    Model::Gb202 => GB202_COPY_ENGINE_MASK,
+                    Model::Gh100 => (1 << 10) - 1,
+                };
+                put_word(params, 0, engine_mask & !SCRUB_LCE_MASK);
+            }
             CE_GET_HUB_PCE_MASK => {
-                put_word(params, 0, SCRUB_PCE_MASK);
-                put_word(params, 128, SCRUB_PCE_MASK);
+                match state.model {
+                    Model::Gb202 => {
+                        put_word(params, 0, SCRUB_PCE_MASK);
+                        put_word(params, 128, SCRUB_PCE_MASK);
+                    }
+                    Model::Gh100 => {
+                        // Hopper's default async mapping assigns the first
+                        // NVLink hub (index 2) to CE4 without a linked peer.
+                        put_word(params, 2 * size_of::<u32>(), SCRUB_PCE_MASK);
+                    }
+                }
             }
             CE_GET_PCE_CONFIG => {
                 params[..8].copy_from_slice(&request_params[..8]);
@@ -490,6 +524,10 @@ pub(super) fn reply(
                 // BAR2 walks the current page tables and writes backing storage
                 // directly, so there are no stale L2 lines to evict.
                 params.copy_from_slice(request_params);
+            }
+            BUS_FLUSH_WITH_SYSMEMBAR => {
+                // Framebuffer writes go straight to backing memory. The IPC
+                // handler completes each write before processing this barrier.
             }
             PERF_GPU_BOOST_SYNC_GET_INFO => {
                 // The single-GPU fixture has no SLI boost synchronization.
@@ -564,16 +602,22 @@ fn graphics_static_query(command: u32) -> Option<(usize, u32)> {
     Some(query)
 }
 
-fn ce_mapping_status(params: &[u8]) -> u32 {
+fn ce_mapping_status(params: &[u8], model: Model) -> u32 {
     if word(params, CE_MAPPING_SHIM) != 0 {
         return NV_ERR_INVALID_ARGUMENT;
     }
+    let expose_mask = match model {
+        Model::Gb202 => SCRUB_LCE_MASK,
+        // Hopper's topology calculation includes the four GR-related LCEs.
+        // The class database still only enables the simulated async CE4.
+        Model::Gh100 => (1 << (COPY_ENGINE_INSTANCE + 1)) - 1,
+    };
     match params[CE_MAPPING_FLAGS] {
         0 => NV_OK,
         // CPU-RM uses this flag for its local topology update even without
         // NVLink. Only the PCE0 route to the fixture's CE4 can be applied.
         1 if word(params, 0) == COPY_ENGINE_INSTANCE
-            && word(params, CE_MAPPING_EXPOSE_MASK) == SCRUB_LCE_MASK =>
+            && word(params, CE_MAPPING_EXPOSE_MASK) == expose_mask =>
         {
             NV_OK
         }
@@ -621,18 +665,17 @@ fn user_shared_data_status(params: &[u8], dma: &DmaMappings) -> u32 {
     }
 }
 
-fn encode_chip_info(params: &mut [u8], pci: PciIdentity) {
-    let pci_id = pci.device_vendor_id();
-    put_word(params, PCI_DEVICE, pci_id);
-    // The fixture mirrors its device and vendor in the subsystem IDs.
-    put_word(params, PCI_SUBSYSTEM, pci_id);
+fn encode_chip_info(params: &mut [u8], pci: PciIdentity, model: Model) {
+    put_word(params, PCI_DEVICE, pci.device_vendor_id());
+    let subsystem = (u32::from(model.subsystem_id(pci)) << 16) | u32::from(pci.vendor);
+    put_word(params, PCI_SUBSYSTEM, subsystem);
     put_word(params, PCI_REVISION, u32::from(PCI_REVISION_ID));
     // Physical RM uses all ones to mark each unavailable register group.
     params[REGISTER_BASES..].fill(0xff);
     put_word(
         params,
         REGISTER_BASES + USERMODE_REGISTER_BASE_INDEX * size_of::<u32>(),
-        GB202_USERMODE_REGISTER_BASE,
+        USERMODE_REGISTER_BASE,
     );
 }
 
@@ -643,9 +686,9 @@ fn encode_register_map(params: &mut [u8]) {
     params[8..8 + COMPRESSED_REGISTER_MAP.len()].copy_from_slice(COMPRESSED_REGISTER_MAP);
 }
 
-fn encode_device_info(params: &mut [u8]) {
+fn encode_device_info(params: &mut [u8], model: Model) {
     put_word(params, 0, 1); // numEntries
-    put_word(params, 4, COPY_ENGINE_FAULT_ID); // faultId
+    put_word(params, 4, model.copy_engine_fault_id()); // faultId
     put_word(params, 8, COPY_ENGINE_INSTANCE); // instanceId
     put_word(params, 12, LOGICAL_COPY_ENGINE_TYPE); // typeEnum
     put_word(params, 24, 1); // isEngine
@@ -659,7 +702,7 @@ fn fifo_device_info_status(base_index: u32) -> u32 {
     NV_OK
 }
 
-fn encode_fifo_device_info(params: &mut [u8], base_index: u32) {
+fn encode_fifo_device_info(params: &mut [u8], base_index: u32, model: Model) {
     put_word(params, 0, base_index);
     if base_index != 0 {
         return;
@@ -700,7 +743,7 @@ fn encode_fifo_device_info(params: &mut [u8], base_index: u32) {
         put_word(entry, 32, engine_index);
         entry[84..86].copy_from_slice(name);
         if engine_type == COPY_ENGINE_TYPE {
-            put_word(entry, 16, COPY_ENGINE_FAULT_ID);
+            put_word(entry, 16, model.copy_engine_fault_id());
             put_word(entry, 36, LOGICAL_COPY_ENGINE_TYPE);
             put_word(entry, 40, COPY_ENGINE_INSTANCE);
             put_word(entry, 44, COPY_RUNLIST_PRI_BASE);
@@ -746,7 +789,7 @@ fn encode_kernel_interrupt_table(params: &mut [u8]) {
 }
 
 fn encode_pci_bar_info(params: &mut [u8], bar_offsets: [u64; 3]) {
-    let sizes = gb202_bar_sizes();
+    let sizes = nvidia_bar_sizes();
     put_word(params, 0, sizes.len() as u32);
     let rows = params[PCI_BAR_INFO_HEADER_SIZE..].chunks_exact_mut(PCI_BAR_INFO_ROW_SIZE);
     for (row, (size, offset)) in rows.zip(sizes.into_iter().zip(bar_offsets)) {
@@ -773,7 +816,7 @@ mod tests {
             [0; 3],
             &DmaMappings::default(),
             &mut None,
-            &mut State::default(),
+            &mut State::new(Model::Gb202),
             sequence,
         )
     }
@@ -804,7 +847,7 @@ mod tests {
         put_word(&mut request.data, 128, 16405);
         put_word(&mut request.data, 132, 16384);
 
-        let mut state = State::default();
+        let mut state = State::new(Model::Gb202);
         put_word(&mut request.data, 136, 1);
         let send = |request: &Rpc, state: &mut State| {
             reply(
@@ -915,7 +958,7 @@ mod tests {
                 [0; 3],
                 &dma,
                 &mut None,
-                &mut State::default(),
+                &mut State::new(Model::Gb202),
                 19,
             )
             .unwrap();

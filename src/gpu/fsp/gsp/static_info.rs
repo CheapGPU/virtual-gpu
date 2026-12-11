@@ -3,7 +3,8 @@
 use sha2::{Digest, Sha384};
 
 use crate::gpu::bar2::{DIRECTORY_BASE, RESERVED_SIZE};
-use crate::gpu::pci::GB202_BAR1_SIZE;
+use crate::gpu::pci::NVIDIA_FRAMEBUFFER_SIZE;
+use crate::gpu::Model;
 
 use super::{double_word, invalid, put_word, INTERNAL_CLIENT, INTERNAL_DEVICE, INTERNAL_SUBDEVICE};
 
@@ -32,9 +33,6 @@ const INTERNAL_CLIENT_OFFSET: usize = 1728;
 const INTERNAL_DEVICE_OFFSET: usize = 1732;
 const INTERNAL_SUBDEVICE_OFFSET: usize = 1736;
 
-const NAME: &str = "NVIDIA GeForce RTX 5090";
-const SHORT_NAME: &str = "GeForce RTX 5090";
-
 pub(super) struct StaticInfo {
     pci_address: u64,
     pub(super) bar_offsets: [u64; 3],
@@ -43,7 +41,7 @@ pub(super) struct StaticInfo {
 impl StaticInfo {
     pub(super) fn from_system_info(payload: &[u8]) -> std::io::Result<Self> {
         if payload.len() != SYSTEM_INFO_SIZE {
-            return Err(invalid("Invalid GB202 GSP system info size"));
+            return Err(invalid("Invalid GSP system info size"));
         }
         Ok(Self {
             pci_address: double_word(payload, SYSTEM_PCI_ADDRESS),
@@ -51,7 +49,7 @@ impl StaticInfo {
         })
     }
 
-    pub(super) fn encode(&self) -> [u8; SIZE] {
+    pub(super) fn encode(&self, model: Model) -> [u8; SIZE] {
         let mut data = [0; SIZE];
 
         // Describe the whole framebuffer, including GSP's reserved region.
@@ -64,17 +62,18 @@ impl StaticInfo {
         data[RESERVED_FB_REGION_BASE..RESERVED_FB_REGION_BASE + 8]
             .copy_from_slice(&DIRECTORY_BASE.to_le_bytes());
         data[RESERVED_FB_REGION_LIMIT..RESERVED_FB_REGION_LIMIT + 8]
-            .copy_from_slice(&(GB202_BAR1_SIZE - 1).to_le_bytes());
+            .copy_from_slice(&(NVIDIA_FRAMEBUFFER_SIZE - 1).to_le_bytes());
         data[RESERVED_FB_REGION_SIZE..RESERVED_FB_REGION_SIZE + 8]
             .copy_from_slice(&RESERVED_SIZE.to_le_bytes());
-        data[FB_LENGTH..FB_LENGTH + 8].copy_from_slice(&GB202_BAR1_SIZE.to_le_bytes());
+        data[FB_LENGTH..FB_LENGTH + 8].copy_from_slice(&NVIDIA_FRAMEBUFFER_SIZE.to_le_bytes());
         data[BAR2_DIRECTORY_BASE..BAR2_DIRECTORY_BASE + 8]
             .copy_from_slice(&DIRECTORY_BASE.to_le_bytes());
 
-        data[GPU_NAME..GPU_NAME + NAME.len()].copy_from_slice(NAME.as_bytes());
-        data[GPU_SHORT_NAME..GPU_SHORT_NAME + SHORT_NAME.len()]
-            .copy_from_slice(SHORT_NAME.as_bytes());
-        for (i, unit) in NAME.encode_utf16().enumerate() {
+        let (name, short_name) = model.names();
+        data[GPU_NAME..GPU_NAME + name.len()].copy_from_slice(name.as_bytes());
+        data[GPU_SHORT_NAME..GPU_SHORT_NAME + short_name.len()]
+            .copy_from_slice(short_name.as_bytes());
+        for (i, unit) in name.encode_utf16().enumerate() {
             let offset = GPU_NAME_UTF16 + i * 2;
             data[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
         }
@@ -82,7 +81,11 @@ impl StaticInfo {
         // Give each PCI function in the guest a deterministic, fixture-local GID.
         let mut gid = Sha384::new();
         // Preserve the GB202 UUID across repository and executable renames.
-        gid.update(b"vfio-gpu:gb202:");
+        let gid_prefix: &[u8] = match model {
+            Model::Gb202 => b"vfio-gpu:gb202:",
+            Model::Gh100 => b"virtual-gpu:gh100:",
+        };
+        gid.update(gid_prefix);
         gid.update(self.pci_address.to_le_bytes());
         put_word(&mut data, GID_FLAGS, 2); // Binary GID, as used by CPU RM.
         put_word(&mut data, GID_LENGTH, 16);
