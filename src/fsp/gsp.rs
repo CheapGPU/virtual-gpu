@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, ErrorKind};
 
 use crate::bar2::{Bar2, DIRECTORY_SHIFT, RPC_BAR_TYPE};
@@ -34,6 +34,8 @@ const RPC_HEADER_VERSION: u32 = 0x0300_0000;
 const RPC_SIGNATURE: u32 = 0x4350_5256;
 const MAX_RPC_PAGES: usize = 16;
 const SET_GUEST_SYSTEM_INFO: u32 = 1;
+const FREE: u32 = 10;
+const UNLOADING_GUEST_DRIVER: u32 = 47;
 const GET_GSP_STATIC_INFO: u32 = 65;
 const UPDATE_BAR_PDE: u32 = 70;
 const GSP_SET_SYSTEM_INFO: u32 = 72;
@@ -51,8 +53,13 @@ const GUEST_SYSTEM_INFO_SIZE: usize = 6 * size_of::<u32>() + 3 * 256;
 const TRACE_CRASH_BUFFER_REQUEST_SIZE: usize = 16;
 // UpdateBarPde_v15_00 packs the type before two aligned u64s.
 const UPDATE_BAR_PDE_SIZE: usize = 24;
+// rpc_unloading_guest_driver_v1F_07 holds two NvBool flags and an aligned level.
+const UNLOAD_PARAMS_SIZE: usize = 8;
+const FAST_UNLOAD: u32 = 1 << 6;
+const FORCE_GSP_UNLOAD: u32 = 1 << 7;
 const VGX_VERSION: (u32, u32) = (0x2b, 0x13);
 const NV_OK: u32 = 0;
+const NV_ERR_INSUFFICIENT_RESOURCES: u32 = 0x1a;
 const NV_ERR_INVALID_ADDRESS: u32 = 0x1e;
 const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
 const NV_ERR_INVALID_CLIENT: u32 = 0x23;
@@ -67,10 +74,13 @@ const INTERNAL_SUBDEVICE: u32 = 0xabcd_2080;
 // The GB202 HAL uses the GSP Falcon and RISC-V register windows from the
 // published dev_gsp.h, dev_falcon_v4.h and dev_riscv_pri.h.
 const FALCON_OS: u64 = 0x110080;
+const FALCON_MAILBOX0: u64 = 0x110040;
+const PROCESSOR_SUSPENDED: u32 = 0x8000_0000;
 const FALCON_HWCFG2: u64 = 0x1100f4;
 const RISCV_ENABLED: u32 = 1 << 10;
 const RISCV_CPUCTL: u64 = 0x111388;
 const CPUCTL_ACTIVE: u32 = 1 << 7;
+const CPUCTL_HALTED: u32 = 1 << 4;
 const COMMAND_QUEUE_HEAD: u64 = 0x110c00;
 
 fn put_word(data: &mut [u8], offset: usize, value: u32) {
@@ -295,12 +305,14 @@ pub(super) struct Gsp {
     static_info: StaticInfo,
     pci_identity: PciIdentity,
     bar2: Bar2,
-    root_client: Option<rm_alloc::RootClient>,
+    root_clients: HashMap<u32, rm_alloc::RootClient>,
+    ccu_buffer: Option<u64>,
     command_read_index: usize,
     command_sequence: u32,
     status_write_index: usize,
     status_sequence: u32,
     os_version: u32,
+    running: bool,
 }
 
 impl Gsp {
@@ -328,12 +340,14 @@ impl Gsp {
             static_info,
             pci_identity,
             bar2,
-            root_client: None,
+            root_clients: HashMap::new(),
+            ccu_buffer: None,
             command_read_index: consumed_commands,
             command_sequence: 2,
             status_write_index,
             status_sequence: 1,
             os_version: 0,
+            running: true,
         })
     }
 
@@ -341,13 +355,22 @@ impl Gsp {
         match offset {
             FALCON_OS => Some(self.os_version),
             FALCON_HWCFG2 => Some(RISCV_ENABLED),
-            RISCV_CPUCTL => Some(CPUCTL_ACTIVE),
+            RISCV_CPUCTL => Some(if self.running {
+                CPUCTL_ACTIVE
+            } else {
+                CPUCTL_HALTED
+            }),
+            FALCON_MAILBOX0 => Some(if self.running { 0 } else { PROCESSOR_SUSPENDED }),
             _ => None,
         }
     }
 
     pub(super) fn bar2(&self) -> &Bar2 {
         &self.bar2
+    }
+
+    pub(super) fn is_running(&self) -> bool {
+        self.running
     }
 
     pub(super) fn write(&mut self, offset: u64, value: u32, dma: &DmaMappings) -> bool {
@@ -364,6 +387,9 @@ impl Gsp {
     }
 
     fn service_commands(&mut self, dma: &DmaMappings) -> io::Result<()> {
+        if !self.running {
+            return Ok(());
+        }
         let write_index = self.queues.command_write_index(dma)?;
         while self.command_read_index != write_index {
             let rpc = self.queues.read_command(
@@ -374,8 +400,18 @@ impl Gsp {
             )?;
             let function = rpc.function();
             let rpc_sequence = word(&rpc.data, RPC_SEQUENCE);
-            let mut root_client = self.root_client;
+            let client_handle = match function {
+                GSP_RM_ALLOC | GSP_RM_CONTROL | FREE => {
+                    rpc.payload().get(..4).map(|handle| word(handle, 0))
+                }
+                _ => None,
+            };
+            let previous_root =
+                client_handle.and_then(|handle| self.root_clients.get(&handle).copied());
+            let mut root_client = previous_root;
+            let mut ccu_buffer = self.ccu_buffer;
             let mut bar2_update = None;
+            let mut unload = false;
             let (reply, result) = match function {
                 SET_GUEST_SYSTEM_INFO => rpc.guest_system_info_reply(self.status_sequence),
                 GET_GSP_STATIC_INFO => {
@@ -409,6 +445,7 @@ impl Gsp {
                         self.static_info.bar_offsets,
                         dma,
                         &mut root_client,
+                        &mut ccu_buffer,
                         self.status_sequence,
                     ) else {
                         return Ok(());
@@ -417,14 +454,38 @@ impl Gsp {
                 }
                 GSP_RM_ALLOC => {
                     let Some((reply, status, client)) =
-                        rm_alloc::reply(&rpc, self.root_client, self.status_sequence)
+                        rm_alloc::reply(&rpc, previous_root, self.status_sequence)
                     else {
                         return Ok(());
                     };
-                    if client.is_some() {
-                        root_client = client;
+                    if client.is_some()
+                        && previous_root.is_none()
+                        && self.root_clients.try_reserve(1).is_err()
+                    {
+                        let status = NV_ERR_INSUFFICIENT_RESOURCES;
+                        (rpc.reply(&[], status, self.status_sequence), status)
+                    } else {
+                        if client.is_some() {
+                            root_client = client;
+                        }
+                        (reply, status)
                     }
-                    (reply, status)
+                }
+                FREE => rm_alloc::free(&rpc, &mut root_client, self.status_sequence),
+                UNLOADING_GUEST_DRIVER => {
+                    let params = rpc.payload();
+                    let status = if params.len() != UNLOAD_PARAMS_SIZE {
+                        NV_ERR_INVALID_DATA
+                    } else if params[..2] != [0; 2]
+                        || word(params, 4) & !(FAST_UNLOAD | FORCE_GSP_UNLOAD) != 0
+                    {
+                        NV_ERR_NOT_SUPPORTED
+                    } else {
+                        unload = true;
+                        bar2_update = Some((&self.bar2, 0));
+                        NV_OK
+                    };
+                    (rpc.reply(&[], status, self.status_sequence), status)
                 }
                 _ => {
                     log::debug!("GSP awaiting handler for RPC {function}, sequence {rpc_sequence}");
@@ -440,13 +501,26 @@ impl Gsp {
                 &reply,
                 bar2_update,
             )?;
-            self.root_client = root_client;
+            if let Some(handle) = client_handle.filter(|_| root_client != previous_root) {
+                if let Some(root) = root_client {
+                    self.root_clients.insert(handle, root);
+                } else {
+                    self.root_clients.remove(&handle);
+                }
+            }
+            self.ccu_buffer = ccu_buffer;
             self.command_read_index = next_command;
             self.command_sequence = self.command_sequence.wrapping_add(1);
             self.status_sequence = self.status_sequence.wrapping_add(1);
             log::debug!(
                 "GSP replied to RPC {function}, sequence {rpc_sequence}, status {result:#x}"
             );
+            if unload {
+                self.root_clients.clear();
+                self.ccu_buffer = None;
+                self.running = false;
+                return Ok(());
+            }
         }
         Ok(())
     }
@@ -884,7 +958,7 @@ mod tests {
     }
 
     #[test]
-    fn allocates_the_root_client_only_after_publishing_the_reply() {
+    fn tracks_distinct_root_clients_only_after_publishing_their_replies() {
         let (args, file, dma) = boot_memory(DmaMapFlags::READ | DmaMapFlags::WRITE);
         let mut gsp = boot_test_gsp(&args, &dma, PciIdentity::GB202).unwrap();
         let client = 0xc123_0001;
@@ -905,11 +979,11 @@ mod tests {
             gsp.service_commands(&dma).unwrap_err().kind(),
             ErrorKind::WouldBlock
         );
-        assert_eq!(gsp.root_client, None);
+        assert!(gsp.root_clients.is_empty());
         file.write_all_at(&1u32.to_le_bytes(), (COMMAND + 32) as u64)
             .unwrap();
         gsp.service_commands(&dma).unwrap();
-        assert_eq!(gsp.root_client.map(|root| root.handle), Some(client));
+        assert!(gsp.root_clients.contains_key(&client));
 
         let mut reply = [0; 232];
         file.read_exact_at(&mut reply, (STATUS + 2 * PAGE) as u64)
@@ -923,6 +997,23 @@ mod tests {
         assert_eq!(word(&reply, 112), client);
         assert!(reply[116..].iter().all(|&byte| byte == 0));
         assert_eq!(checksum(&reply), 0);
+
+        let second_client = client + 1;
+        put_word(&mut request, 32, 0);
+        put_word(&mut request, 36, 3);
+        put_word(&mut request, 72, 3);
+        put_word(&mut request, 80, second_client);
+        let sum = checksum(&request[..112]);
+        put_word(&mut request, 32, sum);
+        file.write_all_at(&request, (5 * PAGE) as u64).unwrap();
+        file.write_all_at(&1u32.to_le_bytes(), (COMMAND + 16) as u64)
+            .unwrap();
+        file.write_all_at(&0u32.to_le_bytes(), (COMMAND + 32) as u64)
+            .unwrap();
+        gsp.service_commands(&dma).unwrap();
+        assert_eq!(gsp.root_clients.len(), 2);
+        assert!(gsp.root_clients.contains_key(&client));
+        assert!(gsp.root_clients.contains_key(&second_client));
     }
 
     #[test]
@@ -958,6 +1049,30 @@ mod tests {
         assert_eq!(word(&reply, 60), 70);
         assert_eq!(word(&reply, 64), NV_OK);
         assert_eq!(checksum(&reply), 0);
+
+        let mut unload = rpc(47, 3);
+        put_word(&mut unload, 32, 0);
+        put_word(&mut unload, 56, 40);
+        put_word(&mut unload, 72, 3);
+        let sum = checksum(&unload[..88]);
+        put_word(&mut unload, 32, sum);
+        file.write_all_at(&unload, (5 * PAGE) as u64).unwrap();
+        file.write_all_at(&1u32.to_le_bytes(), (COMMAND + 16) as u64)
+            .unwrap();
+
+        assert_eq!(
+            gsp.service_commands(&dma).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        assert!(gsp.is_running());
+        assert_eq!(gsp.bar2.root().unwrap(), entry);
+        file.write_all_at(&0u32.to_le_bytes(), (COMMAND + 32) as u64)
+            .unwrap();
+        gsp.service_commands(&dma).unwrap();
+        assert!(!gsp.is_running());
+        assert_eq!(gsp.bar2.root().unwrap(), 0);
+        assert_eq!(gsp.read(FALCON_MAILBOX0), Some(PROCESSOR_SUSPENDED));
+        assert_eq!(gsp.read(RISCV_CPUCTL), Some(CPUCTL_HALTED));
     }
 
     #[test]
@@ -1089,6 +1204,7 @@ mod tests {
             PciIdentity::GB202,
             GUEST_BAR_OFFSETS,
             &dma,
+            &mut None,
             &mut None,
             7,
         )

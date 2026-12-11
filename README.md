@@ -84,7 +84,8 @@ device table. `FIFO_GET_DEVICE_INFO_TABLE` identifies the graphics engine
 for framebuffer accounting and the software engine. The model reports one
 logical graphics channel for framebuffer budgeting. Both entries report no
 host-driven runlists or push-buffer DMA engines. `INTR_GET_KERNEL_TABLE`
-describes the polled GSP with no routed interrupt vectors.
+describes the polled GSP and assigns idle replayable-fault and access-counter
+sources to the UVM-owned interrupt subtree.
 `MEMSYS_GET_STATIC_CONFIG` reports an uncompressed framebuffer configuration
 with no physical memory or cache topology. `DISPLAY_GET_IP_VERSION` reports
 that the model's display engine is disabled. `CONF_COMPUTE_GET_STATIC_INFO`
@@ -96,8 +97,13 @@ PMU configuration-space restore. `CE_GET_FAULT_METHOD_BUFFER_SIZE` reports a
 and accepts teardown. The fixture preserves the driver's cleared data.
 `USER_SHARED_DATA_SET_DATA_POLL` accepts an empty
 polling mask and reports active telemetry polling as unsupported.
-`GSP_RM_ALLOC` creates the initial `NV01_ROOT` client, its `NV01_DEVICE_0`
-device, and the device's `NV20_SUBDEVICE_0` using the driver-supplied handles.
+`GSP_RM_ALLOC` creates `NV01_ROOT` clients, each with its own
+`NV01_DEVICE_0` and `NV20_SUBDEVICE_0` handles supplied by the driver.
+`FREE` removes a live object and its descendants from the owning client.
+On normal driver unload, GSP releases its client state, clears the BAR2 root
+and exposes the suspended and halted register state before the next boot.
+The CCU control validates and tracks the driver's device counter buffer without
+generating samples. The separate VMMU partitioning capability is unsupported.
 It records the subdevice's `NV01_EVENT_KERNEL_CALLBACK_EX` resume event as
 notification metadata. `EVENT_SET_NOTIFICATION` sets the registered resume
 notifier's action on that subdevice. An active action must be disabled before

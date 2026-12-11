@@ -30,6 +30,11 @@ const EVENT_SET_NOTIFICATION: u32 = 0x2080_0301;
 const GMMU_GET_STATIC_INFO: u32 = 0x2080_0a59;
 const MEMSYS_L2_INVALIDATE_EVICT: u32 = 0x2080_0a6c;
 const PERF_GPU_BOOST_SYNC_GET_INFO: u32 = 0x2080_0a80;
+const GR_GET_FECS_TRACE_HW_ENABLE: u32 = 0x2080_0a38;
+const CCU_GET_SAMPLE_INFO: u32 = 0x2080_0ab2;
+const CCU_MAP: u32 = 0x2080_0ab3;
+const CCU_UNMAP: u32 = 0x2080_0ab4;
+const GPU_GET_VMMU_SEGMENT_SIZE: u32 = 0x2080_017e;
 
 // NVIDIA 580.196.07's rpc_gsp_rm_control_v03_00 and flat
 // NV2080_CTRL_INTERNAL_GPU_GET_CHIP_INFO_PARAMS layout.
@@ -59,9 +64,18 @@ const FIFO_DEVICE_ENTRY_SIZE: usize = 100;
 const FIFO_NUM_CHANNELS_PARAMS_SIZE: usize = 8;
 // The interrupt ABI contains a count, 128 16-byte rows and seven aligned u64 masks.
 const KERNEL_INTERRUPT_TABLE_SIZE: usize = 2112;
+const INTERRUPT_ENTRY_SIZE: usize = 16;
+const INTERRUPT_SUBTREE_MAP_OFFSET: usize = 2056;
 // NVIDIA 580.196.07's MC_ENGINE_IDX_GSP and NV_INTR_VECTOR_INVALID.
 const GSP_ENGINE_INDEX: u16 = 50;
+const REPLAYABLE_FAULT_ENGINE_INDEX: u16 = 59;
+const ACCESS_COUNTER_ENGINE_INDEX: u16 = 60;
 const INVALID_INTERRUPT_VECTOR: u32 = u32::MAX;
+// The GH100 interrupt HAL used by GB202 assigns UVM ownership to subtree 1.
+// Each subtree covers 64 vectors. The virtual sources share its first leaf.
+const UVM_OWNED_SUBTREE: u32 = 1;
+const REPLAYABLE_FAULT_VECTOR: u32 = 64 * UVM_OWNED_SUBTREE;
+const ACCESS_COUNTER_VECTOR: u32 = REPLAYABLE_FAULT_VECTOR + 1;
 // NV2080_CTRL_INTERNAL_MEMSYS_GET_STATIC_CONFIG_PARAMS in ctrl2080internal.h.
 const MEMSYS_STATIC_CONFIG_SIZE: usize = 40;
 const MEMSYS_DISABLE_COMPBIT_BACKING: usize = 3;
@@ -102,6 +116,18 @@ const L2_INVALIDATE_EVICT_PARAMS_SIZE: usize = 4;
 const L2_INVALIDATE_EVICT_FLAGS: u32 = 0x3f;
 // ctrl2080internal.h aligns the u64 hysteresis interval and two NvBool flags to 8.
 const GPU_BOOST_SYNC_INFO_SIZE: usize = 16;
+// An aligned GR route (u32 flags and u64 route) followed by one NvBool.
+const FECS_TRACE_HW_ENABLE_SIZE: usize = 24;
+const CCU_SAMPLE_INFO_SIZE: usize = 4;
+const CCU_MAP_ENTRY_SIZE: usize = 16;
+const CCU_MAP_SIZE: usize = 9 * CCU_MAP_ENTRY_SIZE;
+const CCU_UNMAP_SIZE: usize = 2;
+// Match the NVIDIA driver's 16 KiB device-counter block, plus its fixed
+// timestamps, power mode and swizzle fields. Sampling remains idle.
+const CCU_COUNTER_BLOCK_SIZE: u32 = 16 * 1024;
+const CCU_DEVICE_SHARED_SIZE: u32 = CCU_COUNTER_BLOCK_SIZE + 2 * 8 + 4 + 1;
+const CCU_SAMPLE_SIZE: u32 = CCU_COUNTER_BLOCK_SIZE / 2 + 8;
+const VMMU_SEGMENT_SIZE_PARAMS_SIZE: usize = 8;
 const FIFO_DEVICES_PER_PAGE: u32 = 32;
 const FIFO_MAX_DEVICES: u32 = 256;
 // NVIDIA 580.196.07's ENG_GR(0), RM_ENGINE_TYPE_GR0 and MC_ENGINE_IDX_GR0.
@@ -125,6 +151,7 @@ pub(super) fn reply(
     bar_offsets: [u64; 3],
     dma: &DmaMappings,
     root_client: &mut Option<RootClient>,
+    ccu_buffer: &mut Option<u64>,
     status_sequence: u32,
 ) -> Option<(Vec<u8>, u32)> {
     let Some((header, request_params)) = rpc.payload().split_at_checked(HEADER_SIZE) else {
@@ -155,6 +182,11 @@ pub(super) fn reply(
         GMMU_GET_STATIC_INFO => GMMU_STATIC_INFO_SIZE,
         MEMSYS_L2_INVALIDATE_EVICT => L2_INVALIDATE_EVICT_PARAMS_SIZE,
         PERF_GPU_BOOST_SYNC_GET_INFO => GPU_BOOST_SYNC_INFO_SIZE,
+        GR_GET_FECS_TRACE_HW_ENABLE => FECS_TRACE_HW_ENABLE_SIZE,
+        CCU_GET_SAMPLE_INFO => CCU_SAMPLE_INFO_SIZE,
+        CCU_MAP => CCU_MAP_SIZE,
+        CCU_UNMAP => CCU_UNMAP_SIZE,
+        GPU_GET_VMMU_SEGMENT_SIZE => VMMU_SEGMENT_SIZE_PARAMS_SIZE,
         _ => {
             let sequence = word(&rpc.data, RPC_SEQUENCE);
             log::debug!("GSP awaiting handler for RM control {command:#010x}, sequence {sequence}");
@@ -190,13 +222,29 @@ pub(super) fn reply(
         NV_ERR_INVALID_OBJECT_HANDLE
     } else {
         match command {
-            // CPU-RM interprets this control status as an absent engine.
-            NVLINK_GET_DEVICE_INFO | DISPLAY_GET_IP_VERSION => NV_ERR_NOT_SUPPORTED,
+            // CPU-RM interprets this control status as an absent capability.
+            NVLINK_GET_DEVICE_INFO | DISPLAY_GET_IP_VERSION | GPU_GET_VMMU_SEGMENT_SIZE => {
+                NV_ERR_NOT_SUPPORTED
+            }
             FIFO_GET_DEVICE_INFO_TABLE => fifo_device_info_status(word(request_params, 0)),
             FIFO_GET_NUM_CHANNELS if word(request_params, 0) != GRAPHICS_RUNLIST_ID => {
                 NV_ERR_INVALID_ARGUMENT
             }
             INIT_USER_SHARED_DATA => user_shared_data_status(request_params, dma),
+            CCU_MAP => ccu_map_status(request_params, ccu_buffer, dma),
+            CCU_UNMAP => match request_params {
+                [1, 0] => {
+                    *ccu_buffer = None;
+                    NV_OK
+                }
+                [0, 0] => NV_OK,
+                _ => NV_ERR_INVALID_ARGUMENT,
+            },
+            GR_GET_FECS_TRACE_HW_ENABLE
+                if word(request_params, 0) != 0 || double_word(request_params, 8) != 0 =>
+            {
+                NV_ERR_INVALID_ARGUMENT
+            }
             MEMSYS_L2_INVALIDATE_EVICT
                 if word(request_params, 0) & !L2_INVALIDATE_EVICT_FLAGS != 0 =>
             {
@@ -257,6 +305,11 @@ pub(super) fn reply(
             PERF_GPU_BOOST_SYNC_GET_INFO => {
                 // The single-GPU fixture has no SLI boost synchronization.
             }
+            GR_GET_FECS_TRACE_HW_ENABLE => {
+                // Context-switch trace hardware is disabled for the default engine.
+            }
+            CCU_GET_SAMPLE_INFO => put_word(params, 0, CCU_SAMPLE_SIZE),
+            CCU_MAP | CCU_UNMAP => params.copy_from_slice(request_params),
             MEMSYS_GET_STATIC_CONFIG => {
                 // The BAR1-backed framebuffer has no compression backing or
                 // physical DRAM and L2 cache configuration to advertise.
@@ -278,6 +331,29 @@ pub(super) fn reply(
         }
     }
     Some((rpc.reply(&body, NV_OK, status_sequence), status))
+}
+
+fn ccu_map_status(params: &[u8], buffer: &mut Option<u64>, dma: &DmaMappings) -> u32 {
+    let address = double_word(params, 0);
+    if word(params, 8) != CCU_DEVICE_SHARED_SIZE
+        || word(params, 12) != CCU_COUNTER_BLOCK_SIZE
+        || params[CCU_MAP_ENTRY_SIZE..].iter().any(|&byte| byte != 0)
+        || buffer.is_some_and(|current| current != address)
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    if address == 0
+        || !address.is_multiple_of(PAGE as u64)
+        || dma
+            .check_write(address, CCU_DEVICE_SHARED_SIZE as usize)
+            .is_err()
+    {
+        return NV_ERR_INVALID_ADDRESS;
+    }
+
+    // CPU-RM initializes this buffer. No counters are generated by the fixture.
+    *buffer = Some(address);
+    NV_OK
 }
 
 fn user_shared_data_status(params: &[u8], dma: &DmaMappings) -> u32 {
@@ -358,12 +434,36 @@ fn encode_fifo_device_info(params: &mut [u8], base_index: u32) {
 }
 
 fn encode_kernel_interrupt_table(params: &mut [u8]) {
-    // The driver requires a nonempty table. The GSP works through polled
-    // queues, so its entry has no PMC interrupt or routed vectors.
-    put_word(params, 0, 1);
-    params[4..6].copy_from_slice(&GSP_ENGINE_INDEX.to_le_bytes());
-    put_word(params, 12, INVALID_INTERRUPT_VECTOR);
-    put_word(params, 16, INVALID_INTERRUPT_VECTOR);
+    let entries = [
+        (GSP_ENGINE_INDEX, INVALID_INTERRUPT_VECTOR),
+        (REPLAYABLE_FAULT_ENGINE_INDEX, REPLAYABLE_FAULT_VECTOR),
+        (ACCESS_COUNTER_ENGINE_INDEX, ACCESS_COUNTER_VECTOR),
+    ];
+    put_word(params, 0, entries.len() as u32);
+    for (index, (engine, vector)) in entries.into_iter().enumerate() {
+        let offset = 4 + index * INTERRUPT_ENTRY_SIZE;
+        params[offset..offset + 2].copy_from_slice(&engine.to_le_bytes());
+        put_word(params, offset + 8, vector);
+        put_word(params, offset + 12, INVALID_INTERRUPT_VECTOR);
+    }
+
+    // dev_vm_addendum.h specifies the GH100 category subtrees in this order:
+    // default, engine stall, engine notification, runlist stall, runlist
+    // notification, UVM owned, and UVM shared.
+    for (destination, mask) in params[INTERRUPT_SUBTREE_MAP_OFFSET..]
+        .chunks_exact_mut(8)
+        .zip([
+            0u64,
+            1 << 3,
+            1,
+            1 << 4,
+            1 << 5,
+            1 << UVM_OWNED_SUBTREE,
+            1 << 2,
+        ])
+    {
+        destination.copy_from_slice(&mask.to_le_bytes());
+    }
 }
 
 fn encode_pci_bar_info(params: &mut [u8], bar_offsets: [u64; 3]) {
@@ -394,8 +494,64 @@ mod tests {
             [0; 3],
             &DmaMappings::default(),
             &mut None,
+            &mut None,
             sequence,
         )
+    }
+
+    #[test]
+    fn ccu_registers_only_the_expected_writable_device_buffer() {
+        let file = File::from(memfd_create("ccu-test", MemfdFlags::CLOEXEC).unwrap());
+        file.set_len(5 * PAGE as u64).unwrap();
+        let address = 0x10_0000u64;
+        let mut dma = DmaMappings::default();
+        dma.map(
+            DmaMapFlags::READ | DmaMapFlags::WRITE,
+            0,
+            address,
+            5 * PAGE as u64,
+            Some(file),
+        )
+        .unwrap();
+        let mut request = Rpc {
+            data: vec![0; PAGE],
+            length: 216,
+        };
+        put_word(&mut request.data, 80, INTERNAL_CLIENT);
+        put_word(&mut request.data, 84, INTERNAL_SUBDEVICE);
+        put_word(&mut request.data, 88, 0x2080_0ab3);
+        put_word(&mut request.data, 96, 144);
+        request.data[120..128].copy_from_slice(&address.to_le_bytes());
+        put_word(&mut request.data, 128, 16405);
+        put_word(&mut request.data, 132, 16384);
+
+        let mut buffer = None;
+        put_word(&mut request.data, 136, 1);
+        let send = |request: &Rpc, buffer: &mut Option<u64>| {
+            reply(
+                request,
+                PciIdentity::GB202,
+                [0; 3],
+                &dma,
+                &mut None,
+                buffer,
+                1,
+            )
+            .unwrap()
+            .1
+        };
+        assert_eq!(send(&request, &mut buffer), NV_ERR_INVALID_ARGUMENT);
+        assert_eq!(buffer, None);
+        put_word(&mut request.data, 136, 0);
+        assert_eq!(send(&request, &mut buffer), NV_OK);
+        assert_eq!(buffer, Some(address));
+
+        request.length = 74;
+        put_word(&mut request.data, 88, 0x2080_0ab4);
+        put_word(&mut request.data, 96, 2);
+        request.data[120..122].copy_from_slice(&[1, 0]);
+        assert_eq!(send(&request, &mut buffer), NV_OK);
+        assert_eq!(buffer, None);
     }
 
     #[test]
@@ -474,8 +630,16 @@ mod tests {
             request.data[120] = init;
             request.data[128..136].copy_from_slice(&address.to_le_bytes());
 
-            let (response, status) =
-                reply(&request, PciIdentity::GB202, [0; 3], &dma, &mut None, 19).unwrap();
+            let (response, status) = reply(
+                &request,
+                PciIdentity::GB202,
+                [0; 3],
+                &dma,
+                &mut None,
+                &mut None,
+                19,
+            )
+            .unwrap();
             assert_eq!(status, expected, "init {init}, address {address:#x}");
             assert_eq!(word(&response, 56), 88);
             assert_eq!(word(&response, 64), 0);
@@ -662,7 +826,7 @@ mod tests {
     }
 
     #[test]
-    fn kernel_interrupt_table_reports_gsp_without_routed_vectors() {
+    fn kernel_interrupt_table_routes_uvm_in_a_single_owned_leaf() {
         let mut request = Rpc {
             data: vec![0; PAGE],
             length: 2184,
@@ -681,12 +845,22 @@ mod tests {
         assert_eq!(word(&response, 72), 10);
         assert_eq!(word(&response, 88), 0x2080_0a5c);
         assert_eq!(word(&response, 96), 2112);
-        assert_eq!(word(&response, 120), 1);
+        assert_eq!(word(&response, 120), 3);
         assert_eq!(&response[124..126], &50u16.to_le_bytes());
         assert_eq!(word(&response, 128), 0);
         assert_eq!(word(&response, 132), u32::MAX);
         assert_eq!(word(&response, 136), u32::MAX);
-        assert!(response[140..2232].iter().all(|&byte| byte == 0));
+        assert_eq!(&response[140..142], &59u16.to_le_bytes());
+        assert_eq!(&response[156..158], &60u16.to_le_bytes());
+        let replayable_fault = word(&response, 148);
+        let access_counter = word(&response, 164);
+        assert_ne!(replayable_fault, access_counter);
+        assert_eq!(replayable_fault / 32, access_counter / 32);
+        let owned = double_word(&response, 2176 + 5 * 8);
+        let shared = double_word(&response, 2176 + 6 * 8);
+        assert_eq!(owned, 1u64 << (access_counter / 64));
+        assert_eq!(shared.count_ones(), 1);
+        assert_eq!(owned & shared, 0);
     }
 
     #[test]

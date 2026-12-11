@@ -2,8 +2,8 @@
 
 use super::{
     put_word, word, Rpc, INTERNAL_CLIENT, INTERNAL_DEVICE, INTERNAL_SUBDEVICE,
-    NV_ERR_INVALID_ARGUMENT, NV_ERR_INVALID_CLIENT, NV_ERR_INVALID_DATA,
-    NV_ERR_INVALID_OBJECT_HANDLE, NV_OK, RPC_SEQUENCE,
+    NV_ERR_INSUFFICIENT_RESOURCES, NV_ERR_INVALID_ARGUMENT, NV_ERR_INVALID_CLIENT,
+    NV_ERR_INVALID_DATA, NV_ERR_INVALID_OBJECT_HANDLE, NV_OK, RPC_SEQUENCE,
 };
 
 // NVIDIA 580.196.07's rpc_gsp_rm_alloc_v03_00 and the RM class headers.
@@ -15,6 +15,9 @@ const CLASS: usize = 12;
 const STATUS: usize = 16;
 const PARAMS_SIZE: usize = 20;
 const FLAGS: usize = 24;
+// rpc_free_v03_00 uses an NVOS00_PARAMETERS body.
+const FREE_PARAMS_SIZE: usize = 16;
+const FREE_STATUS: usize = 12;
 const NV01_ROOT: u32 = 0;
 const NV01_EVENT_KERNEL_CALLBACK_EX: u32 = 0x7e;
 const NV01_DEVICE_0: u32 = 0x80;
@@ -29,7 +32,6 @@ const EVENT_NOTIFY_INDEX: usize = 12;
 const NV01_EVENT_CLIENT_RM: u32 = 0x0400_0000;
 const NV2080_NOTIFIERS_POWER_RESUME: u32 = 194;
 const NV_ERR_IN_USE: u32 = 0x17;
-const NV_ERR_INSUFFICIENT_RESOURCES: u32 = 0x1a;
 const NV_ERR_INVALID_OBJECT_NEW: u32 = 0x34;
 const NV_ERR_INVALID_OBJECT_PARENT: u32 = 0x36;
 const NV_ERR_INVALID_STATE: u32 = 0x40;
@@ -66,6 +68,30 @@ enum NotificationAction {
 }
 
 impl RootClient {
+    fn remove_child(&mut self, handle: u32) -> Result<(), u32> {
+        let device = self.device.as_mut().ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
+        if device.handle == handle {
+            self.device = None;
+            return Ok(());
+        }
+        let subdevice = device
+            .subdevice
+            .as_mut()
+            .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
+        if subdevice.handle == handle {
+            device.subdevice = None;
+            return Ok(());
+        }
+        if subdevice
+            .callback_event
+            .is_some_and(|event| event.handle == handle)
+        {
+            subdevice.callback_event = None;
+            return Ok(());
+        }
+        Err(NV_ERR_INVALID_OBJECT_HANDLE)
+    }
+
     pub(super) fn set_resume_notification(
         &mut self,
         subdevice: u32,
@@ -95,6 +121,38 @@ impl RootClient {
         };
         Ok(())
     }
+}
+
+pub(super) fn free(
+    rpc: &Rpc,
+    root_client: &mut Option<RootClient>,
+    status_sequence: u32,
+) -> (Vec<u8>, u32) {
+    let params = rpc.payload();
+    if params.len() != FREE_PARAMS_SIZE {
+        return (
+            rpc.reply(&[], NV_ERR_INVALID_DATA, status_sequence),
+            NV_ERR_INVALID_DATA,
+        );
+    }
+    let client = word(params, CLIENT);
+    let object = word(params, OBJECT);
+    let status = if word(params, PARENT) != 0 {
+        NV_ERR_INVALID_OBJECT_PARENT
+    } else if let Some(root) = root_client.as_mut().filter(|root| root.handle == client) {
+        if client == object {
+            *root_client = None;
+            NV_OK
+        } else {
+            root.remove_child(object).err().unwrap_or(NV_OK)
+        }
+    } else {
+        NV_ERR_INVALID_CLIENT
+    };
+    let mut response = [0; FREE_PARAMS_SIZE];
+    response[..FREE_STATUS].copy_from_slice(&params[..FREE_STATUS]);
+    put_word(&mut response, FREE_STATUS, status);
+    (rpc.reply(&response, status, status_sequence), status)
 }
 
 pub(super) fn reply(
@@ -180,6 +238,7 @@ pub(super) fn reply(
             ))
         }
         Err(status) => {
+            log::debug!("GSP rejected RM allocation class {class:#06x}, status {status:#x}");
             put_word(&mut body, STATUS, status);
             Some((
                 rpc.reply(&body[..HEADER_SIZE], status, status_sequence),
@@ -205,8 +264,7 @@ fn allocate_root(header: &[u8], root_client: Option<RootClient>) -> Result<RootC
         return Err(NV_ERR_INVALID_OBJECT_NEW);
     }
     match root_client {
-        Some(root) if root.handle == handle => Err(NV_ERR_IN_USE),
-        Some(_) => Err(NV_ERR_INSUFFICIENT_RESOURCES),
+        Some(_) => Err(NV_ERR_IN_USE),
         None => Ok(RootClient {
             handle,
             device: None,
@@ -324,7 +382,6 @@ mod tests {
             (100, 119, None, 0x25),
             (104, 2, None, 0x25),
             (80, client, Some(client), 0x17),
-            (80, client, Some(client + 1), 0x1a),
         ] {
             let previous = word(&request.data, offset);
             put_word(&mut request.data, offset, value);
@@ -555,7 +612,16 @@ mod tests {
         put_word(&mut control.data, 124, 2);
         let dma = DmaMappings::default();
         let send = |request: &Rpc, root: &mut Option<RootClient>| {
-            rm_control::reply(request, PciIdentity::GB202, [0; 3], &dma, root, 25).unwrap()
+            rm_control::reply(
+                request,
+                PciIdentity::GB202,
+                [0; 3],
+                &dma,
+                root,
+                &mut None,
+                25,
+            )
+            .unwrap()
         };
 
         for (offset, value, mut root, expected_status) in [
@@ -597,5 +663,47 @@ mod tests {
             assert_eq!(status, expected_status);
             assert_eq!(word(&response, 92), expected_status);
         }
+    }
+
+    #[test]
+    fn frees_live_objects_and_descendants_only_for_the_owning_client() {
+        let mut root = Some(RootClient {
+            handle: 1,
+            device: Some(Device {
+                handle: 2,
+                subdevice: Some(Subdevice {
+                    handle: 3,
+                    callback_event: Some(CallbackEvent {
+                        handle: 4,
+                        notification: NotificationAction::Repeat,
+                    }),
+                }),
+            }),
+        });
+        let mut request = Rpc {
+            data: vec![0; PAGE],
+            length: 48,
+        };
+        put_word(&mut request.data, 60, 10);
+        put_word(&mut request.data, 80, 1);
+
+        for (client, parent, object, expected) in [
+            (5, 0, 4, NV_ERR_INVALID_CLIENT),
+            (1, 3, 4, NV_ERR_INVALID_OBJECT_PARENT),
+            (1, 0, 2, NV_OK),
+            (1, 0, 4, NV_ERR_INVALID_OBJECT_HANDLE),
+            (1, 0, 3, NV_ERR_INVALID_OBJECT_HANDLE),
+            (1, 0, 1, NV_OK),
+            (1, 0, 1, NV_ERR_INVALID_CLIENT),
+        ] {
+            put_word(&mut request.data, 80, client);
+            put_word(&mut request.data, 84, parent);
+            put_word(&mut request.data, 88, object);
+            let (response, status) = free(&request, &mut root, 1);
+            assert_eq!(status, expected);
+            assert_eq!(word(&response, 64), expected);
+            assert_eq!(word(&response, 92), expected);
+        }
+        assert_eq!(root, None);
     }
 }

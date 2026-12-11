@@ -71,6 +71,7 @@ impl Mailbox {
     pub(crate) fn bar2(&self) -> io::Result<&Bar2> {
         self.gsp
             .as_ref()
+            .filter(|gsp| gsp.is_running())
             .map(gsp::Gsp::bar2)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "BAR2 has no GSP directory"))
     }
@@ -174,7 +175,7 @@ impl Mailbox {
     }
 
     fn boot(&self, payload: &[u32], dma: &DmaMappings) -> io::Result<gsp::Gsp> {
-        if self.gsp.is_some() {
+        if self.gsp.as_ref().is_some_and(gsp::Gsp::is_running) {
             return Err(io::Error::other("GSP has already started"));
         }
         let inputs = boot::BootInputs::read(payload, dma)?;
