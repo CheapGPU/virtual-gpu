@@ -74,6 +74,9 @@ impl Cx7 {
     }
 
     pub(crate) fn write(&mut self, offset: u64, data: &[u8], dma: &DmaMappings) -> io::Result<()> {
+        if data.len() == 8 {
+            return self.firmware.ring_uar(offset, data, dma, &self.interrupts);
+        }
         let Ok(bytes) = data.try_into() else {
             return Ok(());
         };

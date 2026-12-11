@@ -1,19 +1,25 @@
 /* SPDX-License-Identifier: MIT */
 
 use super::command::{bits, half, set_bits, word, STATUS_BAD_OP, STATUS_BAD_PARAM};
+use crate::fabric::management;
 
 // A single local management port, waiting for the subnet manager to assign LIDs.
 const NODE_GUID: u64 = 0x0200_0000_0000_0001;
-const PORT_GUID: u64 = 0x0200_0000_0000_0002;
+const PORT_GUID: u64 = management::HOST_PORT_GUID;
 const LINK_LOCAL_PREFIX: u64 = 0xfe80_0000_0000_0000;
 const DEFAULT_PKEY: u16 = 0xffff;
 const LOCAL_MTU: u64 = 4096;
+const SM_PORT_CAP: u32 = 1 << 1;
 
-pub(super) fn mad(input: &[u8], output: &mut [u8]) -> u8 {
+pub(super) fn mad(input: &[u8], output: &mut [u8], cap_flags: u32) -> u8 {
     if input.len() != 272 || output.len() != 272 || input[11] != 1 {
         return STATUS_BAD_PARAM;
     }
     let request = &input[16..];
+    if let Some(reply) = management::local_smp(request.try_into().unwrap(), cap_flags) {
+        output[16..].copy_from_slice(&reply);
+        return 0;
+    }
     if request[..4] != [1, 4, 1, 1] || half(request, 16) != 1 || word(request, 20) != 0 {
         return STATUS_BAD_OP;
     }
@@ -27,7 +33,7 @@ pub(super) fn mad(input: &[u8], output: &mut [u8]) -> u8 {
     0
 }
 
-pub(super) fn query(opcode: u16, input: &[u8], output: &mut [u8]) -> u8 {
+pub(super) fn query(opcode: u16, input: &[u8], output: &mut [u8], cap_flags: u32) -> u8 {
     if input.len() < 16 || bits(input, 0x40, 1) != 0 || bits(input, 0x4c, 4) > 1 {
         return STATUS_BAD_PARAM;
     }
@@ -40,6 +46,8 @@ pub(super) fn query(opcode: u16, input: &[u8], output: &mut [u8]) -> u8 {
             set_bits(value, 0x140, 64, NODE_GUID); // System image GUID.
             set_bits(value, 0x180, 64, PORT_GUID);
             set_bits(value, 0x1c0, 64, NODE_GUID);
+            set_bits(value, 0x200, 32, u64::from(cap_flags));
+            set_bits(value, 0x220, 32, u64::from(SM_PORT_CAP));
         }
         0x764 if value.len() >= 16 && half(input, 14) != 0xffff => {
             let index = half(input, 14);
@@ -62,6 +70,15 @@ pub(super) fn query(opcode: u16, input: &[u8], output: &mut [u8]) -> u8 {
         }
         _ => return STATUS_BAD_PARAM,
     }
+    0
+}
+
+pub(super) fn modify_caps(input: &[u8], cap_flags: &mut u32) -> u8 {
+    let select = word(input, 84);
+    if bits(input, 0x40, 1) != 0 || bits(input, 0x4c, 4) > 1 || select & !SM_PORT_CAP != 0 {
+        return STATUS_BAD_PARAM;
+    }
+    *cap_flags = (*cap_flags & !select) | (word(input, 80) & select);
     0
 }
 

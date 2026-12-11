@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 mod inband;
+pub(crate) mod management;
 
 pub(crate) const GPU_COUNT: usize = 8;
 pub(crate) const SWITCH_COUNT: usize = 4;

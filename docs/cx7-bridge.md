@@ -3,8 +3,8 @@
 The ConnectX-7 (CX7) Bridge model presents one limited PCI function used
 for NVSwitch management on NVIDIA HGX B200 and B300 systems. It exposes
 PCI ID `15b3:1021`, class `020700` (InfiniBand controller), and the read-only
-VPD marker `SMDL=SW_MNG`. The local port reports `Initializing` and `LinkUp`
-while it awaits a subnet manager.
+VPD marker `SMDL=SW_MNG`. The local port reports `Initializing` and `LinkUp`.
+One virtual NVSwitch is connected to it through the management link.
 
 Run the driver test on a Linux host with KVM and QEMU, using the setup in
 the [README](../README.md#run-locally).
@@ -23,7 +23,15 @@ original `nvidia-fabricmanager-start.sh --mode precheck` from Ubuntu's
 Fabric Manager 580.196.07 package and checks that the script recognizes
 the switch-management device and finds the InfiniBand interface.
 
-The model currently covers driver initialization and management agent
-registration. The next layer is management packet exchange with an NVSwitch
-model and an end-to-end test with NVIDIA Fabric Manager and NVLink Subnet
-Manager (NVLSM). See the [NVIDIA Fabric Manager guide](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html#additional-steps-for-nvidia-hgx-b200-b300-systems).
+The same VM runs the original NVLink Subnet Manager (NVLSM) 2025.12.211 from
+NVIDIA's Ubuntu 26.04 CUDA repository. The test starts an independent sweep
+through the NVLSM console in NVLink mode. Its test configuration omits the
+Fabric Manager IPC plugin, whose packaged configuration requires a signal
+from Fabric Manager to begin the sweep.
+
+The sweep uses the stock driver's management queues to obtain `NodeInfo`
+and `SwitchInfo` over a one-hop directed route. The test passes when NVLSM
+records switch GUID `0x0200000000000100` and discovers its port 0.
+The management model covers read-only discovery. Configuring routing tables
+and validating a full HGX B200 topology are subsequent milestones.
+See the [NVIDIA Fabric Manager guide](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html#additional-steps-for-nvidia-hgx-b200-b300-systems).

@@ -4,10 +4,20 @@ set -eu
 export LC_ALL=C
 export DEBIAN_FRONTEND=noninteractive
 scratch=$(mktemp -d)
-report_failure() {
-    dmesg --color=never | grep -Ei 'mlx5|infiniband|vpd' | tail -n 40
+nvlsm_pid=
+cleanup() {
+    rc=$?
+    if [ -n "$nvlsm_pid" ]; then
+        kill "$nvlsm_pid" 2>/dev/null || true
+        wait "$nvlsm_pid" 2>/dev/null || true
+    fi
+    if [ "$rc" -ne 0 ]; then
+        if [ -r /var/log/nvlsm.log ]; then tail -n 60 /var/log/nvlsm.log; fi
+        dmesg --color=never | grep -Ei 'mlx5|infiniband|vpd' | tail -n 40
+    fi
+    rm -rf "$scratch"
 }
-trap 'rc=$?; if [ "$rc" -ne 0 ]; then report_failure; fi; rm -rf "$scratch"' EXIT
+trap cleanup EXIT
 
 pci=/sys/bus/pci/devices/0000:01:00.0
 modprobe mlx5_core
@@ -36,7 +46,7 @@ done
 test -c "$umad"
 test -c "/dev/infiniband/issm${umad##*umad}"
 apt-get update -q
-apt-get install -qy --no-install-recommends infiniband-diags pciutils
+apt-get install -qy --no-install-recommends curl infiniband-diags pciutils
 # Register and release a subnet management agent through the stock UMAD library.
 python3 - "$ib_device" <<'PYCODE'
 import ctypes
@@ -71,3 +81,40 @@ precheck=$(timeout --kill-after=5 70 sh "$scratch/fabricmanager-start.sh" --mode
 printf '%s\n' "$precheck"
 printf '%s\n' "$precheck" | grep -Fq 'Polling for at least one Infiniband device'
 printf '%s\n' 'CX7_BRIDGE_MANAGEMENT_READY'
+
+# NVLSM is supplied by NVIDIA's Ubuntu 26.04 CUDA repository. The driver,
+# Fabric Manager, and userspace libraries still come from the Ubuntu archive.
+nvlsm_package=nvlsm_2025.12.211-1_amd64.deb
+nvlsm_sha=a1986f8f6ab8e5bf3ad0128b3757789761a8c63aadc7a918013414f33e80577e
+curl -fsSL --retry 2 -o "$scratch/$nvlsm_package" \
+    "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2604/x86_64/$nvlsm_package"
+printf '%s  %s\n' "$nvlsm_sha" "$scratch/$nvlsm_package" | sha256sum --check
+dpkg-deb -x "$scratch/$nvlsm_package" /
+port_guid=$(printf '%s\n' "$status" | awk '/Port GUID:/ { print $3; exit }')
+test -n "$port_guid"
+
+# The packaged IPC plugin waits for Fabric Manager to release the first sweep.
+# For the independent discovery test, keep NVLink mode and use NVLSM's local
+# console to start the sweep through the stock driver.
+sed '/^plugin_name /d; /^plugin_options /d' /usr/share/nvidia/nvlsm/nvlsm.conf > "$scratch/nvlsm.conf"
+mkfifo "$scratch/nvlsm-console"
+exec 3<>"$scratch/nvlsm-console"
+timeout --kill-after=5 50 /opt/nvidia/nvlsm/sbin/nvlsm \
+    -F "$scratch/nvlsm.conf" -g "$port_guid" -V --console local <&3 &
+nvlsm_pid=$!
+printf '%s\n' 'sweep on' >&3
+
+deadline=$(($(date +%s) + 40))
+nvlsm_log=/var/log/nvlsm.log
+while [ "$(date +%s)" -lt "$deadline" ] && kill -0 "$nvlsm_pid" 2>/dev/null; do
+    # Port 0 discovery confirms that NVLSM processed SwitchInfo and then
+    # queried the port successfully.
+    if [ -r "$nvlsm_log" ] &&
+        grep -Fq 'osm_si_rcv_process: Switch GUID 0x0200000000000100,' "$nvlsm_log" &&
+        grep -Em1 'osm_pi_rcv_process: Discovered port num 0 with GUID 0x0?200000000000100 for parent node GUID' "$nvlsm_log"; then
+        printf '%s\n' 'CX7_NVLSM_DISCOVERED 0x0200000000000100'
+        exit 0
+    fi
+    sleep 1
+done
+exit 1

@@ -193,23 +193,49 @@ impl Events {
         else {
             return Ok(());
         };
-        if queue.producer.wrapping_sub(queue.consumer) >= queue.size {
-            return Err(io::Error::other("CX7 command event queue is full"));
-        }
-        let offset = (queue.producer % queue.size) as usize * EVENT_SIZE;
-        let address = queue.pages[offset / PAGE_SIZE] + (offset % PAGE_SIZE) as u64;
         let mut event = [0; EVENT_SIZE];
         event[1] = COMMAND_EVENT;
         event[32..36].copy_from_slice(&mask.to_be_bytes());
-        event[63] = ((queue.producer / queue.size) & 1) as u8;
-        dma.write_all(address, &event[..63])?;
-        dma.write_all(address + 63, &event[63..])?;
-        queue.producer = queue.producer.wrapping_add(1);
-        queue.signal(interrupts)
+        queue.push(event, dma, interrupts)
+    }
+
+    pub(super) fn cq_completed(
+        &mut self,
+        eq: u8,
+        cq: u32,
+        dma: &DmaMappings,
+        interrupts: &[Option<File>; MSI_X_VECTORS],
+    ) -> io::Result<()> {
+        let queue = eq
+            .checked_sub(1)
+            .and_then(|index| self.queues.get_mut(index as usize))
+            .and_then(Option::as_mut)
+            .ok_or_else(|| io::Error::other("Missing CX7 completion event queue"))?;
+        let mut event = [0; EVENT_SIZE];
+        event[56..60].copy_from_slice(&cq.to_be_bytes());
+        queue.push(event, dma, interrupts)
     }
 }
 
 impl EventQueue {
+    fn push(
+        &mut self,
+        mut event: [u8; EVENT_SIZE],
+        dma: &DmaMappings,
+        interrupts: &[Option<File>; MSI_X_VECTORS],
+    ) -> io::Result<()> {
+        if self.producer.wrapping_sub(self.consumer) >= self.size {
+            return Err(io::Error::other("CX7 event queue is full"));
+        }
+        let offset = (self.producer % self.size) as usize * EVENT_SIZE;
+        let address = self.pages[offset / PAGE_SIZE] + (offset % PAGE_SIZE) as u64;
+        event[63] = ((self.producer / self.size) & 1) as u8;
+        dma.write_all(address, &event[..63])?;
+        dma.write_all(address + 63, &event[63..])?;
+        self.producer = self.producer.wrapping_add(1);
+        self.signal(interrupts)
+    }
+
     fn signal(&mut self, interrupts: &[Option<File>; MSI_X_VECTORS]) -> io::Result<()> {
         if self.armed && self.consumer != self.producer {
             if let Some(mut fd) = interrupts[self.vector].as_ref() {

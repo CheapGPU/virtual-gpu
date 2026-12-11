@@ -10,8 +10,10 @@ use super::command::{
 };
 use super::event::Events;
 
+mod transport;
+
 // These firmware objects own the management queues that mlx5_ib creates when
-// it registers the port. The fixture has no external RDMA data path.
+// it registers the port. Management datagrams stay within the virtual fabric.
 const PD_COUNT: usize = 16;
 const CQ_COUNT: u32 = 16;
 const QP_COUNT: u32 = 8;
@@ -30,12 +32,25 @@ pub(super) struct Rdma {
     completion_queues: BTreeMap<u32, CompletionQueue>,
     queue_pairs: BTreeMap<u32, QueuePair>,
     receive_queues: BTreeMap<u32, ReceiveQueue>,
-    memory_keys: BTreeMap<u32, u32>, // Memory key index to protection domain.
+    memory_keys: BTreeMap<u32, MemoryKey>,
+}
+
+struct MemoryKey {
+    pd: u32,
+    key: u8,
+    read: bool,
+    write: bool,
 }
 
 struct CompletionQueue {
     event_queue: u8,
     uar: u32,
+    doorbell: u64,
+    pages: Vec<u64>,
+    entries: u32,
+    stride: usize,
+    producer: u32,
+    armed: Option<u32>,
 }
 
 struct ReceiveQueue {
@@ -51,6 +66,13 @@ struct QueuePair {
     recv_cq: u32,
     state: u8,
     context: Vec<u8>,
+    doorbell: u64,
+    pages: Vec<u64>,
+    send_size: usize,
+    recv_size: usize,
+    recv_stride: usize,
+    send_consumer: u16,
+    recv_consumer: u16,
 }
 
 impl Rdma {
@@ -61,7 +83,7 @@ impl Rdma {
     pub(super) fn deallocate_pd(&mut self, input: &[u8]) -> u8 {
         let pd = object_number(input);
         if self.queue_pairs.values().any(|qp| qp.pd == pd)
-            || self.memory_keys.values().any(|&owner| owner == pd)
+            || self.memory_keys.values().any(|key| key.pd == pd)
             || self.receive_queues.values().any(|queue| queue.pd == pd)
         {
             return STATUS_BAD_PARAM;
@@ -83,7 +105,21 @@ impl Rdma {
         let Some(id) = vacant_id(&self.memory_keys, MKEY_COUNT) else {
             return STATUS_NO_RESOURCES;
         };
-        self.memory_keys.insert(id, pd);
+        // Linux's local DMA key covers physical memory. Translated keys and
+        // restricted windows cannot authorize management DMA in this model.
+        let local_dma = physical
+            && bits(context, 0x60, 1) == 1
+            && bits(context, 0x80, 64) == 0
+            && bits(context, 0x20, 24) == 0xff_ffff;
+        self.memory_keys.insert(
+            id,
+            MemoryKey {
+                pd,
+                key: context[7],
+                read: local_dma && bits(context, 0x15, 1) != 0,
+                write: local_dma && bits(context, 0x14, 1) != 0,
+            },
+        );
         output[8..12].copy_from_slice(&id.to_be_bytes());
         0
     }
@@ -124,8 +160,19 @@ impl Rdma {
         let Some(id) = vacant_id(&self.completion_queues, CQ_COUNT) else {
             return STATUS_NO_RESOURCES;
         };
-        self.completion_queues
-            .insert(id, CompletionQueue { event_queue, uar });
+        self.completion_queues.insert(
+            id,
+            CompletionQueue {
+                event_queue,
+                uar,
+                doorbell,
+                pages: ring_pages(pas),
+                entries: 1 << log_size,
+                stride: 64 << cqe_size,
+                producer: 0,
+                armed: None,
+            },
+        );
         output[8..12].copy_from_slice(&id.to_be_bytes());
         0
     }
@@ -269,9 +316,10 @@ impl Rdma {
         let rq_type = bits(context, 0x565, 3);
         // Management QPs have an ordinary receive queue. The local UMR QP
         // has only a send queue and does not reference a receive CQ.
+        let recv_stride = 1 << (bits(context, 0x4d, 3) + 4);
         let recv_size = match (rq_type, kind, recv_cq) {
             (0, _, _) if self.completion_queues.contains_key(&recv_cq) => {
-                1 << (bits(context, 0x49, 4) + bits(context, 0x4d, 3) + 4)
+                (1 << bits(context, 0x49, 4)) * recv_stride
             }
             (3, 0xc, 0) => 0,
             _ => return STATUS_BAD_PARAM,
@@ -305,6 +353,13 @@ impl Rdma {
                 recv_cq,
                 state: 0,
                 context: context.to_vec(),
+                doorbell,
+                pages: ring_pages(pas),
+                send_size,
+                recv_size,
+                recv_stride,
+                send_consumer: 0,
+                recv_consumer: 0,
             },
         );
         output[8..12].copy_from_slice(&id.to_be_bytes());
@@ -326,6 +381,10 @@ impl Rdma {
             _ => return 0x10, // Bad QP state.
         };
         set_bits(&mut qp.context, 0, 4, u64::from(qp.state));
+        if qp.state == 0 {
+            qp.send_consumer = 0;
+            qp.recv_consumer = 0;
+        }
         0
     }
 
@@ -378,4 +437,8 @@ fn mapped_ring(pas: &[u8], bytes: usize, dma: &DmaMappings) -> bool {
                 && dma.check_read(address, PAGE).is_ok()
                 && dma.check_write(address, PAGE).is_ok()
         })
+}
+
+fn ring_pages(pas: &[u8]) -> Vec<u64> {
+    pas.chunks_exact(8).map(|entry| dword(entry, 0)).collect()
 }
