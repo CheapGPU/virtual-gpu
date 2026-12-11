@@ -104,6 +104,9 @@ and accepts teardown. The fixture preserves the driver's cleared data.
 polling mask and reports active telemetry polling as unsupported.
 `GSP_RM_ALLOC` creates `NV01_ROOT` clients, each with its own
 `NV01_DEVICE_0` and `NV20_SUBDEVICE_0` handles supplied by the driver.
+`NV01_MEMORY_VIRTUAL` tracks a virtual address range under its owning device.
+The model exposes a copy channel and reports graphics channel execution,
+display, I²C, copy-engine decompression, and MIG as unavailable.
 `FREE` removes a live object and its descendants from the owning client.
 On normal driver unload, GSP releases its client state, clears the BAR2 root
 and exposes the suspended and halted register state before the next boot.
@@ -117,10 +120,11 @@ notifier's action on that subdevice. An active action must be disabled before
 it can be enabled again. Device reset clears the allocation tree and notification
 state. `INTERNAL_GMMU_GET_STATIC_INFO` reports one page of storage per fault
 buffer with no confidential-compute shadow metadata. With
-`RUST_LOG=vfio_gpu::fsp=debug`, the endpoint
-logs replies and the first unhandled request. Full driver initialization and
-execution of the NVIDIA firmware are tracked in
-[issue #2](https://github.com/CheapGPU/vfio-gpu/issues/2).
+`RUST_LOG=vfio_gpu::fsp=debug`, the endpoint logs replies and the first
+unhandled request. The [driver enumeration test](https://github.com/CheapGPU/gpu-vfio-tests)
+boots Ubuntu 26.04 with the unmodified NVIDIA 580.196.07 driver and requires
+`nvidia-smi -L` to list the RTX 5090. The endpoint models the FSP and GSP
+interfaces in software.
 
 The BAR0 PRAMIN window aliases 2 MiB of the BAR1 framebuffer at a base selected
 in 64 KiB increments. The driver uses that window to write and read its BAR2 bootstrap

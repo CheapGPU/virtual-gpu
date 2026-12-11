@@ -6,9 +6,9 @@ use crate::dma::DmaMappings;
 use super::copy_channel::{self, CopyChannel};
 use super::global_va::GlobalDirectory;
 use super::{
-    put_word, word, Rpc, INTERNAL_CLIENT, INTERNAL_DEVICE, INTERNAL_SUBDEVICE,
-    NV_ERR_INSUFFICIENT_RESOURCES, NV_ERR_INVALID_ARGUMENT, NV_ERR_INVALID_CLIENT,
-    NV_ERR_INVALID_DATA, NV_ERR_INVALID_OBJECT_HANDLE, NV_OK, RPC_SEQUENCE,
+    double_word, put_word, word, Rpc, GMMU_V3_VA_SIZE, INTERNAL_CLIENT, INTERNAL_DEVICE,
+    INTERNAL_SUBDEVICE, NV_ERR_INSUFFICIENT_RESOURCES, NV_ERR_INVALID_ARGUMENT,
+    NV_ERR_INVALID_CLIENT, NV_ERR_INVALID_DATA, NV_ERR_INVALID_OBJECT_HANDLE, NV_OK, RPC_SEQUENCE,
 };
 
 // NVIDIA 580.196.07's rpc_gsp_rm_alloc_v03_00 and the RM class headers.
@@ -24,9 +24,13 @@ const FLAGS: usize = 24;
 const FREE_PARAMS_SIZE: usize = 16;
 const FREE_STATUS: usize = 12;
 const NV01_ROOT: u32 = 0;
+const NV01_MEMORY_VIRTUAL: u32 = 0x70;
+const VIRTUAL_MEMORY_PARAMS_SIZE: usize = 24;
+const NV04_DISPLAY_COMMON: u32 = 0x73;
 const NV01_EVENT_KERNEL_CALLBACK_EX: u32 = 0x7e;
 const NV01_DEVICE_0: u32 = 0x80;
 const NV20_SUBDEVICE_0: u32 = 0x2080;
+const NV40_I2C: u32 = 0x402c;
 const FERMI_VASPACE_A: u32 = 0x90f1;
 const ROOT_PARAMS_SIZE: usize = 120;
 const DEVICE_PARAMS_SIZE: usize = 56;
@@ -42,9 +46,13 @@ const NV2080_NOTIFIERS_POWER_RESUME: u32 = 194;
 const NV2080_NOTIFIERS_FIFO_EVENT: u32 = 35;
 const NV01_EVENT_NONSTALL_INTR: u32 = 0x0800_0000;
 const NV_ERR_IN_USE: u32 = 0x17;
+const NV_ERR_INVALID_LIMIT: u32 = 0x2e;
 const NV_ERR_INVALID_OBJECT_NEW: u32 = 0x34;
 const NV_ERR_INVALID_OBJECT_PARENT: u32 = 0x36;
+const NV_ERR_INVALID_OFFSET: u32 = 0x37;
 const NV_ERR_INVALID_STATE: u32 = 0x40;
+const NV_ERR_INVALID_CLASS: u32 = 0x22;
+const VOLTA_CHANNEL_GPFIFO_A: u32 = 0xc36f;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RootClient {
@@ -59,6 +67,21 @@ struct Device {
     vaspace: Option<u32>,
     server_directory: Option<GlobalDirectory>,
     copy_channel: Option<CopyChannel>,
+    virtual_memory: Option<VirtualMemory>,
+}
+
+impl Device {
+    fn has_virtual_memory(&self, handle: u32) -> bool {
+        self.virtual_memory
+            .is_some_and(|memory| memory.handle == handle)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VirtualMemory {
+    handle: u32,
+    start: u64,
+    limit: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +115,10 @@ impl RootClient {
         let device = self.device.as_mut().ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
         if device.handle == handle {
             self.device = None;
+            return Ok(());
+        }
+        if device.has_virtual_memory(handle) {
+            device.virtual_memory = None;
             return Ok(());
         }
         if device.vaspace == Some(handle) {
@@ -243,11 +270,14 @@ pub(super) fn reply(
     let class = word(header, CLASS);
     let parameter_size = match class {
         NV01_ROOT => ROOT_PARAMS_SIZE,
+        NV01_MEMORY_VIRTUAL => VIRTUAL_MEMORY_PARAMS_SIZE,
         NV01_DEVICE_0 => DEVICE_PARAMS_SIZE,
         NV20_SUBDEVICE_0 => SUBDEVICE_PARAMS_SIZE,
+        NV40_I2C | NV04_DISPLAY_COMMON => 0,
         NV01_EVENT_KERNEL_CALLBACK_EX => CALLBACK_EVENT_PARAMS_SIZE,
         FERMI_VASPACE_A => VASPACE_PARAMS_SIZE,
         copy_channel::CLASS => copy_channel::PARAMS_SIZE,
+        VOLTA_CHANNEL_GPFIFO_A => copy_channel::PARAMS_SIZE,
         copy_channel::COPY_OBJECT_CLASS => copy_channel::COPY_OBJECT_PARAMS_SIZE,
         _ => {
             let sequence = word(&rpc.data, RPC_SEQUENCE);
@@ -273,8 +303,10 @@ pub(super) fn reply(
     } else {
         match class {
             NV01_ROOT => allocate_root(header, root_client),
+            NV01_MEMORY_VIRTUAL => allocate_virtual_memory(header, root_client, queue_parameters),
             NV01_DEVICE_0 => allocate_device(header, root_client),
             NV20_SUBDEVICE_0 => allocate_subdevice(header, root_client),
+            NV40_I2C | NV04_DISPLAY_COMMON => reject_display_allocation(header, root_client),
             NV01_EVENT_KERNEL_CALLBACK_EX => {
                 let notify_index = word(queue_parameters, EVENT_NOTIFY_INDEX);
                 allocate_callback_event(header, root_client, notify_index)
@@ -283,7 +315,7 @@ pub(super) fn reply(
                 allocate_vaspace(header, root_client)
             }
             FERMI_VASPACE_A => Err(super::NV_ERR_NOT_SUPPORTED),
-            copy_channel::CLASS => queue_parameters
+            copy_channel::CLASS | VOLTA_CHANNEL_GPFIFO_A => queue_parameters
                 .get(..copy_channel::PARAMS_SIZE)
                 .ok_or(NV_ERR_INVALID_DATA)
                 .and_then(|params| allocate_copy_channel(header, root_client, params, dma)),
@@ -302,6 +334,15 @@ pub(super) fn reply(
             let params = &mut body[HEADER_SIZE..HEADER_SIZE + parameter_size];
             match class {
                 NV01_ROOT => put_word(params, 0, client.handle),
+                NV01_MEMORY_VIRTUAL => {
+                    let range = client
+                        .device
+                        .and_then(|device| device.virtual_memory)
+                        .unwrap();
+                    params[..8].copy_from_slice(&range.start.to_le_bytes());
+                    params[8..16].copy_from_slice(&range.limit.to_le_bytes());
+                    put_word(params, 16, word(queue_parameters, 16));
+                }
                 NV01_DEVICE_0 => {
                     // The fixture exposes device zero with default VA options.
                     put_word(params, DEVICE_SHARE_CLIENT, client.handle);
@@ -395,10 +436,94 @@ fn allocate_device(header: &[u8], root_client: Option<RootClient>) -> Result<Roo
                 vaspace: None,
                 server_directory: None,
                 copy_channel: None,
+                virtual_memory: None,
             });
             Ok(client)
         }
     }
+}
+
+fn allocate_virtual_memory(
+    header: &[u8],
+    root_client: Option<RootClient>,
+    params: &[u8],
+) -> Result<RootClient, u32> {
+    let mut client = root_client
+        .filter(|root| root.handle == word(header, CLIENT))
+        .ok_or(NV_ERR_INVALID_CLIENT)?;
+    let device = client
+        .device
+        .as_mut()
+        .filter(|device| device.handle == word(header, PARENT))
+        .ok_or(NV_ERR_INVALID_OBJECT_PARENT)?;
+    let handle = word(header, OBJECT);
+    if handle == 0
+        || handle == client.handle
+        || handle == device.handle
+        || device.vaspace == Some(handle)
+        || device.subdevice.is_some_and(|subdevice| {
+            subdevice.handle == handle
+                || subdevice
+                    .callback_event
+                    .is_some_and(|event| event.handle == handle)
+        })
+        || device
+            .copy_channel
+            .is_some_and(|channel| channel.handle == handle || channel.object == Some(handle))
+    {
+        return Err(NV_ERR_INVALID_OBJECT_NEW);
+    }
+    if let Some(memory) = device.virtual_memory {
+        return Err(if memory.handle == handle {
+            NV_ERR_IN_USE
+        } else {
+            NV_ERR_INSUFFICIENT_RESOURCES
+        });
+    }
+    let address_space = word(params, 16);
+    if address_space != 0 && device.vaspace != Some(address_space) {
+        return Err(NV_ERR_INVALID_OBJECT_HANDLE);
+    }
+    let start = double_word(params, 0);
+    let requested_limit = double_word(params, 8);
+    let limit = if requested_limit == 0 {
+        GMMU_V3_VA_SIZE - 1
+    } else {
+        requested_limit
+    };
+    if limit >= GMMU_V3_VA_SIZE {
+        return Err(NV_ERR_INVALID_LIMIT);
+    }
+    if start > limit {
+        return Err(NV_ERR_INVALID_OFFSET);
+    }
+    device.virtual_memory = Some(VirtualMemory {
+        handle,
+        start,
+        limit,
+    });
+    Ok(client)
+}
+
+fn reject_display_allocation(
+    header: &[u8],
+    root_client: Option<RootClient>,
+) -> Result<RootClient, u32> {
+    let client = root_client
+        .filter(|root| root.handle == word(header, CLIENT))
+        .ok_or(NV_ERR_INVALID_CLIENT)?;
+    let parent = word(header, PARENT);
+    let valid_parent = match word(header, CLASS) {
+        NV40_I2C => client.has_subdevice(parent),
+        NV04_DISPLAY_COMMON => client.device.is_some_and(|device| device.handle == parent),
+        _ => unreachable!(),
+    };
+    if !valid_parent {
+        return Err(NV_ERR_INVALID_OBJECT_PARENT);
+    }
+    // RmUnixInitRmApi treats these classes as optional on devices without
+    // I2C ports and a display engine.
+    Err(NV_ERR_INVALID_CLASS)
 }
 
 fn allocate_copy_channel(
@@ -415,10 +540,15 @@ fn allocate_copy_channel(
         .as_mut()
         .filter(|device| device.handle == word(header, PARENT))
         .ok_or(NV_ERR_INVALID_OBJECT_PARENT)?;
+    if word(header, CLASS) != copy_channel::CLASS || word(params, 128) != copy_channel::ENGINE_TYPE
+    {
+        return Err(NV_ERR_INVALID_CLASS);
+    }
     let handle = word(header, OBJECT);
     if handle == 0
         || handle == client.handle
         || handle == device.handle
+        || device.has_virtual_memory(handle)
         || device.vaspace == Some(handle)
         || device.subdevice.is_some_and(|subdevice| {
             subdevice.handle == handle
@@ -454,6 +584,7 @@ fn allocate_copy_object(
         || handle == client.handle
         || handle == device.handle
         || handle == parent
+        || device.has_virtual_memory(handle)
         || device.vaspace == Some(handle)
         || device
             .subdevice
@@ -485,6 +616,7 @@ fn allocate_vaspace(header: &[u8], root_client: Option<RootClient>) -> Result<Ro
     if handle == 0
         || handle == client.handle
         || handle == device.handle
+        || device.has_virtual_memory(handle)
         || device.subdevice.is_some_and(|subdevice| {
             subdevice.handle == handle
                 || subdevice
@@ -517,6 +649,7 @@ fn allocate_subdevice(header: &[u8], root_client: Option<RootClient>) -> Result<
     if handle == 0
         || handle == client.handle
         || handle == device.handle
+        || device.has_virtual_memory(handle)
         || device.vaspace == Some(handle)
     {
         return Err(NV_ERR_INVALID_OBJECT_NEW);
@@ -550,16 +683,18 @@ fn allocate_callback_event(
         .filter(|root| root.handle == word(header, CLIENT))
         .ok_or(NV_ERR_INVALID_CLIENT)?;
     let device = client.device.as_mut().ok_or(NV_ERR_INVALID_OBJECT_PARENT)?;
+    let handle = word(header, OBJECT);
+    let virtual_memory_handle_in_use = device.has_virtual_memory(handle);
     let subdevice = device
         .subdevice
         .as_mut()
         .filter(|subdevice| subdevice.handle == word(header, PARENT))
         .ok_or(NV_ERR_INVALID_OBJECT_PARENT)?;
-    let handle = word(header, OBJECT);
     if handle == 0
         || handle == client.handle
         || handle == device.handle
         || handle == subdevice.handle
+        || virtual_memory_handle_in_use
         || device.vaspace == Some(handle)
     {
         return Err(NV_ERR_INVALID_OBJECT_NEW);
@@ -607,6 +742,7 @@ mod tests {
                 vaspace: None,
                 server_directory: None,
                 copy_channel: None,
+                virtual_memory: None,
             }),
         };
         let mut request = Rpc {
@@ -721,6 +857,7 @@ mod tests {
                     vaspace: None,
                     server_directory: None,
                     copy_channel: None,
+                    virtual_memory: None,
                 }),
             })
         );
@@ -763,6 +900,7 @@ mod tests {
                 vaspace: None,
                 server_directory: None,
                 copy_channel: None,
+                virtual_memory: None,
             }),
             ..root
         };
@@ -837,6 +975,7 @@ mod tests {
                 vaspace: None,
                 server_directory: None,
                 copy_channel: None,
+                virtual_memory: None,
             }),
         });
         let mut request = Rpc {
@@ -972,8 +1111,37 @@ mod tests {
                 vaspace: None,
                 server_directory: None,
                 copy_channel: None,
+                virtual_memory: None,
             }),
         });
+        // A rejected range must not consume the handle for a later valid
+        // allocation. On free, the range must no longer resolve.
+        let mut allocation = Rpc {
+            data: vec![0; PAGE],
+            length: super::super::RPC_HEADER_SIZE + HEADER_SIZE,
+        };
+        let start = super::super::RPC_OFFSET + super::super::RPC_HEADER_SIZE;
+        put_word(&mut allocation.data, start + CLIENT, 1);
+        put_word(&mut allocation.data, start + PARENT, 2);
+        put_word(&mut allocation.data, start + OBJECT, 5);
+        put_word(&mut allocation.data, start + CLASS, NV01_MEMORY_VIRTUAL);
+        put_word(
+            &mut allocation.data,
+            start + PARAMS_SIZE,
+            VIRTUAL_MEMORY_PARAMS_SIZE as u32,
+        );
+        let offset = start + HEADER_SIZE;
+        allocation.data[offset..offset + 8].copy_from_slice(&GMMU_V3_VA_SIZE.to_le_bytes());
+        let (_, status, allocated) = reply_for_test(&allocation, root, 1).unwrap();
+        assert_eq!(status, NV_ERR_INVALID_OFFSET);
+        assert_eq!(allocated, None);
+        allocation.data[offset..offset + 8].copy_from_slice(&4096u64.to_le_bytes());
+        let (response, status, allocated) = reply_for_test(&allocation, root, 1).unwrap();
+        assert_eq!(status, NV_OK);
+        assert_eq!(double_word(&response, offset), 4096);
+        assert_eq!(double_word(&response, offset + 8), GMMU_V3_VA_SIZE - 1);
+        root = allocated;
+
         let mut request = Rpc {
             data: vec![0; PAGE],
             length: 48,
@@ -984,6 +1152,8 @@ mod tests {
         for (client, parent, object, expected) in [
             (5, 0, 4, NV_ERR_INVALID_CLIENT),
             (1, 3, 4, NV_ERR_INVALID_OBJECT_PARENT),
+            (1, 0, 5, NV_OK),
+            (1, 0, 5, NV_ERR_INVALID_OBJECT_HANDLE),
             (1, 0, 2, NV_OK),
             (1, 0, 4, NV_ERR_INVALID_OBJECT_HANDLE),
             (1, 0, 3, NV_ERR_INVALID_OBJECT_HANDLE),

@@ -6,7 +6,8 @@ use crate::bar2::{Bar2, VirtualDirectory};
 use crate::dma::DmaMappings;
 
 use super::{
-    double_word, word, NV_ERR_INVALID_ADDRESS, NV_ERR_INVALID_ARGUMENT, NV_ERR_NOT_SUPPORTED, PAGE,
+    double_word, word, GMMU_V3_VA_SIZE, NV_ERR_INVALID_ADDRESS, NV_ERR_INVALID_ARGUMENT,
+    NV_ERR_NOT_SUPPORTED, PAGE,
 };
 
 pub(super) const CLASS: u32 = 0xca6f;
@@ -19,7 +20,6 @@ pub(super) const CHANNEL_COUNT: u32 = 8;
 
 const GP_ENTRY_SIZE: u64 = 8;
 const GP_ENTRIES_MAX: u32 = 4096;
-const MAX_GPU_VA: u64 = 1 << 57;
 const USERD_SIZE: u64 = 512;
 const USERD_GP_GET: u64 = 34 * 4;
 const USERD_GP_PUT: u64 = 35 * 4;
@@ -61,7 +61,7 @@ impl CopyChannel {
             || !fifo_va.is_multiple_of(GP_ENTRY_SIZE)
             || !fifo_va
                 .checked_add(u64::from(entries) * GP_ENTRY_SIZE)
-                .is_some_and(|end| end <= MAX_GPU_VA)
+                .is_some_and(|end| end <= GMMU_V3_VA_SIZE)
         {
             return Err(NV_ERR_INVALID_ARGUMENT);
         }

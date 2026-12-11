@@ -24,6 +24,8 @@ const INTR_GET_KERNEL_TABLE: u32 = 0x2080_0a5c;
 const MEMSYS_GET_STATIC_CONFIG: u32 = 0x2080_0a1c;
 const BUS_GET_PCI_BAR_INFO: u32 = 0x2080_1803;
 const DISPLAY_GET_IP_VERSION: u32 = 0x2080_0a4b;
+const GPU_GET_SMC_MODE: u32 = 0x2080_0a4c;
+const GPU_SMC_MODE_UNSUPPORTED: u32 = 0;
 const CONF_COMPUTE_GET_STATIC_INFO: u32 = 0x2080_0af3;
 const BIF_GET_STATIC_INFO: u32 = 0x2080_0aac;
 const CE_GET_FAULT_METHOD_BUFFER_SIZE: u32 = 0x2080_2a08;
@@ -32,6 +34,7 @@ const CE_UPDATE_CLASS_DB: u32 = 0x2080_2a06;
 const CE_UPDATE_PCE_LCE_MAPPINGS: u32 = 0x2080_2a0d;
 const CE_GET_HUB_PCE_MASK: u32 = 0x2080_2a0e;
 const CE_GET_PCE_CONFIG: u32 = 0x2080_2a0f;
+const CE_IS_DECOMP_LCE_ENABLED: u32 = 0x2080_2a12;
 const INIT_USER_SHARED_DATA: u32 = 0x2080_0afe;
 const USER_SHARED_DATA_SET_DATA_POLL: u32 = 0x2080_0aff;
 const EVENT_SET_NOTIFICATION: u32 = 0x2080_0301;
@@ -176,8 +179,9 @@ const GRAPHICS_ENGINE_DESCRIPTOR: u32 = 0xd334_df00;
 const GRAPHICS_ENGINE_TYPE: u32 = 1;
 const GRAPHICS_ENGINE_INDEX: u32 = 84;
 const GRAPHICS_RUNLIST_ID: u32 = 0;
-// One logical channel is enough for the fixture's framebuffer accounting.
-const GRAPHICS_RUNLIST_CHANNELS: u32 = 1;
+// One USERD page gives CPU-RM space to account for its channels after
+// reserving the first ID for firmware. Graphics submission is unsupported.
+const GRAPHICS_RUNLIST_CHANNELS: u32 = 8;
 // ENG_SW and RM_ENGINE_TYPE_SW in NVIDIA 580.196.07.
 const SOFTWARE_ENGINE_DESCRIPTOR: u32 = 0x95a6_f500;
 const SOFTWARE_ENGINE_TYPE: u32 = 0x2d;
@@ -222,6 +226,7 @@ pub(super) fn reply(
         MEMSYS_GET_STATIC_CONFIG => MEMSYS_STATIC_CONFIG_SIZE,
         BUS_GET_PCI_BAR_INFO => PCI_BAR_INFO_SIZE,
         DISPLAY_GET_IP_VERSION => DISPLAY_IP_VERSION_SIZE,
+        GPU_GET_SMC_MODE => 4,
         CONF_COMPUTE_GET_STATIC_INFO => CONF_COMPUTE_STATIC_INFO_SIZE,
         BIF_GET_STATIC_INFO => BIF_STATIC_INFO_SIZE,
         CE_GET_FAULT_METHOD_BUFFER_SIZE => CE_FAULT_METHOD_BUFFER_PARAMS_SIZE,
@@ -230,6 +235,7 @@ pub(super) fn reply(
         CE_UPDATE_PCE_LCE_MAPPINGS => 156,
         CE_GET_HUB_PCE_MASK => 136,
         CE_GET_PCE_CONFIG => 28,
+        CE_IS_DECOMP_LCE_ENABLED => 8,
         INIT_USER_SHARED_DATA => USER_SHARED_DATA_PARAMS_SIZE,
         USER_SHARED_DATA_SET_DATA_POLL => USER_SHARED_DATA_POLL_PARAMS_SIZE,
         EVENT_SET_NOTIFICATION => EVENT_NOTIFICATION_PARAMS_SIZE,
@@ -271,6 +277,18 @@ pub(super) fn reply(
             None => NV_ERR_INVALID_CLIENT,
             Some(root) if !root.has_subdevice(word(header, 4)) => NV_ERR_INVALID_OBJECT_HANDLE,
             Some(_) => graphics_status,
+        }
+    } else if command == CE_IS_DECOMP_LCE_ENABLED {
+        let client = word(header, 0);
+        let subdevice = word(header, 4);
+        match (client, subdevice) {
+            (INTERNAL_CLIENT, INTERNAL_SUBDEVICE) => NV_OK,
+            (INTERNAL_CLIENT, _) => NV_ERR_INVALID_OBJECT_HANDLE,
+            _ => match root_client.filter(|root| root.handle == client) {
+                None => NV_ERR_INVALID_CLIENT,
+                Some(root) if !root.has_subdevice(subdevice) => NV_ERR_INVALID_OBJECT_HANDLE,
+                Some(_) => NV_OK,
+            },
         }
     } else if matches!(command, CHANNEL_SCHEDULE | CHANNEL_WORK_SUBMIT_TOKEN) {
         let result = root_client
@@ -407,6 +425,7 @@ pub(super) fn reply(
             }
             INTR_GET_KERNEL_TABLE => encode_kernel_interrupt_table(params),
             BUS_GET_PCI_BAR_INFO => encode_pci_bar_info(params, bar_offsets),
+            GPU_GET_SMC_MODE => put_word(params, 0, GPU_SMC_MODE_UNSUPPORTED),
             CE_GET_FAULT_METHOD_BUFFER_SIZE => put_word(params, 0, CE_FAULT_METHOD_BUFFER_BYTES),
             CHANNEL_SCHEDULE => params.copy_from_slice(request_params),
             CHANNEL_WORK_SUBMIT_TOKEN => {
@@ -438,6 +457,11 @@ pub(super) fn reply(
             CE_UPDATE_PCE_LCE_MAPPINGS => {
                 // The validated update retains the only PCE-to-LCE mapping.
                 params.copy_from_slice(request_params);
+            }
+            CE_IS_DECOMP_LCE_ENABLED => {
+                // This model's copy engine only supports clearing framebuffer
+                // ranges. It has no decompression engine.
+                put_word(params, 0, word(request_params, 0));
             }
             INIT_USER_SHARED_DATA => {
                 params[0] = request_params[0];
@@ -1088,7 +1112,7 @@ mod tests {
         assert_eq!(word(&response, 64), 0);
         assert_eq!(word(&response, 92), 0);
         assert_eq!(word(&response, 120), 0);
-        assert_eq!(word(&response, 124), 1);
+        assert_eq!(word(&response, 124), 8);
 
         put_word(&mut request.data, 120, 1);
         let (response, status) = reply_without_dma(&request, 17).unwrap();

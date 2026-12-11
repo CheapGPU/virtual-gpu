@@ -60,6 +60,7 @@ const UNLOAD_PARAMS_SIZE: usize = 8;
 const FAST_UNLOAD: u32 = 1 << 6;
 const FORCE_GSP_UNLOAD: u32 = 1 << 7;
 const VGX_VERSION: (u32, u32) = (0x2b, 0x13);
+const GMMU_V3_VA_SIZE: u64 = 1 << 57;
 const NV_OK: u32 = 0;
 const NV_ERR_INSUFFICIENT_RESOURCES: u32 = 0x1a;
 const NV_ERR_INVALID_ADDRESS: u32 = 0x1e;

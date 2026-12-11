@@ -4,7 +4,9 @@ use crate::bar2::VirtualDirectory;
 use crate::dma::DmaMappings;
 use crate::pci::GB202_BAR1_SIZE;
 
-use super::{double_word, word, NV_ERR_INVALID_ADDRESS, NV_ERR_INVALID_ARGUMENT, PAGE};
+use super::{
+    double_word, word, GMMU_V3_VA_SIZE, NV_ERR_INVALID_ADDRESS, NV_ERR_INVALID_ARGUMENT, PAGE,
+};
 
 pub(super) const PARAMS_SIZE: usize = 184;
 const LEVELS_OFFSET: usize = 40;
@@ -12,7 +14,6 @@ const LEVEL_SIZE: usize = 24;
 const MAX_LEVELS: usize = 6;
 const PD0_COVERAGE: u64 = 1 << 21;
 const SERVER_VA_SIZE: u64 = 1 << 29;
-const GMMU_V3_ADDRESS_LIMIT: u64 = 1 << 57;
 
 // GMMU_APERTURE values in the SDK's descriptors differ from encoded PTE bits.
 const VIDEO: u32 = 1;
@@ -51,7 +52,7 @@ impl GlobalDirectory {
             || double_word(params, 8) != PD0_COVERAGE
             || !start.is_multiple_of(PD0_COVERAGE)
             || start.checked_add(SERVER_VA_SIZE - 1) != Some(limit)
-            || limit >= GMMU_V3_ADDRESS_LIMIT
+            || limit >= GMMU_V3_VA_SIZE
             || !(1..=MAX_LEVELS).contains(&count)
         {
             return Err(NV_ERR_INVALID_ARGUMENT);
