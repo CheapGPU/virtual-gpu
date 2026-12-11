@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 
-use std::io;
+use std::{fs::File, io};
 
 use crate::dma::DmaMappings;
 
-use super::{event::Events, port, rdma::Rdma};
+use super::{event::Events, port, rdma::Rdma, MSI_X_VECTORS};
 
 // mlx5_cmd_layout and mlx5_cmd_prot_block in Linux 7.0 device.h.
 const SLOTS: usize = 32;
@@ -36,9 +36,21 @@ pub(super) struct Firmware {
     pub(super) events: Events,
     xrc_domains: [bool; 8],
     rdma: Rdma,
+    port_cap_flags: u32,
 }
 
 impl Firmware {
+    pub(super) fn ring_uar(
+        &mut self,
+        offset: u64,
+        value: &[u8],
+        dma: &DmaMappings,
+        interrupts: &[Option<File>; MSI_X_VECTORS],
+    ) -> io::Result<()> {
+        self.rdma
+            .doorbell(offset, value, dma, &mut self.events, interrupts)
+    }
+
     pub(super) fn service(&mut self, queue: u64, mask: u32, dma: &DmaMappings) -> io::Result<u32> {
         dma.check_read(queue, SLOTS * DESCRIPTOR_SIZE)?;
         let mut finished = 0;
@@ -158,7 +170,10 @@ impl Firmware {
                 0
             }
             (0x762 | 0x764 | 0x765, Hca::Initialized) if op_mod == 0 && output.len() >= 16 => {
-                port::query(opcode, input, output)
+                port::query(opcode, input, output, self.port_cap_flags)
+            }
+            (0x763, Hca::Initialized) if op_mod == 0 && input.len() == 528 => {
+                port::modify_caps(input, &mut self.port_cap_flags)
             }
             (0x805, Hca::Initialized) if op_mod == 1 && input.len() >= 18 && output.len() >= 18 => {
                 port::register(half(input, 10), &input[16..], &mut output[16..])
@@ -215,7 +230,9 @@ impl Firmware {
             (0x50b, Hca::Initialized) if input.len() >= 16 && output.len() >= 256 => {
                 self.rdma.query_qp(input, output)
             }
-            (0x50d, Hca::Initialized) if op_mod == 3 => port::mad(input, output),
+            (0x50d, Hca::Initialized) if op_mod <= 3 => {
+                port::mad(input, output, self.port_cap_flags)
+            }
             // The firmware model does not request host-owned startup pages.
             (0x107, _) if matches!(op_mod, 1..=3) && output.len() >= 16 => 0,
             (0x10a, _) if output.len() >= 112 => {
