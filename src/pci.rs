@@ -20,6 +20,7 @@ use crate::fsp::Mailbox;
 
 const CONFIG_SIZE: usize = 256;
 const PREFETCHABLE_MEMORY_64: u32 = 0x0c;
+pub(crate) const GB202_BAR1_SIZE: u64 = 256 * 1024 * 1024;
 
 pub struct PciIdentity {
     pub vendor: u16,
@@ -66,7 +67,7 @@ impl Profile {
                 },
                 Bar {
                     index: 1,
-                    len: 256 * 1024 * 1024,
+                    len: GB202_BAR1_SIZE,
                     flags: PREFETCHABLE_MEMORY_64,
                     file_backed: true,
                 },

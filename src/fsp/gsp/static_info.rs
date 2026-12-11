@@ -1,0 +1,76 @@
+/* SPDX-License-Identifier: MIT */
+
+use sha2::{Digest, Sha384};
+
+use crate::pci::GB202_BAR1_SIZE;
+
+use super::{double_word, invalid, put_word};
+
+pub(super) const SIZE: usize = 1792;
+
+// x86-64 GspSystemInfo and GspStaticConfigInfo layouts from NVIDIA 580.196.07's
+// gsp_static_config.h and the SDK headers defining its nested structures.
+const SYSTEM_INFO_SIZE: usize = 936;
+const SYSTEM_PCI_ADDRESS: usize = 32;
+const GID_FLAGS: usize = 28;
+const GID_LENGTH: usize = 32;
+const GID_DATA: usize = 36;
+const FB_REGION_COUNT: usize = 344;
+const FIRST_FB_REGION_LIMIT: usize = 360;
+const FB_LENGTH: usize = 1352;
+const GPU_NAME: usize = 1388;
+const GPU_SHORT_NAME: usize = 1452;
+const GPU_NAME_UTF16: usize = 1516;
+const INTERNAL_CLIENT: usize = 1728;
+const INTERNAL_DEVICE: usize = 1732;
+const INTERNAL_SUBDEVICE: usize = 1736;
+
+const NAME: &str = "NVIDIA GeForce RTX 5090";
+const SHORT_NAME: &str = "GeForce RTX 5090";
+
+pub(super) struct StaticInfo {
+    pci_address: u64,
+}
+
+impl StaticInfo {
+    pub(super) fn from_system_info(payload: &[u8]) -> std::io::Result<Self> {
+        if payload.len() != SYSTEM_INFO_SIZE {
+            return Err(invalid("Invalid GB202 GSP system info size"));
+        }
+        Ok(Self {
+            pci_address: double_word(payload, SYSTEM_PCI_ADDRESS),
+        })
+    }
+
+    pub(super) fn encode(&self) -> [u8; SIZE] {
+        let mut data = [0; SIZE];
+
+        // Report one plain framebuffer region backed by the fixture's BAR1.
+        put_word(&mut data, FB_REGION_COUNT, 1);
+        data[FIRST_FB_REGION_LIMIT..FIRST_FB_REGION_LIMIT + 8]
+            .copy_from_slice(&(GB202_BAR1_SIZE - 1).to_le_bytes());
+        data[FB_LENGTH..FB_LENGTH + 8].copy_from_slice(&GB202_BAR1_SIZE.to_le_bytes());
+
+        data[GPU_NAME..GPU_NAME + NAME.len()].copy_from_slice(NAME.as_bytes());
+        data[GPU_SHORT_NAME..GPU_SHORT_NAME + SHORT_NAME.len()]
+            .copy_from_slice(SHORT_NAME.as_bytes());
+        for (i, unit) in NAME.encode_utf16().enumerate() {
+            let offset = GPU_NAME_UTF16 + i * 2;
+            data[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+
+        // Give each PCI function in the guest a deterministic, fixture-local GID.
+        let mut gid = Sha384::new();
+        gid.update(b"vfio-gpu:gb202:");
+        gid.update(self.pci_address.to_le_bytes());
+        put_word(&mut data, GID_FLAGS, 2); // Binary GID, as used by CPU RM.
+        put_word(&mut data, GID_LENGTH, 16);
+        data[GID_DATA..GID_DATA + 16].copy_from_slice(&gid.finalize()[..16]);
+
+        // Fixture-local handles in the NVIDIA internal client namespace.
+        put_word(&mut data, INTERNAL_CLIENT, 0xc1e0_0000);
+        put_word(&mut data, INTERNAL_DEVICE, 0xabcd_0080);
+        put_word(&mut data, INTERNAL_SUBDEVICE, 0xabcd_2080);
+        data
+    }
+}

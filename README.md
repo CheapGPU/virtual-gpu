@@ -68,11 +68,12 @@ signature with the published NVIDIA public key paired with that image.
 For a supported cold boot, the model validates the driver's
 `GSP_SET_SYSTEM_INFO` and `SET_REGISTRY` queue entries, initializes the
 status queue, and publishes `GSP_INIT_DONE` before acknowledging COT.
-After startup, the status queue also returns the `SET_GUEST_SYSTEM_INFO`
-version handshake for NVIDIA 580.196.07. With `RUST_LOG=vfio_gpu::fsp=debug`,
-the endpoint logs the reply and the next request, `GET_GSP_STATIC_INFO`.
-Device information RPCs, full driver initialization, and execution of the
-NVIDIA firmware are tracked in
+After startup, the status queue returns the `SET_GUEST_SYSTEM_INFO` version
+handshake and `GET_GSP_STATIC_INFO` for NVIDIA 580.196.07. The reported
+framebuffer describes the fixture's 256 MiB BAR1-backed memory.
+With `RUST_LOG=vfio_gpu::fsp=debug`, the endpoint logs replies and the next
+request, `INIT_GSP_TRACE_CRASH_BUFFER`. Full driver initialization and
+execution of the NVIDIA firmware are tracked in
 [issue #2](https://github.com/CheapGPU/vfio-gpu/issues/2).
 
 Run `make test` for the DMA mapping, boot queue, mailbox register, and reset tests.
