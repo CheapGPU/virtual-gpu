@@ -50,7 +50,10 @@ const TRACE_CRASH_BUFFER_REQUEST_SIZE: usize = 16;
 const VGX_VERSION: (u32, u32) = (0x2b, 0x13);
 const NV_OK: u32 = 0;
 const NV_ERR_INVALID_ADDRESS: u32 = 0x1e;
+const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
+const NV_ERR_INVALID_CLIENT: u32 = 0x23;
 const NV_ERR_INVALID_DATA: u32 = 0x25;
+const NV_ERR_INVALID_OBJECT_HANDLE: u32 = 0x33;
 const NV_ERR_NOT_SUPPORTED: u32 = 0x56;
 // Fixture-local handles in the NVIDIA internal client namespace.
 const INTERNAL_CLIENT: u32 = 0xc1e0_0000;
@@ -346,7 +349,7 @@ impl Gsp {
             )?;
             let function = rpc.function();
             let rpc_sequence = word(&rpc.data, RPC_SEQUENCE);
-            let mut allocation = None;
+            let mut root_client = self.root_client;
             let (reply, result) = match function {
                 SET_GUEST_SYSTEM_INFO => rpc.guest_system_info_reply(self.status_sequence),
                 GET_GSP_STATIC_INFO => {
@@ -368,6 +371,7 @@ impl Gsp {
                         self.pci_identity,
                         self.static_info.bar_offsets,
                         dma,
+                        &mut root_client,
                         self.status_sequence,
                     ) else {
                         return Ok(());
@@ -380,7 +384,9 @@ impl Gsp {
                     else {
                         return Ok(());
                     };
-                    allocation = client;
+                    if client.is_some() {
+                        root_client = client;
+                    }
                     (reply, status)
                 }
                 _ => {
@@ -393,9 +399,7 @@ impl Gsp {
             self.status_write_index =
                 self.queues
                     .publish_status(dma, self.status_write_index, next_command, &reply)?;
-            if allocation.is_some() {
-                self.root_client = allocation;
-            }
+            self.root_client = root_client;
             self.command_read_index = next_command;
             self.command_sequence = self.command_sequence.wrapping_add(1);
             self.status_sequence = self.status_sequence.wrapping_add(1);
@@ -976,8 +980,15 @@ mod tests {
         put_word(&mut request.data, 84, INTERNAL_SUBDEVICE);
         put_word(&mut request.data, 88, 0x2080_0a41);
         put_word(&mut request.data, 96, 8204);
-        let (reply, status) =
-            rm_control::reply(&request, PciIdentity::GB202, GUEST_BAR_OFFSETS, &dma, 7).unwrap();
+        let (reply, status) = rm_control::reply(
+            &request,
+            PciIdentity::GB202,
+            GUEST_BAR_OFFSETS,
+            &dma,
+            &mut None,
+            7,
+        )
+        .unwrap();
         assert_eq!(status, 0);
 
         file.write_all_at(&1u32.to_le_bytes(), (COMMAND + 32) as u64)

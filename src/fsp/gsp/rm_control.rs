@@ -3,9 +3,11 @@
 use crate::dma::DmaMappings;
 use crate::pci::{gb202_bar_sizes, PciIdentity, GB202_BAR0_SIZE, PCI_REVISION_ID};
 
+use super::rm_alloc::RootClient;
 use super::{
     double_word, put_word, word, Rpc, INTERNAL_CLIENT, INTERNAL_SUBDEVICE, NV_ERR_INVALID_ADDRESS,
-    NV_ERR_INVALID_DATA, NV_ERR_NOT_SUPPORTED, NV_OK, RPC_SEQUENCE,
+    NV_ERR_INVALID_ARGUMENT, NV_ERR_INVALID_CLIENT, NV_ERR_INVALID_DATA,
+    NV_ERR_INVALID_OBJECT_HANDLE, NV_ERR_NOT_SUPPORTED, NV_OK, RPC_SEQUENCE,
 };
 
 const GET_CHIP_INFO: u32 = 0x2080_0a36;
@@ -24,9 +26,7 @@ const BIF_GET_STATIC_INFO: u32 = 0x2080_0aac;
 const CE_GET_FAULT_METHOD_BUFFER_SIZE: u32 = 0x2080_2a08;
 const INIT_USER_SHARED_DATA: u32 = 0x2080_0afe;
 const USER_SHARED_DATA_SET_DATA_POLL: u32 = 0x2080_0aff;
-const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
-const NV_ERR_INVALID_CLIENT: u32 = 0x23;
-const NV_ERR_INVALID_OBJECT_HANDLE: u32 = 0x33;
+const EVENT_SET_NOTIFICATION: u32 = 0x2080_0301;
 
 // NVIDIA 580.196.07's rpc_gsp_rm_control_v03_00 and flat
 // NV2080_CTRL_INTERNAL_GPU_GET_CHIP_INFO_PARAMS layout.
@@ -86,6 +86,11 @@ const USER_SHARED_DATA_ALIGNMENT: u64 = 8;
 // The polling parameters are an aligned u64 mask and a u32 interval.
 const USER_SHARED_DATA_POLL_PARAMS_SIZE: usize = 16;
 const USER_SHARED_DATA_POLL_FIELDS_SIZE: usize = 12;
+// ctrl2080event.h places u32 event and action before the optional state info.
+const EVENT_NOTIFICATION_PARAMS_SIZE: usize = 20;
+const NOTIFICATION_STATE_END: usize = 9;
+const NOTIFICATION_INFO32: usize = 12;
+const NOTIFICATION_INFO_END: usize = 18;
 const FIFO_DEVICES_PER_PAGE: u32 = 32;
 const FIFO_MAX_DEVICES: u32 = 256;
 // NVIDIA 580.196.07's ENG_GR(0), RM_ENGINE_TYPE_GR0 and MC_ENGINE_IDX_GR0.
@@ -108,6 +113,7 @@ pub(super) fn reply(
     pci: PciIdentity,
     bar_offsets: [u64; 3],
     dma: &DmaMappings,
+    root_client: &mut Option<RootClient>,
     status_sequence: u32,
 ) -> Option<(Vec<u8>, u32)> {
     let Some((header, request_params)) = rpc.payload().split_at_checked(HEADER_SIZE) else {
@@ -134,6 +140,7 @@ pub(super) fn reply(
         CE_GET_FAULT_METHOD_BUFFER_SIZE => CE_FAULT_METHOD_BUFFER_PARAMS_SIZE,
         INIT_USER_SHARED_DATA => USER_SHARED_DATA_PARAMS_SIZE,
         USER_SHARED_DATA_SET_DATA_POLL => USER_SHARED_DATA_POLL_PARAMS_SIZE,
+        EVENT_SET_NOTIFICATION => EVENT_NOTIFICATION_PARAMS_SIZE,
         _ => {
             let sequence = word(&rpc.data, RPC_SEQUENCE);
             log::debug!("GSP awaiting handler for RM control {command:#010x}, sequence {sequence}");
@@ -150,7 +157,20 @@ pub(super) fn reply(
         ));
     }
 
-    let status = if word(header, 0) != INTERNAL_CLIENT {
+    let status = if command == EVENT_SET_NOTIFICATION {
+        let result = root_client
+            .as_mut()
+            .filter(|root| root.handle == word(header, 0))
+            .ok_or(NV_ERR_INVALID_CLIENT)
+            .and_then(|root| {
+                root.set_resume_notification(
+                    word(header, 4),
+                    word(request_params, 0),
+                    word(request_params, 4),
+                )
+            });
+        result.err().unwrap_or(NV_OK)
+    } else if word(header, 0) != INTERNAL_CLIENT {
         NV_ERR_INVALID_CLIENT
     } else if word(header, 4) != INTERNAL_SUBDEVICE {
         NV_ERR_INVALID_OBJECT_HANDLE
@@ -195,6 +215,14 @@ pub(super) fn reply(
             USER_SHARED_DATA_SET_DATA_POLL => {
                 params[..USER_SHARED_DATA_POLL_FIELDS_SIZE]
                     .copy_from_slice(&request_params[..USER_SHARED_DATA_POLL_FIELDS_SIZE]);
+            }
+            EVENT_SET_NOTIFICATION => {
+                // The control updates the action. Preserve the named ABI fields
+                // and keep padding clear, since no initial event is generated.
+                params[..NOTIFICATION_STATE_END]
+                    .copy_from_slice(&request_params[..NOTIFICATION_STATE_END]);
+                params[NOTIFICATION_INFO32..NOTIFICATION_INFO_END]
+                    .copy_from_slice(&request_params[NOTIFICATION_INFO32..NOTIFICATION_INFO_END]);
             }
             MEMSYS_GET_STATIC_CONFIG => {
                 // The BAR1-backed framebuffer has no compression backing or
@@ -332,6 +360,7 @@ mod tests {
             PciIdentity::GB202,
             [0; 3],
             &DmaMappings::default(),
+            &mut None,
             sequence,
         )
     }
@@ -412,7 +441,8 @@ mod tests {
             request.data[120] = init;
             request.data[128..136].copy_from_slice(&address.to_le_bytes());
 
-            let (response, status) = reply(&request, PciIdentity::GB202, [0; 3], &dma, 19).unwrap();
+            let (response, status) =
+                reply(&request, PciIdentity::GB202, [0; 3], &dma, &mut None, 19).unwrap();
             assert_eq!(status, expected, "init {init}, address {address:#x}");
             assert_eq!(word(&response, 56), 88);
             assert_eq!(word(&response, 64), 0);

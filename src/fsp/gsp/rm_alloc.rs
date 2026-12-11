@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 
 use super::{
-    put_word, word, Rpc, INTERNAL_CLIENT, INTERNAL_DEVICE, INTERNAL_SUBDEVICE, NV_ERR_INVALID_DATA,
-    NV_OK, RPC_SEQUENCE,
+    put_word, word, Rpc, INTERNAL_CLIENT, INTERNAL_DEVICE, INTERNAL_SUBDEVICE,
+    NV_ERR_INVALID_ARGUMENT, NV_ERR_INVALID_CLIENT, NV_ERR_INVALID_DATA,
+    NV_ERR_INVALID_OBJECT_HANDLE, NV_OK, RPC_SEQUENCE,
 };
 
 // NVIDIA 580.196.07's rpc_gsp_rm_alloc_v03_00 and the RM class headers.
@@ -29,9 +30,9 @@ const NV01_EVENT_CLIENT_RM: u32 = 0x0400_0000;
 const NV2080_NOTIFIERS_POWER_RESUME: u32 = 194;
 const NV_ERR_IN_USE: u32 = 0x17;
 const NV_ERR_INSUFFICIENT_RESOURCES: u32 = 0x1a;
-const NV_ERR_INVALID_CLIENT: u32 = 0x23;
 const NV_ERR_INVALID_OBJECT_NEW: u32 = 0x34;
 const NV_ERR_INVALID_OBJECT_PARENT: u32 = 0x36;
+const NV_ERR_INVALID_STATE: u32 = 0x40;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RootClient {
@@ -48,7 +49,52 @@ struct Device {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Subdevice {
     handle: u32,
-    callback_event: Option<u32>,
+    callback_event: Option<CallbackEvent>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CallbackEvent {
+    handle: u32,
+    notification: NotificationAction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotificationAction {
+    Disabled,
+    Single,
+    Repeat,
+}
+
+impl RootClient {
+    pub(super) fn set_resume_notification(
+        &mut self,
+        subdevice: u32,
+        notifier: u32,
+        action: u32,
+    ) -> Result<(), u32> {
+        let event = self
+            .device
+            .as_mut()
+            .and_then(|device| device.subdevice.as_mut())
+            .filter(|object| object.handle == subdevice)
+            .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?
+            .callback_event
+            .as_mut()
+            .ok_or(NV_ERR_INVALID_STATE)?;
+        if notifier != NV2080_NOTIFIERS_POWER_RESUME {
+            return Err(NV_ERR_INVALID_ARGUMENT);
+        }
+
+        // NVIDIA's subdevice control can enable only a disabled notifier.
+        event.notification = match (action, event.notification) {
+            (0, _) => NotificationAction::Disabled,
+            (1, NotificationAction::Disabled) => NotificationAction::Single,
+            (2, NotificationAction::Disabled) => NotificationAction::Repeat,
+            (1 | 2, _) => return Err(NV_ERR_INVALID_STATE),
+            _ => return Err(NV_ERR_INVALID_ARGUMENT),
+        };
+        Ok(())
+    }
 }
 
 pub(super) fn reply(
@@ -240,10 +286,13 @@ fn allocate_callback_event(
         return Err(NV_ERR_INVALID_OBJECT_NEW);
     }
     match subdevice.callback_event {
-        Some(event) if event == handle => Err(NV_ERR_IN_USE),
+        Some(event) if event.handle == handle => Err(NV_ERR_IN_USE),
         Some(_) => Err(NV_ERR_INSUFFICIENT_RESOURCES),
         None => {
-            subdevice.callback_event = Some(handle);
+            subdevice.callback_event = Some(CallbackEvent {
+                handle,
+                notification: NotificationAction::Disabled,
+            });
             Ok(client)
         }
     }
@@ -252,7 +301,9 @@ fn allocate_callback_event(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fsp::gsp::PAGE;
+    use crate::dma::DmaMappings;
+    use crate::fsp::gsp::{rm_control, PAGE};
+    use crate::pci::PciIdentity;
 
     #[test]
     fn rejects_invalid_root_allocations_without_allocating_a_client() {
@@ -465,7 +516,13 @@ mod tests {
         assert_eq!(word(&response, 124), 0x0400_00c2);
         assert_eq!(&response[128..136], &[0; 8]);
         let allocated = updated.unwrap().device.unwrap().subdevice.unwrap();
-        assert_eq!(allocated.callback_event, Some(event));
+        assert_eq!(
+            allocated.callback_event,
+            Some(CallbackEvent {
+                handle: event,
+                notification: NotificationAction::Disabled
+            })
+        );
 
         for (offset, value, root, expected_status) in [
             (80, client + 1, current, 0x23),
@@ -483,6 +540,62 @@ mod tests {
             assert_eq!(word(&response, 96), expected_status);
             assert_eq!(updated, None);
             put_word(&mut request.data, offset, previous);
+        }
+
+        let mut control = Rpc {
+            data: vec![0; PAGE],
+            length: 92,
+        };
+        put_word(&mut control.data, 60, 76);
+        put_word(&mut control.data, 80, client);
+        put_word(&mut control.data, 84, subdevice);
+        put_word(&mut control.data, 88, 0x2080_0301);
+        put_word(&mut control.data, 96, 20);
+        put_word(&mut control.data, 120, 194);
+        put_word(&mut control.data, 124, 2);
+        let dma = DmaMappings::default();
+        let send = |request: &Rpc, root: &mut Option<RootClient>| {
+            rm_control::reply(request, PciIdentity::GB202, [0; 3], &dma, root, 25).unwrap()
+        };
+
+        for (offset, value, mut root, expected_status) in [
+            (80, client, current, 0x40), // No callback is registered.
+            (80, client + 1, updated, 0x23),
+            (84, event, updated, 0x33),
+            (96, 19, updated, 0x25),
+            (100, 2, updated, 0x25), // Serialized parameters.
+            (120, 193, updated, 0x1f),
+            (124, 3, updated, 0x1f),
+        ] {
+            let previous = root;
+            let field = word(&control.data, offset);
+            put_word(&mut control.data, offset, value);
+            let (_, status) = send(&control, &mut root);
+            assert_eq!(status, expected_status);
+            assert_eq!(root, previous);
+            put_word(&mut control.data, offset, field);
+        }
+
+        let mut root = updated;
+        let (response, status) = send(&control, &mut root);
+        assert_eq!(status, NV_OK);
+        assert_eq!(word(&response, 56), 92);
+        assert_eq!(word(&response, 64), NV_OK);
+        assert_eq!(word(&response, 92), NV_OK);
+        assert_eq!(&response[120..140], &control.data[120..140]);
+
+        for (action, expected_status) in [
+            (2, 0x40), // Already enabled.
+            (1, 0x40), // Must disable before switching.
+            (0, NV_OK),
+            (0, NV_OK),
+            (1, NV_OK),
+            (2, 0x40),
+        ] {
+            put_word(&mut control.data, 124, action);
+            let (response, status) = send(&control, &mut root);
+            assert_eq!(status, expected_status);
+            assert_eq!(word(&response, 92), expected_status);
         }
     }
 }
