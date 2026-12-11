@@ -80,6 +80,8 @@ def run(work, image, gpu_binary, identity, model, driver):
     hgx = model == "hgx-h100"
     if hgx:
         prepare_disks(work, image, "nvidia-fabric-guest.sh", [])
+    elif model == "cx7-bridge":
+        prepare_disks(work, image, "cx7-bridge-guest.sh", [])
     elif model == "ls10":
         prepare_disks(work, image, "nvidia-nvswitch-guest.sh", [])
     elif driver:
@@ -146,15 +148,15 @@ def main():
     parser.add_argument("--gpu-binary", type=pathlib.Path, required=True,
                         help="path to the virtual-gpu executable")
     parser.add_argument("--profile", choices=("driver", "vfio-passthrough"), default="driver")
-    parser.add_argument("--model", choices=("gb202", "gh100", "ls10", "hgx-h100", "pci"), default="gb202")
+    parser.add_argument("--model", choices=("gb202", "gh100", "ls10", "hgx-h100", "cx7-bridge", "pci"), default="gb202")
     parser.add_argument("--vendor", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--device", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--class-code", type=lambda x: pci_hex(x, 6))
     args = parser.parse_args()
     driver = args.profile == "driver"
     if driver and args.model == "pci":
-        parser.error("the driver profile requires an NVIDIA GPU or NVSwitch model")
-    if not driver and args.model in ("gh100", "ls10", "hgx-h100"):
+        parser.error("the driver profile requires a stock-driver device model")
+    if not driver and args.model in ("gh100", "ls10", "hgx-h100", "cx7-bridge"):
         parser.error(f"the {args.model} model supports the driver profile")
     if args.model != "pci" and any((args.vendor, args.device, args.class_code)):
         parser.error(f"the {args.model} model supplies its own PCI identity")

@@ -11,7 +11,10 @@ The `driver` test boots one Ubuntu 26.04 VM and installs the stock NVIDIA
 580.196.07 driver. It checks `nvidia-smi -L` for GPU models and opens
 `/dev/nvidia-nvswitch0` for LS10. The [HGX H100 test](docs/nvswitch.md#hgx-h100)
 also runs NVIDIA Fabric Manager with eight H100 GPUs and four LS10 switches in
-one VM. The `vfio-passthrough` test uses an outer VM to assign a device to an inner VM with Linux VFIO and
+one VM. The [CX7 Bridge test](docs/cx7-bridge.md) uses the stock Linux `mlx5`
+drivers to expose an InfiniBand management port and checks that the NVIDIA
+Fabric Manager startup precheck recognizes it.
+The `vfio-passthrough` test uses an outer VM to assign a device to an inner VM with Linux VFIO and
 libvirt. It covers assignment, release, reattachment, and IOMMU group rejection.
 
 ## Run locally
@@ -29,7 +32,8 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu
 The smoke test checks the Ubuntu image against its pinned checksum. The VM
 installs packages from the Ubuntu Azure HTTPS archive. Add `--model gh100`
 for the H100 driver test, `--model ls10` for standalone NVSwitch, or
-`--model hgx-h100` for Fabric Manager. To run a nested test,
+`--model hgx-h100` for H100 Fabric Manager. Use `--model cx7-bridge` for the
+ConnectX-7 management function. To run a nested test,
 use `--profile vfio-passthrough --model gb202` for the RTX 5090 layout, or
 `--profile vfio-passthrough --model pci` for the configurable PCI fixture.
 Use `--vendor`, `--device`, and `--class-code` with that fixture.
@@ -45,7 +49,8 @@ to `/dev/kvm`. See the [CI workflow](.github/workflows/ci.yml) for an Ubuntu
 ```
 
 Select `model: hgx-h100` to test Fabric Manager. Use `model: gh100` for a
-single H100 or `model: ls10` for a standalone NVSwitch.
+single H100, `model: ls10` for a standalone NVSwitch, or `model: cx7-bridge`
+for the ConnectX-7 management function.
 
 ```yaml
 - uses: CheapGPU/virtual-gpu@main
@@ -86,7 +91,7 @@ build/virtual-gpu .work/card.sock 1002 73bf 030000
 ```
 
 See [NVSwitch](docs/nvswitch.md) for HGX H100 and
-[CX7 Bridge](docs/cx7-bridge.md) for the planned NVLink 5 management device.
+[CX7 Bridge](docs/cx7-bridge.md) for the NVLink 5 management function.
 
 ## PCI identities
 

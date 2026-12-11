@@ -21,7 +21,7 @@ jobs:
       # Collect the driver result for every model.
       fail-fast: false
       matrix:
-        model: [gb202, gh100, ls10, hgx-h100]
+        model: [gb202, gh100, ls10, hgx-h100, cx7-bridge]
     # Allow the stock-driver VM 20 minutes after runner setup.
     timeout-minutes: 30
     steps:
@@ -49,7 +49,7 @@ jobs:
       - name: Test the device model
         if: matrix.model == 'gb202'
         run: make test
-      - name: Test ${{ matrix.model }} with the stock NVIDIA driver
+      - name: Test ${{ matrix.model }} with the stock driver
         uses: ./
         with:
           model: ${{ matrix.model }}
