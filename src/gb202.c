@@ -9,6 +9,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "gb202-fsp.h"
 #include "model.h"
 
 enum {
@@ -20,6 +21,7 @@ enum {
 struct gb202_state {
     int bar1;
     int bar3;
+    struct gb202_fsp fsp;
 };
 
 const struct pci_identity gb202_identity = {
@@ -31,10 +33,24 @@ const struct pci_identity gb202_identity = {
 static ssize_t access_gb202_registers(vfu_ctx_t *ctx, char *buffer, size_t count,
                                       loff_t offset, bool write)
 {
-    (void)ctx;
     if (offset < 0 || offset > GB202_BAR0_SIZE || count > GB202_BAR0_SIZE - (size_t)offset) {
         errno = EINVAL;
         return -1;
+    }
+    if (count == sizeof(uint32_t)) {
+        struct gb202_state *state = vfu_get_private(ctx);
+        uint32_t value = 0;
+        if (write) {
+            memcpy(&value, buffer, sizeof(value));
+            value = le32toh(value);
+        }
+        if (gb202_fsp_access(&state->fsp, offset, &value, write)) {
+            if (!write) {
+                value = htole32(value);
+                memcpy(buffer, &value, sizeof(value));
+            }
+            return count;
+        }
     }
     if (write) {
         return count;
@@ -83,10 +99,12 @@ static int reset_gb202(vfu_ctx_t *ctx, vfu_reset_type_t type)
     struct gb202_state *state = vfu_get_private(ctx);
     int clear_window = FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE;
 
-    if (fallocate(state->bar1, clear_window, 0, GB202_BAR1_SIZE) < 0) {
+    if (fallocate(state->bar1, clear_window, 0, GB202_BAR1_SIZE) < 0 ||
+        fallocate(state->bar3, clear_window, 0, GB202_BAR3_SIZE) < 0) {
         return -1;
     }
-    return fallocate(state->bar3, clear_window, 0, GB202_BAR3_SIZE);
+    gb202_fsp_reset(&state->fsp);
+    return 0;
 }
 
 static void destroy_gb202(void *opaque)

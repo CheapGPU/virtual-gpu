@@ -8,7 +8,7 @@ can use Linux `vfio-pci` and libvirt to assign it to an inner guest.
 The generic PCI fixture has configurable PCI vendor, device, and class codes, a 4 KiB
 memory BAR, and one PCI INTx line. Use it to test PCI discovery, IOMMU group
 handling, and device assignment and release. The GB202 PCI profile adds
-chip identification and BAR layout for driver bring-up.
+chip identification, BAR layout, and the FSP mailbox for driver bring-up.
 
 [GPU VFIO Tests](https://github.com/CheapGPU/gpu-vfio-tests) runs the nested
 VM acceptance tests for this device. [vfio-nvswitch](https://github.com/CheapGPU/vfio-nvswitch)
@@ -58,8 +58,13 @@ build/vfio-gpu --gb202 .work/card.sock
 This profile presents `10de:2b85` (GeForce RTX 5090), the GB202 boot
 identification registers, a 16 MiB BAR0, and 64-bit prefetchable BAR1 and
 BAR3 windows of 256 MiB and 32 MiB. It is intended for testing PCI resource
-assignment, reset, and driver probing. For full NVIDIA driver initialization,
-the FSP and GSP device behavior is tracked in [issue #2](https://github.com/CheapGPU/vfio-gpu/issues/2).
+assignment, reset, and driver probing. The FSP mailbox receives management
+packets from the stock driver and returns a response through its message
+queue. The Chain of Trust request reports an invalid FSP state until the
+model implements FMC authentication and GSP startup.
+
+Run `make test` for the mailbox register and reset tests. Full NVIDIA driver
+initialization is tracked in [issue #2](https://github.com/CheapGPU/vfio-gpu/issues/2).
 
 ## PCI identities
 
