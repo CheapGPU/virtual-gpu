@@ -82,7 +82,9 @@ Falcon engines. `NVLINK_GET_NVLINK_DEVICE_INFO` reports that NVLink is
 unavailable on this model. `GET_DEVICE_INFO_TABLE` returns an empty PTOP
 device table. `FIFO_GET_DEVICE_INFO_TABLE` exposes only the software engine,
 with no hardware runlists or push-buffer DMA engines. `INTR_GET_KERNEL_TABLE`
-describes the polled GSP with no routed interrupt vectors. With
+describes the polled GSP with no routed interrupt vectors.
+`MEMSYS_GET_STATIC_CONFIG` reports an uncompressed framebuffer configuration
+with no physical memory or cache topology. With
 `RUST_LOG=vfio_gpu::fsp=debug`, the endpoint
 logs replies and the first unhandled request. Full driver initialization and
 execution of the NVIDIA firmware are tracked in

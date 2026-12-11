@@ -14,6 +14,7 @@ const NVLINK_GET_DEVICE_INFO: u32 = 0x2080_0a87;
 const GET_DEVICE_INFO_TABLE: u32 = 0x2080_0a40;
 const FIFO_GET_DEVICE_INFO_TABLE: u32 = 0x2080_1112;
 const INTR_GET_KERNEL_TABLE: u32 = 0x2080_0a5c;
+const MEMSYS_GET_STATIC_CONFIG: u32 = 0x2080_0a1c;
 const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
 const NV_ERR_INVALID_CLIENT: u32 = 0x23;
 const NV_ERR_INVALID_OBJECT_HANDLE: u32 = 0x33;
@@ -46,6 +47,10 @@ const KERNEL_INTERRUPT_TABLE_SIZE: usize = 2112;
 // NVIDIA 580.196.07's MC_ENGINE_IDX_GSP and NV_INTR_VECTOR_INVALID.
 const GSP_ENGINE_INDEX: u16 = 50;
 const INVALID_INTERRUPT_VECTOR: u32 = u32::MAX;
+// NV2080_CTRL_INTERNAL_MEMSYS_GET_STATIC_CONFIG_PARAMS in ctrl2080internal.h.
+const MEMSYS_STATIC_CONFIG_SIZE: usize = 40;
+const MEMSYS_DISABLE_COMPBIT_BACKING: usize = 3;
+const MEMSYS_DISABLE_POST_L2_COMPRESSION: usize = 4;
 const FIFO_DEVICES_PER_PAGE: u32 = 32;
 const FIFO_MAX_DEVICES: u32 = 256;
 // ENG_SW and RM_ENGINE_TYPE_SW in NVIDIA 580.196.07.
@@ -72,6 +77,7 @@ pub(super) fn reply(rpc: &Rpc, pci: PciIdentity, status_sequence: u32) -> Option
         GET_DEVICE_INFO_TABLE => DEVICE_INFO_TABLE_SIZE,
         FIFO_GET_DEVICE_INFO_TABLE => FIFO_DEVICE_INFO_SIZE,
         INTR_GET_KERNEL_TABLE => KERNEL_INTERRUPT_TABLE_SIZE,
+        MEMSYS_GET_STATIC_CONFIG => MEMSYS_STATIC_CONFIG_SIZE,
         _ => {
             let sequence = word(&rpc.data, RPC_SEQUENCE);
             log::debug!("GSP awaiting handler for RM control {command:#010x}, sequence {sequence}");
@@ -111,6 +117,12 @@ pub(super) fn reply(rpc: &Rpc, pci: PciIdentity, status_sequence: u32) -> Option
             GET_USER_REGISTER_ACCESS_MAP => encode_register_map(params),
             FIFO_GET_DEVICE_INFO_TABLE => encode_fifo_device_info(params, word(request_params, 0)),
             INTR_GET_KERNEL_TABLE => encode_kernel_interrupt_table(params),
+            MEMSYS_GET_STATIC_CONFIG => {
+                // The BAR1-backed framebuffer has no compression backing or
+                // physical DRAM and L2 cache configuration to advertise.
+                params[MEMSYS_DISABLE_COMPBIT_BACKING] = 1;
+                params[MEMSYS_DISABLE_POST_L2_COMPRESSION] = 1;
+            }
             GET_CONSTRUCTED_FALCON_INFO | GET_DEVICE_INFO_TABLE => {
                 // The model exposes neither constructed Falcon engines nor
                 // PTOP device entries. The zeroed count describes each table.
@@ -325,5 +337,30 @@ mod tests {
         assert_eq!(word(&response, 132), u32::MAX);
         assert_eq!(word(&response, 136), u32::MAX);
         assert!(response[140..2232].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn static_memory_config_explicitly_disables_compression() {
+        let mut request = Rpc {
+            data: vec![0; PAGE],
+            length: 112,
+        };
+        put_word(&mut request.data, 60, 76);
+        put_word(&mut request.data, 72, 11);
+        put_word(&mut request.data, 80, 0xc1e0_0000);
+        put_word(&mut request.data, 84, 0xabcd_2080);
+        put_word(&mut request.data, 88, 0x2080_0a1c);
+        put_word(&mut request.data, 96, 40);
+        request.data[120..160].fill(0xff);
+
+        let (response, status) = reply(&request, PciIdentity::GB202, 12).unwrap();
+        assert_eq!(status, 0);
+        assert_eq!(word(&response, 56), 112);
+        assert_eq!(word(&response, 72), 11);
+        assert_eq!(word(&response, 88), 0x2080_0a1c);
+        assert_eq!(word(&response, 96), 40);
+        let mut expected = [0; 40];
+        expected[3..5].fill(1);
+        assert_eq!(&response[120..160], &expected);
     }
 }
