@@ -86,7 +86,9 @@ int main(int argc, char **argv)
                          NULL, 0, fd, 0) < 0) {
         err(EXIT_FAILURE, "Setting up BAR0");
     }
-    // The fixture only exposes PCI config space and BAR0; it never does DMA.
+    if (vfu_setup_device_nr_irqs(ctx, VFU_DEV_INTX_IRQ, 1) < 0) {
+        err(EXIT_FAILURE, "Setting up the PCI interrupt line");
+    }
     if (vfu_setup_device_reset_cb(ctx, reset_card) < 0 || vfu_realize_ctx(ctx) < 0) {
         err(EXIT_FAILURE, "Setting up device");
     }
