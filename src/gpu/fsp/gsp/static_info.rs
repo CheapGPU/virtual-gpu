@@ -3,8 +3,8 @@
 use sha2::{Digest, Sha384};
 
 use crate::gpu::bar2::{DIRECTORY_BASE, RESERVED_SIZE};
-use crate::gpu::pci::NVIDIA_FRAMEBUFFER_SIZE;
 use crate::gpu::Model;
+use crate::pci::NVIDIA_FRAMEBUFFER_SIZE;
 
 use super::{double_word, invalid, put_word, INTERNAL_CLIENT, INTERNAL_DEVICE, INTERNAL_SUBDEVICE};
 

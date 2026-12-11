@@ -78,7 +78,9 @@ def prepare_disks(work, image, script, arguments):
 
 
 def run(work, image, gpu_binary, identity, model, driver):
-    if driver:
+    if model == "ls10":
+        prepare_disks(work, image, "nvidia-nvswitch-guest.sh", [])
+    elif driver:
         prepare_disks(work, image, "nvidia-driver-guest.sh", [model])
     else:
         prepare_disks(work, image, "libvirt-guest.sh",
@@ -134,7 +136,7 @@ def main():
     parser.add_argument("--gpu-binary", type=pathlib.Path, required=True,
                         help="path to the virtual-gpu executable")
     parser.add_argument("--profile", choices=("driver", "vfio-passthrough"), default="driver")
-    parser.add_argument("--model", choices=("gb202", "gh100", "pci"), default="gb202")
+    parser.add_argument("--model", choices=("gb202", "gh100", "ls10", "pci"), default="gb202")
     parser.add_argument("--vendor", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--device", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--class-code", type=lambda x: pci_hex(x, 6))
@@ -142,8 +144,8 @@ def main():
     driver = args.profile == "driver"
     if driver and args.model == "pci":
         parser.error("the driver profile requires an NVIDIA GPU model")
-    if not driver and args.model == "gh100":
-        parser.error("the gh100 model supports the driver profile")
+    if not driver and args.model in ("gh100", "ls10"):
+        parser.error(f"the {args.model} model supports the driver profile")
     if args.model != "pci" and any((args.vendor, args.device, args.class_code)):
         parser.error(f"the {args.model} model supplies its own PCI identity")
     identity = (["10de", "2b85", "030000"] if args.model == "gb202" else

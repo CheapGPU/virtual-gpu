@@ -2,7 +2,7 @@
 
 use crate::dma::DmaMappings;
 use crate::gpu::bar2::VirtualDirectory;
-use crate::gpu::pci::NVIDIA_FRAMEBUFFER_SIZE;
+use crate::pci::NVIDIA_FRAMEBUFFER_SIZE;
 
 use super::{
     double_word, word, GMMU_V3_VA_SIZE, NV_ERR_INVALID_ADDRESS, NV_ERR_INVALID_ARGUMENT, PAGE,

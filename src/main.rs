@@ -10,8 +10,12 @@ use std::process::ExitCode;
 
 mod dma;
 mod gpu;
+mod nvswitch;
+mod pci;
 
-use gpu::{Device, Model, PciIdentity, Profile};
+use gpu::Model;
+use nvswitch::Ls10;
+use pci::{Device, PciIdentity, Profile};
 
 fn parse_hex<T>(value: &OsStr) -> io::Result<T>
 where
@@ -45,6 +49,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Profile::Nvidia(Model::Gh100),
             Model::Gh100.identity(),
         ),
+        [flag, socket] if flag == "--ls10" => (socket, Profile::Ls10, Ls10::IDENTITY),
         [socket, vendor, device, class] => {
             let identity = PciIdentity {
                 vendor: parse_hex(vendor)?,
@@ -61,7 +66,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Usage: virtual-gpu SOCKET VENDOR_ID DEVICE_ID CLASS_CODE\n       virtual-gpu --gb202|--gh100 SOCKET",
+                "Usage: virtual-gpu SOCKET VENDOR_ID DEVICE_ID CLASS_CODE\n       virtual-gpu --gb202|--gh100|--ls10 SOCKET",
             )
             .into());
         }
@@ -70,7 +75,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Only the endpoint's owner may connect to the device server.
     rustix::process::umask(rustix::fs::Mode::RWXG | rustix::fs::Mode::RWXO);
     let mut device = Device::new(profile, identity)?;
-    let server = vfio_user::Server::new(Path::new(socket), true, Device::irqs(), device.regions())?;
+    let server = vfio_user::Server::new(Path::new(socket), true, device.irqs(), device.regions())?;
     server.run(&mut device)?;
     Ok(())
 }

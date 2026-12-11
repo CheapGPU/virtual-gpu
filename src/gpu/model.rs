@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 
-use super::pci::PciIdentity;
+use crate::pci::PciIdentity;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Model {
@@ -20,14 +20,14 @@ impl Model {
         }
     }
 
-    pub(super) fn subsystem_id(self, identity: PciIdentity) -> u16 {
+    pub(crate) fn subsystem_id(self, identity: PciIdentity) -> u16 {
         match self {
             Self::Gb202 => identity.device,
             Self::Gh100 => 0x16c0,
         }
     }
 
-    pub(super) fn boot_registers(self) -> [(u64, u32); 2] {
+    pub(crate) fn boot_registers(self) -> [(u64, u32); 2] {
         // PMC_BOOT_0 and PMC_BOOT_42 in NVIDIA's published nv_ref.h.
         let (boot_0, boot_42) = match self {
             Self::Gb202 => (0x1b20_00a1, 0x1b2a_1000),

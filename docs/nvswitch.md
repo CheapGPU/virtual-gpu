@@ -1,10 +1,24 @@
-# NVSwitch device model
+# LS10 NVSwitch
 
-The planned NVSwitch model will expose switch device behavior and link state
-to QEMU over vfio-user. The first target is an HGX H100 topology.
+The LS10 model provides a third-generation NVSwitch (`10de:22a3`) over
+vfio-user. The standalone switch exposes its PCI and engine discovery
+interfaces, the Switch Offload Engine (SOE) queues and DMA, and board
+configuration through a synthetic VBIOS table. It has zero active NVLink
+ports.
 
-The `fabric-manager` acceptance will connect the GPU and switch models in a
-VM and start the NVIDIA drivers and Fabric Manager. It passes when Fabric
-Manager configures the fabric and the GPUs report successful registration.
+Run the stock NVIDIA driver test in one Ubuntu 26.04 VM.
+
+```sh
+scripts/build.sh
+scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model ls10
+```
+
+The test requires `nvidia-nvswitch` to bind to the PCI device, open
+`/dev/nvidia-nvswitch0`, and detach without driver errors. Use `model: ls10` in the
+GitHub Action.
+
+The next milestone is an HGX H100 topology with NVLink state shared between
+the GPU and switch models. The Fabric Manager test will require the service
+to configure the fabric and the GPUs to report successful registration.
 See the [NVIDIA Fabric Manager guide](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html#nvswitch-core-software-stack)
-and the [NVSwitch implementation issue](https://github.com/CheapGPU/virtual-gpu/issues/4).
+and the [NVSwitch issue](https://github.com/CheapGPU/virtual-gpu/issues/4).

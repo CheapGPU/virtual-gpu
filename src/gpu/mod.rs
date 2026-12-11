@@ -1,9 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
-mod bar2;
-mod fsp;
+pub(crate) mod bar2;
+pub(crate) mod fsp;
 mod model;
-mod pci;
 
 pub(crate) use model::Model;
-pub(crate) use pci::{Device, PciIdentity, Profile};

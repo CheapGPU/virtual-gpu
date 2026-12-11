@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 
 use crate::dma::DmaMappings;
-use crate::gpu::pci::{nvidia_bar_sizes, PciIdentity, NVIDIA_BAR0_SIZE, PCI_REVISION_ID};
 use crate::gpu::Model;
+use crate::pci::{nvidia_bar_sizes, PciIdentity, NVIDIA_BAR0_SIZE, PCI_REVISION_ID};
 
 use super::copy_channel;
 use super::global_va::{self, GlobalDirectory};

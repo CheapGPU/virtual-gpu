@@ -5,9 +5,11 @@ Virtual GPU implements PCI device models in userspace and connects them to QEMU
 through [vfio-user](https://www.qemu.org/docs/master/system/devices/vfio-user.html).
 
 The [GB202 model](docs/gb202.md) presents a GeForce RTX 5090 and the
-[GH100 model](docs/gh100.md) presents an H100 80GB HBM3. The `driver` test
-boots one VM with Ubuntu 26.04, installs the stock NVIDIA 580.196.07 driver,
-and requires `nvidia-smi -L` to enumerate the selected device. The `vfio-passthrough`
+[GH100 model](docs/gh100.md) presents an H100 80GB HBM3. The
+[LS10 model](docs/nvswitch.md) presents a third-generation NVSwitch.
+The `driver` test boots one Ubuntu 26.04 VM and installs the stock NVIDIA
+580.196.07 driver. It checks `nvidia-smi -L` for GPU models and opens
+`/dev/nvidia-nvswitch0` for LS10. The `vfio-passthrough`
 test uses an outer VM to assign a device to an inner VM with Linux VFIO and
 libvirt. It covers assignment, release, reattachment, and IOMMU group rejection.
 
@@ -25,7 +27,7 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu
 
 The smoke test checks the Ubuntu image against its pinned checksum. The VM
 installs packages from the Ubuntu Azure HTTPS archive. Add `--model gh100`
-to run the H100 driver test. To run a nested test,
+for the H100 driver test or `--model ls10` for NVSwitch. To run a nested test,
 use `--profile vfio-passthrough --model gb202` for the RTX 5090 layout, or
 `--profile vfio-passthrough --model pci` for the configurable PCI fixture.
 Use `--vendor`, `--device`, and `--class-code` with that fixture.
@@ -40,7 +42,7 @@ to `/dev/kvm`. See the [CI workflow](.github/workflows/ci.yml) for an Ubuntu
 - uses: CheapGPU/virtual-gpu@main
 ```
 
-Select the H100 for driver tests with `model: gh100`.
+Select the H100 with `model: gh100` or NVSwitch with `model: ls10`.
 
 ```yaml
 - uses: CheapGPU/virtual-gpu@main
@@ -80,8 +82,8 @@ vendor ID, device ID, and class code:
 build/virtual-gpu .work/card.sock 1002 73bf 030000
 ```
 
-The [NVSwitch](docs/nvswitch.md) and [CX7 Bridge](docs/cx7-bridge.md) designs
-track the device models and topology needed for a future Fabric Manager test.
+See [NVSwitch](docs/nvswitch.md) and [CX7 Bridge](docs/cx7-bridge.md) for
+the device models and topology planned for Fabric Manager testing.
 
 ## PCI identities
 
