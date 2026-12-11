@@ -273,6 +273,7 @@ name = "vfio-gpu"
 version = "0.1.0"
 dependencies = [
  "env_logger",
+ "log",
  "rustix",
  "vfio-bindings",
  "vfio_user",

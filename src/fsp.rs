@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
+use crate::dma::DmaMappings;
+
 // NVIDIA 580.196.07's dev_fsp_pri.h, GB202 dev_therm_addendum.h,
 // fsp_mctp_format.h, fsp_nvdm_format.h and kern_fsp_retval.h define the mailbox.
 const EMEM_CONTROL: u64 = 0x8f2ac0;
@@ -17,6 +19,10 @@ const MCTP_SEQUENCE_AND_TAG: u32 = 0x3700_0000;
 const MCTP_NVIDIA_PCI_HEADER: u32 = 0x10de7e;
 const NVDM_CHAIN_OF_TRUST: u32 = 0x14;
 const NVDM_RESPONSE: u32 = 0x15;
+// NVIDIA 580.196.07's kern_fsp_cot_payload.h places the GSP boot-argument
+// address in the final two words of the packed payload.
+const COT_PAYLOAD_BYTES: usize = 860;
+const COT_LAST_WORD: usize = (8 + COT_PAYLOAD_BYTES) / size_of::<u32>() - 1;
 const FSP_NOT_SUPPORTED: u32 = 0xa0;
 const FSP_INVALID_STATE: u32 = 0x9e;
 
@@ -60,7 +66,7 @@ impl Mailbox {
         })
     }
 
-    pub fn write(&mut self, offset: u64, value: u32) {
+    pub fn write(&mut self, offset: u64, value: u32, dma: &DmaMappings) {
         match offset {
             EMEM_CONTROL => {
                 self.control = value & (EMEM_OFFSET | AUTO_INCREMENT_WRITE | AUTO_INCREMENT_READ);
@@ -72,7 +78,7 @@ impl Mailbox {
             }
             COMMAND_HEAD => {
                 self.command_head = value;
-                self.receive_command();
+                self.receive_command(dma);
             }
             COMMAND_TAIL => self.command_tail = value,
             MESSAGE_HEAD => self.message_head = value,
@@ -90,7 +96,7 @@ impl Mailbox {
         Some(word)
     }
 
-    fn receive_command(&mut self) {
+    fn receive_command(&mut self, dma: &DmaMappings) {
         let word_size = size_of::<u32>() as u32;
         if self.command_head != 0
             || self.command_tail < word_size
@@ -110,21 +116,43 @@ impl Mailbox {
         }
 
         let command = message >> 24;
+        let status = if command == NVDM_CHAIN_OF_TRUST {
+            self.check_boot_arguments(dma);
+            FSP_INVALID_STATE
+        } else {
+            FSP_NOT_SUPPORTED
+        };
         let response = [
             MCTP_SINGLE_PACKET | (transport & MCTP_SEQUENCE_AND_TAG),
             MCTP_NVIDIA_PCI_HEADER | (NVDM_RESPONSE << 24),
             0, // Task ID for the RM channel.
             command,
-            if command == NVDM_CHAIN_OF_TRUST {
-                FSP_INVALID_STATE
-            } else {
-                FSP_NOT_SUPPORTED
-            },
+            status,
         ];
         self.emem[..response.len()].copy_from_slice(&response);
         self.command_head = self.command_tail;
         self.message_head = 0;
         self.message_tail = size_of_val(&response) as u32 - word_size;
+    }
+
+    fn check_boot_arguments(&self, dma: &DmaMappings) {
+        if self.command_tail as usize != COT_LAST_WORD * size_of::<u32>()
+            || (self.emem[2] >> 16) as usize != COT_PAYLOAD_BYTES
+        {
+            return;
+        }
+        let address =
+            u64::from(self.emem[COT_LAST_WORD - 1]) | (u64::from(self.emem[COT_LAST_WORD]) << 32);
+        // The NVIDIA driver uses all bits set when there are no boot arguments.
+        if address == u64::MAX {
+            return;
+        }
+        // GSP_FMC_BOOT_PARAMS begins with a 32-bit initialization field.
+        let mut init_params = [0; size_of::<u32>()];
+        match dma.read_exact(address, &mut init_params) {
+            Ok(()) => log::debug!("COT GSP boot arguments are readable through DMA"),
+            Err(error) => log::debug!("COT GSP boot arguments are unavailable: {error}"),
+        }
     }
 }
 
@@ -133,31 +161,33 @@ mod tests {
     use super::*;
 
     fn send_command(mailbox: &mut Mailbox, header: u32, command: u32) {
-        mailbox.write(EMEM_CONTROL, 0x1000000);
-        mailbox.write(EMEM_DATA, header);
-        mailbox.write(EMEM_DATA, 0x0010de7e | (command << 24));
-        mailbox.write(EMEM_DATA, 0);
+        let dma = DmaMappings::default();
+        mailbox.write(EMEM_CONTROL, 0x1000000, &dma);
+        mailbox.write(EMEM_DATA, header, &dma);
+        mailbox.write(EMEM_DATA, 0x0010de7e | (command << 24), &dma);
+        mailbox.write(EMEM_DATA, 0, &dma);
         assert_eq!(mailbox.read(EMEM_CONTROL), Some(0x100000c));
-        mailbox.write(COMMAND_TAIL, 8);
-        mailbox.write(COMMAND_HEAD, 0);
+        mailbox.write(COMMAND_TAIL, 8, &dma);
+        mailbox.write(COMMAND_HEAD, 0, &dma);
     }
 
     fn expect_response(mailbox: &mut Mailbox, command: u32, status: u32) {
+        let dma = DmaMappings::default();
         assert_eq!(mailbox.read(COMMAND_HEAD), mailbox.read(COMMAND_TAIL));
         assert_eq!(mailbox.read(MESSAGE_HEAD), Some(0));
         assert_eq!(mailbox.read(MESSAGE_TAIL), Some(16));
-        mailbox.write(EMEM_CONTROL, 0x2000000);
+        mailbox.write(EMEM_CONTROL, 0x2000000, &dma);
         for word in [0xe2000000, 0x1510de7e, 0, command, status] {
             assert_eq!(mailbox.read(EMEM_DATA), Some(word));
         }
         assert_eq!(mailbox.read(EMEM_CONTROL), Some(0x2000014));
-        mailbox.write(MESSAGE_TAIL, 0);
+        mailbox.write(MESSAGE_TAIL, 0, &dma);
     }
 
     #[test]
     fn mailbox_reports_unsupported_capability_and_incomplete_boot() {
         let mut mailbox = Mailbox::new();
-        mailbox.write(BOOT_STATUS, 0);
+        mailbox.write(BOOT_STATUS, 0, &DmaMappings::default());
         assert_eq!(mailbox.read(BOOT_STATUS), Some(0xff));
         send_command(&mut mailbox, 0xe2000000, 0x16);
         expect_response(&mut mailbox, 0x16, 0xa0);
@@ -168,13 +198,14 @@ mod tests {
     #[test]
     fn mailbox_rejects_incomplete_packets_and_bounds_emem_after_reset() {
         let mut mailbox = Mailbox::new();
+        let dma = DmaMappings::default();
         send_command(&mut mailbox, 0x80000000, 0x16);
         assert_eq!(mailbox.read(MESSAGE_HEAD), mailbox.read(MESSAGE_TAIL));
         mailbox.reset();
-        mailbox.write(EMEM_CONTROL, 0x1000400);
-        mailbox.write(EMEM_DATA, 0xabcdef);
+        mailbox.write(EMEM_CONTROL, 0x1000400, &dma);
+        mailbox.write(EMEM_DATA, 0xabcdef, &dma);
         assert_eq!(mailbox.read(EMEM_DATA), Some(0));
-        mailbox.write(EMEM_CONTROL, 0);
+        mailbox.write(EMEM_CONTROL, 0, &dma);
         assert_eq!(mailbox.read(EMEM_DATA), Some(0));
     }
 }

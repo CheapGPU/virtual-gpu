@@ -8,6 +8,7 @@ use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 
+mod dma;
 mod fsp;
 mod pci;
 

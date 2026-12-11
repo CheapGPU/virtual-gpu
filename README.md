@@ -59,10 +59,11 @@ identification registers, a 16 MiB BAR0, and 64-bit prefetchable BAR1 and
 BAR3 windows of 256 MiB and 32 MiB. It is intended for testing PCI resource
 assignment, reset, and driver probing. The FSP mailbox receives management
 packets from the stock driver and returns a response through its message
-queue. The Chain of Trust request reports an invalid FSP state until the
-model implements FMC authentication and GSP startup.
+queue. For a complete Chain of Trust request, the model probes the GSP boot
+arguments through QEMU's file-backed DMA mappings. The request reports an
+invalid FSP state until the model implements FMC authentication and GSP startup.
 
-Run `make test` for the mailbox register and reset tests. Full NVIDIA driver
+Run `make test` for the DMA mapping, mailbox register, and reset tests. Full NVIDIA driver
 initialization is tracked in [issue #2](https://github.com/CheapGPU/vfio-gpu/issues/2).
 
 ## PCI identities

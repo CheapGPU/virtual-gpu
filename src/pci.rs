@@ -15,6 +15,7 @@ use vfio_bindings::bindings::vfio::{
 };
 use vfio_user::{DmaMapFlags, DmaUnmapFlags, IrqInfo, ServerBackend, ServerRegion, SparseArea};
 
+use crate::dma::DmaMappings;
 use crate::fsp::Mailbox;
 
 const CONFIG_SIZE: usize = 256;
@@ -139,6 +140,7 @@ pub struct Device {
     config: PciConfig,
     bars: [Option<File>; 6],
     fsp: Option<Mailbox>,
+    dma: DmaMappings,
     interrupts: [Option<File>; VFIO_PCI_NUM_IRQS as usize],
 }
 
@@ -149,6 +151,7 @@ impl Device {
             config: PciConfig::new(identity, profile.bars()),
             bars: Default::default(),
             fsp: matches!(profile, Profile::Gb202).then(Mailbox::new),
+            dma: DmaMappings::default(),
             interrupts: Default::default(),
         };
         for bar in profile.bars().iter().filter(|bar| bar.file_backed) {
@@ -299,25 +302,24 @@ impl ServerBackend for Device {
             return file.write_all_at(data, offset);
         }
         if let (0, Some(fsp), Ok(bytes)) = (region, &mut self.fsp, data.try_into()) {
-            fsp.write(offset, u32::from_le_bytes(bytes));
+            fsp.write(offset, u32::from_le_bytes(bytes), &self.dma);
         }
         Ok(())
     }
 
-    // The fixture and mailbox expose no device-initiated DMA operations.
     fn dma_map(
         &mut self,
-        _: DmaMapFlags,
-        _: u64,
-        _: u64,
-        _: u64,
-        _: Option<File>,
+        flags: DmaMapFlags,
+        offset: u64,
+        address: u64,
+        size: u64,
+        file: Option<File>,
     ) -> io::Result<()> {
-        Ok(())
+        self.dma.map(flags, offset, address, size, file)
     }
 
-    fn dma_unmap(&mut self, _: DmaUnmapFlags, _: u64, _: u64) -> io::Result<()> {
-        Ok(())
+    fn dma_unmap(&mut self, flags: DmaUnmapFlags, address: u64, size: u64) -> io::Result<()> {
+        self.dma.unmap(flags, address, size)
     }
 
     fn reset(&mut self) -> io::Result<()> {
