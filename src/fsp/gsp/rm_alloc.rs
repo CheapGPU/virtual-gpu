@@ -68,6 +68,12 @@ enum NotificationAction {
 }
 
 impl RootClient {
+    pub(super) fn has_subdevice(&self, handle: u32) -> bool {
+        self.device
+            .and_then(|device| device.subdevice)
+            .is_some_and(|subdevice| subdevice.handle == handle)
+    }
+
     fn remove_child(&mut self, handle: u32) -> Result<(), u32> {
         let device = self.device.as_mut().ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
         if device.handle == handle {
@@ -362,6 +368,53 @@ mod tests {
     use crate::dma::DmaMappings;
     use crate::fsp::gsp::{rm_control, PAGE};
     use crate::pci::PciIdentity;
+
+    #[test]
+    fn graphics_queries_require_the_owning_client_and_subdevice() {
+        let client = 0xc123_0001;
+        let subdevice = 0xc123_0003;
+        let root = RootClient {
+            handle: client,
+            device: Some(Device {
+                handle: 0xc123_0002,
+                subdevice: Some(Subdevice {
+                    handle: subdevice,
+                    callback_event: None,
+                }),
+            }),
+        };
+        let mut request = Rpc {
+            data: vec![0; PAGE],
+            length: 72 + 184,
+        };
+        put_word(&mut request.data, 60, 76);
+        put_word(&mut request.data, 88, 0x2080_0a1f);
+        put_word(&mut request.data, 96, 184);
+        request.data[120..304].fill(0xff);
+
+        for (owner, object, expected) in [
+            (client + 1, subdevice, NV_ERR_INVALID_CLIENT),
+            (client, subdevice + 1, NV_ERR_INVALID_OBJECT_HANDLE),
+            (client, subdevice, NV_OK),
+        ] {
+            put_word(&mut request.data, 80, owner);
+            put_word(&mut request.data, 84, object);
+            let (response, status) = rm_control::reply(
+                &request,
+                PciIdentity::GB202,
+                [0; 3],
+                &DmaMappings::default(),
+                &mut Some(root),
+                &mut rm_control::State::default(),
+                44,
+            )
+            .unwrap();
+            assert_eq!(status, expected);
+            assert_eq!(word(&response, 56), 256);
+            assert_eq!(word(&response, 92), expected);
+            assert_eq!(&response[120..304], &[0; 184]);
+        }
+    }
 
     #[test]
     fn rejects_invalid_root_allocations_without_allocating_a_client() {

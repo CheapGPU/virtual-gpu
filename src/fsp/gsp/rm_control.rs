@@ -32,6 +32,7 @@ const GMMU_GET_STATIC_INFO: u32 = 0x2080_0a59;
 const MEMSYS_L2_INVALIDATE_EVICT: u32 = 0x2080_0a6c;
 const PERF_GPU_BOOST_SYNC_GET_INFO: u32 = 0x2080_0a80;
 const GR_GET_FECS_TRACE_HW_ENABLE: u32 = 0x2080_0a38;
+const GR_GET_INFO: u32 = 0x2080_0a2a;
 const CCU_GET_SAMPLE_INFO: u32 = 0x2080_0ab2;
 const CCU_MAP: u32 = 0x2080_0ab3;
 const CCU_UNMAP: u32 = 0x2080_0ab4;
@@ -177,6 +178,7 @@ pub(super) fn reply(
         ));
     };
     let command = word(header, COMMAND);
+    let graphics_query = graphics_static_query(command);
     let params_size = match command {
         GET_CHIP_INFO => CHIP_INFO_SIZE,
         GET_USER_REGISTER_ACCESS_MAP => REGISTER_MAP_PARAMS_SIZE,
@@ -205,9 +207,15 @@ pub(super) fn reply(
         GPU_GET_VMMU_SEGMENT_SIZE => VMMU_SEGMENT_SIZE_PARAMS_SIZE,
         GMMU_COPY_RESERVED_GLOBAL_VA => global_va::PARAMS_SIZE,
         _ => {
-            let sequence = word(&rpc.data, RPC_SEQUENCE);
-            log::debug!("GSP awaiting handler for RM control {command:#010x}, sequence {sequence}");
-            return None;
+            if let Some((size, _)) = graphics_query {
+                size
+            } else {
+                let sequence = word(&rpc.data, RPC_SEQUENCE);
+                log::debug!(
+                    "GSP awaiting handler for RM control {command:#010x}, sequence {sequence}"
+                );
+                return None;
+            }
         }
     };
     if request_params.len() != params_size
@@ -220,7 +228,13 @@ pub(super) fn reply(
         ));
     }
 
-    let status = if command == EVENT_SET_NOTIFICATION {
+    let status = if let Some((_, graphics_status)) = graphics_query {
+        match root_client.filter(|root| root.handle == word(header, 0)) {
+            None => NV_ERR_INVALID_CLIENT,
+            Some(root) if !root.has_subdevice(word(header, 4)) => NV_ERR_INVALID_OBJECT_HANDLE,
+            Some(_) => graphics_status,
+        }
+    } else if command == EVENT_SET_NOTIFICATION {
         let result = root_client
             .as_mut()
             .filter(|root| root.handle == word(header, 0))
@@ -359,10 +373,44 @@ pub(super) fn reply(
             GET_CONSTRUCTED_FALCON_INFO => {
                 // No constructed Falcon engines are exposed to CPU-RM.
             }
+            GR_GET_INFO => {
+                // The primary graphics record identifies each information slot.
+                // This model exposes no runnable execution units.
+                for (index, entry) in params[..58 * 8].chunks_exact_mut(8).enumerate() {
+                    put_word(entry, 0, index as u32);
+                }
+            }
+            _ if graphics_query.is_some() => {
+                // These output-only records describe disabled capabilities and
+                // empty topology, context-buffer, or trace-record data.
+            }
             _ => unreachable!(),
         }
     }
     Some((rpc.reply(&body, NV_OK, status_sequence), status))
+}
+
+fn graphics_static_query(command: u32) -> Option<(usize, u32)> {
+    // NVIDIA 580.196.07 NV2080_CTRL_INTERNAL_STATIC_KGR_* parameter sizes.
+    // CPU-RM accepts NV_ERR_NOT_SUPPORTED for the optional properties.
+    let query = match command {
+        0x2080_0a1f => (184, NV_OK), // caps
+        GR_GET_INFO => (3712, NV_OK),
+        0x2080_0a26 => (3008, NV_OK),  // floorsweeping masks
+        0x2080_0a22 => (34592, NV_OK), // global SM order
+        0x2080_0a30 => (512, NV_ERR_NOT_SUPPORTED), // PPC masks
+        0x2080_0a2c => (320, NV_OK),   // ZCULL info
+        0x2080_0a2e => (96, NV_OK),    // ROP info
+        0x2080_0a34 => (72, NV_ERR_NOT_SUPPORTED), // SM issue rate modifier
+        0x2080_0b03 => (16352, NV_ERR_NOT_SUPPORTED), // SM issue rate modifier V2
+        0x2080_0b05 => (16352, NV_ERR_NOT_SUPPORTED), // SM issue throttle control
+        0x2080_0a3d => (32, NV_OK),    // FECS record size
+        0x2080_0a3f => (256, NV_ERR_NOT_SUPPORTED), // FECS trace defines
+        0x2080_0a48 => (8, NV_OK),     // PDB properties
+        0x2080_0a32 => (1664, NV_OK),  // context buffer sizes and alignments
+        _ => return None,
+    };
+    Some(query)
 }
 
 fn ccu_map_status(params: &[u8], buffer: &mut Option<u64>, dma: &DmaMappings) -> u32 {

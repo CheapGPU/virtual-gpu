@@ -87,6 +87,8 @@ logical graphics channel for framebuffer budgeting. Both entries report no
 host-driven runlists or push-buffer DMA engines. `INTR_GET_KERNEL_TABLE`
 describes the polled GSP and assigns idle replayable-fault and access-counter
 sources to the UVM-owned interrupt subtree.
+The static graphics queries require an allocated subdevice. They report the
+fixture's empty execution topology and disabled graphics capabilities.
 `MEMSYS_GET_STATIC_CONFIG` reports an uncompressed framebuffer configuration
 with no physical memory or cache topology. `DISPLAY_GET_IP_VERSION` reports
 that the model's display engine is disabled. `CONF_COMPUTE_GET_STATIC_INFO`
