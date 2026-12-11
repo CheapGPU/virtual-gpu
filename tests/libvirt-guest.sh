@@ -4,6 +4,7 @@ set -eu
 vendor=$1
 device=$2
 class=$3
+profile=$4
 scratch=/var/lib/libvirt/images/vfio-test-card
 positive_logs=$scratch/guest.log
 guest_domain=vfio-test-card-guest
@@ -55,6 +56,18 @@ cat > "$scratch/initramfs/init" <<EOF
 #!/bin/busybox sh
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sysfs /sys
+
+memory=\$((0x200))
+prefetchable_64bit=\$((memory | 0x2000 | 0x100000))
+check_bar() {
+    size=\$2
+    mask=\$3
+    set -- \$(/bin/busybox sed -n "\$((\$1 + 1))p" "\$pci/resource")
+    [ "\$#" -eq 3 ] && [ "\$((\$1))" -gt 0 ] &&
+        [ "\$((\$2 - \$1 + 1))" -eq "\$size" ] &&
+        [ "\$((\$3 & mask))" -eq "\$mask" ]
+}
+
 for pci in /sys/bus/pci/devices/*; do
     read -r v < "\$pci/vendor"
     read -r d < "\$pci/device"
@@ -63,6 +76,11 @@ for pci in /sys/bus/pci/devices/*; do
         read -r irq < "\$pci/irq"
         if [ "\$irq" -gt 0 ]; then
             echo "VFIO_TEST_CARD_GUEST_IRQ irq=\$irq"
+        fi
+        if [ "$profile" = gb202 ] && check_bar 0 16777216 "\$memory" &&
+            check_bar 1 268435456 "\$prefetchable_64bit" &&
+            check_bar 3 33554432 "\$prefetchable_64bit"; then
+            echo "VFIO_TEST_CARD_GUEST_GB202_BARS"
         fi
         echo "VFIO_TEST_CARD_GUEST_FOUND $vendor:$device class=$class"
     fi
@@ -141,7 +159,8 @@ for cycle in 1 2; do
         sleep 1
     done
     if ! grep -F "VFIO_TEST_CARD_GUEST_FOUND $vendor:$device class=$class" "$positive_logs" ||
-        ! grep -E '^VFIO_TEST_CARD_GUEST_IRQ irq=[1-9][0-9]*' "$positive_logs"; then
+        ! grep -E '^VFIO_TEST_CARD_GUEST_IRQ irq=[1-9][0-9]*' "$positive_logs" ||
+        { [ "$profile" = gb202 ] && ! grep -F 'VFIO_TEST_CARD_GUEST_GB202_BARS' "$positive_logs"; }; then
         cat "$positive_logs"
         exit 1
     fi
