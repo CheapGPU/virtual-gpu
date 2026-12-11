@@ -70,10 +70,12 @@ For a supported cold boot, the model validates the driver's
 status queue, and publishes `GSP_INIT_DONE` before acknowledging COT.
 After startup, the status queue returns the `SET_GUEST_SYSTEM_INFO` version
 handshake and `GET_GSP_STATIC_INFO` for NVIDIA 580.196.07. The reported
-framebuffer describes the fixture's 256 MiB BAR1-backed memory.
-With `RUST_LOG=vfio_gpu::fsp=debug`, the endpoint logs replies and the next
-request, `INIT_GSP_TRACE_CRASH_BUFFER`. Full driver initialization and
-execution of the NVIDIA firmware are tracked in
+framebuffer describes the fixture's 256 MiB BAR1-backed memory. For
+`INIT_GSP_TRACE_CRASH_BUFFER`, the model verifies that the driver supplied a
+writable DMA buffer. The model leaves the buffer empty because it generates
+no firmware trace records. With `RUST_LOG=vfio_gpu::fsp=debug`, the endpoint
+logs replies and the first unhandled request. Full driver initialization
+and execution of the NVIDIA firmware are tracked in
 [issue #2](https://github.com/CheapGPU/vfio-gpu/issues/2).
 
 Run `make test` for the DMA mapping, boot queue, mailbox register, and reset tests.

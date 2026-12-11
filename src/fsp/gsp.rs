@@ -33,13 +33,18 @@ const SET_GUEST_SYSTEM_INFO: u32 = 1;
 const GET_GSP_STATIC_INFO: u32 = 65;
 const GSP_SET_SYSTEM_INFO: u32 = 72;
 const SET_REGISTRY: u32 = 73;
+const INIT_GSP_TRACE_CRASH_BUFFER: u32 = 228;
 const GSP_INIT_DONE: u32 = 0x1001;
 
 // NVIDIA 580.196.07's rpc_set_guest_system_info_v03_00 has six u32 fields and
 // three 256-byte strings. vgpu_version.h gives the supported VGX version pair.
 const GUEST_SYSTEM_INFO_SIZE: usize = 6 * size_of::<u32>() + 3 * 256;
+// rpc_init_gsp_trace_crash_buffer_v03_00 has an aligned u64 address, a
+// u32 size, and four bytes of trailing padding.
+const TRACE_CRASH_BUFFER_REQUEST_SIZE: usize = 16;
 const VGX_VERSION: (u32, u32) = (0x2b, 0x13);
 const NV_OK: u32 = 0;
+const NV_ERR_INVALID_ADDRESS: u32 = 0x1e;
 const NV_ERR_INVALID_DATA: u32 = 0x25;
 const NV_ERR_NOT_SUPPORTED: u32 = 0x56;
 
@@ -321,6 +326,10 @@ impl Gsp {
                     let body = body.as_ref().map_or(&[][..], |data| &data[..]);
                     (rpc.reply(body, result, self.status_sequence), result)
                 }
+                INIT_GSP_TRACE_CRASH_BUFFER => {
+                    let result = rpc.trace_crash_buffer_status(dma);
+                    (rpc.reply(&[], result, self.status_sequence), result)
+                }
                 _ => {
                     log::debug!("GSP awaiting handler for RPC {function}, sequence {rpc_sequence}");
                     return Ok(());
@@ -382,6 +391,25 @@ impl Rpc {
             (payload, status)
         };
         (self.reply(body, status, status_sequence), status)
+    }
+
+    fn trace_crash_buffer_status(&self, dma: &DmaMappings) -> u32 {
+        let payload = self.payload();
+        if payload.len() != TRACE_CRASH_BUFFER_REQUEST_SIZE {
+            return NV_ERR_INVALID_DATA;
+        }
+        let size = word(payload, 8) as usize;
+        if size == 0 {
+            return NV_ERR_INVALID_DATA;
+        }
+        let address = double_word(payload, 0);
+        if !address.is_multiple_of(PAGE as u64) || dma.check_write(address, size).is_err() {
+            return NV_ERR_INVALID_ADDRESS;
+        }
+
+        // The driver clears this buffer before registering it. The model
+        // leaves it empty because it produces no firmware trace records.
+        NV_OK
     }
 
     fn reply(&self, body: &[u8], status: u32, status_sequence: u32) -> [u8; PAGE] {
@@ -683,6 +711,59 @@ mod tests {
         file.read_exact_at(&mut header, STATUS as u64).unwrap();
         assert_eq!(word(&header, 16), 1);
         assert_eq!(word(&header, 32), 1);
+    }
+
+    #[test]
+    fn acknowledges_only_writable_trace_crash_buffers() {
+        let buffer = BASE + (PAGES * PAGE) as u64;
+        let cases = [
+            (buffer, PAGE as u32, 16, DmaMapFlags::WRITE, 0),
+            (buffer, PAGE as u32, 16, DmaMapFlags::READ, 0x1e),
+            (buffer, PAGE as u32 + 1, 16, DmaMapFlags::WRITE, 0x1e),
+            (buffer + 1, 128, 16, DmaMapFlags::WRITE, 0x1e),
+            (buffer, 0, 16, DmaMapFlags::WRITE, 0x25),
+            (buffer, PAGE as u32, 12, DmaMapFlags::WRITE, 0x25),
+        ];
+        for (address, size, payload_size, access, status) in cases {
+            let (args, file, mut dma) = boot_memory(DmaMapFlags::READ | DmaMapFlags::WRITE);
+            let buffer_offset = (PAGES * PAGE) as u64;
+            file.set_len(buffer_offset + PAGE as u64).unwrap();
+            dma.map(
+                access,
+                buffer_offset,
+                buffer,
+                PAGE as u64,
+                Some(file.try_clone().unwrap()),
+            )
+            .unwrap();
+            let mut gsp = Gsp::boot(&args, &dma).unwrap();
+            file.write_all_at(&1u32.to_le_bytes(), (COMMAND + 32) as u64)
+                .unwrap();
+
+            let mut request = rpc(228, 2);
+            put_word(&mut request, 32, 0);
+            put_word(&mut request, 56, 32 + payload_size);
+            request[80..88].copy_from_slice(&address.to_le_bytes());
+            put_word(&mut request, 88, size);
+            let sum = checksum(&request[..96]);
+            put_word(&mut request, 32, sum);
+            file.write_all_at(&request, (6 * PAGE) as u64).unwrap();
+            file.write_all_at(&0u32.to_le_bytes(), (COMMAND + 16) as u64)
+                .unwrap();
+            gsp.write(0x110c00, 0, &dma);
+
+            let mut reply = [0; 80];
+            file.read_exact_at(&mut reply, (STATUS + 2 * PAGE) as u64)
+                .unwrap();
+            assert_eq!(word(&reply, 56), 32);
+            assert_eq!(word(&reply, 60), 228);
+            assert_eq!(
+                word(&reply, 64),
+                status,
+                "case {address:#x}, {size}, {payload_size}, {access:?}"
+            );
+            assert_eq!(checksum(&reply), 0);
+        }
     }
 
     #[test]
