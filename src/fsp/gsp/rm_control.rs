@@ -16,6 +16,7 @@ const FIFO_GET_DEVICE_INFO_TABLE: u32 = 0x2080_1112;
 const INTR_GET_KERNEL_TABLE: u32 = 0x2080_0a5c;
 const MEMSYS_GET_STATIC_CONFIG: u32 = 0x2080_0a1c;
 const BUS_GET_PCI_BAR_INFO: u32 = 0x2080_1803;
+const DISPLAY_GET_IP_VERSION: u32 = 0x2080_0a4b;
 const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
 const NV_ERR_INVALID_CLIENT: u32 = 0x23;
 const NV_ERR_INVALID_OBJECT_HANDLE: u32 = 0x33;
@@ -56,6 +57,8 @@ const MEMSYS_DISABLE_POST_L2_COMPRESSION: usize = 4;
 const PCI_BAR_INFO_SIZE: usize = 200;
 const PCI_BAR_INFO_HEADER_SIZE: usize = 8;
 const PCI_BAR_INFO_ROW_SIZE: usize = 24;
+// ctrl2080internal.h defines one u32 display IP version.
+const DISPLAY_IP_VERSION_SIZE: usize = 4;
 const FIFO_DEVICES_PER_PAGE: u32 = 32;
 const FIFO_MAX_DEVICES: u32 = 256;
 // ENG_SW and RM_ENGINE_TYPE_SW in NVIDIA 580.196.07.
@@ -89,6 +92,7 @@ pub(super) fn reply(
         INTR_GET_KERNEL_TABLE => KERNEL_INTERRUPT_TABLE_SIZE,
         MEMSYS_GET_STATIC_CONFIG => MEMSYS_STATIC_CONFIG_SIZE,
         BUS_GET_PCI_BAR_INFO => PCI_BAR_INFO_SIZE,
+        DISPLAY_GET_IP_VERSION => DISPLAY_IP_VERSION_SIZE,
         _ => {
             let sequence = word(&rpc.data, RPC_SEQUENCE);
             log::debug!("GSP awaiting handler for RM control {command:#010x}, sequence {sequence}");
@@ -111,8 +115,8 @@ pub(super) fn reply(
         NV_ERR_INVALID_OBJECT_HANDLE
     } else {
         match command {
-            // knvlinkIsPresent_IMPL treats this control status as absence.
-            NVLINK_GET_DEVICE_INFO => NV_ERR_NOT_SUPPORTED,
+            // CPU-RM interprets this control status as an absent engine.
+            NVLINK_GET_DEVICE_INFO | DISPLAY_GET_IP_VERSION => NV_ERR_NOT_SUPPORTED,
             FIFO_GET_DEVICE_INFO_TABLE => fifo_device_info_status(word(request_params, 0)),
             _ => NV_OK,
         }
@@ -265,29 +269,31 @@ mod tests {
     }
 
     #[test]
-    fn reports_nvlink_unavailable_in_the_control_status() {
-        let mut request = Rpc {
-            data: vec![0; PAGE],
-            length: 1128,
-        };
-        put_word(&mut request.data, 60, 76);
-        put_word(&mut request.data, 72, 7);
-        put_word(&mut request.data, 80, 0xc1e0_0000);
-        put_word(&mut request.data, 84, 0xabcd_2080);
-        put_word(&mut request.data, 88, 0x2080_0a87);
-        put_word(&mut request.data, 96, 1056);
-        request.data[120..1176].fill(0xff);
+    fn reports_nvlink_and_display_as_unavailable_in_the_control_status() {
+        for (command, size, sequence) in [(0x2080_0a87, 1056, 7), (0x2080_0a4b, 4, 13)] {
+            let mut request = Rpc {
+                data: vec![0; PAGE],
+                length: 72 + size,
+            };
+            put_word(&mut request.data, 60, 76);
+            put_word(&mut request.data, 72, sequence);
+            put_word(&mut request.data, 80, 0xc1e0_0000);
+            put_word(&mut request.data, 84, 0xabcd_2080);
+            put_word(&mut request.data, 88, command);
+            put_word(&mut request.data, 96, size as u32);
+            request.data[120..120 + size].fill(0xff);
 
-        let (response, status) = reply(&request, PciIdentity::GB202, [0; 3], 8).unwrap();
-        assert_eq!(status, 0x56);
-        assert_eq!(word(&response, 56), 1128);
-        assert_eq!(word(&response, 60), 76);
-        assert_eq!(word(&response, 64), 0);
-        assert_eq!(word(&response, 72), 7);
-        assert_eq!(word(&response, 88), 0x2080_0a87);
-        assert_eq!(word(&response, 92), 0x56);
-        assert_eq!(word(&response, 96), 1056);
-        assert_eq!(&response[120..1176], &[0; 1056]);
+            let (response, status) = reply(&request, PciIdentity::GB202, [0; 3], 8).unwrap();
+            assert_eq!(status, 0x56);
+            assert_eq!(word(&response, 56), (72 + size) as u32);
+            assert_eq!(word(&response, 60), 76);
+            assert_eq!(word(&response, 64), 0);
+            assert_eq!(word(&response, 72), sequence);
+            assert_eq!(word(&response, 88), command);
+            assert_eq!(word(&response, 92), 0x56);
+            assert_eq!(word(&response, 96), size as u32);
+            assert!(response[120..120 + size].iter().all(|&byte| byte == 0));
+        }
     }
 
     #[test]
