@@ -96,8 +96,8 @@ PMU configuration-space restore. `CE_GET_FAULT_METHOD_BUFFER_SIZE` reports a
 and accepts teardown. The fixture preserves the driver's cleared data.
 `USER_SHARED_DATA_SET_DATA_POLL` accepts an empty
 polling mask and reports active telemetry polling as unsupported.
-`GSP_RM_ALLOC` creates the initial `NV01_ROOT` client using the driver-supplied
-handle and clears it on device reset. With
+`GSP_RM_ALLOC` creates the initial `NV01_ROOT` client and its `NV01_DEVICE_0`
+device using the driver-supplied handles. Device reset clears both. With
 `RUST_LOG=vfio_gpu::fsp=debug`, the endpoint
 logs replies and the first unhandled request. Full driver initialization and
 execution of the NVIDIA firmware are tracked in

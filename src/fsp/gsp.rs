@@ -274,7 +274,7 @@ pub(super) struct Gsp {
     queues: Queues,
     static_info: StaticInfo,
     pci_identity: PciIdentity,
-    root_client: Option<u32>,
+    root_client: Option<rm_alloc::RootClient>,
     command_read_index: usize,
     command_sequence: u32,
     status_write_index: usize,
@@ -346,7 +346,7 @@ impl Gsp {
             )?;
             let function = rpc.function();
             let rpc_sequence = word(&rpc.data, RPC_SEQUENCE);
-            let mut new_root = None;
+            let mut allocation = None;
             let (reply, result) = match function {
                 SET_GUEST_SYSTEM_INFO => rpc.guest_system_info_reply(self.status_sequence),
                 GET_GSP_STATIC_INFO => {
@@ -375,12 +375,12 @@ impl Gsp {
                     response
                 }
                 GSP_RM_ALLOC => {
-                    let Some((reply, status, root)) =
+                    let Some((reply, status, client)) =
                         rm_alloc::reply(&rpc, self.root_client, self.status_sequence)
                     else {
                         return Ok(());
                     };
-                    new_root = root;
+                    allocation = client;
                     (reply, status)
                 }
                 _ => {
@@ -393,8 +393,8 @@ impl Gsp {
             self.status_write_index =
                 self.queues
                     .publish_status(dma, self.status_write_index, next_command, &reply)?;
-            if new_root.is_some() {
-                self.root_client = new_root;
+            if allocation.is_some() {
+                self.root_client = allocation;
             }
             self.command_read_index = next_command;
             self.command_sequence = self.command_sequence.wrapping_add(1);
@@ -836,7 +836,7 @@ mod tests {
         file.write_all_at(&1u32.to_le_bytes(), (COMMAND + 32) as u64)
             .unwrap();
         gsp.service_commands(&dma).unwrap();
-        assert_eq!(gsp.root_client, Some(client));
+        assert_eq!(gsp.root_client.map(|root| root.handle), Some(client));
 
         let mut reply = [0; 232];
         file.read_exact_at(&mut reply, (STATUS + 2 * PAGE) as u64)
