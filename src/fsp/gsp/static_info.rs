@@ -4,7 +4,7 @@ use sha2::{Digest, Sha384};
 
 use crate::pci::GB202_BAR1_SIZE;
 
-use super::{double_word, invalid, put_word};
+use super::{double_word, invalid, put_word, INTERNAL_CLIENT, INTERNAL_DEVICE, INTERNAL_SUBDEVICE};
 
 pub(super) const SIZE: usize = 1792;
 
@@ -21,9 +21,9 @@ const FB_LENGTH: usize = 1352;
 const GPU_NAME: usize = 1388;
 const GPU_SHORT_NAME: usize = 1452;
 const GPU_NAME_UTF16: usize = 1516;
-const INTERNAL_CLIENT: usize = 1728;
-const INTERNAL_DEVICE: usize = 1732;
-const INTERNAL_SUBDEVICE: usize = 1736;
+const INTERNAL_CLIENT_OFFSET: usize = 1728;
+const INTERNAL_DEVICE_OFFSET: usize = 1732;
+const INTERNAL_SUBDEVICE_OFFSET: usize = 1736;
 
 const NAME: &str = "NVIDIA GeForce RTX 5090";
 const SHORT_NAME: &str = "GeForce RTX 5090";
@@ -67,10 +67,9 @@ impl StaticInfo {
         put_word(&mut data, GID_LENGTH, 16);
         data[GID_DATA..GID_DATA + 16].copy_from_slice(&gid.finalize()[..16]);
 
-        // Fixture-local handles in the NVIDIA internal client namespace.
-        put_word(&mut data, INTERNAL_CLIENT, 0xc1e0_0000);
-        put_word(&mut data, INTERNAL_DEVICE, 0xabcd_0080);
-        put_word(&mut data, INTERNAL_SUBDEVICE, 0xabcd_2080);
+        put_word(&mut data, INTERNAL_CLIENT_OFFSET, INTERNAL_CLIENT);
+        put_word(&mut data, INTERNAL_DEVICE_OFFSET, INTERNAL_DEVICE);
+        put_word(&mut data, INTERNAL_SUBDEVICE_OFFSET, INTERNAL_SUBDEVICE);
         data
     }
 }

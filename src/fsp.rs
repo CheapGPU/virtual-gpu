@@ -3,6 +3,7 @@
 use std::io;
 
 use crate::dma::DmaMappings;
+use crate::pci::PciIdentity;
 
 mod boot;
 mod gsp;
@@ -29,6 +30,7 @@ const FSP_NOT_SUPPORTED: u32 = 0xa0;
 const FSP_INVALID_STATE: u32 = 0x9e;
 
 pub struct Mailbox {
+    pci_identity: PciIdentity,
     emem: [u32; 256],
     control: u32,
     command_head: u32,
@@ -39,8 +41,9 @@ pub struct Mailbox {
 }
 
 impl Mailbox {
-    pub fn new() -> Self {
+    pub fn new(pci_identity: PciIdentity) -> Self {
         Self {
+            pci_identity,
             emem: [0; 256],
             control: 0,
             command_head: 0,
@@ -52,7 +55,7 @@ impl Mailbox {
     }
 
     pub fn reset(&mut self) {
-        *self = Self::new();
+        *self = Self::new(self.pci_identity);
     }
 
     pub fn read(&mut self, offset: u64) -> Option<u32> {
@@ -161,7 +164,7 @@ impl Mailbox {
             inputs.fmc.len(),
             inputs.gsp_arguments.len()
         );
-        gsp::Gsp::boot(&inputs.gsp_arguments, dma)
+        gsp::Gsp::boot(&inputs.gsp_arguments, dma, self.pci_identity)
     }
 }
 
@@ -195,7 +198,7 @@ mod tests {
 
     #[test]
     fn mailbox_reports_unsupported_capability_and_incomplete_boot() {
-        let mut mailbox = Mailbox::new();
+        let mut mailbox = Mailbox::new(PciIdentity::GB202);
         mailbox.write(BOOT_STATUS, 0, &DmaMappings::default());
         assert_eq!(mailbox.read(BOOT_STATUS), Some(0xff));
         send_command(&mut mailbox, 0xe2000000, 0x16);
@@ -206,7 +209,7 @@ mod tests {
 
     #[test]
     fn mailbox_rejects_incomplete_packets_and_bounds_emem_after_reset() {
-        let mut mailbox = Mailbox::new();
+        let mut mailbox = Mailbox::new(PciIdentity::GB202);
         let dma = DmaMappings::default();
         send_command(&mut mailbox, 0x80000000, 0x16);
         assert_eq!(mailbox.read(MESSAGE_HEAD), mailbox.read(MESSAGE_TAIL));

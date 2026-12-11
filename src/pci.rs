@@ -21,7 +21,9 @@ use crate::fsp::Mailbox;
 const CONFIG_SIZE: usize = 256;
 const PREFETCHABLE_MEMORY_64: u32 = 0x0c;
 pub(crate) const GB202_BAR1_SIZE: u64 = 256 * 1024 * 1024;
+pub(crate) const PCI_REVISION_ID: u8 = 0;
 
+#[derive(Clone, Copy)]
 pub struct PciIdentity {
     pub vendor: u16,
     pub device: u16,
@@ -34,6 +36,10 @@ impl PciIdentity {
         device: 0x2b85,
         class: 0x030000,
     };
+
+    pub(crate) fn device_vendor_id(self) -> u32 {
+        (u32::from(self.device) << 16) | u32::from(self.vendor)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -93,11 +99,11 @@ impl PciConfig {
             bytes: [0; CONFIG_SIZE],
             writable: [0; CONFIG_SIZE],
         };
-        config.bytes[0..2].copy_from_slice(&identity.vendor.to_le_bytes());
-        config.bytes[2..4].copy_from_slice(&identity.device.to_le_bytes());
+        let device_vendor = identity.device_vendor_id().to_le_bytes();
+        config.bytes[..4].copy_from_slice(&device_vendor);
+        config.bytes[8] = PCI_REVISION_ID;
         config.bytes[0x09..0x0c].copy_from_slice(&identity.class.to_le_bytes()[..3]);
-        config.bytes[0x2c..0x2e].copy_from_slice(&identity.vendor.to_le_bytes());
-        config.bytes[0x2e..0x30].copy_from_slice(&identity.device.to_le_bytes());
+        config.bytes[0x2c..0x30].copy_from_slice(&device_vendor);
         config.bytes[0x3d] = 1; // INTA.
 
         config.writable[4..6].copy_from_slice(&0x07ffu16.to_le_bytes());
@@ -151,7 +157,7 @@ impl Device {
             profile,
             config: PciConfig::new(identity, profile.bars()),
             bars: Default::default(),
-            fsp: matches!(profile, Profile::Gb202).then(Mailbox::new),
+            fsp: matches!(profile, Profile::Gb202).then(|| Mailbox::new(identity)),
             dma: DmaMappings::default(),
             interrupts: Default::default(),
         };

@@ -73,9 +73,11 @@ handshake and `GET_GSP_STATIC_INFO` for NVIDIA 580.196.07. The reported
 framebuffer describes the fixture's 256 MiB BAR1-backed memory. For
 `INIT_GSP_TRACE_CRASH_BUFFER`, the model verifies that the driver supplied a
 writable DMA buffer. The model leaves the buffer empty because it generates
-no firmware trace records. With `RUST_LOG=vfio_gpu::fsp=debug`, the endpoint
-logs replies and the first unhandled request. Full driver initialization
-and execution of the NVIDIA firmware are tracked in
+no firmware trace records. `GSP_RM_CONTROL` supports the internal
+`GET_CHIP_INFO` command, which returns the fixture's PCI and subsystem IDs
+and marks unavailable register groups. With `RUST_LOG=vfio_gpu::fsp=debug`,
+the endpoint logs replies and the first unhandled request. Full driver
+initialization and execution of the NVIDIA firmware are tracked in
 [issue #2](https://github.com/CheapGPU/vfio-gpu/issues/2).
 
 Run `make test` for the DMA mapping, boot queue, mailbox register, and reset tests.
