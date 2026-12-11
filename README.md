@@ -8,7 +8,7 @@ can use Linux `vfio-pci` and libvirt to assign it to an inner guest.
 The generic PCI fixture has configurable PCI vendor, device, and class codes, a 4 KiB
 memory BAR, and one PCI INTx line. Use it to test PCI discovery, IOMMU group
 handling, and device assignment and release. The GB202 PCI profile adds
-chip identification, BAR layout, and the FSP mailbox for driver bring-up.
+chip identification, BAR layout, and FSP and GSP boot interfaces for driver bring-up.
 
 [GPU VFIO Tests](https://github.com/CheapGPU/gpu-vfio-tests) runs the nested
 VM acceptance tests for this device. [vfio-nvswitch](https://github.com/CheapGPU/vfio-nvswitch)
@@ -63,12 +63,18 @@ queue. For a Chain of Trust request, the model reads the full FMC image and
 GSP boot arguments through QEMU's file-backed DMA mappings. The COT digest
 selects the exact length of supported NVIDIA 580.196.07 GB202 images. The
 model checks the SHA-384 digest of the bytes it read and verifies the P-384
-signature with the published NVIDIA public key paired with that image. The
-request reports an invalid FSP state until FMC execution and GSP startup
-are implemented.
+signature with the published NVIDIA public key paired with that image.
 
-Run `make test` for the DMA mapping, mailbox register, and reset tests. Full NVIDIA driver
-initialization is tracked in [issue #2](https://github.com/CheapGPU/vfio-gpu/issues/2).
+For a supported cold boot, the model validates the driver's
+`GSP_SET_SYSTEM_INFO` and `SET_REGISTRY` queue entries, initializes the
+status queue, and publishes `GSP_INIT_DONE` before acknowledging COT.
+This models the host-visible startup interface in CPU-only QEMU. With
+`RUST_LOG=vfio_gpu::fsp=debug`, the endpoint logs the first RPC it receives
+after the driver consumes that event. Runtime RPC responses and execution
+of the NVIDIA firmware are pending in
+[issue #2](https://github.com/CheapGPU/vfio-gpu/issues/2).
+
+Run `make test` for the DMA mapping, boot queue, mailbox register, and reset tests.
 
 ## PCI identities
 

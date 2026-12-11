@@ -13,7 +13,7 @@ use vfio_user::{DmaMapFlags, DmaUnmapFlags};
 struct Mapping {
     last: u64,
     file_offset: u64,
-    readable: bool,
+    access: DmaMapFlags,
     file: Option<Arc<File>>,
 }
 
@@ -57,26 +57,32 @@ impl DmaMappings {
             ));
         }
 
-        let readable = flags.contains(DmaMapFlags::READ);
-        let file = if readable {
-            file.map(|file| self.share_file(file, file_offset, size))
-                .transpose()?
-        } else {
+        let access = flags & (DmaMapFlags::READ | DmaMapFlags::WRITE);
+        let file = if access.is_empty() {
             None
+        } else {
+            file.map(|file| self.share_file(file, file_offset, size, access))
+                .transpose()?
         };
         self.ranges.insert(
             address,
             Mapping {
                 last,
                 file_offset: file.as_ref().map_or(0, |_| file_offset),
-                readable,
+                access,
                 file,
             },
         );
         Ok(())
     }
 
-    fn share_file(&mut self, file: File, offset: u64, size: u64) -> io::Result<Arc<File>> {
+    fn share_file(
+        &mut self,
+        file: File,
+        offset: u64,
+        size: u64,
+        access: DmaMapFlags,
+    ) -> io::Result<Arc<File>> {
         let metadata = file.metadata()?;
         if !metadata.is_file()
             || !offset
@@ -89,12 +95,17 @@ impl DmaMappings {
             ));
         }
         let flags = fcntl_getfl(&file)?;
+        let mode = flags & OFlags::ACCMODE;
         if flags.contains(OFlags::PATH)
-            || !matches!(flags & OFlags::ACCMODE, OFlags::RDONLY | OFlags::RDWR)
+            || (access.contains(DmaMapFlags::READ)
+                && !matches!(mode, OFlags::RDONLY | OFlags::RDWR))
+            || (access.contains(DmaMapFlags::WRITE)
+                && (!matches!(mode, OFlags::WRONLY | OFlags::RDWR)
+                    || flags.contains(OFlags::APPEND)))
         {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,
-                "DMA backing file is not open for reads",
+                "DMA backing file does not support the requested access",
             ));
         }
 
@@ -170,24 +181,47 @@ impl DmaMappings {
         if data.is_empty() {
             return Ok(());
         }
-        let last = range_last(address, data.len() as u64);
+        let (file, offset) = self.backing(address, data.len(), DmaMapFlags::READ)?;
+        file.read_exact_at(data, offset)
+    }
+
+    pub fn check_write(&self, address: u64, length: usize) -> io::Result<()> {
+        self.backing(address, length, DmaMapFlags::WRITE)
+            .map(|_| ())
+    }
+
+    pub fn write_all(&self, address: u64, data: &[u8]) -> io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let (file, offset) = self.backing(address, data.len(), DmaMapFlags::WRITE)?;
+        file.write_all_at(data, offset)
+    }
+
+    fn backing(
+        &self,
+        address: u64,
+        length: usize,
+        access: DmaMapFlags,
+    ) -> io::Result<(&File, u64)> {
+        let last = range_last(address, length as u64);
         let (&start, mapping) = self
             .ranges
             .range(..=address)
             .next_back()
             .filter(|(_, mapping)| last.is_some_and(|last| last <= mapping.last))
-            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "Unmapped DMA read range"))?;
-        if !mapping.readable {
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "Unmapped DMA access range"))?;
+        if !mapping.access.contains(access) {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,
-                "DMA mapping does not permit reads",
+                "DMA mapping does not permit the requested access",
             ));
         }
-        let file = mapping.file.as_ref().ok_or_else(|| {
+        let file = mapping.file.as_deref().ok_or_else(|| {
             io::Error::new(ErrorKind::Unsupported, "DMA mapping has no backing file")
         })?;
         // The full interval, including the file offset, was validated when mapped.
-        file.read_exact_at(data, mapping.file_offset + (address - start))
+        Ok((file, mapping.file_offset + (address - start)))
     }
 }
 

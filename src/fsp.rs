@@ -1,8 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 
+use std::io;
+
 use crate::dma::DmaMappings;
 
 mod boot;
+mod gsp;
 
 // NVIDIA 580.196.07's dev_fsp_pri.h, GB202 dev_therm_addendum.h,
 // fsp_mctp_format.h, fsp_nvdm_format.h and kern_fsp_retval.h define the mailbox.
@@ -21,6 +24,7 @@ const MCTP_SEQUENCE_AND_TAG: u32 = 0x3700_0000;
 const MCTP_NVIDIA_PCI_HEADER: u32 = 0x10de7e;
 const NVDM_CHAIN_OF_TRUST: u32 = 0x14;
 const NVDM_RESPONSE: u32 = 0x15;
+const FSP_OK: u32 = 0;
 const FSP_NOT_SUPPORTED: u32 = 0xa0;
 const FSP_INVALID_STATE: u32 = 0x9e;
 
@@ -31,6 +35,7 @@ pub struct Mailbox {
     command_tail: u32,
     message_head: u32,
     message_tail: u32,
+    gsp: Option<gsp::Gsp>,
 }
 
 impl Mailbox {
@@ -42,6 +47,7 @@ impl Mailbox {
             command_tail: 0,
             message_head: 0,
             message_tail: 0,
+            gsp: None,
         }
     }
 
@@ -60,7 +66,7 @@ impl Mailbox {
             COMMAND_TAIL => self.command_tail,
             MESSAGE_HEAD => self.message_head,
             MESSAGE_TAIL => self.message_tail,
-            _ => return None,
+            _ => return self.gsp.as_ref()?.read(offset),
         })
     }
 
@@ -81,7 +87,11 @@ impl Mailbox {
             COMMAND_TAIL => self.command_tail = value,
             MESSAGE_HEAD => self.message_head = value,
             MESSAGE_TAIL => self.message_tail = value,
-            _ => {}
+            _ => {
+                if let Some(gsp) = &mut self.gsp {
+                    gsp.write(offset, value, dma);
+                }
+            }
         }
     }
 
@@ -116,15 +126,15 @@ impl Mailbox {
         let command = message >> 24;
         let status = if command == NVDM_CHAIN_OF_TRUST {
             let words = (self.command_tail / word_size + 1) as usize;
-            match boot::BootInputs::read(&self.emem[2..words], dma) {
-                Ok(inputs) => log::debug!(
-                    "COT boot inputs read: verified FMC P-384 signature ({} bytes), GSP arguments {} bytes",
-                    inputs.fmc.len(),
-                    inputs.gsp_arguments.len()
-                ),
-                Err(error) => log::debug!("COT boot inputs unavailable: {error}"),
-            }
-            FSP_INVALID_STATE
+            self.boot(&self.emem[2..words], dma)
+                .map(|gsp| {
+                    self.gsp = Some(gsp);
+                    FSP_OK
+                })
+                .unwrap_or_else(|error| {
+                    log::debug!("COT boot unavailable: {error}");
+                    FSP_INVALID_STATE
+                })
         } else {
             FSP_NOT_SUPPORTED
         };
@@ -139,6 +149,19 @@ impl Mailbox {
         self.command_head = self.command_tail;
         self.message_head = 0;
         self.message_tail = size_of_val(&response) as u32 - word_size;
+    }
+
+    fn boot(&self, payload: &[u32], dma: &DmaMappings) -> io::Result<gsp::Gsp> {
+        if self.gsp.is_some() {
+            return Err(io::Error::other("GSP has already started"));
+        }
+        let inputs = boot::BootInputs::read(payload, dma)?;
+        log::debug!(
+            "COT boot inputs read: verified FMC P-384 signature ({} bytes), GSP arguments {} bytes",
+            inputs.fmc.len(),
+            inputs.gsp_arguments.len()
+        );
+        gsp::Gsp::boot(&inputs.gsp_arguments, dma)
     }
 }
 
