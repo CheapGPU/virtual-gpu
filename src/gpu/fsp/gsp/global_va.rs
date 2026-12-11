@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 
-use crate::bar2::VirtualDirectory;
 use crate::dma::DmaMappings;
-use crate::pci::GB202_BAR1_SIZE;
+use crate::gpu::bar2::VirtualDirectory;
+use crate::gpu::pci::GB202_BAR1_SIZE;
 
 use super::{
     double_word, word, GMMU_V3_VA_SIZE, NV_ERR_INVALID_ADDRESS, NV_ERR_INVALID_ARGUMENT, PAGE,
@@ -110,7 +110,7 @@ mod tests {
     use vfio_user::DmaMapFlags;
 
     use super::*;
-    use crate::fsp::gsp::put_word;
+    use crate::gpu::fsp::gsp::put_word;
 
     #[test]
     fn binds_only_backed_global_directory_levels() {

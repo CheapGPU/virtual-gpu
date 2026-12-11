@@ -2,8 +2,8 @@
 
 use std::io;
 
-use crate::bar2::{Bar2, VirtualDirectory};
 use crate::dma::DmaMappings;
+use crate::gpu::bar2::{Bar2, VirtualDirectory};
 
 use super::{
     double_word, word, GMMU_V3_VA_SIZE, NV_ERR_INVALID_ADDRESS, NV_ERR_INVALID_ARGUMENT,
@@ -282,7 +282,7 @@ fn framebuffer_descriptor(params: &[u8], offset: usize, minimum: u64) -> Result<
         || size < minimum
         || !base
             .checked_add(size)
-            .is_some_and(|end| end <= crate::bar2::DIRECTORY_BASE)
+            .is_some_and(|end| end <= crate::gpu::bar2::DIRECTORY_BASE)
     {
         return Err(NV_ERR_INVALID_ADDRESS);
     }
@@ -300,7 +300,7 @@ mod tests {
     #[test]
     fn clears_only_the_requested_bytes_before_reporting_completion() {
         let file = File::from(memfd_create("scrub-framebuffer", MemfdFlags::CLOEXEC).unwrap());
-        file.set_len(crate::pci::GB202_BAR1_SIZE).unwrap();
+        file.set_len(crate::gpu::pci::GB202_BAR1_SIZE).unwrap();
         let bar2 = Bar2::new(file);
         let dma = DmaMappings::default();
         let root = 0x1000;

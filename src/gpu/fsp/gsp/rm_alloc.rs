@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
-use crate::bar2::VirtualDirectory;
 use crate::dma::DmaMappings;
+use crate::gpu::bar2::VirtualDirectory;
 
 use super::copy_channel::{self, CopyChannel};
 use super::global_va::GlobalDirectory;
@@ -716,8 +716,8 @@ fn allocate_callback_event(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fsp::gsp::{rm_control, PAGE};
-    use crate::pci::PciIdentity;
+    use crate::gpu::fsp::gsp::{rm_control, PAGE};
+    use crate::gpu::pci::PciIdentity;
 
     fn reply_for_test(
         rpc: &Rpc,

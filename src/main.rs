@@ -8,12 +8,10 @@ use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 
-mod bar2;
 mod dma;
-mod fsp;
-mod pci;
+mod gpu;
 
-use pci::{Device, PciIdentity, Profile};
+use gpu::{Device, PciIdentity, Profile};
 
 fn parse_hex<T>(value: &OsStr) -> io::Result<T>
 where
@@ -54,7 +52,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Usage: vfio-gpu SOCKET VENDOR_ID DEVICE_ID CLASS_CODE\n       vfio-gpu --gb202 SOCKET",
+                "Usage: virtual-gpu SOCKET VENDOR_ID DEVICE_ID CLASS_CODE\n       virtual-gpu --gb202 SOCKET",
             )
             .into());
         }
@@ -73,7 +71,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("vfio-gpu: {error}");
+            eprintln!("virtual-gpu: {error}");
             ExitCode::FAILURE
         }
     }

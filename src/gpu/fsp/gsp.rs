@@ -3,9 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, ErrorKind};
 
-use crate::bar2::{Bar2, DIRECTORY_SHIFT, RPC_BAR_TYPE};
 use crate::dma::DmaMappings;
-use crate::pci::PciIdentity;
+use crate::gpu::bar2::{Bar2, DIRECTORY_SHIFT, RPC_BAR_TYPE};
+use crate::gpu::pci::PciIdentity;
 
 mod copy_channel;
 mod global_va;
@@ -709,7 +709,7 @@ mod tests {
         pci_identity: PciIdentity,
     ) -> io::Result<Gsp> {
         let framebuffer = File::from(memfd_create("test-framebuffer", MemfdFlags::CLOEXEC)?);
-        framebuffer.set_len(crate::pci::GB202_BAR1_SIZE)?;
+        framebuffer.set_len(crate::gpu::pci::GB202_BAR1_SIZE)?;
         Gsp::boot(args, dma, pci_identity, Bar2::new(framebuffer))
     }
 
@@ -922,13 +922,13 @@ mod tests {
 
         let info = &reply[80..];
         assert_eq!(word(info, 344), 2);
-        assert_eq!(double_word(info, 360), crate::bar2::DIRECTORY_BASE - 1);
+        assert_eq!(double_word(info, 360), crate::gpu::bar2::DIRECTORY_BASE - 1);
         assert_eq!(info[381], 1);
-        assert_eq!(double_word(info, 408), crate::bar2::DIRECTORY_BASE);
+        assert_eq!(double_word(info, 408), crate::gpu::bar2::DIRECTORY_BASE);
         assert_eq!(double_word(info, 416), 256 * 1024 * 1024 - 1);
-        assert_eq!(double_word(info, 424), crate::bar2::RESERVED_SIZE);
+        assert_eq!(double_word(info, 424), crate::gpu::bar2::RESERVED_SIZE);
         assert_eq!(double_word(info, 1352), 256 * 1024 * 1024);
-        assert_eq!(double_word(info, 1672), crate::bar2::DIRECTORY_BASE);
+        assert_eq!(double_word(info, 1672), crate::gpu::bar2::DIRECTORY_BASE);
         assert_eq!(&info[1388..1412], b"NVIDIA GeForce RTX 5090\0");
         assert_eq!(word(info, 32), 16);
         assert_ne!(&info[36..52], &[0; 16]);

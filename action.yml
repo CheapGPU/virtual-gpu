@@ -1,0 +1,38 @@
+name: Virtual GPU Tests
+description: Test a virtual GPU with QEMU on a CPU-only Linux runner
+inputs:
+  profile:
+    description: Test scenario (driver or vfio-passthrough)
+    default: driver
+  model:
+    description: Device model (gb202 or pci)
+    default: gb202
+  vendor-id:
+    description: PCI vendor ID as four hex digits for the pci model
+    default: ''
+  device-id:
+    description: PCI device ID as four hex digits for the pci model
+    default: ''
+  class-code:
+    description: PCI class code as six hex digits for the pci model
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Run virtual GPU test
+      shell: bash
+      env:
+        GPU_PROFILE: ${{ inputs.profile }}
+        GPU_MODEL: ${{ inputs.model }}
+        PCI_VENDOR_ID: ${{ inputs['vendor-id'] }}
+        PCI_DEVICE_ID: ${{ inputs['device-id'] }}
+        PCI_CLASS_CODE: ${{ inputs['class-code'] }}
+      run: |
+        args=(--profile "$GPU_PROFILE" --model "$GPU_MODEL")
+        if [[ -n "$PCI_VENDOR_ID" ]]; then args+=(--vendor "$PCI_VENDOR_ID"); fi
+        if [[ -n "$PCI_DEVICE_ID" ]]; then args+=(--device "$PCI_DEVICE_ID"); fi
+        if [[ -n "$PCI_CLASS_CODE" ]]; then args+=(--class-code "$PCI_CLASS_CODE"); fi
+
+        "$GITHUB_ACTION_PATH/scripts/build.sh"
+        "$GITHUB_ACTION_PATH/scripts/smoke-test.sh" \
+          --gpu-binary "$GITHUB_ACTION_PATH/build/virtual-gpu" "${args[@]}"

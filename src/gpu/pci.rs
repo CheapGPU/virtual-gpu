@@ -16,9 +16,9 @@ use vfio_bindings::bindings::vfio::{
 };
 use vfio_user::{DmaMapFlags, DmaUnmapFlags, IrqInfo, ServerBackend, ServerRegion, SparseArea};
 
-use crate::bar2;
 use crate::dma::DmaMappings;
-use crate::fsp::Mailbox;
+use crate::gpu::bar2;
+use crate::gpu::fsp::Mailbox;
 
 const CONFIG_SIZE: usize = 256;
 const PREFETCHABLE_MEMORY_64: u32 = 0x0c;
@@ -250,7 +250,7 @@ impl Device {
             software_interrupt: SoftwareInterrupt::default(),
         };
         for bar in profile.bars().iter().filter(|bar| bar.file_backed) {
-            let fd = memfd_create("vfio-gpu-bar", MemfdFlags::CLOEXEC)?;
+            let fd = memfd_create("virtual-gpu-bar", MemfdFlags::CLOEXEC)?;
             let file = File::from(fd);
             file.set_len(bar.len)?;
             device.bars[bar.index] = Some(file);
