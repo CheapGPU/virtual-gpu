@@ -1,4 +1,5 @@
 /.venv/
 /.work/
 /build/
+/target/
 __pycache__/

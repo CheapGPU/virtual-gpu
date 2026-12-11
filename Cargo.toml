@@ -1,0 +1,12 @@
+[package]
+name = "vfio-gpu"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "MIT"
+
+[dependencies]
+env_logger = { version = "0.11", default-features = false }
+rustix = { version = "1", features = ["fs", "process"] }
+vfio-bindings = "=0.7.0"
+vfio_user = "=0.1.8"

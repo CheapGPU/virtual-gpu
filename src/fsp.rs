@@ -1,0 +1,180 @@
+/* SPDX-License-Identifier: MIT */
+
+// NVIDIA 580.196.07's dev_fsp_pri.h, GB202 dev_therm_addendum.h,
+// fsp_mctp_format.h, fsp_nvdm_format.h and kern_fsp_retval.h define the mailbox.
+const EMEM_CONTROL: u64 = 0x8f2ac0;
+const EMEM_DATA: u64 = 0x8f2ac4;
+const COMMAND_HEAD: u64 = 0x8f2c00;
+const COMMAND_TAIL: u64 = 0x8f2c04;
+const MESSAGE_HEAD: u64 = 0x8f2c80;
+const MESSAGE_TAIL: u64 = 0x8f2c84;
+const BOOT_STATUS: u64 = 0xad00bc;
+const EMEM_OFFSET: u32 = 0xfffc;
+const AUTO_INCREMENT_WRITE: u32 = 1 << 24;
+const AUTO_INCREMENT_READ: u32 = 1 << 25;
+const MCTP_SINGLE_PACKET: u32 = 0xc000_0000;
+const MCTP_SEQUENCE_AND_TAG: u32 = 0x3700_0000;
+const MCTP_NVIDIA_PCI_HEADER: u32 = 0x10de7e;
+const NVDM_CHAIN_OF_TRUST: u32 = 0x14;
+const NVDM_RESPONSE: u32 = 0x15;
+const FSP_NOT_SUPPORTED: u32 = 0xa0;
+const FSP_INVALID_STATE: u32 = 0x9e;
+
+pub struct Mailbox {
+    emem: [u32; 256],
+    control: u32,
+    command_head: u32,
+    command_tail: u32,
+    message_head: u32,
+    message_tail: u32,
+}
+
+impl Mailbox {
+    pub fn new() -> Self {
+        Self {
+            emem: [0; 256],
+            control: 0,
+            command_head: 0,
+            command_tail: 0,
+            message_head: 0,
+            message_tail: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    pub fn read(&mut self, offset: u64) -> Option<u32> {
+        Some(match offset {
+            // The modeled mailbox is ready after reset. FMC authentication
+            // and GSP startup are later device states.
+            BOOT_STATUS => 0xff,
+            EMEM_CONTROL => self.control,
+            EMEM_DATA => self.emem_word(AUTO_INCREMENT_READ).copied().unwrap_or(0),
+            COMMAND_HEAD => self.command_head,
+            COMMAND_TAIL => self.command_tail,
+            MESSAGE_HEAD => self.message_head,
+            MESSAGE_TAIL => self.message_tail,
+            _ => return None,
+        })
+    }
+
+    pub fn write(&mut self, offset: u64, value: u32) {
+        match offset {
+            EMEM_CONTROL => {
+                self.control = value & (EMEM_OFFSET | AUTO_INCREMENT_WRITE | AUTO_INCREMENT_READ);
+            }
+            EMEM_DATA => {
+                if let Some(word) = self.emem_word(AUTO_INCREMENT_WRITE) {
+                    *word = value;
+                }
+            }
+            COMMAND_HEAD => {
+                self.command_head = value;
+                self.receive_command();
+            }
+            COMMAND_TAIL => self.command_tail = value,
+            MESSAGE_HEAD => self.message_head = value,
+            MESSAGE_TAIL => self.message_tail = value,
+            _ => {}
+        }
+    }
+
+    fn emem_word(&mut self, increment: u32) -> Option<&mut u32> {
+        let index = (self.control & EMEM_OFFSET) as usize / size_of::<u32>();
+        let word = self.emem.get_mut(index)?;
+        if self.control & increment != 0 {
+            self.control += size_of::<u32>() as u32;
+        }
+        Some(word)
+    }
+
+    fn receive_command(&mut self) {
+        let word_size = size_of::<u32>() as u32;
+        if self.command_head != 0
+            || self.command_tail < word_size
+            || self.command_tail as usize >= size_of_val(&self.emem)
+            || !self.command_tail.is_multiple_of(word_size)
+            || self.message_head != self.message_tail
+        {
+            return;
+        }
+
+        let transport = self.emem[0];
+        let message = self.emem[1];
+        if transport & MCTP_SINGLE_PACKET != MCTP_SINGLE_PACKET
+            || message & 0x00ff_ffff != MCTP_NVIDIA_PCI_HEADER
+        {
+            return;
+        }
+
+        let command = message >> 24;
+        let response = [
+            MCTP_SINGLE_PACKET | (transport & MCTP_SEQUENCE_AND_TAG),
+            MCTP_NVIDIA_PCI_HEADER | (NVDM_RESPONSE << 24),
+            0, // Task ID for the RM channel.
+            command,
+            if command == NVDM_CHAIN_OF_TRUST {
+                FSP_INVALID_STATE
+            } else {
+                FSP_NOT_SUPPORTED
+            },
+        ];
+        self.emem[..response.len()].copy_from_slice(&response);
+        self.command_head = self.command_tail;
+        self.message_head = 0;
+        self.message_tail = size_of_val(&response) as u32 - word_size;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn send_command(mailbox: &mut Mailbox, header: u32, command: u32) {
+        mailbox.write(EMEM_CONTROL, 0x1000000);
+        mailbox.write(EMEM_DATA, header);
+        mailbox.write(EMEM_DATA, 0x0010de7e | (command << 24));
+        mailbox.write(EMEM_DATA, 0);
+        assert_eq!(mailbox.read(EMEM_CONTROL), Some(0x100000c));
+        mailbox.write(COMMAND_TAIL, 8);
+        mailbox.write(COMMAND_HEAD, 0);
+    }
+
+    fn expect_response(mailbox: &mut Mailbox, command: u32, status: u32) {
+        assert_eq!(mailbox.read(COMMAND_HEAD), mailbox.read(COMMAND_TAIL));
+        assert_eq!(mailbox.read(MESSAGE_HEAD), Some(0));
+        assert_eq!(mailbox.read(MESSAGE_TAIL), Some(16));
+        mailbox.write(EMEM_CONTROL, 0x2000000);
+        for word in [0xe2000000, 0x1510de7e, 0, command, status] {
+            assert_eq!(mailbox.read(EMEM_DATA), Some(word));
+        }
+        assert_eq!(mailbox.read(EMEM_CONTROL), Some(0x2000014));
+        mailbox.write(MESSAGE_TAIL, 0);
+    }
+
+    #[test]
+    fn mailbox_reports_unsupported_capability_and_incomplete_boot() {
+        let mut mailbox = Mailbox::new();
+        mailbox.write(BOOT_STATUS, 0);
+        assert_eq!(mailbox.read(BOOT_STATUS), Some(0xff));
+        send_command(&mut mailbox, 0xe2000000, 0x16);
+        expect_response(&mut mailbox, 0x16, 0xa0);
+        send_command(&mut mailbox, 0xe2000000, 0x14);
+        expect_response(&mut mailbox, 0x14, 0x9e);
+    }
+
+    #[test]
+    fn mailbox_rejects_incomplete_packets_and_bounds_emem_after_reset() {
+        let mut mailbox = Mailbox::new();
+        send_command(&mut mailbox, 0x80000000, 0x16);
+        assert_eq!(mailbox.read(MESSAGE_HEAD), mailbox.read(MESSAGE_TAIL));
+        mailbox.reset();
+        mailbox.write(EMEM_CONTROL, 0x1000400);
+        mailbox.write(EMEM_DATA, 0xabcdef);
+        assert_eq!(mailbox.read(EMEM_DATA), Some(0));
+        mailbox.write(EMEM_CONTROL, 0);
+        assert_eq!(mailbox.read(EMEM_DATA), Some(0));
+    }
+}

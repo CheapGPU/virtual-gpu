@@ -1,0 +1,392 @@
+/* SPDX-License-Identifier: MIT */
+
+use std::fs::File;
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
+
+use rustix::fs::{fallocate, memfd_create, FallocateFlags, MemfdFlags};
+use vfio_bindings::bindings::vfio::{
+    vfio_region_info, vfio_region_sparse_mmap_area, VFIO_IRQ_INFO_AUTOMASKED,
+    VFIO_IRQ_INFO_EVENTFD, VFIO_IRQ_INFO_MASKABLE, VFIO_IRQ_SET_ACTION_TRIGGER,
+    VFIO_IRQ_SET_DATA_EVENTFD, VFIO_PCI_CONFIG_REGION_INDEX, VFIO_PCI_ERR_IRQ_INDEX,
+    VFIO_PCI_INTX_IRQ_INDEX, VFIO_PCI_NUM_IRQS, VFIO_PCI_NUM_REGIONS, VFIO_PCI_REQ_IRQ_INDEX,
+    VFIO_REGION_INFO_FLAG_MMAP, VFIO_REGION_INFO_FLAG_READ, VFIO_REGION_INFO_FLAG_WRITE,
+};
+use vfio_user::{DmaMapFlags, DmaUnmapFlags, IrqInfo, ServerBackend, ServerRegion, SparseArea};
+
+use crate::fsp::Mailbox;
+
+const CONFIG_SIZE: usize = 256;
+const PREFETCHABLE_MEMORY_64: u32 = 0x0c;
+
+pub struct PciIdentity {
+    pub vendor: u16,
+    pub device: u16,
+    pub class: u32,
+}
+
+impl PciIdentity {
+    pub const GB202: Self = Self {
+        vendor: 0x10de,
+        device: 0x2b85,
+        class: 0x030000,
+    };
+}
+
+#[derive(Clone, Copy)]
+pub enum Profile {
+    Fixture,
+    Gb202,
+}
+
+struct Bar {
+    index: usize,
+    len: u64,
+    flags: u32,
+    file_backed: bool,
+}
+
+impl Profile {
+    fn bars(self) -> &'static [Bar] {
+        match self {
+            Self::Fixture => &[Bar {
+                index: 0,
+                len: 4096,
+                flags: 0,
+                file_backed: true,
+            }],
+            Self::Gb202 => &[
+                Bar {
+                    index: 0,
+                    len: 16 * 1024 * 1024,
+                    flags: 0,
+                    file_backed: false,
+                },
+                Bar {
+                    index: 1,
+                    len: 256 * 1024 * 1024,
+                    flags: PREFETCHABLE_MEMORY_64,
+                    file_backed: true,
+                },
+                Bar {
+                    index: 3,
+                    len: 32 * 1024 * 1024,
+                    flags: PREFETCHABLE_MEMORY_64,
+                    file_backed: true,
+                },
+            ],
+        }
+    }
+}
+
+struct PciConfig {
+    bytes: [u8; CONFIG_SIZE],
+    writable: [u8; CONFIG_SIZE],
+}
+
+impl PciConfig {
+    fn new(identity: PciIdentity, bars: &[Bar]) -> Self {
+        let mut config = Self {
+            bytes: [0; CONFIG_SIZE],
+            writable: [0; CONFIG_SIZE],
+        };
+        config.bytes[0..2].copy_from_slice(&identity.vendor.to_le_bytes());
+        config.bytes[2..4].copy_from_slice(&identity.device.to_le_bytes());
+        config.bytes[0x09..0x0c].copy_from_slice(&identity.class.to_le_bytes()[..3]);
+        config.bytes[0x2c..0x2e].copy_from_slice(&identity.vendor.to_le_bytes());
+        config.bytes[0x2e..0x30].copy_from_slice(&identity.device.to_le_bytes());
+        config.bytes[0x3d] = 1; // INTA.
+
+        config.writable[4..6].copy_from_slice(&0x07ffu16.to_le_bytes());
+        config.writable[0x0c..0x0e].fill(0xff);
+        config.writable[0x3c] = 0xff;
+
+        for bar in bars {
+            let first = 0x10 + bar.index * 4;
+            let width = if bar.flags == PREFETCHABLE_MEMORY_64 {
+                8
+            } else {
+                4
+            };
+            config.bytes[first..first + 4].copy_from_slice(&bar.flags.to_le_bytes());
+            // PCI BAR sizing uses the writable address bits on readback.
+            let mask = (!(bar.len - 1)).to_le_bytes();
+            config.writable[first..first + width].copy_from_slice(&mask[..width]);
+        }
+        config
+    }
+
+    fn read(&self, offset: u64, data: &mut [u8]) -> io::Result<()> {
+        let offset = checked_offset(CONFIG_SIZE as u64, offset, data.len())?;
+        data.copy_from_slice(&self.bytes[offset..offset + data.len()]);
+        Ok(())
+    }
+
+    fn write(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        let offset = checked_offset(CONFIG_SIZE as u64, offset, data.len())?;
+        for (index, value) in data.iter().enumerate() {
+            let index = offset + index;
+            let mask = self.writable[index];
+            self.bytes[index] = (self.bytes[index] & !mask) | (value & mask);
+        }
+        Ok(())
+    }
+}
+
+pub struct Device {
+    profile: Profile,
+    config: PciConfig,
+    bars: [Option<File>; 6],
+    fsp: Option<Mailbox>,
+    interrupts: [Option<File>; VFIO_PCI_NUM_IRQS as usize],
+}
+
+impl Device {
+    pub fn new(profile: Profile, identity: PciIdentity) -> io::Result<Self> {
+        let mut device = Self {
+            profile,
+            config: PciConfig::new(identity, profile.bars()),
+            bars: Default::default(),
+            fsp: matches!(profile, Profile::Gb202).then(Mailbox::new),
+            interrupts: Default::default(),
+        };
+        for bar in profile.bars().iter().filter(|bar| bar.file_backed) {
+            let fd = memfd_create("vfio-gpu-bar", MemfdFlags::CLOEXEC)?;
+            let file = File::from(fd);
+            file.set_len(bar.len)?;
+            device.bars[bar.index] = Some(file);
+        }
+        device.reset()?;
+        Ok(device)
+    }
+
+    pub fn regions(&self) -> Vec<ServerRegion> {
+        (0..VFIO_PCI_NUM_REGIONS)
+            .map(|index| {
+                let length = if index == VFIO_PCI_CONFIG_REGION_INDEX {
+                    CONFIG_SIZE as u64
+                } else {
+                    self.bar(index).map_or(0, |bar| bar.len)
+                };
+                let mmap_fd = self
+                    .bars
+                    .get(index as usize)
+                    .and_then(Option::as_ref)
+                    .map(AsRawFd::as_raw_fd);
+                let mut flags = 0;
+                if length != 0 {
+                    flags |= VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE;
+                }
+                let sparse_areas = if mmap_fd.is_some() {
+                    flags |= VFIO_REGION_INFO_FLAG_MMAP;
+                    vec![SparseArea {
+                        area: vfio_region_sparse_mmap_area {
+                            offset: 0,
+                            size: length,
+                        },
+                    }]
+                } else {
+                    Vec::new()
+                };
+                ServerRegion {
+                    region_info: vfio_region_info {
+                        argsz: size_of::<vfio_region_info>() as u32,
+                        flags,
+                        index,
+                        size: length,
+                        ..Default::default()
+                    },
+                    sparse_areas,
+                    mmap_fd,
+                }
+            })
+            .collect()
+    }
+
+    pub fn irqs() -> Vec<IrqInfo> {
+        (0..VFIO_PCI_NUM_IRQS)
+            .map(|index| {
+                let count = if matches!(
+                    index,
+                    VFIO_PCI_INTX_IRQ_INDEX | VFIO_PCI_ERR_IRQ_INDEX | VFIO_PCI_REQ_IRQ_INDEX
+                ) {
+                    1
+                } else {
+                    0
+                };
+                let flags = if index == VFIO_PCI_INTX_IRQ_INDEX {
+                    VFIO_IRQ_INFO_EVENTFD | VFIO_IRQ_INFO_MASKABLE | VFIO_IRQ_INFO_AUTOMASKED
+                } else if count != 0 {
+                    VFIO_IRQ_INFO_EVENTFD
+                } else {
+                    0
+                };
+                IrqInfo {
+                    index,
+                    flags,
+                    count,
+                }
+            })
+            .collect()
+    }
+
+    fn bar(&self, index: u32) -> Option<&Bar> {
+        self.profile
+            .bars()
+            .iter()
+            .find(|bar| bar.index == index as usize)
+    }
+
+    fn check_bar(&self, region: u32, offset: u64, len: usize) -> io::Result<()> {
+        let size = self.bar(region).map_or(0, |bar| bar.len);
+        checked_offset(size, offset, len)?;
+        Ok(())
+    }
+}
+
+fn checked_offset(size: u64, offset: u64, len: usize) -> io::Result<usize> {
+    if offset
+        .checked_add(len as u64)
+        .is_some_and(|end| end <= size)
+    {
+        return Ok(offset as usize);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "PCI region access is out of bounds",
+    ))
+}
+
+impl ServerBackend for Device {
+    fn region_read(&mut self, region: u32, offset: u64, data: &mut [u8]) -> io::Result<()> {
+        if region == VFIO_PCI_CONFIG_REGION_INDEX {
+            return self.config.read(offset, data);
+        }
+        self.check_bar(region, offset, data.len())?;
+        if let Some(file) = self.bars.get(region as usize).and_then(Option::as_ref) {
+            return file.read_exact_at(data, offset);
+        }
+
+        data.fill(0);
+        if let (0, Some(fsp)) = (region, &mut self.fsp) {
+            if data.len() == size_of::<u32>() {
+                if let Some(value) = fsp.read(offset) {
+                    data.copy_from_slice(&value.to_le_bytes());
+                    return Ok(());
+                }
+            }
+            // PMC_BOOT_0 and PMC_BOOT_42 from NVIDIA's published nv_ref.h.
+            for (address, value) in [(0, 0x1b2000a1u32), (0xa00, 0x1b2a1000)] {
+                for (index, byte) in value.to_le_bytes().into_iter().enumerate() {
+                    if let Some(position) = (address + index as u64).checked_sub(offset) {
+                        if let Some(target) = data.get_mut(position as usize) {
+                            *target = byte;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn region_write(&mut self, region: u32, offset: u64, data: &[u8]) -> io::Result<()> {
+        if region == VFIO_PCI_CONFIG_REGION_INDEX {
+            return self.config.write(offset, data);
+        }
+        self.check_bar(region, offset, data.len())?;
+        if let Some(file) = self.bars.get(region as usize).and_then(Option::as_ref) {
+            return file.write_all_at(data, offset);
+        }
+        if let (0, Some(fsp), Ok(bytes)) = (region, &mut self.fsp, data.try_into()) {
+            fsp.write(offset, u32::from_le_bytes(bytes));
+        }
+        Ok(())
+    }
+
+    // The fixture and mailbox expose no device-initiated DMA operations.
+    fn dma_map(
+        &mut self,
+        _: DmaMapFlags,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: Option<File>,
+    ) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn dma_unmap(&mut self, _: DmaUnmapFlags, _: u64, _: u64) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn reset(&mut self) -> io::Result<()> {
+        for bar in self.profile.bars() {
+            if let Some(file) = &self.bars[bar.index] {
+                let clear = FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE;
+                fallocate(file, clear, 0, bar.len)?;
+            }
+        }
+        if let Some(fsp) = &mut self.fsp {
+            fsp.reset();
+        } else if let Some(file) = &self.bars[0] {
+            file.write_all_at(b"VFIO", 0)?;
+        }
+        Ok(())
+    }
+
+    fn set_irqs(
+        &mut self,
+        index: u32,
+        flags: u32,
+        start: u32,
+        count: u32,
+        fds: Vec<File>,
+    ) -> io::Result<()> {
+        if flags & VFIO_IRQ_SET_ACTION_TRIGGER != 0 {
+            let current = self.interrupts.get_mut(index as usize).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "Invalid PCI interrupt index")
+            })?;
+            if count == 0 {
+                *current = None;
+            } else if flags & VFIO_IRQ_SET_DATA_EVENTFD != 0 {
+                if start != 0 || count != 1 || fds.len() > 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Invalid PCI interrupt range",
+                    ));
+                }
+                *current = fds.into_iter().next();
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pci_fixture_reset_restores_the_bar_signature() {
+        let mut device = Device::new(Profile::Fixture, PciIdentity::GB202).unwrap();
+        device.region_write(0, 0, b"changed!").unwrap();
+        device.reset().unwrap();
+        let mut data = [0xff; 8];
+        device.region_read(0, 0, &mut data).unwrap();
+        assert_eq!(&data, b"VFIO\0\0\0\0");
+    }
+
+    #[test]
+    fn gb202_reset_clears_both_memory_windows() {
+        let mut device = Device::new(Profile::Gb202, PciIdentity::GB202).unwrap();
+        device.region_write(1, 0, b"BAR1").unwrap();
+        device.region_write(3, 0, b"BAR3").unwrap();
+        device.reset().unwrap();
+        for region in [1, 3] {
+            let mut data = [0xff; 4];
+            device.region_read(region, 0, &mut data).unwrap();
+            assert_eq!(data, [0; 4]);
+        }
+    }
+}

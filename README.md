@@ -16,20 +16,19 @@ owns NVIDIA switch modeling.
 
 ## Build
 
-On Ubuntu, install the build dependencies and build the card from the
-repository root.
+Build on Linux with Rust 1.87 or newer, Cargo, and a system linker. On
+Ubuntu 26.04, run these commands from the repository root.
 
 ```sh
 sudo apt-get update
-sudo apt-get install build-essential curl libcmocka-dev libjson-c-dev \
-    meson ninja-build pkg-config
+sudo apt-get install build-essential cargo
 scripts/build.sh
 ```
 
-The build script downloads and verifies the pinned
-[libvfio-user](https://github.com/nutanix/libvfio-user) source. Run the built
-binary with a socket path, vendor ID, device ID, and class code. This example
-uses the GeForce RTX 5090 PCI identity.
+The device uses the [rust-vmm `vfio_user` server](https://docs.rs/vfio_user/0.1.8/vfio_user/).
+The build script uses the versions in `Cargo.lock` and installs the executable
+at `build/vfio-gpu`. Run it with a socket path, vendor ID, device ID, and class
+code. This example uses the GeForce RTX 5090 PCI identity.
 
 ```sh
 build/vfio-gpu .work/card.sock 10de 2b85 030000
@@ -91,4 +90,4 @@ and device IDs with `lspci -Dnn` and its full class code from
 ## License
 
 vfio-gpu is available under the [MIT License](LICENSE).
-libvfio-user has its [own license](https://github.com/nutanix/libvfio-user/blob/37491ed9af828fc161238dacd82e83ea35a09f87/LICENSE).
+The `vfio_user` dependency is available under the [Apache 2.0 license](https://crates.io/crates/vfio_user/0.1.8).
