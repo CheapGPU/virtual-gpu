@@ -21,7 +21,7 @@ jobs:
       # Collect the driver result for every model.
       fail-fast: false
       matrix:
-        model: [gb202, gh100, ls10]
+        model: [gb202, gh100, ls10, hgx-h100]
     # Allow the stock-driver VM 20 minutes after runner setup.
     timeout-minutes: 30
     steps:

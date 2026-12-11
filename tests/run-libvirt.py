@@ -32,14 +32,13 @@ def stop(process):
             process.wait()
 
 
-def start_card(stack, work, gpu_binary, socket, identity, model):
-    arguments = [socket, *identity] if model == "pci" else [f"--{model}", socket]
+def start_device(stack, work, gpu_binary, sockets, arguments):
     process = subprocess.Popen([gpu_binary, *arguments], cwd=work)
     stack.callback(stop, process)
     deadline = time.monotonic() + 5
-    while not (work / socket).is_socket():
+    while not all((work / socket).is_socket() for socket in sockets):
         if process.poll() is not None or time.monotonic() >= deadline:
-            raise RuntimeError(f"card process did not open {socket}")
+            raise RuntimeError(f"device process did not open {', '.join(sockets)}")
         time.sleep(0.05)
 
 
@@ -78,7 +77,10 @@ def prepare_disks(work, image, script, arguments):
 
 
 def run(work, image, gpu_binary, identity, model, driver):
-    if model == "ls10":
+    hgx = model == "hgx-h100"
+    if hgx:
+        prepare_disks(work, image, "nvidia-fabric-guest.sh", [])
+    elif model == "ls10":
         prepare_disks(work, image, "nvidia-nvswitch-guest.sh", [])
     elif driver:
         prepare_disks(work, image, "nvidia-driver-guest.sh", [model])
@@ -86,11 +88,14 @@ def run(work, image, gpu_binary, identity, model, driver):
         prepare_disks(work, image, "libvirt-guest.sh",
                       [*identity, "gb202" if model == "gb202" else "generic"])
 
+    # Each H100 has its own GSP allocations in the guest.
+    memory = "6144M" if hgx else "2048M"
+    cpus = "4" if hgx else "2"
     qemu = [
         "qemu-system-x86_64",
         "-machine", "q35,accel=kvm,kernel-irqchip=split,memory-backend=ram",
-        "-object", "memory-backend-memfd,id=ram,size=2048M,share=on",
-        "-cpu", "host", "-smp", "2", "-m", "2048",
+        "-object", f"memory-backend-memfd,id=ram,size={memory},share=on",
+        "-cpu", "host", "-smp", cpus, "-m", memory,
         "-nodefaults", "-display", "none", "-serial", "stdio",
         "-drive", "if=virtio,format=qcow2,file=guest.qcow2",
         "-drive", "if=virtio,format=raw,readonly=on,file=seed.iso",
@@ -101,12 +106,17 @@ def run(work, image, gpu_binary, identity, model, driver):
         qemu += ["-device", "amd-iommu,intremap=on,dma-remap=on"]
 
     with contextlib.ExitStack() as stack:
-        for i in ((1,) if driver else (1, 2)):
-            socket = f"card{i}.sock"
-            start_card(stack, work, gpu_binary, socket, identity, model)
+        count = 12 if hgx else 1 if driver else 2
+        sockets = [f"card{i}.sock" for i in range(1, count + 1)]
+        if hgx:
+            start_device(stack, work, gpu_binary, sockets, ["--hgx-h100", "."])
+        for i, socket in enumerate(sockets, 1):
+            if not hgx:
+                args = [socket, *identity] if model == "pci" else [f"--{model}", socket]
+                start_device(stack, work, gpu_binary, [socket], args)
             bus = f"root{i}"
             qemu += ["-device", f"pcie-root-port,id={bus},chassis={i},slot={i}"]
-            if i == 2:
+            if i == 2 and not driver and not hgx:
                 # Conventional PCI aliases the card and NIC into the same group.
                 qemu += ["-device", f"pcie-pci-bridge,bus={bus},id=shared"]
                 bus = "shared"
@@ -136,15 +146,15 @@ def main():
     parser.add_argument("--gpu-binary", type=pathlib.Path, required=True,
                         help="path to the virtual-gpu executable")
     parser.add_argument("--profile", choices=("driver", "vfio-passthrough"), default="driver")
-    parser.add_argument("--model", choices=("gb202", "gh100", "ls10", "pci"), default="gb202")
+    parser.add_argument("--model", choices=("gb202", "gh100", "ls10", "hgx-h100", "pci"), default="gb202")
     parser.add_argument("--vendor", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--device", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--class-code", type=lambda x: pci_hex(x, 6))
     args = parser.parse_args()
     driver = args.profile == "driver"
     if driver and args.model == "pci":
-        parser.error("the driver profile requires an NVIDIA GPU model")
-    if not driver and args.model in ("gh100", "ls10"):
+        parser.error("the driver profile requires an NVIDIA GPU or NVSwitch model")
+    if not driver and args.model in ("gh100", "ls10", "hgx-h100"):
         parser.error(f"the {args.model} model supports the driver profile")
     if args.model != "pci" and any((args.vendor, args.device, args.class_code)):
         parser.error(f"the {args.model} model supplies its own PCI identity")

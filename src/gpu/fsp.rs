@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io;
 
 use crate::dma::DmaMappings;
+use crate::fabric::GpuEndpoint;
 use crate::gpu::bar2::Bar2;
 use crate::gpu::Model;
 use crate::pci::PciIdentity;
@@ -42,6 +43,7 @@ pub struct Mailbox {
     message_head: u32,
     message_tail: u32,
     gsp: Option<gsp::Gsp>,
+    fabric_endpoint: Option<GpuEndpoint>,
 }
 
 impl Mailbox {
@@ -57,10 +59,19 @@ impl Mailbox {
             message_head: 0,
             message_tail: 0,
             gsp: None,
+            fabric_endpoint: None,
         }
     }
 
+    pub(crate) fn connect_fabric(&mut self, endpoint: GpuEndpoint) {
+        self.fabric_endpoint = Some(endpoint);
+    }
+
     pub fn reset(&mut self) {
+        if let Some(endpoint) = &self.fabric_endpoint {
+            endpoint.enable_links(0);
+            endpoint.stop_probe();
+        }
         self.emem.fill(0);
         self.control = 0;
         self.command_head = 0;
@@ -152,7 +163,10 @@ impl Mailbox {
         let status = if command == NVDM_CHAIN_OF_TRUST {
             let words = (self.command_tail / word_size + 1) as usize;
             self.boot(&self.emem[2..words], dma)
-                .map(|gsp| {
+                .map(|mut gsp| {
+                    if let Some(endpoint) = &self.fabric_endpoint {
+                        gsp.connect_fabric(endpoint.clone());
+                    }
                     self.gsp = Some(gsp);
                     FSP_OK
                 })

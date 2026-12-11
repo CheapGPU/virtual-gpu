@@ -81,10 +81,25 @@ const fn checksum(data: &[u8], offset: usize, len: usize) -> u8 {
     sum
 }
 
-pub(super) fn read(offset: usize, buffer: &mut [u8]) {
+pub(super) fn read(offset: usize, buffer: &mut [u8], position: u8) {
     buffer.fill(0xff);
     if let Some(data) = ROM_DATA.get(offset..) {
         let length = data.len().min(buffer.len());
         buffer[..length].copy_from_slice(&data[..length]);
+        // The position ID is also exposed by the board's GPIO straps.
+        for (index, value) in [
+            (NVLINK_CONFIG + 8, position),
+            (
+                ROM_DATA_SIZE - 1,
+                ROM_DATA[ROM_DATA_SIZE - 1].wrapping_sub(position),
+            ),
+        ] {
+            if let Some(byte) = index
+                .checked_sub(offset)
+                .and_then(|index| buffer.get_mut(index))
+            {
+                *byte = value;
+            }
+        }
     }
 }

@@ -17,6 +17,7 @@ use vfio_bindings::bindings::vfio::{
 use vfio_user::{DmaMapFlags, DmaUnmapFlags, IrqInfo, ServerBackend, ServerRegion, SparseArea};
 
 use crate::dma::DmaMappings;
+use crate::fabric::{GpuEndpoint, SwitchEndpoint};
 use crate::gpu::bar2;
 use crate::gpu::fsp::Mailbox;
 use crate::gpu::Model;
@@ -283,6 +284,14 @@ impl Device {
         Ok(device)
     }
 
+    pub(crate) fn connect_gpu(&mut self, endpoint: GpuEndpoint) {
+        self.fsp.as_mut().unwrap().connect_fabric(endpoint);
+    }
+
+    pub(crate) fn connect_switch(&mut self, endpoint: SwitchEndpoint) {
+        self.ls10.as_mut().unwrap().connect_fabric(endpoint);
+    }
+
     pub fn regions(&self) -> Vec<ServerRegion> {
         (0..VFIO_PCI_NUM_REGIONS)
             .map(|index| {
@@ -512,7 +521,7 @@ impl ServerBackend for Device {
 
     fn reset(&mut self) -> io::Result<()> {
         if let Some(ls10) = &mut self.ls10 {
-            *ls10 = Ls10::new();
+            ls10.reset();
         }
         for bar in self.profile.bars() {
             if let Some(file) = &self.bars[bar.index] {
@@ -552,6 +561,15 @@ impl ServerBackend for Device {
                     ));
                 }
                 *current = fds.into_iter().next();
+            }
+        }
+        if index == VFIO_PCI_MSI_IRQ_INDEX {
+            if let Some(ls10) = &self.ls10 {
+                let fd = self.interrupts[index as usize]
+                    .as_ref()
+                    .map(File::try_clone)
+                    .transpose()?;
+                ls10.set_msi(fd)?;
             }
         }
         if index == VFIO_PCI_INTX_IRQ_INDEX && self.fsp.is_some() {
