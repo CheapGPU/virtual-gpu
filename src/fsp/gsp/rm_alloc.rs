@@ -618,7 +618,7 @@ mod tests {
                 [0; 3],
                 &dma,
                 root,
-                &mut None,
+                &mut rm_control::State::default(),
                 25,
             )
             .unwrap()

@@ -104,6 +104,8 @@ On normal driver unload, GSP releases its client state, clears the BAR2 root
 and exposes the suspended and halted register state before the next boot.
 The CCU control validates and tracks the driver's device counter buffer without
 generating samples. The separate VMMU partitioning capability is unsupported.
+The global VA control binds the validated backing descriptors for the
+driver's server-managed range and clears them on normal unload or reset.
 It records the subdevice's `NV01_EVENT_KERNEL_CALLBACK_EX` resume event as
 notification metadata. `EVENT_SET_NOTIFICATION` sets the registered resume
 notifier's action on that subdevice. An active action must be disabled before

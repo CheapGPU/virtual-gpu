@@ -7,6 +7,7 @@ use crate::bar2::{Bar2, DIRECTORY_SHIFT, RPC_BAR_TYPE};
 use crate::dma::DmaMappings;
 use crate::pci::PciIdentity;
 
+mod global_va;
 mod rm_alloc;
 mod rm_control;
 mod static_info;
@@ -306,7 +307,7 @@ pub(super) struct Gsp {
     pci_identity: PciIdentity,
     bar2: Bar2,
     root_clients: HashMap<u32, rm_alloc::RootClient>,
-    ccu_buffer: Option<u64>,
+    controls: rm_control::State,
     command_read_index: usize,
     command_sequence: u32,
     status_write_index: usize,
@@ -341,7 +342,7 @@ impl Gsp {
             pci_identity,
             bar2,
             root_clients: HashMap::new(),
-            ccu_buffer: None,
+            controls: rm_control::State::default(),
             command_read_index: consumed_commands,
             command_sequence: 2,
             status_write_index,
@@ -409,7 +410,7 @@ impl Gsp {
             let previous_root =
                 client_handle.and_then(|handle| self.root_clients.get(&handle).copied());
             let mut root_client = previous_root;
-            let mut ccu_buffer = self.ccu_buffer;
+            let mut controls = self.controls;
             let mut bar2_update = None;
             let mut unload = false;
             let (reply, result) = match function {
@@ -445,7 +446,7 @@ impl Gsp {
                         self.static_info.bar_offsets,
                         dma,
                         &mut root_client,
-                        &mut ccu_buffer,
+                        &mut controls,
                         self.status_sequence,
                     ) else {
                         return Ok(());
@@ -508,7 +509,7 @@ impl Gsp {
                     self.root_clients.remove(&handle);
                 }
             }
-            self.ccu_buffer = ccu_buffer;
+            self.controls = controls;
             self.command_read_index = next_command;
             self.command_sequence = self.command_sequence.wrapping_add(1);
             self.status_sequence = self.status_sequence.wrapping_add(1);
@@ -517,7 +518,7 @@ impl Gsp {
             );
             if unload {
                 self.root_clients.clear();
-                self.ccu_buffer = None;
+                self.controls = rm_control::State::default();
                 self.running = false;
                 return Ok(());
             }
@@ -897,6 +898,7 @@ mod tests {
         let info = &reply[80..];
         assert_eq!(word(info, 344), 2);
         assert_eq!(double_word(info, 360), crate::bar2::DIRECTORY_BASE - 1);
+        assert_eq!(info[381], 1);
         assert_eq!(double_word(info, 408), crate::bar2::DIRECTORY_BASE);
         assert_eq!(double_word(info, 416), 256 * 1024 * 1024 - 1);
         assert_eq!(double_word(info, 424), crate::bar2::RESERVED_SIZE);
@@ -1167,7 +1169,9 @@ mod tests {
         assert_eq!(word(&reply, 132), 0x1234_10de);
         assert_eq!(word(&reply, 136), 0x1234_10de);
         assert_eq!(word(&reply, 140), 0);
-        assert_eq!(&reply[144..], &[0xff; 64]);
+        assert_eq!(&reply[144..160], &[0xff; 16]);
+        assert_eq!(word(&reply, 160), 0x00bb_0000);
+        assert_eq!(&reply[164..], &[0xff; 44]);
         assert_eq!(checksum(&reply), 0);
     }
 
@@ -1205,7 +1209,7 @@ mod tests {
             GUEST_BAR_OFFSETS,
             &dma,
             &mut None,
-            &mut None,
+            &mut rm_control::State::default(),
             7,
         )
         .unwrap();

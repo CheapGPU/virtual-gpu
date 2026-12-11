@@ -19,6 +19,7 @@ const GID_LENGTH: usize = 32;
 const GID_DATA: usize = 36;
 const FB_REGION_COUNT: usize = 344;
 const FIRST_FB_REGION_LIMIT: usize = 360;
+const FIRST_FB_REGION_SUPPORT_ISO: usize = 381;
 const RESERVED_FB_REGION_BASE: usize = 408;
 const RESERVED_FB_REGION_LIMIT: usize = 416;
 const RESERVED_FB_REGION_SIZE: usize = 424;
@@ -57,6 +58,9 @@ impl StaticInfo {
         put_word(&mut data, FB_REGION_COUNT, 2);
         data[FIRST_FB_REGION_LIMIT..FIRST_FB_REGION_LIMIT + 8]
             .copy_from_slice(&(DIRECTORY_BASE - 1).to_le_bytes());
+        // CPU-RM allocates isochronous surfaces from the usable region even
+        // when the display engine is disabled.
+        data[FIRST_FB_REGION_SUPPORT_ISO] = 1;
         data[RESERVED_FB_REGION_BASE..RESERVED_FB_REGION_BASE + 8]
             .copy_from_slice(&DIRECTORY_BASE.to_le_bytes());
         data[RESERVED_FB_REGION_LIMIT..RESERVED_FB_REGION_LIMIT + 8]

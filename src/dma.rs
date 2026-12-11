@@ -190,6 +190,10 @@ impl DmaMappings {
             .map(|_| ())
     }
 
+    pub fn check_read(&self, address: u64, length: usize) -> io::Result<()> {
+        self.backing(address, length, DmaMapFlags::READ).map(|_| ())
+    }
+
     pub fn write_all(&self, address: u64, data: &[u8]) -> io::Result<()> {
         if data.is_empty() {
             return Ok(());

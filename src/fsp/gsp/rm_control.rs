@@ -3,6 +3,7 @@
 use crate::dma::DmaMappings;
 use crate::pci::{gb202_bar_sizes, PciIdentity, GB202_BAR0_SIZE, PCI_REVISION_ID};
 
+use super::global_va::{self, GlobalDirectory};
 use super::rm_alloc::RootClient;
 use super::{
     double_word, put_word, word, Rpc, INTERNAL_CLIENT, INTERNAL_SUBDEVICE, NV_ERR_INVALID_ADDRESS,
@@ -35,6 +36,7 @@ const CCU_GET_SAMPLE_INFO: u32 = 0x2080_0ab2;
 const CCU_MAP: u32 = 0x2080_0ab3;
 const CCU_UNMAP: u32 = 0x2080_0ab4;
 const GPU_GET_VMMU_SEGMENT_SIZE: u32 = 0x2080_017e;
+const GMMU_COPY_RESERVED_GLOBAL_VA: u32 = 0x2080_0a9f;
 
 // NVIDIA 580.196.07's rpc_gsp_rm_control_v03_00 and flat
 // NV2080_CTRL_INTERNAL_GPU_GET_CHIP_INFO_PARAMS layout.
@@ -49,6 +51,10 @@ const PCI_DEVICE: usize = 12;
 const PCI_SUBSYSTEM: usize = 16;
 const PCI_REVISION: usize = 20;
 const REGISTER_BASES: usize = 24;
+const USERMODE_REGISTER_BASE_INDEX: usize = 4;
+// Published GB100 dev_vm.h places the host virtual-function window at
+// 0xb80000 and its user-mode register block at offset 0x30000.
+const GB202_USERMODE_REGISTER_BASE: u32 = 0x00bb_0000;
 // The flat access map parameters contain two 4096-byte arrays and three u32s.
 const REGISTER_MAP_PARAMS_SIZE: usize = 8204;
 // ctrl2080gpu.h defines a 32-bit count followed by 64 five-word records.
@@ -145,13 +151,19 @@ const BITMAP_SIZE: u32 = (GB202_BAR0_SIZE / 32) as u32;
 // `head -c 524288 /dev/zero | gzip -n > gb202-register-access-map.gz`.
 const COMPRESSED_REGISTER_MAP: &[u8] = include_bytes!("gb202-register-access-map.gz");
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct State {
+    ccu_buffer: Option<u64>,
+    global_directory: Option<GlobalDirectory>,
+}
+
 pub(super) fn reply(
     rpc: &Rpc,
     pci: PciIdentity,
     bar_offsets: [u64; 3],
     dma: &DmaMappings,
     root_client: &mut Option<RootClient>,
-    ccu_buffer: &mut Option<u64>,
+    state: &mut State,
     status_sequence: u32,
 ) -> Option<(Vec<u8>, u32)> {
     let Some((header, request_params)) = rpc.payload().split_at_checked(HEADER_SIZE) else {
@@ -187,6 +199,7 @@ pub(super) fn reply(
         CCU_MAP => CCU_MAP_SIZE,
         CCU_UNMAP => CCU_UNMAP_SIZE,
         GPU_GET_VMMU_SEGMENT_SIZE => VMMU_SEGMENT_SIZE_PARAMS_SIZE,
+        GMMU_COPY_RESERVED_GLOBAL_VA => global_va::PARAMS_SIZE,
         _ => {
             let sequence = word(&rpc.data, RPC_SEQUENCE);
             log::debug!("GSP awaiting handler for RM control {command:#010x}, sequence {sequence}");
@@ -231,10 +244,10 @@ pub(super) fn reply(
                 NV_ERR_INVALID_ARGUMENT
             }
             INIT_USER_SHARED_DATA => user_shared_data_status(request_params, dma),
-            CCU_MAP => ccu_map_status(request_params, ccu_buffer, dma),
+            CCU_MAP => ccu_map_status(request_params, &mut state.ccu_buffer, dma),
             CCU_UNMAP => match request_params {
                 [1, 0] => {
-                    *ccu_buffer = None;
+                    state.ccu_buffer = None;
                     NV_OK
                 }
                 [0, 0] => NV_OK,
@@ -245,6 +258,19 @@ pub(super) fn reply(
             {
                 NV_ERR_INVALID_ARGUMENT
             }
+            GMMU_COPY_RESERVED_GLOBAL_VA => match GlobalDirectory::from_params(request_params, dma)
+            {
+                Ok(directory)
+                    if state
+                        .global_directory
+                        .is_none_or(|current| current == directory) =>
+                {
+                    state.global_directory = Some(directory);
+                    NV_OK
+                }
+                Ok(_) => NV_ERR_INVALID_ARGUMENT,
+                Err(status) => status,
+            },
             MEMSYS_L2_INVALIDATE_EVICT
                 if word(request_params, 0) & !L2_INVALIDATE_EVICT_FLAGS != 0 =>
             {
@@ -309,7 +335,9 @@ pub(super) fn reply(
                 // Context-switch trace hardware is disabled for the default engine.
             }
             CCU_GET_SAMPLE_INFO => put_word(params, 0, CCU_SAMPLE_SIZE),
-            CCU_MAP | CCU_UNMAP => params.copy_from_slice(request_params),
+            CCU_MAP | CCU_UNMAP | GMMU_COPY_RESERVED_GLOBAL_VA => {
+                params.copy_from_slice(request_params);
+            }
             MEMSYS_GET_STATIC_CONFIG => {
                 // The BAR1-backed framebuffer has no compression backing or
                 // physical DRAM and L2 cache configuration to advertise.
@@ -381,6 +409,11 @@ fn encode_chip_info(params: &mut [u8], pci: PciIdentity) {
     put_word(params, PCI_REVISION, u32::from(PCI_REVISION_ID));
     // Physical RM uses all ones to mark each unavailable register group.
     params[REGISTER_BASES..].fill(0xff);
+    put_word(
+        params,
+        REGISTER_BASES + USERMODE_REGISTER_BASE_INDEX * size_of::<u32>(),
+        GB202_USERMODE_REGISTER_BASE,
+    );
 }
 
 fn encode_register_map(params: &mut [u8]) {
@@ -494,7 +527,7 @@ mod tests {
             [0; 3],
             &DmaMappings::default(),
             &mut None,
-            &mut None,
+            &mut State::default(),
             sequence,
         )
     }
@@ -525,33 +558,33 @@ mod tests {
         put_word(&mut request.data, 128, 16405);
         put_word(&mut request.data, 132, 16384);
 
-        let mut buffer = None;
+        let mut state = State::default();
         put_word(&mut request.data, 136, 1);
-        let send = |request: &Rpc, buffer: &mut Option<u64>| {
+        let send = |request: &Rpc, state: &mut State| {
             reply(
                 request,
                 PciIdentity::GB202,
                 [0; 3],
                 &dma,
                 &mut None,
-                buffer,
+                state,
                 1,
             )
             .unwrap()
             .1
         };
-        assert_eq!(send(&request, &mut buffer), NV_ERR_INVALID_ARGUMENT);
-        assert_eq!(buffer, None);
+        assert_eq!(send(&request, &mut state), NV_ERR_INVALID_ARGUMENT);
+        assert_eq!(state.ccu_buffer, None);
         put_word(&mut request.data, 136, 0);
-        assert_eq!(send(&request, &mut buffer), NV_OK);
-        assert_eq!(buffer, Some(address));
+        assert_eq!(send(&request, &mut state), NV_OK);
+        assert_eq!(state.ccu_buffer, Some(address));
 
         request.length = 74;
         put_word(&mut request.data, 88, 0x2080_0ab4);
         put_word(&mut request.data, 96, 2);
         request.data[120..122].copy_from_slice(&[1, 0]);
-        assert_eq!(send(&request, &mut buffer), NV_OK);
-        assert_eq!(buffer, None);
+        assert_eq!(send(&request, &mut state), NV_OK);
+        assert_eq!(state.ccu_buffer, None);
     }
 
     #[test]
@@ -636,7 +669,7 @@ mod tests {
                 [0; 3],
                 &dma,
                 &mut None,
-                &mut None,
+                &mut State::default(),
                 19,
             )
             .unwrap();
