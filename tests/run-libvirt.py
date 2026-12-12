@@ -91,7 +91,7 @@ def run(work, image, gpu_binary, identity, model, driver):
     elif model == "ls10":
         prepare_disks(work, image, "nvidia-nvswitch-guest.sh", [])
     elif driver:
-        extra_files = ("nvidia-cuda-guest.py",) if model in ("gb100", "gb102", "gh100") else ()
+        extra_files = ("nvidia-cuda-guest.py",) if model in ("gb202", "gb100", "gb102", "gh100") else ()
         prepare_disks(work, image, "nvidia-driver-guest.sh", [model], extra_files)
     else:
         prepare_disks(work, image, "libvirt-guest.sh",

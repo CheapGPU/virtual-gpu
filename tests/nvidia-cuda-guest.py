@@ -1,4 +1,4 @@
-"""Exercise the stock CUDA driver against a virtual NVIDIA datacenter GPU."""
+"""Exercise the stock CUDA driver against a virtual NVIDIA GPU."""
 
 import ctypes as c
 import sys
@@ -9,6 +9,7 @@ CUDA_MODELS = {
     "gb100": ("B200", (10, 0)),
     "gb102": ("B300", (10, 3)),
     "gh100": ("H100", (9, 0)),
+    "gb202": ("RTX5090", (12, 0)),
 }
 
 

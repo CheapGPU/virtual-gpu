@@ -207,10 +207,6 @@ impl GpfifoChannel {
             // channelFillGpFifo writes into the current ring entry
             // and points it at the next method block. The host semaphore
             // carries that same next index.
-            let slot = match self.model {
-                Model::Gb202 => self.get,
-                Model::Gb100 | Model::Gb110 | Model::Gh100 => next,
-            };
             let mut entry = [0; 8];
             let address = self.fifo_va + u64::from(self.get) * GP_ENTRY_SIZE;
             bar2.read_virtual(directory, address, &mut entry, dma)?;
@@ -218,7 +214,7 @@ impl GpfifoChannel {
             let hi = word(&entry, 4);
             let bytes = (((hi >> 10) & 0x1f_ffff) as usize) * 4;
             let address = (u64::from(hi & 0xff) << 32) | u64::from(lo);
-            let expected = pushbuffer + u64::from(slot) * FAST_SCRUB_SEGMENT_SIZE as u64;
+            let expected = pushbuffer + u64::from(next) * FAST_SCRUB_SEGMENT_SIZE as u64;
             if hi & (1 << 9) != 0
                 || address != expected
                 || !(4..=FAST_SCRUB_SEGMENT_SIZE).contains(&bytes)
@@ -227,7 +223,7 @@ impl GpfifoChannel {
             }
             let mut segment = [0; FAST_SCRUB_SEGMENT_SIZE];
             bar2.read_virtual(directory, address, &mut segment[..bytes], dma)?;
-            let transfer = Transfer::decode(&segment[..bytes], host_semaphore, slot, self.model)?;
+            let transfer = Transfer::decode(&segment[..bytes], host_semaphore, next, self.model)?;
             transfer.execute(bar2, directory, dma)?;
             bar2.write_framebuffer(self.userd + USERD_GP_GET, &next.to_le_bytes())?;
             self.get = next;
@@ -381,6 +377,7 @@ impl CopyState {
                     *length as u64
                 }
                 CopyCommand::InlineWrite { expected, .. } => *expected as u64,
+                CopyCommand::InlineQmd { .. } => QMD_BYTES as u64,
                 CopyCommand::Acquire(_)
                 | CopyCommand::Release { .. }
                 | CopyCommand::ScheduleQmd(_) => 0,
@@ -537,6 +534,7 @@ struct ComputeState {
     macro_shadow_scratch: [u32; 3],
     inline_destination: u64,
     inline_length: usize,
+    inline_qmd_upper: Option<u32>,
     inline_lines: u32,
 }
 
@@ -569,6 +567,7 @@ impl Default for ComputeState {
             macro_shadow_scratch: [0; 3],
             inline_destination: 0,
             inline_length: 0,
+            inline_qmd_upper: None,
             inline_lines: 0,
         }
     }
@@ -581,7 +580,9 @@ impl ComputeState {
         value: u32,
         commands: &mut Vec<CopyCommand>,
     ) -> io::Result<()> {
-        // NVIDIA clcbc0.h and clcdc0.h define these initialization and report methods.
+        // NVIDIA clcbc0.h, clcdc0.h, and clcec0.h define these compute methods.
+        const INLINE_QMD_DATA: u32 = 0x0320;
+        const INLINE_QMD_LAST: u32 = INLINE_QMD_DATA + QMD_BYTES as u32 - 4;
         match method {
             0x0100 => {} // NO_OPERATION.
             0x0114 if (value as usize) < self.macro_instructions.len() => {
@@ -662,6 +663,30 @@ impl ComputeState {
             0x02e8 => self.shader_local_memory_size = set_low(self.shader_local_memory_size, value),
             0x02ec if value & !0xffff_01ff == 0 => self.local_memory_limits = value,
             0x0310 if value <= 0xffff => self.spa_version = value as u16,
+            // SET_INLINE_QMD_ADDRESS_A selects a 384-byte payload and
+            // supplies the high nine bits of the address in 256-byte units.
+            0x0318 if value & !0x1ff == 1 << 30 => {
+                self.inline_qmd_upper = Some(value & 0x1ff);
+            }
+            0x031c => {
+                let upper = self
+                    .inline_qmd_upper
+                    .take()
+                    .ok_or_else(|| invalid("Inline QMD is missing its high address word"))?;
+                let destination = (u64::from(upper) << 32 | u64::from(value)) << 8;
+                commands.push(CopyCommand::InlineQmd {
+                    destination,
+                    bytes: Vec::with_capacity(QMD_BYTES),
+                });
+            }
+            INLINE_QMD_DATA..=INLINE_QMD_LAST => match commands.last_mut() {
+                Some(CopyCommand::InlineQmd { bytes, .. })
+                    if bytes.len() == (method - INLINE_QMD_DATA) as usize =>
+                {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+                _ => return Err(invalid("Inline QMD words are out of order")),
+            },
             0x0510 => self.falcon04 = value,
             0x0790 if value < (1 << 25) => {
                 self.local_memory = set_high(self.local_memory, value);
@@ -736,6 +761,10 @@ enum CopyCommand {
         expected: usize,
         bytes: Vec<u8>,
     },
+    InlineQmd {
+        destination: u64,
+        bytes: Vec<u8>,
+    },
     Release {
         semaphore: Semaphore,
         timestamp: bool,
@@ -789,6 +818,15 @@ impl CopyCommand {
                 }
                 bar2.check_virtual_write(directory, destination, expected, dma)
             }
+            Self::InlineQmd {
+                destination,
+                ref bytes,
+            } => {
+                if bytes.len() != QMD_BYTES {
+                    return Err(invalid("Incomplete inline QMD"));
+                }
+                bar2.check_virtual_write(directory, destination, QMD_BYTES, dma)
+            }
             Self::Release {
                 semaphore,
                 timestamp,
@@ -812,6 +850,9 @@ impl CopyCommand {
         match self {
             Self::Acquire(_) => Ok(()),
             Self::ScheduleQmd(address) => queue.submit(bar2, directory, dma, address, model),
+            Self::InlineQmd { destination, bytes } => {
+                queue.upload_inline(bar2, directory, dma, destination, &bytes, model)
+            }
             Self::Transfer {
                 source,
                 destination,
@@ -1162,10 +1203,9 @@ mod tests {
 
     #[test]
     fn clears_only_the_requested_bytes_before_reporting_completion() {
-        check_scrub(Model::Gb202, 0);
-        check_scrub(Model::Gh100, 1);
-        check_scrub(Model::Gb100, 1);
-        check_scrub(Model::Gb110, 1);
+        for model in [Model::Gb202, Model::Gh100, Model::Gb100, Model::Gb110] {
+            check_scrub(model);
+        }
     }
 
     #[test]
@@ -1373,7 +1413,8 @@ mod tests {
         assert_eq!(&output, b"\xa50123456\xa5");
     }
 
-    fn check_scrub(model: Model, slot: u32) {
+    fn check_scrub(model: Model) {
+        let slot = 1u32;
         let file = File::from(memfd_create("scrub-framebuffer", MemfdFlags::CLOEXEC).unwrap());
         file.set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE).unwrap();
         let bar2 = Bar2::new(file);
