@@ -146,14 +146,13 @@ const GR_CONTEXT_PATCH: usize = 0x10;
 const GR_STATIC_SM_RECORD_SIZE: usize = 18;
 const GR_STATIC_LOCAL_SM_ID: usize = 4;
 const GR_STATIC_SM_COUNT_OFFSET: usize = 240 * GR_STATIC_SM_RECORD_SIZE;
-const GB110_SMS_PER_TPC: u16 = 2;
+const BLACKWELL_SMS_PER_TPC: u16 = 2;
 const GR_INFO_SM_VERSION: usize = 0x0c;
 const GR_INFO_MAX_WARPS_PER_SM: usize = 0x0d;
 const GR_INFO_MAX_THREADS_PER_WARP: usize = 0x0e;
 const GR_INFO_NUM_GPCS: usize = 0x14;
 const GR_INFO_NUM_TPC_PER_GPC: usize = 0x17;
 const GR_INFO_NUM_SM_PER_TPC: usize = 0x20;
-const GR_INFO_SM_VERSION_10_3: u32 = 0x0a03;
 const GR_GET_INFO: u32 = 0x2080_0a2a;
 const GR_INFO_MAX_SUBCONTEXT_COUNT: usize = 0x2c;
 const CCU_GET_SAMPLE_INFO: u32 = 0x2080_0ab2;
@@ -386,27 +385,29 @@ pub(super) fn reply(
     let graphics_query = graphics_static_query(command, state.model);
     let nvlink_size = nvlink::size(command);
     let params_size = match command {
-        BINAPI_GET_LICENSABLE_FEATURES if state.model == Model::Gb110 => {
+        BINAPI_GET_LICENSABLE_FEATURES if state.model.has_compute_channels() => {
             BINAPI_LICENSABLE_FEATURES_SIZE
         }
-        GROUP_PROMOTE_FAULT_METHOD_BUFFERS if state.model == Model::Gb110 => {
+        GROUP_PROMOTE_FAULT_METHOD_BUFFERS if state.model.has_compute_channels() => {
             FAULT_BUFFER_PARAMS_SIZE
         }
-        GPU_PROMOTE_CONTEXT if state.model == Model::Gb110 => PROMOTE_CONTEXT_PARAMS_SIZE,
-        GR_SET_CTXSW_PREEMPTION_MODE if state.model == Model::Gb110 => {
+        GPU_PROMOTE_CONTEXT if state.model.has_compute_channels() => PROMOTE_CONTEXT_PARAMS_SIZE,
+        GR_SET_CTXSW_PREEMPTION_MODE if state.model.has_compute_channels() => {
             GR_PREEMPTION_MODE_PARAMS_SIZE
         }
-        PERF_BOOST_SET if state.model == Model::Gb110 => 8,
-        DEVICE_SET_PERF_CUDA_LIMIT if state.model == Model::Gb110 => 1,
-        DEVICE_DISABLE_PERF_CUDA_LIMIT if state.model == Model::Gb110 => 0,
-        GPU_LEGACY_PEER_CAPS if state.model == Model::Gb110 => 1,
-        GPU_LEGACY_FEATURE_QUERY if state.model == Model::Gb110 => GPU_LEGACY_FEATURE_QUERY_SIZE,
-        GSP_GET_FEATURES if state.model == Model::Gb110 => GSP_FEATURES_SIZE,
-        GPU_GET_INFO_V2 if state.model == Model::Gb110 => GPU_INFO_V2_SIZE,
-        CE_GET_ALL_PHYSICAL_CAPS if state.model == Model::Gb110 => CE_ALL_CAPS_SIZE,
-        GRMGR_GET_GR_FS_INFO if state.model == Model::Gb110 => GR_FS_INFO_SIZE,
-        FB_GET_INFO_V2 if state.model == Model::Gb110 => FB_INFO_V2_SIZE,
-        GPU_QUERY_ECC_STATUS if state.model == Model::Gb110 => GPU_ECC_STATUS_SIZE,
+        PERF_BOOST_SET if state.model.has_compute_channels() => 8,
+        DEVICE_SET_PERF_CUDA_LIMIT if state.model.has_compute_channels() => 1,
+        DEVICE_DISABLE_PERF_CUDA_LIMIT if state.model.has_compute_channels() => 0,
+        GPU_LEGACY_PEER_CAPS if state.model.has_compute_channels() => 1,
+        GPU_LEGACY_FEATURE_QUERY if state.model.has_compute_channels() => {
+            GPU_LEGACY_FEATURE_QUERY_SIZE
+        }
+        GSP_GET_FEATURES if state.model.has_compute_channels() => GSP_FEATURES_SIZE,
+        GPU_GET_INFO_V2 if state.model.has_compute_channels() => GPU_INFO_V2_SIZE,
+        CE_GET_ALL_PHYSICAL_CAPS if state.model.has_compute_channels() => CE_ALL_CAPS_SIZE,
+        GRMGR_GET_GR_FS_INFO if state.model.has_compute_channels() => GR_FS_INFO_SIZE,
+        FB_GET_INFO_V2 if state.model.has_compute_channels() => FB_INFO_V2_SIZE,
+        GPU_QUERY_ECC_STATUS if state.model.has_compute_channels() => GPU_ECC_STATUS_SIZE,
         GET_CHIP_INFO => CHIP_INFO_SIZE,
         GET_OEM_BOARD_INFO => 136,
         GET_USER_REGISTER_ACCESS_MAP => REGISTER_MAP_PARAMS_SIZE,
@@ -417,11 +418,11 @@ pub(super) fn reply(
         INTR_GET_KERNEL_TABLE => KERNEL_INTERRUPT_TABLE_SIZE,
         MEMSYS_GET_STATIC_CONFIG => MEMSYS_STATIC_CONFIG_SIZE,
         BUS_GET_PCI_BAR_INFO => PCI_BAR_INFO_SIZE,
-        BUS_GET_INFO_V2 if state.model == Model::Gb110 => BUS_INFO_V2_SIZE,
-        BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS if state.model == Model::Gb110 => {
+        BUS_GET_INFO_V2 if state.model.has_compute_channels() => BUS_INFO_V2_SIZE,
+        BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS if state.model.has_compute_channels() => {
             BUS_PCIE_GPU_ATOMICS_SIZE
         }
-        BUS_GET_C2C_INFO if state.model == Model::Gb110 => BUS_C2C_INFO_SIZE,
+        BUS_GET_C2C_INFO if state.model.has_compute_channels() => BUS_C2C_INFO_SIZE,
         GET_PCIE_P2P_CAPS => 3,
         FLA_BIND_INSTANCE_BLOCK | NVLINK_FABRIC_ADDRESS => 16,
         START_FABRIC_PROBE => 2,
@@ -442,13 +443,13 @@ pub(super) fn reply(
         INIT_USER_SHARED_DATA => USER_SHARED_DATA_PARAMS_SIZE,
         USER_SHARED_DATA_SET_DATA_POLL => USER_SHARED_DATA_POLL_PARAMS_SIZE,
         EVENT_SET_NOTIFICATION => EVENT_NOTIFICATION_PARAMS_SIZE,
-        MC_SERVICE_INTERRUPTS if state.model == Model::Gb110 => 4,
+        MC_SERVICE_INTERRUPTS if state.model.has_compute_channels() => 4,
         CHANNEL_SCHEDULE | GROUP_SCHEDULE => 3,
-        GROUP_SET_TIMESLICE | GROUP_GET_TIMESLICE if state.model == Model::Gb110 => {
+        GROUP_SET_TIMESLICE | GROUP_GET_TIMESLICE if state.model.has_compute_channels() => {
             size_of::<u64>()
         }
-        GROUP_PREEMPT if state.model == Model::Gb110 => GROUP_PREEMPT_PARAMS_SIZE,
-        DEBUG_SET_EXCEPTION_MASK if state.model == Model::Gb110 => size_of::<u32>(),
+        GROUP_PREEMPT if state.model.has_compute_channels() => GROUP_PREEMPT_PARAMS_SIZE,
+        DEBUG_SET_EXCEPTION_MASK if state.model.has_compute_channels() => size_of::<u32>(),
         CHANNEL_WORK_SUBMIT_TOKEN => 4,
         GMMU_GET_STATIC_INFO => GMMU_STATIC_INFO_SIZE,
         MEMSYS_L2_INVALIDATE_EVICT => L2_INVALIDATE_EVICT_PARAMS_SIZE,
@@ -818,7 +819,7 @@ pub(super) fn reply(
             FIFO_GET_DEVICE_INFO_TABLE => fifo_device_info_status(word(request_params, 0)),
             CE_GET_PCE_MASK
                 if word(request_params, 0) != COPY_ENGINE_TYPE
-                    && !(state.model == Model::Gb110
+                    && !(state.model.has_compute_channels()
                         && word(request_params, 0) == copy_channel::GRAPHICS_COPY_ENGINE_TYPE) =>
             {
                 NV_ERR_INVALID_ARGUMENT
@@ -972,7 +973,7 @@ pub(super) fn reply(
                 let runlist_id = word(request_params, 0);
                 let channels = match runlist_id {
                     COPY_RUNLIST_ID => COPY_RUNLIST_CHANNELS,
-                    _ if state.model == Model::Gb110 => copy_channel::GRAPHICS_CHANNEL_COUNT,
+                    _ if state.model.has_compute_channels() => copy_channel::GRAPHICS_CHANNEL_COUNT,
                     _ => copy_channel::CHANNEL_COUNT,
                 };
                 put_word(params, 0, runlist_id);
@@ -1020,7 +1021,7 @@ pub(super) fn reply(
                     Model::Gb100 | Model::Gb110 | Model::Gb202 => BLACKWELL_COPY_ENGINE_MASK,
                     Model::Gh100 => (1 << 10) - 1,
                 };
-                let enabled = if state.model == Model::Gb110 {
+                let enabled = if state.model.has_compute_channels() {
                     SCRUB_LCE_MASK | GRAPHICS_COPY_ENGINE_MASK
                 } else {
                     SCRUB_LCE_MASK
@@ -1150,13 +1151,13 @@ pub(super) fn reply(
             GR_GET_SM_ISSUE_RATE_MODIFIER => {
                 // Each zero field selects the base rate without a throttle.
             }
-            GR_GET_FLOORSWEEPING_MASKS if state.model == Model::Gb110 => {
+            GR_GET_FLOORSWEEPING_MASKS if state.model.has_compute_channels() => {
                 // Only GPC zero and its TPC zero are enabled on the compute model.
                 for offset in [0, GR_TPC_MASKS, GR_TPC_COUNTS, GR_PHYSICAL_GPC_MASK] {
                     put_word(params, offset, 1);
                 }
             }
-            GR_GET_CONTEXT_BUFFERS_INFO if state.model == Model::Gb110 => {
+            GR_GET_CONTEXT_BUFFERS_INFO if state.model.has_compute_channels() => {
                 // The stock driver allocates both mandatory GR0 context
                 // buffers. The virtual engine uses one page for each.
                 for index in [GR_CONTEXT_MAIN, GR_CONTEXT_PATCH] {
@@ -1165,13 +1166,13 @@ pub(super) fn reply(
                     put_word(params, offset + 4, PAGE as u32);
                 }
             }
-            GR_GET_GLOBAL_SM_ORDER if state.model == Model::Gb110 => {
+            GR_GET_GLOBAL_SM_ORDER if state.model.has_compute_channels() => {
                 // Expose one complete TPC on GPC zero. Stock CUDA derives
                 // its usable TPC count by grouping the two local SMs.
                 let second_sm = GR_STATIC_SM_RECORD_SIZE + GR_STATIC_LOCAL_SM_ID;
                 params[second_sm..second_sm + 2].copy_from_slice(&1u16.to_le_bytes());
                 let counts = &mut params[GR_STATIC_SM_COUNT_OFFSET..][..4];
-                counts[..2].copy_from_slice(&GB110_SMS_PER_TPC.to_le_bytes());
+                counts[..2].copy_from_slice(&BLACKWELL_SMS_PER_TPC.to_le_bytes());
                 counts[2..].copy_from_slice(&1u16.to_le_bytes());
             }
             GR_GET_INFO => {
@@ -1179,14 +1180,14 @@ pub(super) fn reply(
                 for (index, entry) in params[..58 * 8].chunks_exact_mut(8).enumerate() {
                     put_word(entry, 0, index as u32);
                 }
-                if state.model == Model::Gb110 {
+                if let Some((major, minor)) = state.model.compute_capability() {
                     for (index, value) in [
-                        (GR_INFO_SM_VERSION, GR_INFO_SM_VERSION_10_3),
+                        (GR_INFO_SM_VERSION, u32::from(major) << 8 | u32::from(minor)),
                         (GR_INFO_MAX_WARPS_PER_SM, 1),
                         (GR_INFO_MAX_THREADS_PER_WARP, 32),
                         (GR_INFO_NUM_GPCS, 1),
                         (GR_INFO_NUM_TPC_PER_GPC, 1),
-                        (GR_INFO_NUM_SM_PER_TPC, u32::from(GB110_SMS_PER_TPC)),
+                        (GR_INFO_NUM_SM_PER_TPC, u32::from(BLACKWELL_SMS_PER_TPC)),
                     ] {
                         put_word(params, index * 8 + 4, value);
                     }
@@ -1244,7 +1245,7 @@ fn graphics_static_query(command: u32, model: Model) -> Option<(usize, u32)> {
         0x2080_0a2e => (96, NV_OK),                 // ROP info
         GR_GET_SM_ISSUE_RATE_MODIFIER => (
             72,
-            if model == Model::Gb110 {
+            if model.has_compute_channels() {
                 NV_OK
             } else {
                 NV_ERR_NOT_SUPPORTED
@@ -1446,7 +1447,7 @@ fn encode_fifo_device_info(params: &mut [u8], base_index: u32, model: Model) {
         0,
         b"SW",
     );
-    let paired = model == Model::Gb110;
+    let paired = model.has_compute_channels();
     let engines = [
         Some(graphics),
         paired.then_some(graphics_copy),

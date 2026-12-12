@@ -46,7 +46,7 @@ const CONTEXT_SHARE_PARAMS_SIZE: usize = 12;
 pub(super) const SUBCONTEXT_COUNT: usize = 2;
 const KEPLER_CHANNEL_GROUP_A: u32 = 0xa06c;
 const CHANNEL_GROUP_PARAMS_SIZE: usize = 20;
-// GB110's kernel uses the default Volta runlist setting (timeout 128, scale 3).
+// The kernel uses the default Volta runlist setting (timeout 128, scale 3).
 const DEFAULT_GROUP_TIMESLICE_US: u64 = 128 << 3;
 const FAULT_BUFFER_SLOTS: usize = 2;
 const FAULT_BUFFER_DESCRIPTOR_SIZE: usize = 32;
@@ -841,13 +841,13 @@ pub(super) fn reply(
     let copy_object_class = model.copy_object_class();
     let parameter_size = match class {
         // The class's four reserved bytes are optional (cl2081.h).
-        NV2081_BINAPI if model == Model::Gb110 => match word(header, PARAMS_SIZE) {
+        NV2081_BINAPI if model.has_compute_channels() => match word(header, PARAMS_SIZE) {
             0 => 0,
             _ => 4,
         },
         // NVIDIA allocates the boot object without parameters. CUDA supplies
         // NV_GR_ALLOCATION_PARAMETERS (nvos.h) for its own compute object.
-        BLACKWELL_COMPUTE_A if model == Model::Gb110 => {
+        BLACKWELL_COMPUTE_A if model.has_compute_channels() => {
             if word(header, PARAMS_SIZE) == 0 {
                 0
             } else {
@@ -859,12 +859,12 @@ pub(super) fn reply(
         NV01_DEVICE_0 => DEVICE_PARAMS_SIZE,
         NV20_SUBDEVICE_0 => SUBDEVICE_PARAMS_SIZE,
         NV40_I2C | NV04_DISPLAY_COMMON => 0,
-        GT200_DEBUGGER if model == Model::Gb110 => DEBUGGER_PARAMS_SIZE,
+        GT200_DEBUGGER if model.has_compute_channels() => DEBUGGER_PARAMS_SIZE,
         NV01_EVENT_KERNEL_CALLBACK_EX => EVENT_PARAMS_SIZE,
-        NV01_EVENT_OS_EVENT if model == Model::Gb110 => EVENT_PARAMS_SIZE,
+        NV01_EVENT_OS_EVENT if model.has_compute_channels() => EVENT_PARAMS_SIZE,
         FERMI_VASPACE_A => VASPACE_PARAMS_SIZE,
-        FERMI_CONTEXT_SHARE_A if model == Model::Gb110 => CONTEXT_SHARE_PARAMS_SIZE,
-        KEPLER_CHANNEL_GROUP_A if model == Model::Gb110 => CHANNEL_GROUP_PARAMS_SIZE,
+        FERMI_CONTEXT_SHARE_A if model.has_compute_channels() => CONTEXT_SHARE_PARAMS_SIZE,
+        KEPLER_CHANNEL_GROUP_A if model.has_compute_channels() => CHANNEL_GROUP_PARAMS_SIZE,
         class if class == channel_class || class == VOLTA_CHANNEL_GPFIFO_A => {
             copy_channel::PARAMS_SIZE
         }
@@ -913,13 +913,14 @@ pub(super) fn reply(
                 allocate_vaspace(header, root_client)
             }
             FERMI_VASPACE_A
-                if model == Model::Gb110 && word(queue_parameters, 0) == VASPACE_INDEX_GPU_NEW =>
+                if model.has_compute_channels()
+                    && word(queue_parameters, 0) == VASPACE_INDEX_GPU_NEW =>
             {
                 allocate_private_vaspace(header, root_client, queue_parameters)
             }
             FERMI_VASPACE_A => Err(super::NV_ERR_NOT_SUPPORTED),
             class if class == channel_class || class == VOLTA_CHANNEL_GPFIFO_A => {
-                if model == Model::Gb110
+                if model.has_compute_channels()
                     && class == channel_class
                     && root_client
                         .as_ref()
@@ -929,7 +930,7 @@ pub(super) fn reply(
                         })
                 {
                     allocate_group_channel(header, root_client, queue_parameters, dma, model)
-                } else if model == Model::Gb110
+                } else if model.has_compute_channels()
                     && class == channel_class
                     && word(queue_parameters, 128) == GRAPHICS_ENGINE_TYPE
                 {

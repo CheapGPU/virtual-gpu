@@ -4,6 +4,7 @@ use std::io;
 
 use crate::dma::DmaMappings;
 use crate::gpu::bar2::{Bar2, VirtualDirectory};
+use crate::gpu::Model;
 
 use super::invalid;
 
@@ -15,7 +16,6 @@ pub(super) const QMD_BYTES: usize = 384;
 const QMD_VERSION_4_1: u64 = 0x41;
 const GRID_NULL: u64 = 1;
 const GRID_CTA: u64 = 2;
-const SM_VERSION_10_3: u64 = 0xa3;
 const MAX_CTA_THREADS: u32 = 1024;
 const MAX_DEPENDENT_GRIDS: usize = 32;
 
@@ -23,6 +23,7 @@ struct Memory<'a> {
     bar: &'a Bar2,
     directory: VirtualDirectory,
     dma: &'a DmaMappings,
+    sass_version: u8,
 }
 
 impl Memory<'_> {
@@ -94,7 +95,7 @@ impl Qmd {
         let program = self.bits(1216, 57);
         let blocks = self.bits(1024, 32) as u32;
         let threads = self.bits(1152, 16) as u32;
-        if self.bits(536, 8) != SM_VERSION_10_3
+        if self.bits(536, 8) != u64::from(memory.sass_version)
             || !program.is_multiple_of(16)
             || self.bits(1056, 16) != 1
             || self.bits(1088, 16) != 1
@@ -139,11 +140,16 @@ impl ComputeQueue {
         directory: VirtualDirectory,
         dma: &DmaMappings,
         address: u64,
+        model: Model,
     ) -> io::Result<()> {
+        let (major, minor) = model
+            .compute_capability()
+            .ok_or_else(|| invalid("Unsupported Blackwell compute model"))?;
         let memory = Memory {
             bar,
             directory,
             dma,
+            sass_version: major << 4 | minor,
         };
         let mut remaining = MAX_DEPENDENT_GRIDS;
         self.schedule(&memory, address, &mut remaining)
@@ -266,13 +272,14 @@ mod tests {
             bar: &bar,
             directory,
             dma: &dma,
+            sass_version: 0xa3,
         };
 
         let mut qmd = [0; QMD_BYTES];
         put_word(&mut qmd, 0, (GRID_CTA as u32) << 23);
         put_word(&mut qmd, 40, 3); // Release a single word.
         put_word(&mut qmd, 52, 1); // Constant bank zero is valid.
-        qmd[67] = SM_VERSION_10_3 as u8;
+        qmd[67] = memory.sass_version;
         qmd[72] = QMD_VERSION_4_1 as u8;
         put_word(&mut qmd, 80, 0x8000);
         put_word(&mut qmd, 88, 7);
@@ -308,12 +315,16 @@ mod tests {
             memory.read(address, &mut bytes).unwrap();
             u32::from_le_bytes(bytes)
         };
-        assert!(queue.submit(&bar, directory, &dma, 0x3000).is_err());
+        assert!(queue
+            .submit(&bar, directory, &dma, 0x3000, Model::Gb110)
+            .is_err());
         assert_eq!(read_word(0x7000), 0);
         assert_eq!(read_word(0x8000), 0);
 
         memory.write(0x6008, &0x7004u64.to_le_bytes()).unwrap();
-        queue.submit(&bar, directory, &dma, 0x3000).unwrap();
+        queue
+            .submit(&bar, directory, &dma, 0x3000, Model::Gb110)
+            .unwrap();
         assert_eq!(read_word(0x7000), 92);
         assert_eq!(read_word(0x7004), 92);
         assert_eq!(read_word(0x8000), 7);

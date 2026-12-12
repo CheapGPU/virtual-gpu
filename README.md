@@ -56,7 +56,7 @@ Set `model` to choose the device and test.
 | --- | --- | --- |
 | `gb202` | GeForce RTX 5090 | Driver enumeration |
 | `gh100` | H100 80GB HBM3 | Driver enumeration |
-| `gb100` | B200 | Driver enumeration |
+| `gb100` | B200 | Driver enumeration, CUDA vector addition, and device-to-device copy |
 | `gb102` | B300 SXM6 AC | Driver enumeration, CUDA vector addition, and device-to-device copy |
 | `ls10` | Third-generation NVSwitch | Driver initialization |
 | `cx7-bridge` | ConnectX-7 Bridge | NVLSM discovery and routing |

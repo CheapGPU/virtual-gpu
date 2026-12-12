@@ -33,11 +33,13 @@ if [ "$result" -ne 0 ] || ! printf '%s\n' "$devices" |
     exit 1
 fi
 
-if [ "$1" = gb102 ]; then
-    result=0
-    timeout --kill-after=5 90 python3 -u /root/nvidia-cuda-guest.py || result=$?
-    if [ "$result" -ne 0 ]; then
-        dmesg --color=never | tail -70
-        exit "$result"
-    fi
-fi
+case "$1" in
+    gb100|gb102)
+        result=0
+        timeout --kill-after=5 90 python3 -u /root/nvidia-cuda-guest.py "$1" || result=$?
+        if [ "$result" -ne 0 ]; then
+            dmesg --color=never | tail -70
+            exit "$result"
+        fi
+        ;;
+esac

@@ -367,9 +367,10 @@ impl Device {
                 } else {
                     self.bar(index).map_or(0, |bar| bar.len)
                 };
-                // GB110 CPU-RM manages BAR1 mappings, including its message
+                // CPU-RM manages BAR1 mappings for compute, including its message
                 // page. Keep the framebuffer file private to the backend.
-                let mmap_fd = if index == 1 && matches!(self.profile, Profile::Nvidia(Model::Gb110))
+                let mmap_fd = if index == 1
+                    && matches!(self.profile, Profile::Nvidia(model) if model.has_compute_channels())
                 {
                     None
                 } else {
@@ -502,7 +503,10 @@ impl ServerBackend for Device {
             ls10.read(offset, data);
             return Ok(());
         }
-        if let (1, Profile::Nvidia(Model::Gb110), Some(fsp)) = (region, self.profile, &self.fsp) {
+        if let Some(fsp) = self.fsp.as_ref().filter(|_| {
+            region == 1
+                && matches!(self.profile, Profile::Nvidia(model) if model.has_compute_channels())
+        }) {
             return fsp.read_bar1(offset, data, &self.dma).inspect_err(|error| {
                 log::debug!(
                     "BAR1 read at {offset:#x} of {} bytes failed: {error}",
@@ -571,8 +575,10 @@ impl ServerBackend for Device {
             ls10.write(offset, data, &self.dma);
             return Ok(());
         }
-        if let (1, Profile::Nvidia(Model::Gb110), Some(fsp)) = (region, self.profile, &mut self.fsp)
-        {
+        if let Some(fsp) = self.fsp.as_mut().filter(|_| {
+            region == 1
+                && matches!(self.profile, Profile::Nvidia(model) if model.has_compute_channels())
+        }) {
             return fsp
                 .write_bar1(offset, data, &self.dma)
                 .inspect_err(|error| {
