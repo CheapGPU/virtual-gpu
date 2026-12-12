@@ -19,7 +19,16 @@ impl Model {
         match self {
             Self::Gb100 => Some((10, 0)),
             Self::Gb110 => Some((10, 3)),
+            Self::Gh100 => Some((9, 0)),
             _ => None,
+        }
+    }
+
+    pub(super) fn compute_object_class(self) -> Option<u32> {
+        match self {
+            Self::Gb100 | Self::Gb110 => Some(0xcdc0),
+            Self::Gh100 => Some(0xcbc0),
+            Self::Gb202 => None,
         }
     }
 
@@ -82,12 +91,13 @@ impl Model {
         }
     }
 
-    pub(super) fn copy_engine_fault_id(self) -> u32 {
-        // NV_PFAULT_MMU_ENG_ID_CE4 in each chip's dev_fault.h.
-        match self {
-            Self::Gb100 | Self::Gb110 | Self::Gb202 => 69,
-            Self::Gh100 => 47,
-        }
+    pub(super) fn copy_engine_fault_id(self, instance: u32) -> u32 {
+        // NV_PFAULT_MMU_ENG_ID_CE0 in each chip's dev_fault.h.
+        let first = match self {
+            Self::Gb100 | Self::Gb110 | Self::Gb202 => 65,
+            Self::Gh100 => 43,
+        };
+        first + instance
     }
 
     pub(super) fn copy_channel_class(self) -> u32 {

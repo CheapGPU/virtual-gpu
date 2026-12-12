@@ -9,7 +9,7 @@ use crate::gpu::bar2::{Bar2, DIRECTORY_SHIFT, RPC_BAR_TYPE};
 use crate::gpu::Model;
 use crate::pci::PciIdentity;
 
-mod blackwell;
+mod compute;
 mod copy_channel;
 mod global_va;
 mod nvlink;

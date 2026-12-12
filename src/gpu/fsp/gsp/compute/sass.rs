@@ -85,7 +85,7 @@ impl Instruction {
                 let width = match mode {
                     0x800 => 4,
                     0xa00 => 8,
-                    _ => return Err(invalid("Unsupported Blackwell constant load mode")),
+                    _ => return Err(invalid("Unsupported constant load mode")),
                 };
                 Self::LoadConstant {
                     dst,
@@ -94,11 +94,17 @@ impl Instruction {
                     uniform: false,
                 }
             }
+            0x7ab9 if src == 0 && operand & 0x3f == 0 && mode == 0xa00 => Self::LoadConstant {
+                dst,
+                offset: operand >> 6,
+                width: 8,
+                uniform: true,
+            },
             0x77ac if src == ZERO_REGISTER && operand & 0x1f == 0 => {
                 let width = match mode {
                     0x0800_0a00 => 8,
                     0x0800_0c00 => 16,
-                    _ => return Err(invalid("Unsupported Blackwell uniform constant load mode")),
+                    _ => return Err(invalid("Unsupported uniform constant load mode")),
                 };
                 Self::LoadConstant {
                     dst,
@@ -170,8 +176,8 @@ impl Instruction {
             0x794d if low == 0x794d && mode == 0x0380_0000 => Self::Exit,
             0x094d if low == 0x094d && mode == 0x0380_0000 => Self::ExitIfPredicate,
             _ => {
-                log::debug!("Unsupported Blackwell SASS instruction opcode={opcode:#06x}, mode={mode:#010x}");
-                return Err(invalid("Unsupported Blackwell shader instruction"));
+                log::debug!("Unsupported SASS instruction opcode={opcode:#06x}, mode={mode:#010x}");
+                return Err(invalid("Unsupported shader instruction"));
             }
         };
         Ok(instruction)
@@ -190,7 +196,7 @@ pub(super) fn run_grid(
         let mut bytes = [0; INSTRUCTION_BYTES as usize];
         let address = program
             .checked_add(index * INSTRUCTION_BYTES)
-            .ok_or_else(|| invalid("Blackwell shader address wraps"))?;
+            .ok_or_else(|| invalid("shader address wraps"))?;
         memory.read(address, &mut bytes)?;
         let low = u64::from_le_bytes(bytes[..8].try_into().unwrap());
         let high = u64::from_le_bytes(bytes[8..].try_into().unwrap());
@@ -200,15 +206,13 @@ pub(super) fn run_grid(
         }
         instructions.push(instruction);
         if index + 1 == MAX_INSTRUCTIONS_PER_THREAD as u64 {
-            return Err(invalid("Blackwell shader has no bounded exit"));
+            return Err(invalid("shader has no bounded exit"));
         }
     }
     if u64::from(blocks) * u64::from(threads)
         > (MAX_INSTRUCTIONS_PER_GRID / instructions.len().max(1)) as u64
     {
-        return Err(invalid(
-            "Blackwell grid exceeds the software execution budget",
-        ));
+        return Err(invalid("grid exceeds the software execution budget"));
     }
 
     // Keep stores private until the program and all its translated accesses
@@ -226,7 +230,7 @@ fn constant_bytes(constant: &[u8], offset: u32, width: usize) -> io::Result<&[u8
     let offset = offset as usize;
     constant
         .get(offset..offset + width)
-        .ok_or_else(|| invalid("Blackwell constant load exceeds its buffer"))
+        .ok_or_else(|| invalid("constant load exceeds its buffer"))
 }
 
 fn constant_value(constant: &[u8], offset: u32, width: usize) -> io::Result<u64> {
@@ -242,7 +246,7 @@ fn pair(registers: &[u32], index: u8) -> io::Result<u64> {
     }
     let index = usize::from(index);
     if index % 2 != 0 || index + 1 >= registers.len() {
-        return Err(invalid("Invalid Blackwell source register pair"));
+        return Err(invalid("Invalid source register pair"));
     }
     Ok(u64::from(registers[index]) | (u64::from(registers[index + 1]) << 32))
 }
@@ -250,7 +254,7 @@ fn pair(registers: &[u32], index: u8) -> io::Result<u64> {
 fn set_pair(registers: &mut [u32], index: u8, value: u64) -> io::Result<()> {
     let index = usize::from(index);
     if index % 2 != 0 || index + 1 >= registers.len() {
-        return Err(invalid("Invalid Blackwell destination register pair"));
+        return Err(invalid("Invalid destination register pair"));
     }
     registers[index] = value as u32;
     registers[index + 1] = (value >> 32) as u32;
@@ -266,11 +270,11 @@ fn global_address(
     // The stock driver supplies the flat global descriptor in constant bank 0.
     // This mode uses the complete virtual address in the general register pair.
     if pair(uniform, descriptor)? != 0 {
-        return Err(invalid("Unsupported Blackwell global memory descriptor"));
+        return Err(invalid("Unsupported global memory descriptor"));
     }
     let address = pair(registers, address)?;
     if !address.is_multiple_of(4) {
-        return Err(invalid("Unaligned Blackwell global address"));
+        return Err(invalid("Unaligned global address"));
     }
     Ok(address)
 }
@@ -297,7 +301,7 @@ fn execute_thread(
                 let start = usize::from(dst);
                 let words = width / 4;
                 if start % words != 0 || start + words > uniform.len() {
-                    return Err(invalid("Invalid Blackwell uniform destination register"));
+                    return Err(invalid("Invalid uniform destination register"));
                 }
                 for (register, bytes) in uniform[start..start + words]
                     .iter_mut()

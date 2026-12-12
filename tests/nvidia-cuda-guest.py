@@ -1,11 +1,15 @@
-"""Exercise the stock CUDA driver against a Blackwell datacenter GPU."""
+"""Exercise the stock CUDA driver against a virtual NVIDIA datacenter GPU."""
 
 import ctypes as c
 import sys
 from contextlib import ExitStack
 
 
-CUDA_MODELS = {"gb100": ("B200", (10, 0)), "gb102": ("B300", (10, 3))}
+CUDA_MODELS = {
+    "gb100": ("B200", (10, 0)),
+    "gb102": ("B300", (10, 3)),
+    "gh100": ("H100", (9, 0)),
+}
 
 
 VECTOR_ADD = b"""
