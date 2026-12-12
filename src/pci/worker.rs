@@ -1,0 +1,154 @@
+/* SPDX-License-Identifier: MIT */
+
+use std::fs::File;
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use vfio_user::{DmaMapFlags, DmaUnmapFlags, Server, ServerBackend};
+
+use super::{Device, Profile};
+
+struct State {
+    device: Device,
+    stopping: bool,
+}
+
+struct Endpoint {
+    state: Mutex<State>,
+    wake: Condvar,
+    request_pending: AtomicBool,
+}
+
+impl State {
+    fn has_gpu_work(&self) -> bool {
+        self.device
+            .fsp
+            .as_ref()
+            .is_some_and(|fsp| fsp.has_gpu_work())
+    }
+
+    fn step_gpu_work(&mut self) -> bool {
+        self.device
+            .fsp
+            .as_mut()
+            .is_some_and(|fsp| fsp.step_gpu_work(&self.device.dma))
+    }
+}
+
+impl Endpoint {
+    fn request<T>(&self, operation: impl FnOnce(&mut Device) -> io::Result<T>) -> io::Result<T> {
+        self.request_pending.store(true, Ordering::Release);
+        let mut state = self.state.lock().unwrap();
+        let result = operation(&mut state.device);
+        self.request_pending.store(false, Ordering::Release);
+        self.wake.notify_one();
+        result
+    }
+
+    fn process_work(&self) {
+        loop {
+            let state = self.state.lock().unwrap();
+            let mut state = self
+                .wake
+                .wait_while(state, |state| {
+                    !state.stopping
+                        && (!state.has_gpu_work() || self.request_pending.load(Ordering::Acquire))
+                })
+                .unwrap();
+            if state.stopping {
+                return;
+            }
+            if state.step_gpu_work() {
+                drop(state);
+                thread::yield_now();
+            } else {
+                // A GPU or an mmap writer on another endpoint may satisfy an
+                // acquire without a request on this endpoint's socket.
+                let (state, _) = self
+                    .wake
+                    .wait_timeout(state, Duration::from_millis(1))
+                    .unwrap();
+                drop(state);
+            }
+        }
+    }
+}
+
+pub(crate) fn serve(server: Server, mut device: Device) -> io::Result<()> {
+    if !matches!(device.profile, Profile::Nvidia(model) if model.has_compute_channels()) {
+        return server.run(&mut device).map_err(io::Error::other);
+    }
+
+    let endpoint = Endpoint {
+        state: Mutex::new(State {
+            device,
+            stopping: false,
+        }),
+        wake: Condvar::new(),
+        request_pending: AtomicBool::new(false),
+    };
+    thread::scope(|scope| {
+        let worker = thread::Builder::new()
+            .name("gpu-work".into())
+            .spawn_scoped(scope, || endpoint.process_work())?;
+        let result = server
+            .run(&mut Backend(&endpoint))
+            .map_err(io::Error::other);
+        endpoint.state.lock().unwrap().stopping = true;
+        endpoint.wake.notify_one();
+        worker
+            .join()
+            .map_err(|_| io::Error::other("GPU worker stopped unexpectedly"))?;
+        result
+    })
+}
+
+struct Backend<'a>(&'a Endpoint);
+
+impl ServerBackend for Backend<'_> {
+    fn region_read(&mut self, region: u32, offset: u64, data: &mut [u8]) -> io::Result<()> {
+        self.0
+            .request(|device| device.region_read(region, offset, data))
+    }
+
+    fn region_write(&mut self, region: u32, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.0
+            .request(|device| device.region_write(region, offset, data))
+    }
+
+    fn dma_map(
+        &mut self,
+        flags: DmaMapFlags,
+        offset: u64,
+        address: u64,
+        size: u64,
+        file: Option<File>,
+    ) -> io::Result<()> {
+        self.0
+            .request(|device| device.dma_map(flags, offset, address, size, file))
+    }
+
+    fn dma_unmap(&mut self, flags: DmaUnmapFlags, address: u64, size: u64) -> io::Result<()> {
+        self.0
+            .request(|device| device.dma_unmap(flags, address, size))
+    }
+
+    fn reset(&mut self) -> io::Result<()> {
+        self.0.request(Device::reset)
+    }
+
+    fn set_irqs(
+        &mut self,
+        index: u32,
+        flags: u32,
+        start: u32,
+        count: u32,
+        fds: Vec<File>,
+    ) -> io::Result<()> {
+        self.0
+            .request(|device| device.set_irqs(index, flags, start, count, fds))
+    }
+}

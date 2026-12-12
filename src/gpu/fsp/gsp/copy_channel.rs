@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -8,7 +9,7 @@ use crate::dma::DmaMappings;
 use crate::gpu::bar2::{Bar2, VirtualDirectory};
 use crate::gpu::Model;
 
-use super::compute::{ComputeQueue, QMD_BYTES};
+use super::compute::{ComputeQueue, Execution, QMD_BYTES};
 use super::{
     double_word, word, GMMU_V3_VA_SIZE, NV_ERR_INVALID_ADDRESS, NV_ERR_INVALID_ARGUMENT,
     NV_ERR_NOT_SUPPORTED, PAGE,
@@ -56,6 +57,7 @@ pub(super) fn channel_count(model: Model, runlist: u32) -> u32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct GpfifoChannel {
     pub(super) handle: u32,
+    pub(super) generation: u64,
     pub(super) id: u32,
     pub(super) runlist: u32,
     pub(super) fifo_va: u64,
@@ -119,7 +121,7 @@ impl GpfifoChannel {
         {
             return Err(NV_ERR_INVALID_ARGUMENT);
         }
-        let ramfc = framebuffer_descriptor(params, 192, USERD_SIZE)?;
+        let ramfc = framebuffer_descriptor(params, 192, USERD_SIZE, model)?;
         let method = double_word(params, 216);
         let method_size = double_word(params, 224);
         if !ramfc.is_multiple_of(USERD_SIZE)
@@ -155,13 +157,15 @@ impl GpfifoChannel {
         {
             return Err(NV_ERR_INVALID_ARGUMENT);
         }
-        let instance = framebuffer_descriptor(params, 144, PAGE as u64)?;
-        let userd = framebuffer_descriptor(params, 168, USERD_SIZE)?;
+        let instance = framebuffer_descriptor(params, 144, PAGE as u64, model)?;
+        let userd = framebuffer_descriptor(params, 168, USERD_SIZE, model)?;
         if !instance.is_multiple_of(PAGE as u64) || !userd.is_multiple_of(USERD_SIZE) {
             return Err(NV_ERR_INVALID_ADDRESS);
         }
+        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
         Ok(Self {
             handle,
+            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             id,
             runlist,
             fifo_va,
@@ -189,7 +193,9 @@ impl GpfifoChannel {
         bar2: &Bar2,
         directory: VirtualDirectory,
         dma: &DmaMappings,
-    ) -> io::Result<()> {
+        work: &mut Option<PushWork>,
+        budget: &mut usize,
+    ) -> io::Result<bool> {
         let mut put_bytes = [0; 4];
         bar2.read_framebuffer(self.userd + USERD_GP_PUT, &mut put_bytes)?;
         let put = u32::from_le_bytes(put_bytes);
@@ -197,14 +203,15 @@ impl GpfifoChannel {
             return Err(invalid("Copy channel put index is outside its ring"));
         }
         if !self.scrub {
-            return self.service_copy(bar2, directory, dma, put);
+            return self.service_copy(bar2, directory, dma, put, work, budget);
         }
         let pushbuffer = self
             .fifo_va
             .checked_sub(u64::from(self.entries) * FAST_SCRUB_SEGMENT_SIZE as u64)
             .ok_or_else(|| invalid("Copy channel pushbuffer range underflows"))?;
         let host_semaphore = self.fifo_va + u64::from(self.entries) * GP_ENTRY_SIZE;
-        while self.get != put {
+        while self.get != put && *budget != 0 {
+            *budget -= 1;
             let next = (self.get + 1) & (self.entries - 1);
             // channelFillGpFifo writes into the current ring entry
             // and points it at the next method block. The host semaphore
@@ -230,7 +237,7 @@ impl GpfifoChannel {
             bar2.write_framebuffer(self.userd + USERD_GP_GET, &next.to_le_bytes())?;
             self.get = next;
         }
-        Ok(())
+        Ok(self.get == put)
     }
 
     fn service_copy(
@@ -239,51 +246,94 @@ impl GpfifoChannel {
         directory: VirtualDirectory,
         dma: &DmaMappings,
         put: u32,
-    ) -> io::Result<()> {
-        while self.get != put {
-            let mut entry = [0; 8];
-            let ring_address = self.fifo_va + u64::from(self.get) * GP_ENTRY_SIZE;
-            bar2.read_virtual(directory, ring_address, &mut entry, dma)?;
-            let low = word(&entry, 0);
-            let high = word(&entry, 4);
-            let bytes = ((high >> 10) as usize & GP_ENTRY_LENGTH_MASK) * size_of::<u32>();
-            // LEVEL_SUBROUTINE still supplies a bounded fetch address and
-            // length. We process the segment in order without a nested fetch.
-            if low & 3 != 0 || high & 0x8000_0100 != 0 || bytes == 0 {
+        work: &mut Option<PushWork>,
+        budget: &mut usize,
+    ) -> io::Result<bool> {
+        while self.get != put && *budget != 0 {
+            if work.is_none() {
+                *work = Some(self.decode_pushbuffer(bar2, directory, dma)?);
+            }
+            let push = work.as_mut().unwrap();
+            if let Some(compute) = &mut push.compute {
+                if !compute.step(
+                    bar2,
+                    directory,
+                    dma,
+                    self.model,
+                    &mut push.state.compute.queue,
+                    budget,
+                )? {
+                    return Ok(false);
+                }
+                push.compute = None;
+                if *budget == 0 {
+                    return Ok(false);
+                }
+            }
+            if let Some(command) = push.commands.next() {
+                *budget -= 1;
+                push.compute = command.execute(bar2, directory, dma, self.model)?;
+            } else {
+                let next = (self.get + 1) & (self.entries - 1);
+                bar2.write_framebuffer(self.userd + USERD_GP_GET, &next.to_le_bytes())?;
                 log::trace!(
-                    "Copy FIFO entry runlist={} channel={} index={} low_flags={:#x} high_flags={:#x} bytes={bytes}",
-                    self.runlist, self.id, self.get, low & 3, high & 0x8000_0300
+                    "GPU channel {}:{} consumed copy queue entry {}",
+                    self.runlist,
+                    self.id,
+                    self.get
                 );
-                return Err(invalid("Unsupported copy pushbuffer entry"));
+                self.copy = push.state;
+                self.get = next;
+                *work = None;
             }
-            let address = (u64::from(high & 0xff) << 32) | u64::from(low);
-            let mut methods = vec![0; bytes];
-            bar2.read_virtual(directory, address, &mut methods, dma)?;
-            let mut state = self.copy;
-            let compute = self.runlist == super::rm_alloc::GRAPHICS_RUNLIST_ID;
-            let copy_class =
-                (!compute || self.paired_copy.is_some()).then_some(self.model.copy_object_class());
-            let compute_class = self.model.compute_object_class().filter(|_| compute);
-            let commands = state.decode(&methods, copy_class, compute_class)?;
-            for command in &commands {
-                command.validate(bar2, directory, dma)?;
-            }
-            for command in commands {
-                command.execute(bar2, directory, dma, &mut state.compute.queue, self.model)?;
-            }
-            let next = (self.get + 1) & (self.entries - 1);
-            bar2.write_framebuffer(self.userd + USERD_GP_GET, &next.to_le_bytes())?;
-            log::trace!(
-                "GPU channel {}:{} consumed copy queue entry {}",
-                self.runlist,
-                self.id,
-                self.get
-            );
-            self.copy = state;
-            self.get = next;
         }
-        Ok(())
+        Ok(self.get == put && work.is_none())
     }
+
+    fn decode_pushbuffer(
+        &self,
+        bar2: &Bar2,
+        directory: VirtualDirectory,
+        dma: &DmaMappings,
+    ) -> io::Result<PushWork> {
+        let mut entry = [0; 8];
+        let ring_address = self.fifo_va + u64::from(self.get) * GP_ENTRY_SIZE;
+        bar2.read_virtual(directory, ring_address, &mut entry, dma)?;
+        let low = word(&entry, 0);
+        let high = word(&entry, 4);
+        let bytes = ((high >> 10) as usize & GP_ENTRY_LENGTH_MASK) * size_of::<u32>();
+        // A subroutine entry also supplies a bounded fetch address and length.
+        if low & 3 != 0 || high & 0x8000_0100 != 0 || bytes == 0 {
+            log::trace!(
+                "Copy FIFO entry runlist={} channel={} index={} low_flags={:#x} high_flags={:#x} bytes={bytes}",
+                self.runlist, self.id, self.get, low & 3, high & 0x8000_0300
+            );
+            return Err(invalid("Unsupported copy pushbuffer entry"));
+        }
+        let address = (u64::from(high & 0xff) << 32) | u64::from(low);
+        let mut methods = vec![0; bytes];
+        bar2.read_virtual(directory, address, &mut methods, dma)?;
+        let mut state = self.copy;
+        let compute = self.runlist == super::rm_alloc::GRAPHICS_RUNLIST_ID;
+        let copy_class =
+            (!compute || self.paired_copy.is_some()).then_some(self.model.copy_object_class());
+        let compute_class = self.model.compute_object_class().filter(|_| compute);
+        let commands = state.decode(&methods, copy_class, compute_class)?;
+        for command in &commands {
+            command.validate(bar2, directory, dma)?;
+        }
+        Ok(PushWork {
+            state,
+            commands: commands.into_iter(),
+            compute: None,
+        })
+    }
+}
+
+pub(super) struct PushWork {
+    state: CopyState,
+    commands: std::vec::IntoIter<CopyCommand>,
+    compute: Option<Execution>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -845,14 +895,14 @@ impl CopyCommand {
         bar2: &Bar2,
         directory: VirtualDirectory,
         dma: &DmaMappings,
-        queue: &mut ComputeQueue,
         model: Model,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<Execution>> {
         match self {
             Self::Acquire(_) => Ok(()),
-            Self::ScheduleQmd(address) => queue.submit(bar2, directory, dma, address, model),
+            Self::ScheduleQmd(address) => return Ok(Some(Execution::scheduled(address))),
             Self::InlineQmd { destination, bytes } => {
-                queue.upload_inline(bar2, directory, dma, destination, &bytes, model)
+                return Execution::inline(bar2, directory, dma, destination, &bytes, model)
+                    .map(Some);
             }
             Self::Transfer {
                 source,
@@ -901,7 +951,8 @@ impl CopyCommand {
                     dma,
                 )
             }
-        }
+        }?;
+        Ok(None)
     }
 }
 
@@ -920,9 +971,9 @@ impl CopyAddress {
         }
     }
 
-    fn check(self, length: usize, write: bool, dma: &DmaMappings) -> io::Result<()> {
+    fn check(self, length: usize, write: bool, dma: &DmaMappings, model: Model) -> io::Result<()> {
         match self {
-            Self::Framebuffer(offset) => Bar2::check_clear_range(offset, length as u64),
+            Self::Framebuffer(offset) => Bar2::check_clear_range(model, offset, length as u64),
             Self::System(offset) if write => dma.check_write(offset, length),
             Self::System(offset) => dma.check_read(offset, length),
         }
@@ -1030,7 +1081,7 @@ impl Transfer {
                             (mode, 0)
                                 if mode == FAST_SCRUB | SOURCE_PHYSICAL | DESTINATION_PHYSICAL =>
                             {
-                                Bar2::check_clear_range(destination, size)?;
+                                Bar2::check_clear_range(model, destination, size)?;
                                 Operation::Clear(destination)
                             }
                             (mode, 0)
@@ -1038,7 +1089,7 @@ impl Transfer {
                                     && mode == REMAP | DESTINATION_PHYSICAL
                                     && remap_zero =>
                             {
-                                Bar2::check_clear_range(destination, size)?;
+                                Bar2::check_clear_range(model, destination, size)?;
                                 legacy_semaphore = true;
                                 Operation::Clear(destination)
                             }
@@ -1138,8 +1189,8 @@ fn copy_physical(
     destination: CopyAddress,
     length: usize,
 ) -> io::Result<()> {
-    source.check(length, false, dma)?;
-    destination.check(length, true, dma)?;
+    source.check(length, false, dma, bar2.model())?;
+    destination.check(length, true, dma, bar2.model())?;
     let backward = matches!(
         (source, destination),
         (CopyAddress::Framebuffer(source), CopyAddress::Framebuffer(destination))
@@ -1172,14 +1223,19 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn framebuffer_descriptor(params: &[u8], offset: usize, minimum: u64) -> Result<u64, u32> {
+fn framebuffer_descriptor(
+    params: &[u8],
+    offset: usize,
+    minimum: u64,
+    model: Model,
+) -> Result<u64, u32> {
     let base = double_word(params, offset);
     let size = double_word(params, offset + 8);
     if word(params, offset + 16) != ADDRESS_SPACE_FB
         || size < minimum
         || !base
             .checked_add(size)
-            .is_some_and(|end| end <= crate::gpu::bar2::DIRECTORY_BASE)
+            .is_some_and(|end| end <= model.usable_framebuffer_bytes())
     {
         return Err(NV_ERR_INVALID_ADDRESS);
     }
@@ -1206,7 +1262,7 @@ mod tests {
     fn requires_a_writable_guest_mapping_for_framebuffer_copies() {
         let file = File::from(memfd_create("copy-framebuffer", MemfdFlags::CLOEXEC).unwrap());
         file.set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE).unwrap();
-        let bar2 = Bar2::new(file);
+        let bar2 = Bar2::new(file, Model::Gb110);
         bar2.write_framebuffer(0, b"copy").unwrap();
 
         let file = File::from(memfd_create("copy-guest", MemfdFlags::CLOEXEC).unwrap());
@@ -1249,7 +1305,7 @@ mod tests {
         framebuffer
             .set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE)
             .unwrap();
-        let bar2 = Bar2::new(framebuffer);
+        let bar2 = Bar2::new(framebuffer, Model::Gb110);
         let system = File::from(memfd_create("copy-system", MemfdFlags::CLOEXEC).unwrap());
         system.set_len(PAGE as u64).unwrap();
         let mut dma = DmaMappings::default();
@@ -1270,6 +1326,7 @@ mod tests {
             .unwrap();
         let mut channel = GpfifoChannel {
             handle: 1,
+            generation: 1,
             id: 0,
             runlist: super::super::rm_alloc::GRAPHICS_RUNLIST_ID,
             fifo_va: 0x4000,
@@ -1322,7 +1379,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            channel.service(&bar2, directory, &dma).unwrap_err().kind(),
+            channel
+                .service(&bar2, directory, &dma, &mut None, &mut { usize::MAX })
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::PermissionDenied
         );
         let mut result = [0; 4];
@@ -1339,7 +1399,9 @@ mod tests {
 
         bar2.write_framebuffer(root + 16, &(system_address | 5).to_le_bytes())
             .unwrap();
-        channel.service(&bar2, directory, &dma).unwrap();
+        channel
+            .service(&bar2, directory, &dma, &mut None, &mut { usize::MAX })
+            .unwrap();
         dma.read_exact(system_address, &mut result).unwrap();
         assert_eq!(&result, b"copy");
         bar2.read_virtual(directory, semaphore, &mut result, &dma)
@@ -1357,7 +1419,7 @@ mod tests {
     fn compute_inline_dma_preserves_bytes_after_a_partial_final_word() {
         let file = File::from(memfd_create("inline-copy", MemfdFlags::CLOEXEC).unwrap());
         file.set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE).unwrap();
-        let bar2 = Bar2::new(file);
+        let bar2 = Bar2::new(file, Model::Gb110);
         let dma = DmaMappings::default();
         let directory = VirtualDirectory::new(0x1000, false, 21);
         let backing = 0x0020_0000u64;
@@ -1392,13 +1454,7 @@ mod tests {
         for command in commands {
             command.validate(&bar2, directory, &dma).unwrap();
             command
-                .execute(
-                    &bar2,
-                    directory,
-                    &dma,
-                    &mut ComputeQueue::default(),
-                    Model::Gb110,
-                )
+                .execute(&bar2, directory, &dma, Model::Gb110)
                 .unwrap();
         }
         let mut output = [0; 9];
@@ -1487,7 +1543,7 @@ mod tests {
         let slot = 1u32;
         let file = File::from(memfd_create("scrub-framebuffer", MemfdFlags::CLOEXEC).unwrap());
         file.set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE).unwrap();
-        let bar2 = Bar2::new(file);
+        let bar2 = Bar2::new(file, Model::Gb110);
         let dma = DmaMappings::default();
         let root = 0x1000;
         let directory = VirtualDirectory::new(root, false, 21);
@@ -1496,6 +1552,7 @@ mod tests {
             .unwrap();
         let mut channel = GpfifoChannel {
             handle: 1,
+            generation: 1,
             id: 0,
             runlist: RUNLIST_ID,
             fifo_va: 0x4000,
@@ -1550,7 +1607,9 @@ mod tests {
         let last_byte = program.len() - 4;
         program[last_byte] = 0;
         bar2.write_framebuffer(backing + push_va, &program).unwrap();
-        assert!(channel.service(&bar2, directory, &dma).is_err());
+        assert!(channel
+            .service(&bar2, directory, &dma, &mut None, &mut { usize::MAX })
+            .is_err());
         let mut region = [0; 64];
         bar2.read_framebuffer(destination, &mut region).unwrap();
         assert_eq!(region, [0xa5; 64]);
@@ -1561,7 +1620,9 @@ mod tests {
 
         program[last_byte] = 1;
         bar2.write_framebuffer(backing + push_va, &program).unwrap();
-        channel.service(&bar2, directory, &dma).unwrap();
+        channel
+            .service(&bar2, directory, &dma, &mut None, &mut { usize::MAX })
+            .unwrap();
         bar2.read_framebuffer(destination, &mut region).unwrap();
         assert_eq!(&region[..16], &[0xa5; 16]);
         assert_eq!(&region[16..48], &[0; 32]);

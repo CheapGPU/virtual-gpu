@@ -3,9 +3,7 @@
 use crate::dma::DmaMappings;
 use crate::fabric::GpuEndpoint;
 use crate::gpu::Model;
-use crate::pci::{
-    nvidia_bar_sizes, PciIdentity, NVIDIA_BAR0_SIZE, NVIDIA_FRAMEBUFFER_SIZE, PCI_REVISION_ID,
-};
+use crate::pci::{nvidia_bar_sizes, PciIdentity, NVIDIA_BAR0_SIZE, PCI_REVISION_ID};
 
 use super::copy_channel;
 use super::global_va::{self, GlobalDirectory};
@@ -354,7 +352,7 @@ impl State {
             0 if address.is_multiple_of(PAGE as u64) => {
                 let mapped = match space {
                     0 => dma.check_read(address, PAGE).is_ok(),
-                    1 => address < NVIDIA_FRAMEBUFFER_SIZE,
+                    1 => address < self.model.framebuffer_bytes(),
                     _ => return NV_ERR_INVALID_ARGUMENT,
                 };
                 if !mapped {
@@ -727,7 +725,7 @@ pub(super) fn reply(
                 if !root.has_subdevice(word(header, 4)) {
                     return Err(NV_ERR_INVALID_OBJECT_HANDLE);
                 }
-                root.promote_graphics_context(request_params)
+                root.promote_graphics_context(request_params, state.model)
             })
             .err()
             .unwrap_or(NV_OK)
@@ -769,7 +767,9 @@ pub(super) fn reply(
             .as_mut()
             .filter(|root| root.handle == word(header, 0))
             .ok_or(NV_ERR_INVALID_CLIENT)
-            .and_then(|root| root.set_group_fault_buffers(word(header, 4), request_params, dma));
+            .and_then(|root| {
+                root.set_group_fault_buffers(word(header, 4), request_params, dma, state.model)
+            });
         result.err().unwrap_or(NV_OK)
     } else if command == VASPACE_COPY_RESERVED_PDES {
         let result = root_client
@@ -779,7 +779,7 @@ pub(super) fn reply(
             .and_then(|root| {
                 root.set_vaspace_directory(
                     word(header, 4),
-                    GlobalDirectory::from_params(request_params, dma)?,
+                    GlobalDirectory::from_params(request_params, dma, state.model)?,
                 )
             });
         result.err().unwrap_or(NV_OK)
@@ -883,19 +883,20 @@ pub(super) fn reply(
             {
                 NV_ERR_INVALID_ARGUMENT
             }
-            GMMU_COPY_RESERVED_GLOBAL_VA => match GlobalDirectory::from_params(request_params, dma)
-            {
-                Ok(directory)
-                    if state
-                        .global_directory
-                        .is_none_or(|current| current == directory) =>
-                {
-                    state.global_directory = Some(directory);
-                    NV_OK
+            GMMU_COPY_RESERVED_GLOBAL_VA => {
+                match GlobalDirectory::from_params(request_params, dma, state.model) {
+                    Ok(directory)
+                        if state
+                            .global_directory
+                            .is_none_or(|current| current == directory) =>
+                    {
+                        state.global_directory = Some(directory);
+                        NV_OK
+                    }
+                    Ok(_) => NV_ERR_INVALID_ARGUMENT,
+                    Err(status) => status,
                 }
-                Ok(_) => NV_ERR_INVALID_ARGUMENT,
-                Err(status) => status,
-            },
+            }
             MEMSYS_L2_INVALIDATE_EVICT
                 if word(request_params, 0) & !L2_INVALIDATE_EVICT_FLAGS != 0 =>
             {
@@ -1020,7 +1021,7 @@ pub(super) fn reply(
                 );
             }
             INTR_GET_KERNEL_TABLE => encode_kernel_interrupt_table(params),
-            BUS_GET_PCI_BAR_INFO => encode_pci_bar_info(params, bar_offsets),
+            BUS_GET_PCI_BAR_INFO => encode_pci_bar_info(params, bar_offsets, state.model),
             GPU_GET_SMC_MODE => put_word(params, 0, GPU_SMC_MODE_UNSUPPORTED),
             CE_GET_FAULT_METHOD_BUFFER_SIZE => put_word(params, 0, CE_FAULT_METHOD_BUFFER_BYTES),
             GPU_PROMOTE_CONTEXT
@@ -1577,8 +1578,8 @@ fn encode_kernel_interrupt_table(params: &mut [u8]) {
     }
 }
 
-fn encode_pci_bar_info(params: &mut [u8], bar_offsets: [u64; 3]) {
-    let sizes = nvidia_bar_sizes();
+fn encode_pci_bar_info(params: &mut [u8], bar_offsets: [u64; 3], model: Model) {
+    let sizes = nvidia_bar_sizes(model);
     put_word(params, 0, sizes.len() as u32);
     let rows = params[PCI_BAR_INFO_HEADER_SIZE..].chunks_exact_mut(PCI_BAR_INFO_ROW_SIZE);
     for (row, (size, offset)) in rows.zip(sizes.into_iter().zip(bar_offsets)) {

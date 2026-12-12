@@ -4,8 +4,6 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::sync::Arc;
 
-use crate::gpu::bar2::DIRECTORY_BASE;
-
 use super::{GpuEndpoint, Hgx, SwitchEndpoint};
 
 const PACKET_BYTES: usize = 256; // nvlink_inband_drv_header.h transfer size.
@@ -261,7 +259,8 @@ impl GpuEndpoint {
         if status == 0 && lids.is_some() && probe.framebuffer.is_some() {
             // The in-band registration response supplies the address span routed by NVLSM.
             let base = u64::from_le_bytes(body[38..46].try_into().unwrap());
-            let size = u64::from_le_bytes(body[46..54].try_into().unwrap()).min(DIRECTORY_BASE);
+            let size = u64::from_le_bytes(body[46..54].try_into().unwrap())
+                .min(self.board.layout.gpu_model().usable_framebuffer_bytes());
             if size != 0 && base.checked_add(size).is_some() {
                 probe.peer_window = Some(PeerWindow {
                     group: FabricPartition {
@@ -427,7 +426,9 @@ mod tests {
         {
             let framebuffer =
                 File::from(memfd_create("hgx-peer-test", MemfdFlags::CLOEXEC).unwrap());
-            framebuffer.set_len(DIRECTORY_BASE).unwrap();
+            framebuffer
+                .set_len(Hgx::B200.gpu_model().usable_framebuffer_bytes())
+                .unwrap();
             framebuffer.write_all_at(&[index as u8], 0).unwrap();
             gpu.attach_framebuffer(Arc::new(framebuffer));
             gpu.enable_links(GPU_LINK_MASK);
@@ -457,7 +458,11 @@ mod tests {
         source.set_active_peer_ids(1);
         assert_eq!(read(0, target_base).unwrap(), 1);
         assert!(read(1, target_base).is_err());
-        assert!(read(0, target_base + DIRECTORY_BASE).is_err());
+        assert!(read(
+            0,
+            target_base + Hgx::B200.gpu_model().usable_framebuffer_bytes()
+        )
+        .is_err());
         assert!(read(0, 2 << 39).is_err());
         target.stop_probe();
         assert!(read(0, target_base).is_err());
