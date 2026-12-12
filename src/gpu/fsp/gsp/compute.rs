@@ -132,6 +132,11 @@ impl<'a> Memory<'a> {
         self.bar
             .write_virtual(self.directory, address, bytes, self.dma)
     }
+
+    fn add_video_u64(&self, address: u64, value: u64) -> io::Result<()> {
+        self.bar
+            .add_virtual_video_u64(self.directory, address, value, self.dma)
+    }
 }
 
 struct Qmd {
@@ -608,6 +613,23 @@ mod tests {
             .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 32)
             .unwrap());
         assert_eq!(read_word(0x700c), 93);
+        assert_eq!(read_word(0x8000), 7);
+
+        // REDG observes a prior ordinary store to the same local address.
+        let store = 4 * 16;
+        let reduction = 5 * 16;
+        shader[store + 8..store + 12].copy_from_slice(&0x0c10_1900u32.to_le_bytes());
+        shader[reduction..reduction + 8].copy_from_slice(&0x0000_000a_0400_798eu64.to_le_bytes());
+        shader[reduction + 8..reduction + 16].copy_from_slice(&0x0c12_e500u64.to_le_bytes());
+        memory.write(0x5000, &shader).unwrap();
+        memory.write(0x6000, &0x7010u64.to_le_bytes()).unwrap();
+        memory.write(0x6008, &0x7010u64.to_le_bytes()).unwrap();
+        memory.write(0x8000, &0u32.to_le_bytes()).unwrap();
+        let mut atomic = Execution::scheduled(0x3000);
+        assert!(atomic
+            .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 32)
+            .unwrap());
+        assert_eq!(read_word(0x7010), 185);
         assert_eq!(read_word(0x8000), 7);
     }
 }

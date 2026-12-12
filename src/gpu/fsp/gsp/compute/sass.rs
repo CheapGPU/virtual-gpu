@@ -11,16 +11,20 @@ mod cta;
 mod instruction;
 
 use cta::{Cta, Dispatch, WARP_THREADS};
-use instruction::{CompareSource, Decoded, Instruction};
+use instruction::{Addend, CompareSource, Decoded, Instruction};
 
 const INSTRUCTION_BYTES: u64 = 16;
-const MAX_INSTRUCTIONS_PER_THREAD: usize = 1024;
+// Collective threads may poll a peer GPU until its independently scheduled
+// worker publishes a flag. Keep that polling bounded separately from each
+// short service slice and from the total work allowed for the grid.
+const MAX_INSTRUCTIONS_PER_THREAD: usize = 1 << 17;
 // The stock 256 MiB initialization fill launches 32,768 blocks of 512
 // threads. Its real instructions must fit while each service slice stays small.
 const MAX_INSTRUCTIONS_PER_GRID: usize = 1 << 31;
-// The native kernels can branch to out-of-line blocks past the entry
-// sequence. Keep the program window bounded independently of execution.
-const MAX_PROGRAM_INSTRUCTIONS: usize = 4096;
+// Most instructions are near the entry point. Cache called code by GPU
+// virtual address and bound it independently of the execution budget.
+const ENTRY_CACHE_INSTRUCTIONS: usize = 4096;
+const EXTERNAL_CACHE_INSTRUCTIONS: usize = 4096;
 const STAGING_PAGE_BYTES: usize = 4096;
 const WORDS_PER_PAGE: usize = STAGING_PAGE_BYTES / size_of::<u32>();
 // The largest observed stock initialization grid fills 256 MiB. Uniform
@@ -37,8 +41,9 @@ enum StorePublication {
 }
 
 pub(super) struct Grid {
-    program: u64,
-    instructions: Vec<Option<Decoded>>,
+    entry: usize,
+    entry_instructions: Vec<Option<Decoded>>,
+    external_instructions: BTreeMap<usize, Decoded>,
     constants: Vec<u8>,
     blocks: u32,
     block: u32,
@@ -60,13 +65,16 @@ impl Grid {
         if u64::from(blocks) * u64::from(threads) > MAX_INSTRUCTIONS_PER_GRID as u64 {
             return Err(invalid("grid exceeds the software execution budget"));
         }
+        let entry = usize::try_from(program / INSTRUCTION_BYTES)
+            .map_err(|_| invalid("Shader entry point exceeds the execution address space"))?;
         Ok(Self {
-            program,
-            instructions: vec![None; MAX_PROGRAM_INSTRUCTIONS],
+            entry,
+            entry_instructions: vec![None; ENTRY_CACHE_INSTRUCTIONS],
+            external_instructions: BTreeMap::new(),
             constants,
             blocks,
             block: 0,
-            cta: Cta::new(threads, shared),
+            cta: Cta::new(threads, shared, entry),
             dispatch: None,
             store_publication: None,
             remaining: MAX_INSTRUCTIONS_PER_GRID,
@@ -76,7 +84,11 @@ impl Grid {
 
     pub(super) fn step(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
         while self.block < self.blocks && *budget != 0 {
-            if self.dispatch.is_none() {
+            if self.dispatch.is_none()
+                || self.dispatch.is_some_and(|(_, decoded)| {
+                    matches!(decoded.instruction, Instruction::ReduceAdd64 { .. })
+                })
+            {
                 if let Some(publication) = &self.store_publication {
                     if matches!(publication, StorePublication::Validate)
                         && !self.writes.validate(memory, budget)?
@@ -103,15 +115,43 @@ impl Grid {
                     let mut decoded = self.instruction(memory, dispatch)?;
                     if let Instruction::BranchIfDivergent { mask, offset } = decoded.instruction {
                         decoded.instruction = if self.cta.is_divergent(dispatch, mask)? {
-                            Instruction::Branch(offset)
+                            Instruction::Branch(offset, TRUE_PREDICATE as u8)
                         } else {
                             Instruction::Nop
                         };
+                    }
+                    if let Instruction::MoveToUniform(dst, src) = decoded.instruction {
+                        let enabled = self.cta.predicated_lanes(
+                            dispatch,
+                            decoded.predicate,
+                            decoded.inverted,
+                        );
+                        let value = if enabled == 0 {
+                            0
+                        } else {
+                            let thread =
+                                dispatch.warp * WARP_THREADS + enabled.trailing_zeros() as usize;
+                            self.cta.lanes[thread].registers[usize::from(src)]
+                        };
+                        decoded.instruction = Instruction::MoveUniformImmediate(dst, value);
                     }
                     self.cta.open_reconvergence(dispatch, decoded)?;
                     (dispatch, decoded)
                 }
             };
+            if matches!(decoded.instruction, Instruction::ReduceAdd64 { .. })
+                && !self.writes.pages.is_empty()
+                && self
+                    .cta
+                    .predicated_lanes(dispatch, decoded.predicate, decoded.inverted)
+                    != 0
+            {
+                // A device-scope atomic must observe earlier writes to its
+                // destination, even when the prior dispatch staged them.
+                self.store_publication = Some(StorePublication::Validate);
+                self.dispatch = Some((dispatch, decoded));
+                continue;
+            }
             let lane = dispatch.lanes.trailing_zeros();
             let bit = 1 << lane;
             dispatch.lanes ^= bit;
@@ -121,6 +161,8 @@ impl Grid {
             let thread = dispatch.warp * WARP_THREADS + lane as usize;
             let lane = &mut self.cta.lanes[thread];
             if lane.remaining == 0 {
+                let offset = (lane.pc as i128 - self.entry as i128) * i128::from(INSTRUCTION_BYTES);
+                log::debug!("Shader thread {thread} of block {} exhausted its work budget at offset {offset:#x}", self.block);
                 return Err(invalid("shader exceeds the per-thread execution budget"));
             }
             *budget -= 1;
@@ -137,6 +179,14 @@ impl Grid {
                     Instruction::Reconverge(id) => {
                         self.cta
                             .synchronize_warp(dispatch.warp, bit, id, dispatch.pc + 1)?;
+                    }
+                    Instruction::BeginCollective { mask, end } => {
+                        let mask = lane.registers[usize::from(mask)];
+                        self.cta.begin_collective(dispatch.warp, bit, mask, end)?;
+                    }
+                    Instruction::EndCollective => {
+                        self.cta
+                            .end_collective(dispatch.warp, bit, dispatch.pc + 1)?;
                     }
                     Instruction::SynchronizeWarp => {
                         self.cta
@@ -159,7 +209,7 @@ impl Grid {
                             &mut self.writes,
                             &mut self.cta.shared,
                         )? {
-                            self.cta.exit(dispatch.warp, bit);
+                            self.cta.exit(dispatch.warp, bit)?;
                         }
                     }
                 }
@@ -167,7 +217,7 @@ impl Grid {
             if self.cta.is_done() {
                 self.block += 1;
                 if self.block < self.blocks {
-                    self.cta.reset();
+                    self.cta.reset(self.entry);
                 }
             }
         }
@@ -176,17 +226,23 @@ impl Grid {
 
     fn instruction(&mut self, memory: &Memory, dispatch: Dispatch) -> io::Result<Decoded> {
         let pc = dispatch.pc;
-        let slot = self
-            .instructions
-            .get_mut(pc)
-            .ok_or_else(|| invalid("shader instruction address is outside the program window"))?;
-        if let Some(instruction) = *slot {
+        let entry_index = pc
+            .checked_sub(self.entry)
+            .filter(|&offset| offset < ENTRY_CACHE_INSTRUCTIONS);
+        let cached = match entry_index {
+            Some(offset) => self.entry_instructions[offset],
+            None => self.external_instructions.get(&pc).copied(),
+        };
+        if let Some(instruction) = cached {
             return Ok(instruction);
         }
-        let address = self
-            .program
-            .checked_add(pc as u64 * INSTRUCTION_BYTES)
-            .ok_or_else(|| invalid("shader address wraps"))?;
+        if entry_index.is_none() && self.external_instructions.len() == EXTERNAL_CACHE_INSTRUCTIONS
+        {
+            return Err(invalid("Shader exceeds external instruction limit"));
+        }
+        let address = (pc as u64)
+            .checked_mul(INSTRUCTION_BYTES)
+            .ok_or_else(|| invalid("Shader address wraps"))?;
         let mut bytes = [0; INSTRUCTION_BYTES as usize];
         memory.read(address, &mut bytes)?;
         let low = u64::from_le_bytes(bytes[..8].try_into().unwrap());
@@ -206,10 +262,15 @@ impl Grid {
         let instruction = Instruction::decode(low, high).inspect_err(|error| {
             log::debug!(
                 "Shader instruction at offset {:#x} was rejected: {error}",
-                pc * INSTRUCTION_BYTES as usize
+                (pc as i128 - self.entry as i128) * i128::from(INSTRUCTION_BYTES)
             );
         })?;
-        *slot = Some(instruction);
+        match entry_index {
+            Some(offset) => self.entry_instructions[offset] = Some(instruction),
+            None => {
+                self.external_instructions.insert(pc, instruction);
+            }
+        }
         Ok(instruction)
     }
 
@@ -469,6 +530,27 @@ fn shared_range(
     Ok(address..address + width)
 }
 
+fn instruction_index(address: u64) -> io::Result<usize> {
+    if !address.is_multiple_of(INSTRUCTION_BYTES) {
+        return Err(invalid("Unaligned shader branch target"));
+    }
+    usize::try_from(address / INSTRUCTION_BYTES)
+        .map_err(|_| invalid("Shader branch exceeds the execution address space"))
+}
+
+fn predicate_value(predicates: &[bool; 8], encoded: u8) -> bool {
+    predicates[usize::from(encoded & 7)] ^ (encoded & 8 != 0)
+}
+
+impl Addend {
+    fn value(self, registers: &[u32; 256]) -> u32 {
+        match self {
+            Self::Immediate(value) => value,
+            Self::Register(register) => registers[usize::from(register)],
+        }
+    }
+}
+
 impl Lane {
     fn enabled(&self, decoded: Decoded) -> bool {
         self.predicates[decoded.predicate] != decoded.inverted
@@ -568,21 +650,34 @@ impl Lane {
             }
             Instruction::Add3 {
                 dst,
-                operands,
-                carry,
+                left,
+                right,
+                third,
+                carry_in,
+                carry_out,
                 negated,
             } => {
-                let mut value = 0u64;
-                for (index, reg) in operands.into_iter().enumerate() {
-                    let value_at_register = registers[usize::from(reg)];
-                    value += u64::from(if negated & (1 << index) != 0 {
-                        value_at_register.wrapping_neg()
+                let operands = [
+                    registers[usize::from(left)],
+                    right.value(registers),
+                    registers[usize::from(third)],
+                ];
+                let mut sum = 0u64;
+                for (index, word) in operands.into_iter().enumerate() {
+                    let value = u64::from(word);
+                    sum += if negated & (1 << index) != 0 {
+                        (1u64 << 32) - value
                     } else {
-                        value_at_register
-                    });
+                        value
+                    };
                 }
-                registers[usize::from(dst)] = value as u32;
-                predicates[carry] = value >> 32 != 0;
+                sum += carry_in
+                    .into_iter()
+                    .map(|encoded| u64::from(predicate_value(predicates, encoded)))
+                    .sum::<u64>();
+                registers[usize::from(dst)] = sum as u32;
+                predicates[carry_out[0]] = sum >> 32 >= 1;
+                predicates[carry_out[1]] = sum >> 32 >= 2;
             }
             Instruction::AddUniform {
                 dst,
@@ -735,10 +830,13 @@ impl Lane {
                 immediate,
                 addend,
                 carry,
+                complement,
             } => {
+                let addend = registers[usize::from(addend)];
+                let addend = if complement { !addend } else { addend };
                 registers[usize::from(dst)] = registers[usize::from(src)]
                     .wrapping_mul(immediate)
-                    .wrapping_add(registers[usize::from(addend)])
+                    .wrapping_add(addend)
                     .wrapping_add(u32::from(predicates[carry]));
             }
             Instruction::ReadClusterBlock { dst, uniform: true } => {
@@ -763,6 +861,7 @@ impl Lane {
                 left,
                 right,
                 immediate,
+                third,
                 truth,
                 predicate,
             } => {
@@ -772,14 +871,39 @@ impl Lane {
                 } else {
                     registers[right as usize]
                 };
+                let c = registers[usize::from(third)];
                 let mut result = 0;
-                for (bit, (a, b)) in [(a, b), (a, !b), (!a, b), (!a, !b)].into_iter().enumerate() {
-                    if truth & (1 << (6 - 2 * bit)) != 0 {
-                        result |= a & b;
+                for index in 0..8 {
+                    if truth & (1 << index) != 0 {
+                        let a = if index & 4 == 0 { !a } else { a };
+                        let b = if index & 2 == 0 { !b } else { b };
+                        let c = if index & 1 == 0 { !c } else { c };
+                        result |= a & b & c;
                     }
                 }
                 registers[usize::from(dst)] = result;
                 predicates[predicate] = result != 0;
+            }
+            Instruction::PredicateLogic {
+                input,
+                output,
+                tables,
+                uniform_input,
+            } => {
+                let a = predicate_value(predicates, input[0]);
+                let b = predicate_value(predicates, input[1]);
+                let c = predicate_value(
+                    if uniform_input {
+                        uniform_predicates
+                    } else {
+                        predicates
+                    },
+                    input[2],
+                );
+                let index = (u8::from(a) << 2) | (u8::from(b) << 1) | u8::from(c);
+                for (destination, table) in output.into_iter().zip(tables) {
+                    predicates[destination] = table & (1 << index) != 0;
+                }
             }
             Instruction::Compare {
                 left,
@@ -853,36 +977,76 @@ impl Lane {
             Instruction::AddImmediate(dst, src, value) => {
                 registers[usize::from(dst)] = registers[usize::from(src)].wrapping_add(value);
             }
-            Instruction::AddCarry(dst, left, right, carry) => {
-                registers[usize::from(dst)] = registers[usize::from(left)]
-                    .wrapping_add(registers[usize::from(right)])
-                    .wrapping_add(u32::from(predicates[carry]));
-            }
-            Instruction::AddressAddRegisterHigh(dst, low, high, base, shift) => {
-                let value = u64::from(registers[usize::from(low)])
-                    | (u64::from(registers[usize::from(high)]) << 32);
-                registers[usize::from(dst)] =
-                    (((value << shift) >> 32) as u32).wrapping_add(registers[usize::from(base)]);
-            }
-            Instruction::AddImmediateCarry {
+            Instruction::AddressInteger {
                 dst,
-                src,
-                value,
-                carry,
+                low,
+                high,
+                base,
+                shift,
+                output_high,
+                signed,
+                carry_in,
+                carry_out,
             } => {
-                let (sum, overflow) = registers[usize::from(src)].overflowing_add(value);
-                registers[usize::from(dst)] = sum;
-                predicates[carry] = overflow;
+                let low = registers[usize::from(low)];
+                let source = if signed {
+                    i64::from(low as i32) as u64
+                } else {
+                    u64::from(low) | (u64::from(registers[usize::from(high)]) << 32)
+                };
+                let shifted = source << shift;
+                let value = if output_high {
+                    (shifted >> 32) as u32
+                } else {
+                    shifted as u32
+                };
+                let result = u64::from(value)
+                    + u64::from(registers[usize::from(base)])
+                    + u64::from(predicate_value(predicates, carry_in));
+                registers[usize::from(dst)] = result as u32;
+                predicates[carry_out] = result >> 32 != 0;
             }
-            Instruction::AddPredicate(dst, src, carry) => {
-                registers[usize::from(dst)] =
-                    registers[usize::from(src)].wrapping_add(u32::from(predicates[carry]));
+            Instruction::AddUniformImmediate(dst, src, value) => {
+                uniform[usize::from(dst)] = uniform[usize::from(src)].wrapping_add(value);
             }
-            Instruction::AddSignedHigh(dst, src, base, carry) => {
-                let extended = i64::from(registers[usize::from(src)] as i32) << 1;
-                registers[usize::from(dst)] = ((extended >> 32) as u32)
-                    .wrapping_add(registers[usize::from(base)])
-                    .wrapping_add(u32::from(predicates[carry]));
+            Instruction::Select {
+                dst,
+                left,
+                right,
+                condition,
+            } => {
+                registers[usize::from(dst)] = if predicate_value(predicates, condition) {
+                    registers[usize::from(left)]
+                } else {
+                    right.value(registers)
+                };
+            }
+            Instruction::SignedMinMax(dst, left, right, selector, uniform_right) => {
+                let left = registers[usize::from(left)] as i32;
+                let right = if uniform_right {
+                    uniform[usize::from(right)]
+                } else {
+                    registers[usize::from(right)]
+                } as i32;
+                let value = if predicate_value(predicates, selector) {
+                    left.min(right)
+                } else {
+                    left.max(right)
+                };
+                registers[usize::from(dst)] = value as u32;
+            }
+            Instruction::PredicatesToRegister(dst, src, mask) => {
+                let bits = predicates
+                    .iter()
+                    .enumerate()
+                    .fold(0u32, |bits, (index, &set)| bits | (u32::from(set) << index));
+                let mask = u32::from(mask);
+                registers[usize::from(dst)] = (registers[usize::from(src)] & !mask) | (bits & mask);
+            }
+            Instruction::AddPredicate(dst, src, carry, complement) => {
+                let value = registers[usize::from(src)];
+                let value = if complement { !value } else { value };
+                registers[usize::from(dst)] = value.wrapping_add(u32::from(predicates[carry]));
             }
             Instruction::ShiftLeftHighRegister(dst, low, high, shift) => {
                 let value = u64::from(registers[usize::from(low)])
@@ -907,16 +1071,26 @@ impl Lane {
                 right,
                 addend,
                 wide,
-                uniform: use_uniform,
+                uniform_addend,
+                uniform_right,
+                signed,
             } => {
                 let left = registers[usize::from(left)];
-                let right = registers[usize::from(right)];
+                let right = if uniform_right {
+                    uniform[usize::from(right)]
+                } else {
+                    registers[usize::from(right)]
+                };
                 if wide {
-                    let value =
-                        (u64::from(left) * u64::from(right)).wrapping_add(pair(registers, addend)?);
+                    let product = if signed {
+                        (i64::from(left as i32) * i64::from(right as i32)) as u64
+                    } else {
+                        u64::from(left) * u64::from(right)
+                    };
+                    let value = product.wrapping_add(pair(registers, addend)?);
                     set_pair(registers, dst, value)?;
                 } else {
-                    let addend = if use_uniform {
+                    let addend = if uniform_addend {
                         uniform[usize::from(addend)]
                     } else {
                         registers[usize::from(addend)]
@@ -929,10 +1103,15 @@ impl Lane {
             Instruction::Absolute(dst, src) => {
                 registers[usize::from(dst)] = (registers[usize::from(src)] as i32).unsigned_abs();
             }
-            Instruction::IntToFloatUp(dst, src) => {
-                let value = registers[usize::from(src)] as i32;
+            Instruction::IntToFloatUp(dst, src, signed) => {
+                let word = registers[usize::from(src)];
+                let value = if signed {
+                    f64::from(word as i32)
+                } else {
+                    f64::from(word)
+                };
                 let rounded = value as f32;
-                registers[usize::from(dst)] = if f64::from(rounded) < f64::from(value) {
+                registers[usize::from(dst)] = if f64::from(rounded) < value {
                     if rounded.is_sign_negative() {
                         rounded.to_bits() - 1
                     } else {
@@ -950,9 +1129,14 @@ impl Lane {
                     .recip()
                     .to_bits();
             }
-            Instruction::MultiplyHigh(dst, left, right, addend) => {
-                let product = u64::from(registers[usize::from(left)])
-                    * u64::from(registers[usize::from(right)]);
+            Instruction::MultiplyHigh(dst, left, right, addend, signed) => {
+                let left = registers[usize::from(left)];
+                let right = right.value(registers);
+                let product = if signed {
+                    (i64::from(left as i32) * i64::from(right as i32)) as u64
+                } else {
+                    u64::from(left) * u64::from(right)
+                };
                 registers[usize::from(dst)] =
                     ((product >> 32) as u32).wrapping_add(registers[usize::from(addend)]);
             }
@@ -972,10 +1156,6 @@ impl Lane {
                     }
                 });
                 registers[usize::from(dst)] = u32::from_le_bytes(bytes);
-            }
-            Instruction::AddressAddRegister(dst, src, base, shift) => {
-                registers[usize::from(dst)] = (registers[usize::from(src)] << shift)
-                    .wrapping_add(registers[usize::from(base)]);
             }
             Instruction::LoadShared {
                 dst,
@@ -1039,14 +1219,23 @@ impl Lane {
             Instruction::BlockBarrier { .. }
             | Instruction::Reconverge(_)
             | Instruction::SynchronizeWarp
-            | Instruction::BranchIfDivergent { .. } => {
+            | Instruction::BeginCollective { .. }
+            | Instruction::EndCollective
+            | Instruction::BranchIfDivergent { .. }
+            | Instruction::MoveToUniform(..) => {
                 unreachable!("block and warp synchronization is handled before scalar execution")
             }
-            Instruction::Branch(delta) => {
-                self.pc = self
-                    .pc
-                    .checked_add_signed(delta)
-                    .ok_or_else(|| invalid("shader branch target underflows"))?;
+            Instruction::JumpImmediate(address) => self.pc = instruction_index(address)?,
+            Instruction::JumpRegister(source) => {
+                self.pc = instruction_index(pair(registers, source)?)?
+            }
+            Instruction::Branch(delta, condition) => {
+                if predicate_value(predicates, condition) {
+                    self.pc = self
+                        .pc
+                        .checked_add_signed(delta)
+                        .ok_or_else(|| invalid("shader branch target underflows"))?;
+                }
             }
             Instruction::LoadGlobal {
                 dst,
@@ -1095,6 +1284,15 @@ impl Lane {
                 for (index, value) in registers[start..start + words].iter().enumerate() {
                     writes.stage(address + (index * 4) as u64, *value)?;
                 }
+            }
+            Instruction::ReduceAdd64 {
+                src,
+                address,
+                descriptor,
+                offset,
+            } => {
+                let address = global_address(registers, uniform, address, descriptor, offset, 8)?;
+                memory.add_video_u64(address, pair(registers, src)?)?;
             }
             Instruction::Exit => return Ok(true),
         }
