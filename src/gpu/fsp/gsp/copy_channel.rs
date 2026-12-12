@@ -430,9 +430,9 @@ impl CopyState {
             }
             0x064 => self.host_semaphore.payload = value,
             0x068 if value == 0 => {}
-            // A circular 32-bit acquire guards the memory operations in
-            // this push. If it is waiting, leave the FIFO entry unconsumed.
-            0x06c if value == 0x1003 && commands.is_empty() => {
+            // The host class defines bit 12 as the optional TSG switch.
+            // A waiting circular acquire leaves this FIFO entry unconsumed.
+            0x06c if matches!(value, 0x0003 | 0x1003) && commands.is_empty() => {
                 if self.host_semaphore.address == 0
                     || !self.host_semaphore.address.is_multiple_of(4)
                 {
