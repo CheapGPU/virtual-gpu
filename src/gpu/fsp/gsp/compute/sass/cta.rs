@@ -22,6 +22,14 @@ struct Reconvergence {
     arrived: u32,
 }
 
+struct WarpCollective {
+    participants: u32,
+    arrived: u32,
+    resume: [usize; WARP_THREADS],
+    body: (usize, usize),
+    executing: bool,
+}
+
 #[derive(Default)]
 struct Warp {
     ready: u32,
@@ -29,6 +37,7 @@ struct Warp {
     next_lane: u32,
     active_reconvergence: u32,
     reconvergence: [Reconvergence; BARRIERS + 1],
+    collective: Option<Box<WarpCollective>>,
 }
 
 #[derive(Default)]
@@ -49,11 +58,14 @@ pub(super) struct Cta {
 }
 
 impl Cta {
-    pub fn new(threads: u32, shared_bytes: usize) -> Self {
+    pub fn new(threads: u32, shared_bytes: usize, entry: usize) -> Self {
         let mut cta = Self {
-            lanes: std::iter::repeat_with(Lane::default)
-                .take(threads as usize)
-                .collect(),
+            lanes: std::iter::repeat_with(|| Lane {
+                pc: entry,
+                ..Lane::default()
+            })
+            .take(threads as usize)
+            .collect(),
             shared: vec![0; shared_bytes],
             warps: (0..threads.div_ceil(WARP_THREADS as u32))
                 .map(|index| {
@@ -75,9 +87,12 @@ impl Cta {
         cta
     }
 
-    pub fn reset(&mut self) {
+    pub fn reset(&mut self, entry: usize) {
         for lane in &mut self.lanes {
-            *lane = Lane::default();
+            *lane = Lane {
+                pc: entry,
+                ..Lane::default()
+            };
         }
         self.shared.fill(0);
         self.live = self.lanes.len() as u32;
@@ -202,6 +217,94 @@ impl Cta {
         self.synchronize_warp(warp_index, lane, ALL_WARP_LANES, pc)
     }
 
+    pub fn begin_collective(
+        &mut self,
+        warp_index: usize,
+        lane: u32,
+        mask: u32,
+        end: isize,
+    ) -> io::Result<()> {
+        let warp = &mut self.warps[warp_index];
+        let lane_index = lane.trailing_zeros() as usize;
+        let pc = self.lanes[warp_index * WARP_THREADS + lane_index].pc;
+        let after = pc
+            .checked_add_signed(end)
+            .filter(|&target| target > pc)
+            .ok_or_else(|| invalid("Invalid warp collective continuation"))?;
+        let participants = warp.live & mask;
+        if participants & lane == 0 {
+            self.lanes[warp_index * WARP_THREADS + lane_index].pc = after;
+            return Ok(());
+        }
+
+        let collective = warp.collective.get_or_insert_with(|| {
+            Box::new(WarpCollective {
+                participants,
+                arrived: 0,
+                resume: [0; WARP_THREADS],
+                body: (pc, after),
+                executing: false,
+            })
+        });
+        if collective.executing
+            || collective.participants != participants
+            || collective.arrived & lane != 0
+        {
+            return Err(invalid("Inconsistent warp collective participants"));
+        }
+        // Divergent paths may reach different copies of the collective.
+        // The last arrival supplies the body, while each lane keeps the
+        // continuation of the path it originally followed.
+        collective.body = (pc, after);
+        collective.resume[lane_index] = after;
+        collective.arrived |= lane;
+        warp.ready &= !lane;
+        self.resume_collective(warp_index);
+        Ok(())
+    }
+
+    fn resume_collective(&mut self, warp_index: usize) {
+        let warp = &mut self.warps[warp_index];
+        let Some(collective) = &mut warp.collective else {
+            return;
+        };
+        if !collective.executing && collective.arrived == collective.participants {
+            if collective.participants == 0 {
+                warp.collective = None;
+                return;
+            }
+            collective.executing = true;
+            collective.arrived = 0;
+            let mut lanes = collective.participants;
+            while lanes != 0 {
+                let lane = lanes.trailing_zeros() as usize;
+                lanes &= lanes - 1;
+                self.lanes[warp_index * WARP_THREADS + lane].pc = collective.body.0;
+            }
+            warp.ready |= collective.participants;
+        }
+    }
+
+    pub fn end_collective(&mut self, warp_index: usize, lane: u32, pc: usize) -> io::Result<()> {
+        let warp = &mut self.warps[warp_index];
+        let collective = warp
+            .collective
+            .as_mut()
+            .ok_or_else(|| invalid("Warp collective has no entry"))?;
+        if !collective.executing || collective.body.1 != pc || collective.participants & lane == 0 {
+            return Err(invalid("Invalid warp collective exit"));
+        }
+        let lane_index = lane.trailing_zeros() as usize;
+        self.lanes[warp_index * WARP_THREADS + lane_index].pc = collective.resume[lane_index];
+        warp.ready &= !lane;
+        collective.arrived |= lane;
+        if collective.arrived == collective.participants {
+            warp.ready |= collective.participants;
+            warp.collective = None;
+        }
+        Ok(())
+    }
+
     pub fn synchronize_warp(
         &mut self,
         warp: usize,
@@ -254,8 +357,14 @@ impl Cta {
         Ok(())
     }
 
-    pub fn exit(&mut self, warp: usize, bit: u32) {
-        let warp = &mut self.warps[warp];
+    pub fn exit(&mut self, warp_index: usize, bit: u32) -> io::Result<()> {
+        let warp = &mut self.warps[warp_index];
+        if let Some(collective) = &mut warp.collective {
+            if collective.executing && collective.participants & bit != 0 {
+                return Err(invalid("Lane exited during a warp collective"));
+            }
+            collective.participants &= !bit;
+        }
         warp.ready &= !bit;
         warp.live &= !bit;
         let mut reconvergence = warp.active_reconvergence;
@@ -265,6 +374,7 @@ impl Cta {
             warp.reconvergence[id].participating &= !bit;
             Self::release_warp(warp, id);
         }
+        self.resume_collective(warp_index);
         self.live -= 1;
         let mut barriers = self.active_barriers;
         while barriers != 0 {
@@ -272,6 +382,7 @@ impl Cta {
             barriers &= barriers - 1;
             self.release_barrier(id);
         }
+        Ok(())
     }
 
     fn release_barrier(&mut self, id: usize) {
@@ -292,7 +403,7 @@ mod tests {
 
     #[test]
     fn block_barrier_holds_lanes_until_the_other_warp_arrives() {
-        let mut block = Cta::new(33, 16);
+        let mut block = Cta::new(33, 16, 0);
         for index in 0..32 {
             block.synchronize_block(0, 1 << index, 0, None).unwrap();
         }
@@ -307,7 +418,7 @@ mod tests {
 
     #[test]
     fn divergent_warp_waits_for_every_participating_lane() {
-        let mut block = Cta::new(3, 0);
+        let mut block = Cta::new(3, 0, 0);
         let dispatch = block.dispatch().unwrap();
         let begin = Decoded {
             instruction: Instruction::BeginReconvergence { id: 0, offset: 3 },
@@ -320,11 +431,30 @@ mod tests {
         block.synchronize_warp(0, 1, 0, 4).unwrap();
         assert_ne!(block.dispatch().unwrap().lanes & 1, 1);
 
-        block.exit(0, 2);
+        block.exit(0, 2).unwrap();
         assert_eq!(block.dispatch().unwrap().lanes, 4);
         block.synchronize_warp(0, 4, 0, 4).unwrap();
         let resumed = block.dispatch().unwrap();
         assert_eq!(resumed.pc, 4);
         assert_eq!(resumed.lanes, 5);
+    }
+
+    #[test]
+    fn warp_collective_uses_one_body_and_restores_each_paths_pc() {
+        let mut block = Cta::new(2, 0, 0);
+        block.lanes[0].pc = 10;
+        block.lanes[1].pc = 20;
+        block.begin_collective(0, 1, 3, 3).unwrap();
+        assert_eq!(block.dispatch().unwrap().lanes, 2);
+        block.begin_collective(0, 2, 3, 4).unwrap();
+        let body = block.dispatch().unwrap();
+        assert_eq!(body.pc, 20);
+        assert_eq!(body.lanes, 3);
+
+        block.end_collective(0, 1, 24).unwrap();
+        assert_eq!(block.dispatch().unwrap().lanes, 2);
+        block.end_collective(0, 2, 24).unwrap();
+        assert_eq!(block.lanes[0].pc, 13);
+        assert_eq!(block.lanes[1].pc, 24);
     }
 }

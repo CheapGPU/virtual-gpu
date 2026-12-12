@@ -358,6 +358,26 @@ impl Bar2 {
         self.write_accesses(accesses, buffer, dma)
     }
 
+    pub(crate) fn add_virtual_video_u64(
+        &self,
+        directory: VirtualDirectory,
+        address: u64,
+        value: u64,
+        dma: &DmaMappings,
+    ) -> io::Result<()> {
+        let accesses = self.accesses(directory, address, 8, true, dma)?;
+        let [(Address::Video(physical), 8)] = accesses.as_slice() else {
+            return Err(invalid("GPU-scope reduction needs local video memory"));
+        };
+        // The owning GPU worker serializes this read and write with every
+        // operation in the same device scope.
+        let mut bytes = [0; 8];
+        self.framebuffer.read_exact_at(&mut bytes, *physical)?;
+        let result = u64::from_le_bytes(bytes).wrapping_add(value);
+        self.framebuffer
+            .write_all_at(&result.to_le_bytes(), *physical)
+    }
+
     fn write_accesses(
         &self,
         accesses: Vec<(Address, usize)>,
