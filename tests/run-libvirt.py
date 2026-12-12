@@ -48,21 +48,21 @@ def start_device(stack, work, gpu_binary, sockets, arguments):
         time.sleep(0.05)
 
 
-def prepare_disks(work, image, script, arguments):
+def prepare_disks(work, image, script, arguments, extra_files=()):
     subprocess.run(
         ["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2",
          "-b", image, "guest.qcow2", "8G"],
         cwd=work,
         check=True,
     )
-    guest_script = (ROOT / "tests" / script).read_text()
     script_path = f"/root/{script}"
     command = shlex.join(["sh", script_path, *arguments])
     mirror = [{"arches": ["default"], "uri": UBUNTU_ARCHIVE}]
     config = {
         "apt": {"primary": mirror, "security": mirror},
         "write_files": [
-            {"path": script_path, "content": guest_script},
+            {"path": f"/root/{file}", "content": (ROOT / "tests" / file).read_text()}
+            for file in (script, *extra_files)
         ],
         "runcmd": [
             f"{command}; rc=$?; "
@@ -91,7 +91,8 @@ def run(work, image, gpu_binary, identity, model, driver):
     elif model == "ls10":
         prepare_disks(work, image, "nvidia-nvswitch-guest.sh", [])
     elif driver:
-        prepare_disks(work, image, "nvidia-driver-guest.sh", [model])
+        extra_files = ("nvidia-cuda-guest.py",) if model == "gb102" else ()
+        prepare_disks(work, image, "nvidia-driver-guest.sh", [model], extra_files)
     else:
         prepare_disks(work, image, "libvirt-guest.sh",
                       [*identity, "gb202" if model == "gb202" else "generic"])

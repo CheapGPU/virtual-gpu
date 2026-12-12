@@ -32,3 +32,12 @@ if [ "$result" -ne 0 ] || ! printf '%s\n' "$devices" |
     printf 'Expected the stock NVIDIA driver to list %s\n' "$expected" >&2
     exit 1
 fi
+
+if [ "$1" = gb102 ]; then
+    result=0
+    timeout --kill-after=5 90 python3 -u /root/nvidia-cuda-guest.py || result=$?
+    if [ "$result" -ne 0 ]; then
+        dmesg --color=never | tail -70
+        exit "$result"
+    fi
+fi
