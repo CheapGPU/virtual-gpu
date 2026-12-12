@@ -33,6 +33,7 @@ struct QmdLayout {
     grid_dimensions: usize,
     thread_dimensions: usize,
     thread_depth_bits: usize,
+    shared_memory: (usize, usize, u8),
     constant_valid: usize,
     constant_address: usize,
 }
@@ -52,6 +53,7 @@ const QMD_4_1: QmdLayout = QmdLayout {
     grid_dimensions: 1024,
     thread_dimensions: 1152,
     thread_depth_bits: 8,
+    shared_memory: (584, 18, 0),
     constant_valid: 416,
     constant_address: 1536,
 };
@@ -77,6 +79,7 @@ const QMD_5_0: QmdLayout = QmdLayout {
     grid_dimensions: 1248,
     thread_dimensions: 1088,
     thread_depth_bits: 8,
+    shared_memory: (1152, 11, 7),
     constant_valid: 1856,
     constant_address: 1344,
 };
@@ -230,7 +233,9 @@ impl Qmd {
         }
         let mut constants = vec![0; length];
         memory.read(address, &mut constants)?;
-        sass::Grid::new(program, constants, blocks, threads)
+        let (shared_start, shared_width, shared_shift) = layout.shared_memory;
+        let shared = (self.bits(shared_start, shared_width) as usize) << shared_shift;
+        sass::Grid::new(program, constants, blocks, threads, shared)
     }
 }
 
@@ -466,7 +471,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resumable_shader_checks_stores_and_releases_only_after_publication() {
+    fn resumable_shader_validates_and_orders_stores_and_releases() {
         let backing = 0x20_0000;
         let framebuffer = File::from(memfd_create("gpu-qmd", MemfdFlags::CLOEXEC).unwrap());
         framebuffer
@@ -576,6 +581,33 @@ mod tests {
             .unwrap());
         assert_eq!(read_word(0x7000), 92);
         assert_eq!(read_word(0x7004), 93);
+        assert_eq!(read_word(0x8000), 7);
+
+        // A system-scope store becomes visible while the grid is still
+        // executing. Ordinary stores remain staged until it can retire.
+        shader[4 * 16 + 8..4 * 16 + 12].copy_from_slice(&0x0c11_5900u32.to_le_bytes());
+        memory.write(0x5000, &shader).unwrap();
+        memory.write(0x6000, &0x7008u64.to_le_bytes()).unwrap();
+        memory.write(0x6008, &0x700cu64.to_le_bytes()).unwrap();
+        memory.write(0x8000, &0u32.to_le_bytes()).unwrap();
+        let mut visible = Execution::scheduled(0x3000);
+        assert!(!visible
+            .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 6)
+            .unwrap());
+        assert_eq!(read_word(0x7008), 0);
+        assert!(!visible
+            .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 1)
+            .unwrap());
+        assert!(!visible
+            .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 2)
+            .unwrap());
+        assert_eq!(read_word(0x7008), 92);
+        assert_eq!(read_word(0x700c), 0);
+        assert_eq!(read_word(0x8000), 0);
+        assert!(visible
+            .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 32)
+            .unwrap());
+        assert_eq!(read_word(0x700c), 93);
         assert_eq!(read_word(0x8000), 7);
     }
 }
