@@ -89,6 +89,32 @@ impl Mailbox {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "BAR2 has no GSP directory"))
     }
 
+    pub(crate) fn read_bar1(
+        &self,
+        offset: u64,
+        data: &mut [u8],
+        dma: &DmaMappings,
+    ) -> io::Result<()> {
+        if let Some(gsp) = self.gsp.as_ref().filter(|gsp| gsp.is_running()) {
+            gsp.bar2().read_bar1(offset, data, dma)
+        } else {
+            data.fill(0);
+            Ok(())
+        }
+    }
+
+    pub(crate) fn write_bar1(
+        &mut self,
+        offset: u64,
+        data: &[u8],
+        dma: &DmaMappings,
+    ) -> io::Result<()> {
+        if let Some(gsp) = self.gsp.as_mut().filter(|gsp| gsp.is_running()) {
+            gsp.write_bar1(offset, data, dma)?;
+        }
+        Ok(())
+    }
+
     pub fn read(&mut self, offset: u64) -> Option<u32> {
         Some(match offset {
             // The modeled mailbox is ready after reset. FMC authentication

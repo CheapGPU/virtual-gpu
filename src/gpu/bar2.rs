@@ -15,6 +15,11 @@ const PAGE: u64 = 4096;
 pub(crate) const RESERVED_SIZE: u64 = 2 * 1024 * 1024;
 pub(crate) const DIRECTORY_BASE: u64 = NVIDIA_FRAMEBUFFER_SIZE - RESERVED_SIZE;
 pub(crate) const DIRECTORY_SHIFT: u64 = 56;
+// BAR1 and BAR2 use separate roots inside GSP's reserved framebuffer.
+pub(crate) const BAR1_DIRECTORY_BASE: u64 = DIRECTORY_BASE + PAGE;
+// GB100 dev_vm.h defines this offset in the virtual-function register window.
+const BAR1_DOORBELL: u64 = 0x0003_0090;
+const MESSAGE_KIND: u64 = 0xf;
 pub(crate) const RPC_BAR_TYPE: u32 = 1;
 
 const APERTURE_SHIFT: u32 = 1;
@@ -30,6 +35,7 @@ pub(crate) struct Bar2 {
 enum Address {
     Video(u64),
     System(u64),
+    Register(u64),
 }
 
 impl Address {
@@ -37,6 +43,7 @@ impl Address {
         match self {
             Self::Video(address) => Self::Video(address + bytes),
             Self::System(address) => Self::System(address + bytes),
+            Self::Register(address) => Self::Register(address + bytes),
         }
     }
 }
@@ -45,6 +52,7 @@ impl Address {
 pub(crate) struct VirtualDirectory {
     address: Address,
     shift: u8,
+    register_mappings: bool,
 }
 
 impl VirtualDirectory {
@@ -54,7 +62,19 @@ impl VirtualDirectory {
         } else {
             Address::Video(base)
         };
-        Self { address, shift }
+        Self {
+            address,
+            shift,
+            register_mappings: false,
+        }
+    }
+
+    fn bar1() -> Self {
+        Self {
+            address: Address::Video(BAR1_DIRECTORY_BASE),
+            shift: DIRECTORY_SHIFT as u8,
+            register_mappings: true,
+        }
     }
 
     fn limit(self) -> u64 {
@@ -111,7 +131,31 @@ impl Bar2 {
         Ok(VirtualDirectory {
             address: Self::directory(self.root()?, PAGE)?,
             shift: 47,
+            register_mappings: false,
         })
+    }
+
+    pub(crate) fn read_bar1(
+        &self,
+        offset: u64,
+        buffer: &mut [u8],
+        dma: &DmaMappings,
+    ) -> io::Result<()> {
+        self.read_virtual(VirtualDirectory::bar1(), offset, buffer, dma)
+    }
+
+    pub(crate) fn write_bar1(
+        &self,
+        offset: u64,
+        buffer: &[u8],
+        dma: &DmaMappings,
+    ) -> io::Result<Option<u32>> {
+        let accesses = self.accesses(VirtualDirectory::bar1(), offset, buffer.len(), true, dma)?;
+        if let [(Address::Register(BAR1_DOORBELL), 4)] = accesses.as_slice() {
+            return Ok(Some(u32::from_le_bytes(buffer.try_into().unwrap())));
+        }
+        self.write_accesses(accesses, buffer, dma)?;
+        Ok(None)
     }
 
     pub(crate) fn read_framebuffer(&self, address: u64, buffer: &mut [u8]) -> io::Result<()> {
@@ -153,9 +197,33 @@ impl Bar2 {
         size: usize,
         dma: &DmaMappings,
     ) -> io::Result<()> {
-        for (target, length) in self.accesses(directory, address, size, true, dma)? {
-            if let Address::Video(base) = target {
-                Self::check_virtual_range(base, length, DIRECTORY_BASE)?;
+        self.check_virtual_access(directory, address, size, true, dma)
+    }
+
+    pub(crate) fn check_virtual_read(
+        &self,
+        directory: VirtualDirectory,
+        address: u64,
+        size: usize,
+        dma: &DmaMappings,
+    ) -> io::Result<()> {
+        self.check_virtual_access(directory, address, size, false, dma)
+    }
+
+    fn check_virtual_access(
+        &self,
+        directory: VirtualDirectory,
+        address: u64,
+        size: usize,
+        write: bool,
+        dma: &DmaMappings,
+    ) -> io::Result<()> {
+        for (target, length) in self.accesses(directory, address, size, write, dma)? {
+            match target {
+                Address::Video(base) => Self::check_virtual_range(base, length, DIRECTORY_BASE)?,
+                Address::System(base) if !write => dma.check_read(base, length)?,
+                Address::System(_) => {}
+                Address::Register(_) => return Err(invalid("GPU DMA cannot access registers")),
             }
         }
         Ok(())
@@ -173,6 +241,8 @@ impl Bar2 {
             match destination {
                 Address::Video(address) => self.framebuffer.read_exact_at(segment, address)?,
                 Address::System(address) => dma.read_exact(address, segment)?,
+                Address::Register(BAR1_DOORBELL) if count == 4 => segment.fill(0),
+                Address::Register(_) => return Err(invalid("Unsupported BAR1 register read")),
             }
             buffer = remainder;
         }
@@ -183,14 +253,31 @@ impl Bar2 {
         &self,
         directory: VirtualDirectory,
         offset: u64,
+        buffer: &[u8],
+        dma: &DmaMappings,
+    ) -> io::Result<()> {
+        let accesses = self.accesses(directory, offset, buffer.len(), true, dma)?;
+        self.write_accesses(accesses, buffer, dma)
+    }
+
+    fn write_accesses(
+        &self,
+        accesses: Vec<(Address, usize)>,
         mut buffer: &[u8],
         dma: &DmaMappings,
     ) -> io::Result<()> {
-        for (destination, count) in self.accesses(directory, offset, buffer.len(), true, dma)? {
+        if accesses
+            .iter()
+            .any(|(address, _)| matches!(address, Address::Register(_)))
+        {
+            return Err(invalid("Unsupported BAR1 register write"));
+        }
+        for (destination, count) in accesses {
             let (segment, remainder) = buffer.split_at(count);
             match destination {
                 Address::Video(address) => self.framebuffer.write_all_at(segment, address)?,
                 Address::System(address) => dma.write_all(address, segment)?,
+                Address::Register(_) => unreachable!(),
             }
             buffer = remainder;
         }
@@ -255,7 +342,7 @@ impl Bar2 {
         while shift > 21 {
             let entry = self.read_entry(table.offset(((offset >> shift) & 511) * 8), dma)?;
             if shift == 29 && entry & LEAF != 0 {
-                return Self::page(entry, 1 << 29);
+                return Self::page(entry, 1 << 29, directory.register_mappings);
             }
             table = Self::directory(entry, PAGE)?;
             shift -= if shift == 29 { 8 } else { 9 };
@@ -263,7 +350,7 @@ impl Bar2 {
         let dual = table.offset(((offset >> 21) & 255) * 16);
         let big_directory = self.read_entry(dual, dma)?;
         if big_directory & LEAF != 0 {
-            return Self::page(big_directory, 1 << 21);
+            return Self::page(big_directory, 1 << 21, directory.register_mappings);
         }
 
         let small_directory = self.read_entry(dual.offset(8), dma)?;
@@ -271,14 +358,14 @@ impl Bar2 {
             let small_table = Self::directory(small_directory, PAGE)?;
             let entry = self.read_entry(small_table.offset(((offset >> 12) & 511) * 8), dma)?;
             if entry & LEAF != 0 {
-                return Self::page(entry, PAGE);
+                return Self::page(entry, PAGE, directory.register_mappings);
             }
         }
 
         // A dual PDE can also point to a 64 KiB page table.
         let big_table = Self::directory(big_directory, 256)?;
         let entry = self.read_entry(big_table.offset(((offset >> 16) & 31) * 8), dma)?;
-        Self::page(entry, 1 << 16)
+        Self::page(entry, 1 << 16, directory.register_mappings)
     }
 
     fn read_entry(&self, address: Address, dma: &DmaMappings) -> io::Result<u64> {
@@ -289,6 +376,7 @@ impl Bar2 {
                 self.framebuffer.read_exact_at(&mut bytes, address)?;
             }
             Address::System(address) => dma.read_exact(address, &mut bytes)?,
+            Address::Register(_) => return Err(invalid("GPU directory cannot point to registers")),
         }
         Ok(u64::from_le_bytes(bytes))
     }
@@ -305,16 +393,17 @@ impl Bar2 {
         }
     }
 
-    fn page(entry: u64, size: u64) -> io::Result<Page> {
+    fn page(entry: u64, size: u64, register_mappings: bool) -> io::Result<Page> {
         let address = entry & ADDRESS_MASK & !(PAGE - 1);
         let kind = (entry >> 8) & 0xf;
-        if entry & LEAF == 0 || !matches!(kind, 0 | 6) || !address.is_multiple_of(size) {
+        if entry & LEAF == 0 || !address.is_multiple_of(size) {
             return Err(invalid("Invalid BAR2 page entry"));
         }
-        let base = match aperture(entry) {
-            0 => Address::Video(address),
-            2 | 3 => Address::System(address),
-            _ => return Err(invalid("Unsupported BAR2 page aperture")),
+        let base = match (kind, aperture(entry)) {
+            (0 | 6, 0) => Address::Video(address),
+            (0 | 6, 2 | 3) => Address::System(address),
+            (MESSAGE_KIND, 2 | 3) if register_mappings => Address::Register(address),
+            _ => return Err(invalid("Unsupported GPU page kind or aperture")),
         };
         // In GMMU v3's valid PTE PCF, bit 2 requests read-only access.
         let writable = entry & (1 << 5) == 0;
@@ -350,6 +439,52 @@ mod tests {
     use vfio_user::DmaMapFlags;
 
     use super::*;
+
+    #[test]
+    fn bar1_routes_only_the_mapped_register_and_preserves_framebuffer_contents() {
+        let framebuffer = File::from(memfd_create("bar1-test", MemfdFlags::CLOEXEC).unwrap());
+        framebuffer.set_len(NVIDIA_FRAMEBUFFER_SIZE).unwrap();
+        let bar2 = Bar2::new(framebuffer);
+        let dma = DmaMappings::default();
+        for (address, entry) in [
+            (BAR1_DIRECTORY_BASE, 0x1002u64),
+            (0x1000, 0x2002),
+            (0x2000, 0x3002),
+            (0x3000, 0x4002),
+            (0x4008, 0x5002),
+            (0x5000, 0x6001),
+            (0x5008, 0x30000 | (MESSAGE_KIND << 8) | 5),
+        ] {
+            bar2.write_framebuffer(address, &entry.to_le_bytes())
+                .unwrap();
+        }
+        assert_eq!(bar2.write_bar1(0x8c, b"USER", &dma).unwrap(), None);
+        let mut bytes = [0; 4];
+        bar2.read_framebuffer(0x608c, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"USER");
+        bar2.read_framebuffer(0x8c, &mut bytes).unwrap();
+        assert_eq!(bytes, [0; 4]);
+
+        let token = 0x0001_0003u32;
+        assert_eq!(
+            bar2.write_bar1(0x1090, &token.to_le_bytes(), &dma).unwrap(),
+            Some(token),
+        );
+        assert!(bar2.write_bar1(0x1094, &token.to_le_bytes(), &dma).is_err());
+        bar2.write_framebuffer(
+            0x5008,
+            &(0x30000u64 | (MESSAGE_KIND << 8) | 0x25).to_le_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            bar2.write_bar1(0x1090, &token.to_le_bytes(), &dma)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied,
+        );
+        bar2.read_framebuffer(0x30090, &mut bytes).unwrap();
+        assert_eq!(bytes, [0; 4]);
+    }
 
     #[test]
     fn translates_bar2_to_framebuffer_and_guest_dma() {

@@ -356,7 +356,7 @@ impl Hgx {
         match self {
             Self::H100 => Model::Gh100,
             Self::B200 => Model::Gb100,
-            Self::B300 => Model::Gb102,
+            Self::B300 => Model::Gb110,
         }
     }
 

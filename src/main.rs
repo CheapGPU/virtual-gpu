@@ -124,8 +124,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         ),
         [flag, socket] if flag == "--gb102" => (
             socket,
-            Profile::Nvidia(Model::Gb102),
-            Model::Gb102.identity(),
+            Profile::Nvidia(Model::Gb110),
+            Model::Gb110.identity(),
         ),
         [flag, directory] if flag == "--hgx-h100" => {
             return run_hgx(Path::new(directory), Hgx::H100);

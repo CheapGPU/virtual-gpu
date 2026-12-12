@@ -89,7 +89,7 @@ impl BootInputs {
             Model::Gb202 => {
                 CotRequest::decode(payload, 2)?.read_inputs(dma, &GB202_FMC_IMAGES, verify_p384)
             }
-            Model::Gb100 | Model::Gb102 => {
+            Model::Gb100 | Model::Gb110 => {
                 CotRequest::decode(payload, 2)?.read_inputs(dma, &gb100::IMAGES, verify_p384)
             }
             Model::Gh100 => {
