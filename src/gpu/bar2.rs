@@ -259,10 +259,49 @@ impl Bar2 {
         &self,
         directory: VirtualDirectory,
         offset: u64,
+        buffer: &mut [u8],
+        dma: &DmaMappings,
+    ) -> io::Result<()> {
+        let accesses = self.accesses(directory, offset, buffer.len(), false, dma)?;
+        self.read_accesses(accesses, buffer, dma)
+    }
+
+    pub(crate) fn copy_virtual(
+        &self,
+        directory: VirtualDirectory,
+        source: u64,
+        destination: u64,
+        length: usize,
+        dma: &DmaMappings,
+    ) -> io::Result<()> {
+        let source = self.accesses(directory, source, length, false, dma)?;
+        let destination = self.accesses(directory, destination, length, true, dma)?;
+        let nvlink = !source.is_empty()
+            && source
+                .iter()
+                .all(|(address, _)| matches!(address, Address::Peer { .. }))
+            && destination
+                .iter()
+                .all(|(address, _)| matches!(address, Address::Video(_)));
+        // Read the source first so aliased GPU mappings copy correctly.
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(length).map_err(io::Error::other)?;
+        bytes.resize(length, 0);
+        self.read_accesses(source, &mut bytes, dma)?;
+        self.write_accesses(destination, &bytes, dma)?;
+        if nvlink {
+            log::debug!(target: "virtual_gpu::nvlink_copy", "NVLINK_COPY_BYTES={length}");
+        }
+        Ok(())
+    }
+
+    fn read_accesses(
+        &self,
+        accesses: Vec<(Address, usize)>,
         mut buffer: &mut [u8],
         dma: &DmaMappings,
     ) -> io::Result<()> {
-        for (destination, count) in self.accesses(directory, offset, buffer.len(), false, dma)? {
+        for (destination, count) in accesses {
             let (segment, remainder) = buffer.split_at_mut(count);
             match destination {
                 Address::Video(address) => self.framebuffer.read_exact_at(segment, address)?,

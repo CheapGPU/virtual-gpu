@@ -12,8 +12,9 @@ The `driver` test boots one Ubuntu 26.04 VM and installs the stock NVIDIA
 580.196.07 driver. It checks `nvidia-smi -L` for GPU models and opens
 `/dev/nvidia-nvswitch0` for LS10. The [HGX H100](docs/nvswitch.md#hgx-h100)
 and [HGX B200 and B300](docs/nvswitch.md#hgx-b200-and-b300) tests run NVIDIA
-Fabric Manager with eight GPUs in one VM. The `hgx-b200` test also runs a CUDA
-kernel that reads another GPU's memory through NVLink. The [CX7 Bridge test](docs/cx7-bridge.md) uses the stock Linux `mlx5`
+Fabric Manager with eight GPUs in one VM. The `hgx-b200` test also checks a CUDA
+kernel's peer reads and asynchronous copies through the NVLink copy engine.
+The [CX7 Bridge test](docs/cx7-bridge.md) uses the stock Linux `mlx5`
 drivers to expose an InfiniBand management port. It checks that the NVIDIA
 Fabric Manager startup precheck recognizes it and that NVLSM discovers and
 programs the virtual switch. The test reads the forwarding entries back

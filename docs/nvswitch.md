@@ -70,6 +70,11 @@ that reads directly from a GPU 0 allocation. It checks every element of the
 vector-add result in GPU 1 memory for two input patterns. The model supports
 NVLink peer reads within the registered fabric partition.
 
+The same test copies memory from GPU 0 into GPU 1 with `cuMemcpyPeerAsync` on
+a GPU 1 stream. It compares every byte of the destination, including a guard
+after the shorter transfer, and checks the device model's copy-engine trace
+for the NVLink transfers.
+
 For a custom QEMU setup, run `build/virtual-gpu` with `--hgx-b200` or
 `--hgx-b300` and an existing socket directory. Attach `card1.sock` through `card8.sock` as the
 GPUs and `card9.sock` and `card10.sock` as the CX7 Bridge functions, each

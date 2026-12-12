@@ -857,14 +857,7 @@ impl CopyCommand {
                 source,
                 destination,
                 length,
-            } => {
-                // Read the source first so aliased GPU mappings copy correctly.
-                let mut bytes = Vec::new();
-                bytes.try_reserve_exact(length).map_err(io::Error::other)?;
-                bytes.resize(length, 0);
-                bar2.read_virtual(directory, source, &mut bytes, dma)?;
-                bar2.write_virtual(directory, destination, &bytes, dma)
-            }
+            } => bar2.copy_virtual(directory, source, destination, length, dma),
             Self::Fill {
                 destination,
                 value,

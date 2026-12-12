@@ -20,6 +20,7 @@ pub(super) const ACTIVE_LINKS_PER_IOCTRL: u32 = 0x2080_0ac7;
 pub(super) const TOTAL_LINKS_PER_IOCTRL: u32 = 0x2080_0ac8;
 pub(super) const PROGRAM_BUFFER_READY: u32 = 0x2080_0a64;
 pub(super) const UPDATE_CONFIG: u32 = 0x2080_0a78;
+const GET_MAX_HSHUBS_PER_SHIM: u32 = 0x2080_0a79;
 pub(super) const UPDATE_PEER_LINK_MASK: u32 = 0x2080_0a7d;
 pub(super) const PROGRAM_LINK_SPEED: u32 = 0x2080_0a8f;
 pub(super) const ARE_LINKS_TRAINED: u32 = 0x2080_0a90;
@@ -75,7 +76,10 @@ pub(super) fn size(command: u32) -> Option<usize> {
         UPDATE_LINK_CONNECTION => Some(40),
         POST_TOPOLOGY_LINKS => Some(8),
         REMOTE_LOCAL_SID => Some(32),
-        ACTIVE_LINKS_PER_IOCTRL | TOTAL_LINKS_PER_IOCTRL | POST_SETUP_NVLINK_PEER => Some(4),
+        ACTIVE_LINKS_PER_IOCTRL
+        | TOTAL_LINKS_PER_IOCTRL
+        | POST_SETUP_NVLINK_PEER
+        | GET_MAX_HSHUBS_PER_SHIM => Some(4),
         ARE_LINKS_TRAINED => Some(72),
         PROGRAM_LINK_SPEED => Some(12),
         PROGRAM_BUFFER_READY | UPDATE_PEER_LINK_MASK => Some(16),
@@ -379,6 +383,7 @@ pub(super) fn encode(
             // The model groups its NVLink ports behind one high-speed hub (ID 0).
             put_word(response, 0, word(request, 0));
         }
+        GET_MAX_HSHUBS_PER_SHIM => put_word(response, 0, 1),
         GET_LINK_AND_CLOCK_INFO => {
             response[..24].copy_from_slice(&request[..24]);
             response[28] = request[28];
