@@ -2,8 +2,11 @@
 
 use std::fs::File;
 use std::io::{self, Write};
+use std::sync::Arc;
 
-use super::{GpuEndpoint, SwitchEndpoint};
+use crate::gpu::bar2::DIRECTORY_BASE;
+
+use super::{GpuEndpoint, Hgx, SwitchEndpoint};
 
 const PACKET_BYTES: usize = 256; // nvlink_inband_drv_header.h transfer size.
 const PROBE_REQ_SIZE: usize = 105;
@@ -18,6 +21,22 @@ pub(super) struct GpuInband {
     outstanding: Option<(u64, u8, u8)>,
     response: Option<Vec<u8>>,
     nvle_lids: Option<(u32, u16)>,
+    framebuffer: Option<Arc<File>>,
+    active_peer_ids: u32,
+    peer_window: Option<PeerWindow>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FabricPartition {
+    cluster: [u8; 16],
+    partition: u16,
+    clique: u32,
+}
+
+struct PeerWindow {
+    group: FabricPartition,
+    base: u64,
+    size: u64,
 }
 
 #[derive(Default)]
@@ -52,6 +71,69 @@ fn pending_groups(ports: u64) -> u16 {
 }
 
 impl GpuEndpoint {
+    pub(crate) fn attach_framebuffer(&self, framebuffer: Arc<File>) {
+        if matches!(self.board.layout, Hgx::B200) {
+            self.board.inband_gpus[usize::from(self.module)]
+                .lock()
+                .unwrap()
+                .framebuffer = Some(framebuffer);
+        }
+    }
+
+    pub(crate) fn set_active_peer_ids(&self, mask: u32) {
+        self.board.inband_gpus[usize::from(self.module)]
+            .lock()
+            .unwrap()
+            .active_peer_ids = mask;
+    }
+
+    pub(crate) fn with_peer_framebuffer<T>(
+        &self,
+        peer_id: u8,
+        address: u64,
+        length: usize,
+        access: impl FnOnce(&File, u64) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let error = || {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "No active NVLink peer window",
+            )
+        };
+        let group = {
+            let source = self.board.inband_gpus[usize::from(self.module)]
+                .lock()
+                .unwrap();
+            if source.active_peer_ids & (1 << peer_id) == 0 || self.trained_links() == 0 {
+                return Err(error());
+            }
+            source.peer_window.as_ref().ok_or_else(error)?.group
+        };
+        for module in 0..super::GPU_COUNT {
+            if module == usize::from(self.module) {
+                continue;
+            }
+            let target = self.board.gpu(module);
+            if !self.shares_trained_switch(&target) {
+                continue;
+            }
+            let target = self.board.inband_gpus[module].lock().unwrap();
+            let (Some(window), Some(framebuffer)) = (&target.peer_window, &target.framebuffer)
+            else {
+                continue;
+            };
+            if let Some(offset) = address.checked_sub(window.base).filter(|offset| {
+                window.group == group
+                    && offset
+                        .checked_add(length as u64)
+                        .is_some_and(|end| end <= window.size)
+            }) {
+                return access(framebuffer, offset);
+            }
+        }
+        Err(error())
+    }
+
     pub(crate) fn start_probe(&self, pci: u64, uuid: [u8; 16], bw_mode: u8) -> bool {
         let link_mask = self.trained_links();
         let Some(&(switch, port)) = self.board.layout.ports()[usize::from(self.module)]
@@ -68,6 +150,7 @@ impl GpuEndpoint {
         probe.outstanding = Some((request_id, switch, port));
         probe.response = None;
         probe.nvle_lids = None;
+        probe.peer_window = None;
         let mut wire = vec![0u8; PROBE_REQ_SIZE];
         // nvlink_inband_msg.h defines a packed header followed by the GPU probe.
         wire[..2].copy_from_slice(&MAGIC.to_le_bytes());
@@ -103,6 +186,8 @@ impl GpuEndpoint {
             .unwrap();
         probe.response = None;
         probe.nvle_lids = None;
+        probe.peer_window = None;
+        probe.active_peer_ids = 0;
         if let Some((_, switch, port)) = probe.outstanding.take() {
             let mut state = self.board.inband_switches[usize::from(switch)]
                 .lock()
@@ -173,6 +258,22 @@ impl GpuEndpoint {
         state.pending &= !(1 << port);
         probe.outstanding = None;
         probe.nvle_lids = lids;
+        if status == 0 && lids.is_some() && probe.framebuffer.is_some() {
+            // The in-band registration response supplies the address span routed by NVLSM.
+            let base = u64::from_le_bytes(body[38..46].try_into().unwrap());
+            let size = u64::from_le_bytes(body[46..54].try_into().unwrap()).min(DIRECTORY_BASE);
+            if size != 0 && base.checked_add(size).is_some() {
+                probe.peer_window = Some(PeerWindow {
+                    group: FabricPartition {
+                        cluster: body[20..36].try_into().unwrap(),
+                        partition: u16::from_le_bytes(body[36..38].try_into().unwrap()),
+                        clique: u32::from_le_bytes(body[74..78].try_into().unwrap()),
+                    },
+                    base,
+                    size,
+                });
+            }
+        }
         probe.response = Some(packet);
         true
     }
@@ -286,7 +387,8 @@ impl SwitchEndpoint {
 mod tests {
     use super::*;
     use crate::fabric::{HgxFabric, GPU_LINK_MASK};
-    use std::sync::Arc;
+    use rustix::fs::{memfd_create, MemfdFlags};
+    use std::os::unix::fs::FileExt;
 
     #[test]
     fn routes_a_reply_only_to_the_current_gpu_probe() {
@@ -310,5 +412,54 @@ mod tests {
         gpu.stop_probe();
         assert_eq!(switch.pending_inband_ports(), 0);
         assert!(switch.receive_probe(36).is_none());
+    }
+
+    #[test]
+    fn peer_reads_follow_the_registered_vram_window() {
+        let board = Arc::new(HgxFabric::new(Hgx::B200));
+        board.switch(0).set_ready(true);
+        let source = board.gpu(0);
+        let target = board.gpu(1);
+        let outside_partition = board.gpu(2);
+        for (index, (gpu, clique)) in [(&source, 1u32), (&target, 1), (&outside_partition, 2)]
+            .into_iter()
+            .enumerate()
+        {
+            let framebuffer =
+                File::from(memfd_create("hgx-peer-test", MemfdFlags::CLOEXEC).unwrap());
+            framebuffer.set_len(DIRECTORY_BASE).unwrap();
+            framebuffer.write_all_at(&[index as u8], 0).unwrap();
+            gpu.attach_framebuffer(Arc::new(framebuffer));
+            gpu.enable_links(GPU_LINK_MASK);
+            assert!(gpu.start_probe(0x100 * (index + 1) as u64, [1; 16], 0));
+            let mut response = [0; PROBE_RESPONSE_SIZE];
+            let base = (index as u64) << 39;
+            response[38..46].copy_from_slice(&base.to_le_bytes());
+            response[46..54].copy_from_slice(&(1u64 << 39).to_le_bytes());
+            response[74..78].copy_from_slice(&clique.to_le_bytes());
+            assert!(gpu.receive_managed_probe(
+                gpu.sid(),
+                0,
+                &response,
+                Some((index as u32, 1025 + index as u16))
+            ));
+        }
+
+        let read = |peer, address| {
+            source.with_peer_framebuffer(peer, address, 1, |framebuffer, offset| {
+                let mut buffer = [0];
+                framebuffer.read_exact_at(&mut buffer, offset)?;
+                Ok(buffer[0])
+            })
+        };
+        let target_base = 1 << 39;
+        assert!(read(0, target_base).is_err());
+        source.set_active_peer_ids(1);
+        assert_eq!(read(0, target_base).unwrap(), 1);
+        assert!(read(1, target_base).is_err());
+        assert!(read(0, target_base + DIRECTORY_BASE).is_err());
+        assert!(read(0, 2 << 39).is_err());
+        target.stop_probe();
+        assert!(read(0, target_base).is_err());
     }
 }

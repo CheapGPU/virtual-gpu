@@ -3,10 +3,12 @@
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::FileExt;
+use std::sync::Arc;
 
 use rustix::fs::{fallocate, FallocateFlags};
 
 use crate::dma::DmaMappings;
+use crate::fabric::GpuEndpoint;
 use crate::pci::NVIDIA_FRAMEBUFFER_SIZE;
 
 pub(crate) const SIZE: u64 = 32 * 1024 * 1024;
@@ -28,12 +30,14 @@ const ADDRESS_MASK: u64 = (1 << 52) - 1;
 const LEAF: u64 = 1;
 
 pub(crate) struct Bar2 {
-    framebuffer: File,
+    framebuffer: Arc<File>,
+    fabric: Option<GpuEndpoint>,
 }
 
 #[derive(Clone, Copy)]
 enum Address {
     Video(u64),
+    Peer { id: u8, address: u64 },
     System(u64),
     Register(u64),
 }
@@ -42,6 +46,10 @@ impl Address {
     fn offset(self, bytes: u64) -> Self {
         match self {
             Self::Video(address) => Self::Video(address + bytes),
+            Self::Peer { id, address } => Self::Peer {
+                id,
+                address: address + bytes,
+            },
             Self::System(address) => Self::System(address + bytes),
             Self::Register(address) => Self::Register(address + bytes),
         }
@@ -95,7 +103,21 @@ struct Page {
 
 impl Bar2 {
     pub(crate) fn new(framebuffer: File) -> Self {
-        Self { framebuffer }
+        Self {
+            framebuffer: Arc::new(framebuffer),
+            fabric: None,
+        }
+    }
+
+    pub(crate) fn connect_fabric(&mut self, endpoint: GpuEndpoint) {
+        endpoint.attach_framebuffer(Arc::clone(&self.framebuffer));
+        self.fabric = Some(endpoint);
+    }
+
+    fn peer_endpoint(&self) -> io::Result<&GpuEndpoint> {
+        self.fabric
+            .as_ref()
+            .ok_or_else(|| invalid("GPU peer memory requires an HGX fabric"))
     }
 
     pub(crate) fn validate_root(&self, entry: u64, dma: &DmaMappings) -> io::Result<()> {
@@ -221,6 +243,10 @@ impl Bar2 {
         for (target, length) in self.accesses(directory, address, size, write, dma)? {
             match target {
                 Address::Video(base) => Self::check_virtual_range(base, length, DIRECTORY_BASE)?,
+                Address::Peer { id, address } => {
+                    self.peer_endpoint()?
+                        .with_peer_framebuffer(id, address, length, |_, _| Ok(()))?
+                }
                 Address::System(base) if !write => dma.check_read(base, length)?,
                 Address::System(_) => {}
                 Address::Register(_) => return Err(invalid("GPU DMA cannot access registers")),
@@ -240,6 +266,12 @@ impl Bar2 {
             let (segment, remainder) = buffer.split_at_mut(count);
             match destination {
                 Address::Video(address) => self.framebuffer.read_exact_at(segment, address)?,
+                Address::Peer { id, address } => self.peer_endpoint()?.with_peer_framebuffer(
+                    id,
+                    address,
+                    count,
+                    |framebuffer, offset| framebuffer.read_exact_at(segment, offset),
+                )?,
                 Address::System(address) => dma.read_exact(address, segment)?,
                 Address::Register(BAR1_DOORBELL) if count == 4 => segment.fill(0),
                 Address::Register(_) => return Err(invalid("Unsupported BAR1 register read")),
@@ -277,7 +309,7 @@ impl Bar2 {
             match destination {
                 Address::Video(address) => self.framebuffer.write_all_at(segment, address)?,
                 Address::System(address) => dma.write_all(address, segment)?,
-                Address::Register(_) => unreachable!(),
+                Address::Peer { .. } | Address::Register(_) => unreachable!(),
             }
             buffer = remainder;
         }
@@ -316,6 +348,9 @@ impl Bar2 {
                         ErrorKind::PermissionDenied,
                         "Read-only GPU page",
                     ));
+                }
+                if matches!(address, Address::Peer { .. }) {
+                    return Err(invalid("GPU peer writes are unsupported"));
                 }
                 if let Address::System(address) = address {
                     dma.check_write(address, segment)?;
@@ -376,7 +411,11 @@ impl Bar2 {
                 self.framebuffer.read_exact_at(&mut bytes, address)?;
             }
             Address::System(address) => dma.read_exact(address, &mut bytes)?,
-            Address::Register(_) => return Err(invalid("GPU directory cannot point to registers")),
+            Address::Peer { .. } | Address::Register(_) => {
+                return Err(invalid(
+                    "GPU directory must reside in local or system memory",
+                ));
+            }
         }
         Ok(u64::from_le_bytes(bytes))
     }
@@ -403,6 +442,10 @@ impl Bar2 {
             (0 | 6, 0) => Address::Video(address),
             (0 | 6, 2 | 3) => Address::System(address),
             (MESSAGE_KIND, 2 | 3) if register_mappings => Address::Register(address),
+            (0 | 6, 1) if !register_mappings => Address::Peer {
+                id: (entry >> 61) as u8,
+                address,
+            },
             _ => return Err(invalid("Unsupported GPU page kind or aperture")),
         };
         // In GMMU v3's valid PTE PCF, bit 2 requests read-only access.

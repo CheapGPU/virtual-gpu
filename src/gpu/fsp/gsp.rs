@@ -369,6 +369,7 @@ impl Gsp {
     }
 
     pub(super) fn connect_fabric(&mut self, endpoint: GpuEndpoint) {
+        self.bar2.connect_fabric(endpoint.clone());
         self.controls.fabric_endpoint = Some(endpoint);
     }
 
@@ -571,6 +572,12 @@ impl Gsp {
                     self.root_clients.insert(handle, root);
                 } else {
                     self.root_clients.remove(&handle);
+                }
+            }
+            let active_peer_ids = controls.active_peer_ids();
+            if active_peer_ids != self.controls.active_peer_ids() {
+                if let Some(endpoint) = &controls.fabric_endpoint {
+                    endpoint.set_active_peer_ids(active_peer_ids);
                 }
             }
             self.controls = controls;

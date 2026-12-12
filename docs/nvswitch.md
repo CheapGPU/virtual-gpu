@@ -65,9 +65,13 @@ its Fabric Manager plugin. The test requires eight distinct GPUs of the
 selected type reporting fabric state `Completed` and status `Success` in
 `nvidia-smi`. Set `model` to `hgx-b200` or `hgx-b300` in the GitHub Action.
 
+The `hgx-b200` test also enables CUDA peer access and runs a kernel on GPU 1
+that reads directly from a GPU 0 allocation. It checks every element of the
+vector-add result in GPU 1 memory for two input patterns. The model supports
+NVLink peer reads within the registered fabric partition.
+
 For a custom QEMU setup, run `build/virtual-gpu` with `--hgx-b200` or
 `--hgx-b300` and an existing socket directory. Attach `card1.sock` through `card8.sock` as the
 GPUs and `card9.sock` and `card10.sock` as the CX7 Bridge functions, each
 behind a separate PCIe root port. This profile exercises subnet discovery,
-routing configuration, and GPU registration. GPU compute and NVLink peer
-memory transfers are outside its current capabilities.
+routing configuration, and GPU registration.

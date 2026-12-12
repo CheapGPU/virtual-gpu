@@ -20,6 +20,10 @@ const COMMAND_HEAD: u64 = 0x8f2c00;
 const COMMAND_TAIL: u64 = 0x8f2c04;
 const MESSAGE_HEAD: u64 = 0x8f2c80;
 const MESSAGE_TAIL: u64 = 0x8f2c84;
+// NV_FUSE_OPT_SECURE_GSP_DEBUG_DIS and NV_PFSP_FUSE_ERROR_CHECK sit inside
+// the BAR0 PRAMIN address range on GB100, but are independent of its selector.
+const GSP_DEBUG_DISABLE_FUSE: u64 = 0x82074c;
+const FSP_FUSE_STATUS: u64 = 0x8f033c;
 const EMEM_OFFSET: u32 = 0xfffc;
 const AUTO_INCREMENT_WRITE: u32 = 1 << 24;
 const AUTO_INCREMENT_READ: u32 = 1 << 25;
@@ -47,6 +51,11 @@ pub struct Mailbox {
 }
 
 impl Mailbox {
+    fn is_fuse_register(&self, offset: u64) -> bool {
+        matches!(self.model, Model::Gb100 | Model::Gb110)
+            && matches!(offset, GSP_DEBUG_DISABLE_FUSE | FSP_FUSE_STATUS)
+    }
+
     pub fn new(model: Model, pci_identity: PciIdentity, framebuffer: File) -> Self {
         Self {
             model,
@@ -120,6 +129,7 @@ impl Mailbox {
             // The modeled mailbox is ready after reset. FMC authentication
             // and GSP startup are later device states.
             offset if offset == self.model.fsp_boot_status_register() => 0xff,
+            offset if self.is_fuse_register(offset) => 0,
             EMEM_CONTROL => self.control,
             EMEM_DATA => self.emem_word(AUTO_INCREMENT_READ).copied().unwrap_or(0),
             COMMAND_HEAD => self.command_head,
@@ -132,6 +142,7 @@ impl Mailbox {
 
     pub fn write(&mut self, offset: u64, value: u32, dma: &DmaMappings) -> bool {
         match offset {
+            offset if self.is_fuse_register(offset) => {}
             EMEM_CONTROL => {
                 self.control = value & (EMEM_OFFSET | AUTO_INCREMENT_WRITE | AUTO_INCREMENT_READ);
             }

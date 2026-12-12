@@ -85,7 +85,8 @@ def prepare_disks(work, image, script, arguments, extra_files=()):
 def run(work, image, gpu_binary, identity, model, driver):
     hgx = HGX_MODELS.get(model)
     if hgx is not None:
-        prepare_disks(work, image, "nvidia-fabric-guest.sh", [model])
+        extra_files = ("nvidia-cuda-guest.py",) if model == "hgx-b200" else ()
+        prepare_disks(work, image, "nvidia-fabric-guest.sh", [model], extra_files)
     elif model == "cx7-bridge":
         prepare_disks(work, image, "cx7-bridge-guest.sh", [])
     elif model == "ls10":

@@ -44,24 +44,38 @@ def allocate(call, resources, size):
     return pointer
 
 
-def vector_add(call, ptx):
+def vector_add(call, ptx, peer_context=None, local_context=None):
     threads = 64
     words = c.c_uint32 * threads
     size = c.c_size_t(c.sizeof(words))
     with ExitStack() as resources:
+        if peer_context is not None:
+            call("cuCtxSetCurrent", peer_context)
+        left_ptr = allocate(call, resources, size)
+        if peer_context is not None:
+            resources.callback(call, "cuCtxSetCurrent", peer_context)
+            call("cuCtxSetCurrent", local_context)
+            resources.callback(call, "cuCtxSetCurrent", local_context)
         module = c.c_void_p()
         call("cuModuleLoadData", c.byref(module), c.c_char_p(ptx))
         resources.callback(call, "cuModuleUnload", module)
         kernel = c.c_void_p()
         call("cuModuleGetFunction", c.byref(kernel), module, b"vec_add")
-        pointers = [allocate(call, resources, size) for _ in range(3)]
+        # The kernel uses the first allocation's pointer directly, including across contexts.
+        pointers = [left_ptr, allocate(call, resources, size), allocate(call, resources, size)]
         arguments = (c.c_void_p * 3)(*(c.addressof(pointer) for pointer in pointers))
         mask = (1 << 32) - 1
         for left, right in (
             (words(*(i * 3 for i in range(threads))), words(*(i * i + 5 for i in range(threads)))),
             (words(*(mask - i for i in range(threads))), words(*(2 * i + 1 for i in range(threads)))),
         ):
-            call("cuMemcpyHtoD_v2", pointers[0], left, size)
+            if peer_context is not None:
+                call("cuCtxSetCurrent", peer_context)
+            try:
+                call("cuMemcpyHtoD_v2", left_ptr, left, size)
+            finally:
+                if peer_context is not None:
+                    call("cuCtxSetCurrent", local_context)
             call("cuMemcpyHtoD_v2", pointers[1], right, size)
             call("cuLaunchKernel", kernel, 1, 1, 1, threads, 1, 1, 0, None, arguments, None)
             call("cuCtxSynchronize")
@@ -92,8 +106,40 @@ def copy_device_memory(call):
             print(f"CUDA_DTO_D_VERIFIED_BYTES={copied_bytes}")
 
 
+def check_peer_access(call, ptx):
+    source, destination = c.c_int(), c.c_int()
+    call("cuDeviceGet", c.byref(source), 0)
+    call("cuDeviceGet", c.byref(destination), 1)
+    pci_addresses = []
+    for device in (source, destination):
+        pci_id = c.create_string_buffer(32)
+        call("cuDeviceGetPCIBusId", pci_id, len(pci_id), device)
+        pci_addresses.append(pci_id.value.decode("ascii"))
+    if pci_addresses[0] == pci_addresses[1]:
+        raise RuntimeError("Expected two distinct CUDA peer devices")
+    print(f"Checking CUDA peer reads from {pci_addresses[0]} on {pci_addresses[1]}")
+    can_access = c.c_int()
+    call("cuDeviceCanAccessPeer", c.byref(can_access), destination, source)
+    if can_access.value != 1:
+        raise RuntimeError("GPU 1 cannot access GPU 0 through CUDA peer memory")
+
+    with ExitStack() as resources:
+        source_context = c.c_void_p()
+        call("cuCtxCreate_v2", c.byref(source_context), 0, source)
+        resources.callback(call, "cuCtxDestroy_v2", source_context)
+        local_context = c.c_void_p()
+        call("cuCtxCreate_v2", c.byref(local_context), 0, destination)
+        resources.callback(call, "cuCtxDestroy_v2", local_context)
+        call("cuCtxEnablePeerAccess", source_context, 0)
+        resources.callback(call, "cuCtxDisablePeerAccess", source_context)
+        resources.callback(call, "cuCtxSetCurrent", local_context)
+        vector_add(call, ptx, source_context, local_context)
+    print("HGX_B200_CUDA_PEER_READY")
+
+
 def main(model):
-    board, capability = CUDA_MODELS[model]
+    peer_test = model == "hgx-b200"
+    board, capability = CUDA_MODELS["gb100" if peer_test else model]
     arch = "%d%d" % capability
     ptx = VECTOR_ADD.replace(b"sm_MODEL", f"sm_{arch}".encode())
     driver = c.CDLL("libcuda.so.1")
@@ -108,8 +154,12 @@ def main(model):
     call("cuInit", 0)
     count = c.c_int()
     call("cuDeviceGetCount", c.byref(count))
-    if count.value != 1:
-        raise RuntimeError(f"Expected one CUDA device, got {count.value}")
+    expected_count = 8 if peer_test else 1
+    if count.value != expected_count:
+        raise RuntimeError(f"Expected {expected_count} CUDA devices, got {count.value}")
+    if peer_test:
+        check_peer_access(call, ptx)
+        return
     device = c.c_int()
     call("cuDeviceGet", c.byref(device), 0)
     major, minor = c.c_int(), c.c_int()

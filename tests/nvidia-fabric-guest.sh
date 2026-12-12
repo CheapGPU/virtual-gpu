@@ -85,6 +85,9 @@ while remaining=$((deadline - $(date +%s))) && [ "$remaining" -gt 0 ]; do
         END { exit !(NR == 8 && registered == 8) }
     '; then
         printf '%s\n' "$inventory" "$ready 8"
+        if [ "$model" = hgx-b200 ]; then
+            timeout --kill-after=5 90 python3 -u /root/nvidia-cuda-guest.py "$model"
+        fi
         exit 0
     fi
     sleep 2

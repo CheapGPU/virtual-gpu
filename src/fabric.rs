@@ -464,6 +464,18 @@ impl GpuEndpoint {
             })
             .fold(0, |mask, (link, _)| mask | (1 << link))
     }
+
+    fn shares_trained_switch(&self, peer: &Self) -> bool {
+        let trained_switches = |gpu: &Self| {
+            let trained = gpu.trained_links();
+            self.board.layout.ports()[usize::from(gpu.module)]
+                .iter()
+                .enumerate()
+                .filter(|(link, _)| trained & (1 << link) != 0)
+                .fold(0, |mask, (_, (switch, _))| mask | (1 << switch))
+        };
+        trained_switches(self) & trained_switches(peer) != 0
+    }
 }
 
 impl SwitchEndpoint {
