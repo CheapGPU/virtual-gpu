@@ -29,6 +29,7 @@ pub(super) const PROCESS_DISABLED_LINKS: u32 = 0x2080_303b;
 pub(super) const ENABLE_LINKS: u32 = 0x2080_303a;
 pub(super) const REMOVE_MAPPINGS: u32 = 0x2080_0a5f;
 pub(super) const GET_RX_LINK_MASK: u32 = 0x2080_0a85;
+const GET_HSHUB_IDS_FOR_LINKS: u32 = 0x2080_0a8a;
 pub(super) const GET_LINK_AND_CLOCK_INFO: u32 = 0x2080_0a93;
 
 const GET_POWER_STATE: u32 = 0x2080_300e;
@@ -44,6 +45,7 @@ const CLOCK_INFO_LINK_SIZE: usize = 56;
 const ABI_MAX_LINKS: usize = 64;
 const ABI_MAX_GPU_INSTANCES: usize = 32;
 const PEER_ID_MASK: u32 = 0xff;
+const NV_WARN_NOTHING_TO_DO: u32 = 0x0001_0006;
 
 #[derive(Clone, Default)]
 pub(super) struct LinkState {
@@ -81,6 +83,7 @@ pub(super) fn size(command: u32) -> Option<usize> {
         GET_DEVICE_INFO => Some(1056),
         GET_IOCTRL_INFO => Some(32),
         GET_RX_LINK_MASK => Some(264),
+        GET_HSHUB_IDS_FOR_LINKS => Some(36),
         GET_LINK_AND_CLOCK_INFO => {
             Some(CLOCK_INFO_HEADER_SIZE + ABI_MAX_LINKS * CLOCK_INFO_LINK_SIZE)
         }
@@ -103,6 +106,10 @@ pub(super) fn status(
     };
     match command {
         GET_NVLE_LIDS if gpu.nvle_lids().is_none() => super::NV_ERR_INVALID_STATE,
+        GET_HSHUB_IDS_FOR_LINKS if word(request, 0) == 0 => NV_WARN_NOTHING_TO_DO,
+        GET_HSHUB_IDS_FOR_LINKS if word(request, 0) & !GPU_LINK_MASK != 0 => {
+            NV_ERR_INVALID_ARGUMENT
+        }
         ENABLE_NVLINK_PEER if word(request, 0) & !PEER_ID_MASK != 0 || request[4] > 1 => {
             NV_ERR_INVALID_ARGUMENT
         }
@@ -367,6 +374,10 @@ pub(super) fn encode(
                     put_word(lane_status, 0, 0xf);
                 }
             }
+        }
+        GET_HSHUB_IDS_FOR_LINKS => {
+            // The model groups its NVLink ports behind one high-speed hub (ID 0).
+            put_word(response, 0, word(request, 0));
         }
         GET_LINK_AND_CLOCK_INFO => {
             response[..24].copy_from_slice(&request[..24]);
