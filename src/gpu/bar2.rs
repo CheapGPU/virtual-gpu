@@ -7,18 +7,20 @@ use std::sync::Arc;
 
 use rustix::fs::{fallocate, FallocateFlags};
 
+use super::Model;
 use crate::dma::DmaMappings;
 use crate::fabric::GpuEndpoint;
-use crate::pci::NVIDIA_FRAMEBUFFER_SIZE;
 
 pub(crate) const SIZE: u64 = 32 * 1024 * 1024;
 const PAGE: u64 = 4096;
 // GSP's root page sits in a reserved framebuffer region aligned to large pages.
 pub(crate) const RESERVED_SIZE: u64 = 2 * 1024 * 1024;
-pub(crate) const DIRECTORY_BASE: u64 = NVIDIA_FRAMEBUFFER_SIZE - RESERVED_SIZE;
+#[cfg(test)]
+pub(crate) const DIRECTORY_BASE: u64 = Model::Gb202.usable_framebuffer_bytes();
 pub(crate) const DIRECTORY_SHIFT: u64 = 56;
 // BAR1 and BAR2 use separate roots inside GSP's reserved framebuffer.
-pub(crate) const BAR1_DIRECTORY_BASE: u64 = DIRECTORY_BASE + PAGE;
+#[cfg(test)]
+const BAR1_DIRECTORY_BASE: u64 = DIRECTORY_BASE + PAGE;
 // GB100 dev_vm.h defines this offset in the virtual-function register window.
 const BAR1_DOORBELL: u64 = 0x0003_0090;
 const MESSAGE_KIND: u64 = 0xf;
@@ -31,6 +33,7 @@ const LEAF: u64 = 1;
 
 pub(crate) struct Bar2 {
     framebuffer: Arc<File>,
+    model: Model,
     fabric: Option<GpuEndpoint>,
 }
 
@@ -77,9 +80,9 @@ impl VirtualDirectory {
         }
     }
 
-    fn bar1() -> Self {
+    fn bar1(model: Model) -> Self {
         Self {
-            address: Address::Video(BAR1_DIRECTORY_BASE),
+            address: Address::Video(bar1_directory_base(model)),
             shift: DIRECTORY_SHIFT as u8,
             register_mappings: true,
         }
@@ -102,11 +105,16 @@ struct Page {
 }
 
 impl Bar2 {
-    pub(crate) fn new(framebuffer: File) -> Self {
+    pub(crate) fn new(framebuffer: File, model: Model) -> Self {
         Self {
             framebuffer: Arc::new(framebuffer),
+            model,
             fabric: None,
         }
+    }
+
+    pub(crate) fn model(&self) -> Model {
+        self.model
     }
 
     pub(crate) fn connect_fabric(&mut self, endpoint: GpuEndpoint) {
@@ -130,13 +138,14 @@ impl Bar2 {
 
     pub(crate) fn root(&self) -> io::Result<u64> {
         let mut bytes = [0; 8];
-        self.framebuffer.read_exact_at(&mut bytes, DIRECTORY_BASE)?;
+        self.framebuffer
+            .read_exact_at(&mut bytes, self.model.usable_framebuffer_bytes())?;
         Ok(u64::from_le_bytes(bytes))
     }
 
     pub(crate) fn write_root(&self, entry: u64) -> io::Result<()> {
         self.framebuffer
-            .write_all_at(&entry.to_le_bytes(), DIRECTORY_BASE)
+            .write_all_at(&entry.to_le_bytes(), self.model.usable_framebuffer_bytes())
     }
 
     pub(crate) fn read(&self, offset: u64, buffer: &mut [u8], dma: &DmaMappings) -> io::Result<()> {
@@ -163,7 +172,7 @@ impl Bar2 {
         buffer: &mut [u8],
         dma: &DmaMappings,
     ) -> io::Result<()> {
-        self.read_virtual(VirtualDirectory::bar1(), offset, buffer, dma)
+        self.read_virtual(VirtualDirectory::bar1(self.model), offset, buffer, dma)
     }
 
     pub(crate) fn write_bar1(
@@ -172,7 +181,13 @@ impl Bar2 {
         buffer: &[u8],
         dma: &DmaMappings,
     ) -> io::Result<Option<u32>> {
-        let accesses = self.accesses(VirtualDirectory::bar1(), offset, buffer.len(), true, dma)?;
+        let accesses = self.accesses(
+            VirtualDirectory::bar1(self.model),
+            offset,
+            buffer.len(),
+            true,
+            dma,
+        )?;
         if let [(Address::Register(BAR1_DOORBELL), 4)] = accesses.as_slice() {
             return Ok(Some(u32::from_le_bytes(buffer.try_into().unwrap())));
         }
@@ -180,18 +195,28 @@ impl Bar2 {
         Ok(None)
     }
 
+    fn check_framebuffer(&self, address: u64, len: usize) -> io::Result<()> {
+        if address
+            .checked_add(len as u64)
+            .is_some_and(|end| end <= self.model.framebuffer_bytes())
+        {
+            return Ok(());
+        }
+        Err(invalid("BAR2 translation exceeds framebuffer storage"))
+    }
+
     pub(crate) fn read_framebuffer(&self, address: u64, buffer: &mut [u8]) -> io::Result<()> {
-        check_framebuffer(address, buffer.len())?;
+        self.check_framebuffer(address, buffer.len())?;
         self.framebuffer.read_exact_at(buffer, address)
     }
 
     pub(crate) fn write_framebuffer(&self, address: u64, buffer: &[u8]) -> io::Result<()> {
-        check_framebuffer(address, buffer.len())?;
+        self.check_framebuffer(address, buffer.len())?;
         self.framebuffer.write_all_at(buffer, address)
     }
 
     pub(crate) fn clear_framebuffer(&self, address: u64, size: u64) -> io::Result<()> {
-        Self::check_clear_range(address, size)?;
+        Self::check_clear_range(self.model, address, size)?;
         fallocate(
             &self.framebuffer,
             FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,
@@ -201,11 +226,11 @@ impl Bar2 {
         Ok(())
     }
 
-    pub(crate) fn check_clear_range(address: u64, size: u64) -> io::Result<()> {
+    pub(crate) fn check_clear_range(model: Model, address: u64, size: u64) -> io::Result<()> {
         if size == 0
             || address
                 .checked_add(size)
-                .is_none_or(|end| end > DIRECTORY_BASE)
+                .is_none_or(|end| end > model.usable_framebuffer_bytes())
         {
             return Err(invalid("Scrub range exceeds the usable framebuffer"));
         }
@@ -242,11 +267,13 @@ impl Bar2 {
     ) -> io::Result<()> {
         for (target, length) in self.accesses(directory, address, size, write, dma)? {
             match target {
-                Address::Video(base) => Self::check_virtual_range(base, length, DIRECTORY_BASE)?,
-                Address::Peer { id, address } => {
-                    self.peer_endpoint()?
-                        .with_peer_framebuffer(id, address, length, |_, _| Ok(()))?
+                Address::Video(base) => {
+                    Self::check_virtual_range(base, length, self.model.usable_framebuffer_bytes())?
                 }
+                Address::Peer { id, address } if !write => self
+                    .peer_endpoint()?
+                    .with_peer_framebuffer(id, address, length, |_, _| Ok(()))?,
+                Address::Peer { .. } => {}
                 Address::System(base) if !write => dma.check_read(base, length)?,
                 Address::System(_) => {}
                 Address::Register(_) => return Err(invalid("GPU DMA cannot access registers")),
@@ -348,7 +375,16 @@ impl Bar2 {
             match destination {
                 Address::Video(address) => self.framebuffer.write_all_at(segment, address)?,
                 Address::System(address) => dma.write_all(address, segment)?,
-                Address::Peer { .. } | Address::Register(_) => unreachable!(),
+                Address::Peer { id, address } => {
+                    self.peer_endpoint()?.with_peer_framebuffer(
+                        id,
+                        address,
+                        count,
+                        |framebuffer, offset| framebuffer.write_all_at(segment, offset),
+                    )?;
+                    log::debug!(target: "virtual_gpu::nvlink_write", "NVLINK_WRITE_BYTES={count}");
+                }
+                Address::Register(_) => unreachable!(),
             }
             buffer = remainder;
         }
@@ -388,15 +424,19 @@ impl Bar2 {
                         "Read-only GPU page",
                     ));
                 }
-                if matches!(address, Address::Peer { .. }) {
-                    return Err(invalid("GPU peer writes are unsupported"));
-                }
-                if let Address::System(address) = address {
-                    dma.check_write(address, segment)?;
+                match address {
+                    Address::Peer { id, address } => self.peer_endpoint()?.with_peer_framebuffer(
+                        id,
+                        address,
+                        segment,
+                        |_, _| Ok(()),
+                    )?,
+                    Address::System(address) => dma.check_write(address, segment)?,
+                    _ => {}
                 }
             }
             if let Address::Video(address) = address {
-                check_framebuffer(address, segment)?;
+                self.check_framebuffer(address, segment)?;
             }
             accesses.push((address, segment));
             offset += segment as u64;
@@ -446,7 +486,7 @@ impl Bar2 {
         let mut bytes = [0; 8];
         match address {
             Address::Video(address) => {
-                check_framebuffer(address, bytes.len())?;
+                self.check_framebuffer(address, bytes.len())?;
                 self.framebuffer.read_exact_at(&mut bytes, address)?;
             }
             Address::System(address) => dma.read_exact(address, &mut bytes)?,
@@ -501,14 +541,8 @@ fn aperture(entry: u64) -> u64 {
     (entry >> APERTURE_SHIFT) & APERTURE_MASK
 }
 
-fn check_framebuffer(address: u64, len: usize) -> io::Result<()> {
-    if address
-        .checked_add(len as u64)
-        .is_some_and(|end| end <= NVIDIA_FRAMEBUFFER_SIZE)
-    {
-        return Ok(());
-    }
-    Err(invalid("BAR2 translation exceeds framebuffer storage"))
+pub(crate) const fn bar1_directory_base(model: Model) -> u64 {
+    model.usable_framebuffer_bytes() + PAGE
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -521,12 +555,13 @@ mod tests {
     use vfio_user::DmaMapFlags;
 
     use super::*;
+    use crate::pci::NVIDIA_FRAMEBUFFER_SIZE;
 
     #[test]
     fn bar1_routes_only_the_mapped_register_and_preserves_framebuffer_contents() {
         let framebuffer = File::from(memfd_create("bar1-test", MemfdFlags::CLOEXEC).unwrap());
         framebuffer.set_len(NVIDIA_FRAMEBUFFER_SIZE).unwrap();
-        let bar2 = Bar2::new(framebuffer);
+        let bar2 = Bar2::new(framebuffer, Model::Gb202);
         let dma = DmaMappings::default();
         for (address, entry) in [
             (BAR1_DIRECTORY_BASE, 0x1002u64),
@@ -571,7 +606,9 @@ mod tests {
     #[test]
     fn translates_bar2_to_framebuffer_and_guest_dma() {
         let framebuffer = File::from(memfd_create("bar2-test", MemfdFlags::CLOEXEC).unwrap());
-        framebuffer.set_len(NVIDIA_FRAMEBUFFER_SIZE).unwrap();
+        let model = Model::Gb100;
+        framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+        let local_address = NVIDIA_FRAMEBUFFER_SIZE + 0x6000;
         let system = File::from(memfd_create("bar2-dma-test", MemfdFlags::CLOEXEC).unwrap());
         system.set_len(PAGE).unwrap();
         let system_address = 0x1_0000_0000;
@@ -591,7 +628,7 @@ mod tests {
             (0x2000, 0x3002),
             (0x3000, 0x4002),
             (0x4008, 0x5002),
-            (0x5000, 0x6001),
+            (0x5000, local_address | 1),
             (0x5008, system_address | 5),
         ] {
             framebuffer
@@ -599,13 +636,17 @@ mod tests {
                 .unwrap();
         }
 
-        let bar2 = Bar2::new(framebuffer.try_clone().unwrap());
+        let bar2 = Bar2::new(framebuffer.try_clone().unwrap(), model);
         bar2.validate_root(0x1002, &dma).unwrap();
         bar2.write_root(0x1002).unwrap();
         bar2.write(PAGE - 2, b"VRAM", &dma).unwrap();
         let mut data = [0; 4];
         bar2.read(PAGE - 2, &mut data, &dma).unwrap();
         assert_eq!(&data, b"VRAM");
+        framebuffer
+            .read_exact_at(&mut data[..2], local_address + PAGE - 2)
+            .unwrap();
+        assert_eq!(&data[..2], b"VR");
         system.read_exact_at(&mut data[..2], 0).unwrap();
         assert_eq!(&data[..2], b"AM");
 

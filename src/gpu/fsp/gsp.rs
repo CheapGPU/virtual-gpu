@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, ErrorKind};
 
 use crate::dma::DmaMappings;
@@ -312,6 +312,16 @@ impl Queues {
     }
 }
 
+// One slice counts SASS operations, staged writes, and FIFO commands.
+const GPU_WORK_SLICE: usize = 8192;
+
+struct ScheduledChannel {
+    client: u32,
+    token: u32,
+    generation: u64,
+    work: Option<copy_channel::PushWork>,
+}
+
 pub(super) struct Gsp {
     model: Model,
     queues: Queues,
@@ -327,6 +337,7 @@ pub(super) struct Gsp {
     os_version: u32,
     running: bool,
     pending_inband: Option<Vec<u8>>,
+    scheduled: VecDeque<ScheduledChannel>,
 }
 
 impl Gsp {
@@ -365,6 +376,7 @@ impl Gsp {
             os_version: 0,
             running: true,
             pending_inband: None,
+            scheduled: VecDeque::new(),
         })
     }
 
@@ -406,7 +418,7 @@ impl Gsp {
                     log::debug!("GSP command queue unavailable: {error}");
                 }
             }
-            USERMODE_DOORBELL => self.submit_channel(value, dma),
+            USERMODE_DOORBELL => self.submit_channel(value),
             _ => return false,
         }
         true
@@ -419,19 +431,69 @@ impl Gsp {
         dma: &DmaMappings,
     ) -> io::Result<()> {
         if let Some(token) = self.bar2.write_bar1(offset, buffer, dma)? {
-            self.submit_channel(token, dma);
+            self.submit_channel(token);
         }
         Ok(())
     }
 
-    fn submit_channel(&mut self, token: u32, dma: &DmaMappings) {
-        if let Some((channel, directory)) = self
+    fn submit_channel(&mut self, token: u32) {
+        let Some((client, generation)) =
+            self.root_clients.iter_mut().find_map(|(&client, root)| {
+                let (channel, _) = root.channel_for_token(token)?;
+                channel.enabled.then_some((client, channel.generation))
+            })
+        else {
+            return;
+        };
+        if let Some(previous) = self.scheduled.iter().position(|job| job.token == token) {
+            if self.scheduled[previous].generation == generation {
+                return;
+            }
+            self.scheduled.remove(previous);
+        }
+        self.scheduled.push_back(ScheduledChannel {
+            client,
+            token,
+            generation,
+            work: None,
+        });
+    }
+
+    pub(super) fn has_gpu_work(&self) -> bool {
+        !self.scheduled.is_empty()
+    }
+
+    pub(super) fn step_gpu_work(&mut self, dma: &DmaMappings) -> bool {
+        let Some(mut job) = self.scheduled.pop_front() else {
+            return false;
+        };
+        let Some((channel, directory)) = self
             .root_clients
-            .values_mut()
-            .find_map(|client| client.channel_for_token(token))
-        {
-            if let Err(error) = channel.service(&self.bar2, directory, dma) {
-                log::debug!("GPU channel {token:#x} rejected submission: {error}");
+            .get_mut(&job.client)
+            .and_then(|root| root.channel_for_token(job.token))
+            .filter(|(channel, _)| channel.generation == job.generation)
+        else {
+            return true;
+        };
+        if !channel.enabled {
+            self.scheduled.push_back(job);
+            return false;
+        }
+
+        let mut budget = GPU_WORK_SLICE;
+        match channel.service(&self.bar2, directory, dma, &mut job.work, &mut budget) {
+            Ok(true) => true,
+            Ok(false) => {
+                self.scheduled.push_back(job);
+                true
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                self.scheduled.push_back(job);
+                false
+            }
+            Err(error) => {
+                log::debug!("GPU channel {:#x} rejected submission: {error}", job.token);
+                true
             }
         }
     }
@@ -812,13 +874,13 @@ mod tests {
         pci_identity: PciIdentity,
     ) -> io::Result<Gsp> {
         let framebuffer = File::from(memfd_create("test-framebuffer", MemfdFlags::CLOEXEC)?);
-        framebuffer.set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE)?;
+        framebuffer.set_len(Model::Gb202.framebuffer_bytes())?;
         Gsp::boot(
             args,
             dma,
             Model::Gb202,
             pci_identity,
-            Bar2::new(framebuffer),
+            Bar2::new(framebuffer, Model::Gb202),
         )
     }
 

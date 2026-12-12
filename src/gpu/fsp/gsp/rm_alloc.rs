@@ -500,7 +500,7 @@ impl RootClient {
         if let Some(channel) = device
             .copy_channel
             .as_mut()
-            .filter(|channel| channel.enabled && channel.token() == token)
+            .filter(|channel| channel.token() == token)
         {
             return Some((channel, device.server_directory?.root()?));
         }
@@ -508,11 +508,7 @@ impl RootClient {
             .channel_groups
             .values_mut()
             .flat_map(|group| group.channels.values_mut())
-            .find(|channel| {
-                channel.fifo.object.is_some()
-                    && channel.fifo.enabled
-                    && channel.fifo.token() == token
-            })?;
+            .find(|channel| channel.fifo.object.is_some() && channel.fifo.token() == token)?;
         let directory = device
             .private_vaspaces
             .get(&channel.address_space)?
@@ -558,7 +554,11 @@ impl RootClient {
         Ok(())
     }
 
-    pub(super) fn promote_graphics_context(&mut self, params: &[u8]) -> Result<(), u32> {
+    pub(super) fn promote_graphics_context(
+        &mut self,
+        params: &[u8],
+        model: Model,
+    ) -> Result<(), u32> {
         if word(params, 0) != GRAPHICS_ENGINE_TYPE
             || word(params, 12) != self.handle
             || [4, 8, 20, 24, 28, 32, 36]
@@ -600,7 +600,7 @@ impl RootClient {
                 || !virtual_address
                     .checked_sub(space.base)
                     .is_some_and(|offset| offset <= space.size - PAGE as u64)
-                || Bar2::check_clear_range(physical_address, PAGE as u64).is_err()
+                || Bar2::check_clear_range(model, physical_address, PAGE as u64).is_err()
             {
                 return Err(super::NV_ERR_INVALID_ADDRESS);
             }
@@ -701,6 +701,7 @@ impl RootClient {
         handle: u32,
         params: &[u8],
         dma: &DmaMappings,
+        model: Model,
     ) -> Result<(), u32> {
         let group = self
             .device
@@ -733,7 +734,7 @@ impl RootClient {
                     FaultMethodBuffer::System(base)
                 }
                 MEMORY_DESCRIPTOR_FRAMEBUFFER => {
-                    Bar2::check_clear_range(base, size)
+                    Bar2::check_clear_range(model, base, size)
                         .map_err(|_| super::NV_ERR_INVALID_ADDRESS)?;
                     FaultMethodBuffer::Framebuffer(base)
                 }

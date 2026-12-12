@@ -2,9 +2,8 @@
 
 use sha2::{Digest, Sha384};
 
-use crate::gpu::bar2::{BAR1_DIRECTORY_BASE, DIRECTORY_BASE, RESERVED_SIZE};
+use crate::gpu::bar2::{bar1_directory_base, RESERVED_SIZE};
 use crate::gpu::Model;
-use crate::pci::NVIDIA_FRAMEBUFFER_SIZE;
 
 use super::{double_word, invalid, put_word, INTERNAL_CLIENT, INTERNAL_DEVICE, INTERNAL_SUBDEVICE};
 
@@ -67,27 +66,29 @@ impl StaticInfo {
 
     pub(super) fn encode(&self, model: Model) -> [u8; SIZE] {
         let mut data = [0; SIZE];
+        let directory_base = model.usable_framebuffer_bytes();
+        let framebuffer = model.framebuffer_bytes();
 
         // Describe the whole framebuffer, including GSP's reserved region.
         put_word(&mut data, FB_REGION_COUNT, 2);
         data[FIRST_FB_REGION_LIMIT..FIRST_FB_REGION_LIMIT + 8]
-            .copy_from_slice(&(DIRECTORY_BASE - 1).to_le_bytes());
+            .copy_from_slice(&(directory_base - 1).to_le_bytes());
         // CPU-RM allocates isochronous surfaces from the usable region even
         // when the display engine is disabled.
         data[FIRST_FB_REGION_SUPPORT_ISO] = 1;
         data[RESERVED_FB_REGION_BASE..RESERVED_FB_REGION_BASE + 8]
-            .copy_from_slice(&DIRECTORY_BASE.to_le_bytes());
+            .copy_from_slice(&directory_base.to_le_bytes());
         data[RESERVED_FB_REGION_LIMIT..RESERVED_FB_REGION_LIMIT + 8]
-            .copy_from_slice(&(NVIDIA_FRAMEBUFFER_SIZE - 1).to_le_bytes());
+            .copy_from_slice(&(framebuffer - 1).to_le_bytes());
         data[RESERVED_FB_REGION_SIZE..RESERVED_FB_REGION_SIZE + 8]
             .copy_from_slice(&RESERVED_SIZE.to_le_bytes());
-        data[FB_LENGTH..FB_LENGTH + 8].copy_from_slice(&NVIDIA_FRAMEBUFFER_SIZE.to_le_bytes());
+        data[FB_LENGTH..FB_LENGTH + 8].copy_from_slice(&framebuffer.to_le_bytes());
         if model.has_compute_channels() {
             data[BAR1_PDE_BASE..BAR1_PDE_BASE + 8]
-                .copy_from_slice(&BAR1_DIRECTORY_BASE.to_le_bytes());
+                .copy_from_slice(&bar1_directory_base(model).to_le_bytes());
         }
         data[BAR2_DIRECTORY_BASE..BAR2_DIRECTORY_BASE + 8]
-            .copy_from_slice(&DIRECTORY_BASE.to_le_bytes());
+            .copy_from_slice(&directory_base.to_le_bytes());
 
         let (name, short_name) = model.names();
         data[GPU_NAME..GPU_NAME + name.len()].copy_from_slice(name.as_bytes());

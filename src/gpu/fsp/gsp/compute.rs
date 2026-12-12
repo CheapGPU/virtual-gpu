@@ -14,6 +14,7 @@ mod sass;
 pub(super) const QMD_BYTES: usize = 384;
 const GRID_NULL: u64 = 1;
 const GRID_CTA: u64 = 2;
+const GRID_GPC_CGA: u64 = 3;
 const MAX_CTA_THREADS: u32 = 1024;
 const MAX_DEPENDENT_GRIDS: usize = 32;
 
@@ -194,7 +195,17 @@ impl Qmd {
         Ok(releases)
     }
 
-    fn run_ctas(&self, memory: &Memory) -> io::Result<()> {
+    fn single_cta_gpc_cluster(&self) -> bool {
+        // QMD v4.1 encodes GPC cluster dimensions and extended dimensions.
+        // A 1×1×1 cluster has the same execution geometry as an ordinary CTA.
+        self.layout.version == QMD_4_1.version
+            && [2144, 2152, 2160]
+                .iter()
+                .all(|&first| self.bits(first, 6) == 1)
+            && self.bits(2168, 8) == 0
+    }
+
+    fn prepare_ctas(&self, memory: &Memory) -> io::Result<sass::Grid> {
         let layout = self.layout;
         let (program_address, program_width, program_shift) = layout.program;
         let program = self.bits(program_address, program_width) << program_shift;
@@ -219,11 +230,7 @@ impl Qmd {
         }
         let mut constants = vec![0; length];
         memory.read(address, &mut constants)?;
-        let writes = sass::run_grid(memory, program, &constants, blocks, threads)?;
-        for (address, value) in writes {
-            memory.write(address, &value.to_le_bytes())?;
-        }
-        Ok(())
+        sass::Grid::new(program, constants, blocks, threads)
     }
 }
 
@@ -238,58 +245,125 @@ pub(super) struct ComputeQueue {
     waiting: [Option<WaitingGrid>; MAX_DEPENDENT_GRIDS],
 }
 
-impl ComputeQueue {
-    pub(super) fn submit(
-        &mut self,
-        bar: &Bar2,
-        directory: VirtualDirectory,
-        dma: &DmaMappings,
-        address: u64,
-        model: Model,
-    ) -> io::Result<()> {
-        let memory = Memory::new(bar, directory, dma, model)?;
-        let mut remaining = MAX_DEPENDENT_GRIDS;
-        self.schedule(&memory, address, &mut remaining)
+enum Task {
+    Schedule(u64),
+    Submit(u64, Box<Qmd>),
+    Decrement(u64),
+}
+
+struct Completion {
+    grid: Option<sass::Grid>,
+    stores_validated: bool,
+    releases: [Option<(u64, u64, usize)>; 3],
+    dependents: [Option<(u64, u64)>; 2],
+}
+
+pub(super) struct Execution {
+    tasks: Vec<Task>,
+    active: Option<Completion>,
+    remaining: usize,
+}
+
+impl Execution {
+    pub(super) fn scheduled(address: u64) -> Self {
+        Self::new(vec![Task::Schedule(address)])
     }
 
-    pub(super) fn upload_inline(
-        &mut self,
+    pub(super) fn inline(
         bar: &Bar2,
         directory: VirtualDirectory,
         dma: &DmaMappings,
         address: u64,
         data: &[u8],
         model: Model,
-    ) -> io::Result<()> {
+    ) -> io::Result<Self> {
         let memory = Memory::new(bar, directory, dma, model)?;
         let data = data
             .try_into()
             .map_err(|_| invalid("Incomplete inline QMD"))?;
         let qmd = Qmd::decode(data, memory.layout)?;
         memory.write(address, &qmd.data)?;
-        // Inline QMD data schedules the descriptor unless it asks for a
-        // separate PCAS submission.
+        // Inline data schedules the QMD unless it asks for a separate PCAS.
         if qmd.bits(memory.layout.grid_control + 30, 1) == 0 {
-            let mut remaining = MAX_DEPENDENT_GRIDS;
-            self.schedule_descriptor(&memory, address, qmd, &mut remaining)?;
+            Ok(Self::new(vec![Task::Submit(address, Box::new(qmd))]))
+        } else {
+            Ok(Self::new(Vec::new()))
         }
-        Ok(())
     }
 
-    fn schedule(&mut self, memory: &Memory, address: u64, remaining: &mut usize) -> io::Result<()> {
-        self.schedule_descriptor(memory, address, Qmd::read(memory, address)?, remaining)
+    fn new(tasks: Vec<Task>) -> Self {
+        Self {
+            tasks,
+            active: None,
+            remaining: MAX_DEPENDENT_GRIDS,
+        }
     }
 
-    fn schedule_descriptor(
+    pub(super) fn step(
+        &mut self,
+        bar: &Bar2,
+        directory: VirtualDirectory,
+        dma: &DmaMappings,
+        model: Model,
+        queue: &mut ComputeQueue,
+        budget: &mut usize,
+    ) -> io::Result<bool> {
+        let memory = Memory::new(bar, directory, dma, model)?;
+        while *budget != 0 {
+            if let Some(active) = &mut self.active {
+                if let Some(grid) = &mut active.grid {
+                    if !active.stores_validated {
+                        if !grid.step(&memory, budget)? || !grid.validate_writes(&memory, budget)? {
+                            return Ok(false);
+                        }
+                        active.stores_validated = true;
+                    }
+                    if !grid.publish(&memory, budget)? {
+                        return Ok(false);
+                    }
+                }
+                self.complete(&memory)?;
+                if *budget == 0 {
+                    return Ok(self.tasks.is_empty());
+                }
+            }
+            let Some(task) = self.tasks.pop() else {
+                return Ok(true);
+            };
+            *budget -= 1;
+            match task {
+                Task::Schedule(address) => {
+                    self.schedule(&memory, queue, address, Qmd::read(&memory, address)?)?;
+                }
+                Task::Submit(address, qmd) => self.schedule(&memory, queue, address, *qmd)?,
+                Task::Decrement(address) => {
+                    let slot = queue
+                        .waiting
+                        .iter_mut()
+                        .find(|slot| slot.is_some_and(|waiting| waiting.address == address))
+                        .ok_or_else(|| invalid("QMD dependency was not scheduled"))?;
+                    let waiting = slot.as_mut().unwrap();
+                    waiting.remaining -= 1;
+                    if waiting.remaining == 0 {
+                        *slot = None;
+                        self.begin(&memory, queue, Qmd::read(&memory, address)?)?;
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn schedule(
         &mut self,
         memory: &Memory,
+        queue: &mut ComputeQueue,
         address: u64,
         qmd: Qmd,
-        remaining: &mut usize,
     ) -> io::Result<()> {
         let pending = qmd.bits(qmd.layout.grid_control, 16) as u16;
         if qmd.grid_type() == GRID_NULL && pending != 0 {
-            let slot = self
+            let slot = queue
                 .waiting
                 .iter_mut()
                 .find(|slot| slot.is_some_and(|waiting| waiting.address == address));
@@ -299,7 +373,7 @@ impl ComputeQueue {
                     remaining: pending,
                 });
             } else {
-                let slot = self
+                let slot = queue
                     .waiting
                     .iter_mut()
                     .find(|slot| slot.is_none())
@@ -314,15 +388,15 @@ impl ComputeQueue {
         if pending != 0 {
             return Err(invalid("Unsupported compute grid dependencies"));
         }
-        self.complete(memory, qmd, remaining)
+        self.begin(memory, queue, qmd)
     }
 
-    fn complete(&mut self, memory: &Memory, qmd: Qmd, remaining: &mut usize) -> io::Result<()> {
-        // Bound the total work, including branches or cycles in dependent QMDs.
-        if *remaining == 0 || qmd.bits(qmd.layout.wait_on_latch, 1) != 0 {
+    fn begin(&mut self, memory: &Memory, queue: &ComputeQueue, qmd: Qmd) -> io::Result<()> {
+        // Bound the total work, including cycles in dependent QMDs.
+        if self.remaining == 0 || qmd.bits(qmd.layout.wait_on_latch, 1) != 0 {
             return Err(invalid("Unsupported QMD dependency chain"));
         }
-        *remaining -= 1;
+        self.remaining -= 1;
         let releases = qmd.releases(memory)?;
         let mut dependents = [None; 2];
         for (index, slot) in dependents.iter_mut().enumerate() {
@@ -339,7 +413,7 @@ impl ComputeQueue {
                 return Err(invalid("Unsupported QMD dependent action"));
             }
             if action == 4
-                && !self
+                && !queue
                     .waiting
                     .iter()
                     .flatten()
@@ -350,31 +424,33 @@ impl ComputeQueue {
             *slot = Some((action, address));
         }
 
-        match qmd.grid_type() {
-            GRID_CTA => qmd.run_ctas(memory)?,
-            GRID_NULL => {}
+        let grid = match qmd.grid_type() {
+            GRID_CTA => Some(qmd.prepare_ctas(memory)?),
+            GRID_GPC_CGA if qmd.single_cta_gpc_cluster() => Some(qmd.prepare_ctas(memory)?),
+            GRID_NULL => None,
             _ => return Err(invalid("Unsupported QMD grid type")),
-        }
-        for (address, value, width) in releases.into_iter().flatten() {
+        };
+        self.active = Some(Completion {
+            grid,
+            stores_validated: false,
+            releases,
+            dependents,
+        });
+        Ok(())
+    }
+
+    fn complete(&mut self, memory: &Memory) -> io::Result<()> {
+        let active = self.active.take().unwrap();
+        for (address, value, width) in active.releases.into_iter().flatten() {
             memory.write(address, &value.to_le_bytes()[..width])?;
         }
-
-        for (action, address) in dependents.into_iter().flatten() {
-            if action == 1 {
-                self.schedule(memory, address, remaining)?;
+        // A dependent and its descendants retire before the next dependent.
+        for (action, address) in active.dependents.into_iter().rev().flatten() {
+            self.tasks.push(if action == 1 {
+                Task::Schedule(address)
             } else {
-                let slot = self
-                    .waiting
-                    .iter_mut()
-                    .find(|slot| slot.is_some_and(|waiting| waiting.address == address))
-                    .ok_or_else(|| invalid("QMD dependency was not scheduled"))?;
-                let waiting = slot.as_mut().unwrap();
-                waiting.remaining -= 1;
-                if waiting.remaining == 0 {
-                    *slot = None;
-                    self.complete(memory, Qmd::read(memory, address)?, remaining)?;
-                }
-            }
+                Task::Decrement(address)
+            });
         }
         Ok(())
     }
@@ -390,13 +466,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_an_unmapped_shader_store_before_publishing_data_or_completion() {
+    fn resumable_shader_checks_stores_and_releases_only_after_publication() {
         let backing = 0x20_0000;
         let framebuffer = File::from(memfd_create("gpu-qmd", MemfdFlags::CLOEXEC).unwrap());
         framebuffer
             .set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE)
             .unwrap();
-        let bar = Bar2::new(framebuffer);
+        let bar = Bar2::new(framebuffer, Model::Gb110);
         let dma = DmaMappings::default();
         let directory = VirtualDirectory::new(0x1000, false, 21);
         bar.write_framebuffer(0x1000, &(backing | 1u64).to_le_bytes())
@@ -430,9 +506,10 @@ mod tests {
         for (low, high) in [
             (0x0000_0000_ff02_7b82u64, 0x0a00u64), // Load the first pointer.
             (0x0000_0200_ff04_7b82, 0x0a00),       // Load the second pointer.
-            (0x0000_0400_ff09_7b82, 0x0800),       // Load the word to store.
+            (0x0000_0400_ff09_7b82, 0x0800),       // Load the two words to store.
+            (0x0000_0500_ff0a_7b82, 0x0800),
             (0x0000_0009_0200_7986, 0x0c10_1900),
-            (0x0000_0009_0400_7986, 0x0c10_1900),
+            (0x0000_000a_0400_7986, 0x0c10_1900),
             (0x794d, 0x0380_0000),
         ] {
             shader.extend_from_slice(&low.to_le_bytes());
@@ -442,6 +519,7 @@ mod tests {
         memory.write(0x6000, &0x7000u64.to_le_bytes()).unwrap();
         memory.write(0x6008, &0x20_0000u64.to_le_bytes()).unwrap();
         memory.write(0x6010, &92u32.to_le_bytes()).unwrap();
+        memory.write(0x6014, &93u32.to_le_bytes()).unwrap();
         let mut queue = ComputeQueue::default();
 
         let read_word = |address| {
@@ -449,18 +527,55 @@ mod tests {
             memory.read(address, &mut bytes).unwrap();
             u32::from_le_bytes(bytes)
         };
-        assert!(queue
-            .submit(&bar, directory, &dma, 0x3000, Model::Gb110)
+        let mut rejected = Execution::scheduled(0x3000);
+        assert!(!rejected
+            .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 8)
+            .unwrap());
+        assert_eq!(read_word(0x7000), 0);
+        assert!(rejected
+            .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 3)
             .is_err());
         assert_eq!(read_word(0x7000), 0);
         assert_eq!(read_word(0x8000), 0);
 
         memory.write(0x6008, &0x7004u64.to_le_bytes()).unwrap();
-        queue
-            .submit(&bar, directory, &dma, 0x3000, Model::Gb110)
-            .unwrap();
+        put_word(&mut qmd, 0, (GRID_GPC_CGA as u32) << 23);
+        put_word(&mut qmd, 268, 0x01_01_02);
+        memory.write(0x3000, &qmd).unwrap();
+        assert_eq!(
+            Execution::scheduled(0x3000)
+                .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 128)
+                .unwrap_err()
+                .to_string(),
+            "Unsupported QMD grid type"
+        );
+        assert_eq!(read_word(0x7000), 0);
+        assert_eq!(read_word(0x8000), 0);
+
+        put_word(&mut qmd, 268, 0x01_01_01);
+        memory.write(0x3000, &qmd).unwrap();
+        let mut valid = Execution::scheduled(0x3000);
+        assert!(!valid
+            .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 8)
+            .unwrap());
+        assert_eq!(read_word(0x7000), 0);
+        assert_eq!(read_word(0x8000), 0);
+        assert!(!valid
+            .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 2)
+            .unwrap());
+        assert_eq!(read_word(0x7000), 0);
+        assert_eq!(read_word(0x8000), 0);
+        assert!(!valid
+            .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 1)
+            .unwrap());
         assert_eq!(read_word(0x7000), 92);
-        assert_eq!(read_word(0x7004), 92);
+        assert_eq!(read_word(0x7004), 0);
+        assert_eq!(read_word(0x8000), 0);
+        assert!(valid
+            .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 1)
+            .unwrap());
+        assert_eq!(read_word(0x7000), 92);
+        assert_eq!(read_word(0x7004), 93);
         assert_eq!(read_word(0x8000), 7);
     }
 }

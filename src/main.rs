@@ -84,12 +84,12 @@ fn run_hgx(directory: &Path, layout: Hgx) -> Result<(), Box<dyn std::error::Erro
     }
 
     let (outcomes, results) = mpsc::channel();
-    for (index, (server, mut device)) in endpoints.into_iter().enumerate() {
+    for (index, (server, device)) in endpoints.into_iter().enumerate() {
         let outcome = outcomes.clone();
         thread::Builder::new()
             .name(format!("hgx-pci-{}", index + 1))
             .spawn(move || {
-                let result = server.run(&mut device).map_err(|error| {
+                let result = pci::serve(server, device).map_err(|error| {
                     io::Error::other(format!("HGX PCI device {}: {error}", index + 1))
                 });
                 let _ = outcome.send(result);
@@ -160,9 +160,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let mut device = Device::new(profile, identity)?;
+    let device = Device::new(profile, identity)?;
     let server = vfio_user::Server::new(Path::new(socket), true, device.irqs(), device.regions())?;
-    server.run(&mut device)?;
+    pci::serve(server, device)?;
     Ok(())
 }
 

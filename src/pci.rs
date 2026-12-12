@@ -140,30 +140,35 @@ struct Bar {
 }
 
 // In NVIDIA RM aperture order: registers, framebuffer, instance memory.
-const NVIDIA_BARS: [Bar; 3] = [
-    Bar {
-        index: 0,
-        len: NVIDIA_BAR0_SIZE,
-        flags: 0,
-        file_backed: false,
-    },
-    Bar {
-        index: 1,
-        len: NVIDIA_FRAMEBUFFER_SIZE,
-        flags: PREFETCHABLE_MEMORY_64,
-        file_backed: true,
-    },
-    Bar {
-        index: 3,
-        len: bar2::SIZE,
-        flags: PREFETCHABLE_MEMORY_64,
-        // QEMU must send region requests so the model can apply the BAR2 tables.
-        file_backed: false,
-    },
-];
+const fn nvidia_bars(framebuffer_bytes: u64) -> [Bar; 3] {
+    [
+        Bar {
+            index: 0,
+            len: NVIDIA_BAR0_SIZE,
+            flags: 0,
+            file_backed: false,
+        },
+        Bar {
+            index: 1,
+            len: framebuffer_bytes,
+            flags: PREFETCHABLE_MEMORY_64,
+            file_backed: true,
+        },
+        Bar {
+            index: 3,
+            len: bar2::SIZE,
+            flags: PREFETCHABLE_MEMORY_64,
+            // QEMU must send region requests so the model can apply the BAR2 tables.
+            file_backed: false,
+        },
+    ]
+}
 
-pub(crate) fn nvidia_bar_sizes() -> [u64; 3] {
-    NVIDIA_BARS.map(|bar| bar.len)
+const NVIDIA_BARS: [Bar; 3] = nvidia_bars(NVIDIA_FRAMEBUFFER_SIZE);
+const NVIDIA_B200_BARS: [Bar; 3] = nvidia_bars(Model::Gb100.framebuffer_bytes());
+
+pub(crate) fn nvidia_bar_sizes(model: Model) -> [u64; 3] {
+    nvidia_bars(model.framebuffer_bytes()).map(|bar| bar.len)
 }
 
 impl Profile {
@@ -175,6 +180,7 @@ impl Profile {
                 flags: 0,
                 file_backed: true,
             }],
+            Self::Nvidia(Model::Gb100) => &NVIDIA_B200_BARS,
             Self::Nvidia(_) => &NVIDIA_BARS,
             Self::Cx7 => &[Bar {
                 index: 0,
@@ -310,6 +316,9 @@ fn cx7_vpd() -> Vec<u8> {
     vpd.resize(vpd.len().next_multiple_of(4), 0xff);
     vpd
 }
+
+mod worker;
+pub(crate) use worker::serve;
 
 pub struct Device {
     profile: Profile,

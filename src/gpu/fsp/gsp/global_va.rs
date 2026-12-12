@@ -2,7 +2,7 @@
 
 use crate::dma::DmaMappings;
 use crate::gpu::bar2::VirtualDirectory;
-use crate::pci::NVIDIA_FRAMEBUFFER_SIZE;
+use crate::gpu::Model;
 
 use super::{
     double_word, word, GMMU_V3_VA_SIZE, NV_ERR_INVALID_ADDRESS, NV_ERR_INVALID_ARGUMENT, PAGE,
@@ -43,7 +43,7 @@ impl GlobalDirectory {
             .map(|root| VirtualDirectory::new(root.address, root.aperture != VIDEO, root.shift))
     }
 
-    pub(super) fn from_params(params: &[u8], dma: &DmaMappings) -> Result<Self, u32> {
+    pub(super) fn from_params(params: &[u8], dma: &DmaMappings, model: Model) -> Result<Self, u32> {
         let start = double_word(params, 16);
         let limit = double_word(params, 24);
         let count = word(params, 32) as usize;
@@ -82,7 +82,7 @@ impl GlobalDirectory {
                 VIDEO
                     if address
                         .checked_add(size)
-                        .is_some_and(|end| end <= NVIDIA_FRAMEBUFFER_SIZE) => {}
+                        .is_some_and(|end| end <= model.framebuffer_bytes()) => {}
                 SYSTEM_NONCOHERENT | SYSTEM_COHERENT
                     if dma.check_read(address, size as usize).is_ok() => {}
                 VIDEO | SYSTEM_NONCOHERENT | SYSTEM_COHERENT => {
@@ -134,19 +134,19 @@ mod tests {
         put_word(&mut params, 80, 1);
         params[84] = 29;
 
-        let directory = GlobalDirectory::from_params(&params, &dma).unwrap();
+        let directory = GlobalDirectory::from_params(&params, &dma, Model::Gb202).unwrap();
         assert_eq!(directory.levels[0].unwrap().address, address);
         assert_eq!(directory.levels[1].unwrap().aperture, VIDEO);
 
         params[84] = 21;
         assert_eq!(
-            GlobalDirectory::from_params(&params, &dma).err(),
+            GlobalDirectory::from_params(&params, &dma, Model::Gb202).err(),
             Some(NV_ERR_INVALID_ARGUMENT)
         );
         params[84] = 29;
         params[40..48].copy_from_slice(&(address + PAGE as u64).to_le_bytes());
         assert_eq!(
-            GlobalDirectory::from_params(&params, &dma).err(),
+            GlobalDirectory::from_params(&params, &dma, Model::Gb202).err(),
             Some(NV_ERR_INVALID_ADDRESS)
         );
     }

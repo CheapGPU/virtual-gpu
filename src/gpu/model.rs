@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 
-use crate::pci::PciIdentity;
+use crate::pci::{PciIdentity, NVIDIA_FRAMEBUFFER_SIZE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Model {
@@ -11,6 +11,19 @@ pub enum Model {
 }
 
 impl Model {
+    pub(crate) const fn framebuffer_bytes(self) -> u64 {
+        match self {
+            // Stock NCCL can open 32 channels with 10 MiB buffers per direction.
+            // Leave space for driver allocations and the reserved GSP area.
+            Self::Gb100 => 1024 * 1024 * 1024,
+            _ => NVIDIA_FRAMEBUFFER_SIZE,
+        }
+    }
+
+    pub(crate) const fn usable_framebuffer_bytes(self) -> u64 {
+        self.framebuffer_bytes() - super::bar2::RESERVED_SIZE
+    }
+
     pub(crate) fn has_compute_channels(self) -> bool {
         self.compute_capability().is_some()
     }
