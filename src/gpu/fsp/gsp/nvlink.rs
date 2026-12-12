@@ -7,6 +7,9 @@ use super::{double_word, put_word, word, NV_ERR_INVALID_ARGUMENT, NV_ERR_NOT_SUP
 // NVIDIA 580.196.07 ctrl2080pmgr.h and ctrl2080internal.h.
 pub(super) const GET_MODULE_INFO: u32 = 0x2080_2609;
 pub(super) const GET_PORT_EVENTS: u32 = 0x2080_3044;
+pub(super) const ENABLE_NVLINK_PEER: u32 = 0x2080_0a21;
+pub(super) const PRE_SETUP_NVLINK_PEER: u32 = 0x2080_0a4e;
+pub(super) const POST_SETUP_NVLINK_PEER: u32 = 0x2080_0a50;
 pub(super) const UPDATE_LINK_CONNECTION: u32 = 0x2080_0a82;
 pub(super) const POST_TOPOLOGY_LINKS: u32 = 0x2080_0a83;
 pub(super) const CORE_CALLBACK: u32 = 0x2080_0a24;
@@ -17,6 +20,7 @@ pub(super) const ACTIVE_LINKS_PER_IOCTRL: u32 = 0x2080_0ac7;
 pub(super) const TOTAL_LINKS_PER_IOCTRL: u32 = 0x2080_0ac8;
 pub(super) const PROGRAM_BUFFER_READY: u32 = 0x2080_0a64;
 pub(super) const UPDATE_CONFIG: u32 = 0x2080_0a78;
+pub(super) const UPDATE_PEER_LINK_MASK: u32 = 0x2080_0a7d;
 pub(super) const PROGRAM_LINK_SPEED: u32 = 0x2080_0a8f;
 pub(super) const ARE_LINKS_TRAINED: u32 = 0x2080_0a90;
 pub(super) const GET_IOCTRL_INFO: u32 = 0x2080_0a8e;
@@ -25,6 +29,8 @@ pub(super) const PROCESS_DISABLED_LINKS: u32 = 0x2080_303b;
 pub(super) const ENABLE_LINKS: u32 = 0x2080_303a;
 pub(super) const REMOVE_MAPPINGS: u32 = 0x2080_0a5f;
 pub(super) const GET_RX_LINK_MASK: u32 = 0x2080_0a85;
+const GET_HSHUB_IDS_FOR_LINKS: u32 = 0x2080_0a8a;
+pub(super) const GET_LINK_AND_CLOCK_INFO: u32 = 0x2080_0a93;
 
 const GET_POWER_STATE: u32 = 0x2080_300e;
 const GET_NVLE_LIDS: u32 = 0x2080_308d;
@@ -32,32 +38,55 @@ const REPLAY_SUPPRESSED_ERRORS: u32 = 0x2080_0b01;
 
 const LINKS_PER_IOCTRL: usize = 6;
 const IOCTRL_COUNT: usize = GPU_LINKS / LINKS_PER_IOCTRL;
+const CONNECTION_LINK: usize = 16;
+const CONNECTION_ACTIVE: usize = 39;
+const CLOCK_INFO_HEADER_SIZE: usize = 32;
+const CLOCK_INFO_LINK_SIZE: usize = 56;
+const ABI_MAX_LINKS: usize = 64;
+const ABI_MAX_GPU_INSTANCES: usize = 32;
+const PEER_ID_MASK: u32 = 0xff;
+const NV_WARN_NOTHING_TO_DO: u32 = 0x0001_0006;
 
 #[derive(Clone, Default)]
 pub(super) struct LinkState {
     disabled: u32,
     connection_reports: u32,
+    peer_link_masks: [u32; ABI_MAX_GPU_INSTANCES],
+    peer_ids: u32,
+    prepared_peer_ids: u32,
+    active_peer_ids: u32,
     buffer_ready: u32,
     saved_buffer_ready: u32,
 }
 
+impl LinkState {
+    pub(super) fn active_peer_ids(&self) -> u32 {
+        self.active_peer_ids
+    }
+}
+
 pub(super) fn size(command: u32) -> Option<usize> {
     match command {
-        GET_MODULE_INFO | GET_POWER_STATE => Some(8),
+        GET_MODULE_INFO | GET_POWER_STATE | ENABLE_NVLINK_PEER => Some(8),
         ALI_ENABLED => Some(1),
         GET_PORT_EVENTS => Some(24 + 64 * 24),
+        PRE_SETUP_NVLINK_PEER => Some(24),
         CORE_CALLBACK => Some(64),
-        UPDATE_LINK_CONNECTION => Some(24),
+        UPDATE_LINK_CONNECTION => Some(40),
         POST_TOPOLOGY_LINKS => Some(8),
         REMOTE_LOCAL_SID => Some(32),
-        ACTIVE_LINKS_PER_IOCTRL | TOTAL_LINKS_PER_IOCTRL => Some(4),
+        ACTIVE_LINKS_PER_IOCTRL | TOTAL_LINKS_PER_IOCTRL | POST_SETUP_NVLINK_PEER => Some(4),
         ARE_LINKS_TRAINED => Some(72),
         PROGRAM_LINK_SPEED => Some(12),
-        PROGRAM_BUFFER_READY => Some(16),
+        PROGRAM_BUFFER_READY | UPDATE_PEER_LINK_MASK => Some(16),
         UPDATE_CONFIG => Some(1),
         GET_DEVICE_INFO => Some(1056),
         GET_IOCTRL_INFO => Some(32),
         GET_RX_LINK_MASK => Some(264),
+        GET_HSHUB_IDS_FOR_LINKS => Some(36),
+        GET_LINK_AND_CLOCK_INFO => {
+            Some(CLOCK_INFO_HEADER_SIZE + ABI_MAX_LINKS * CLOCK_INFO_LINK_SIZE)
+        }
         REMOVE_MAPPINGS | GET_NVLE_LIDS => Some(12),
         SYNC_LINK_MASKS => Some(176),
         ENABLE_LINKS | REPLAY_SUPPRESSED_ERRORS => Some(0),
@@ -66,12 +95,45 @@ pub(super) fn size(command: u32) -> Option<usize> {
     }
 }
 
-pub(super) fn status(command: u32, request: &[u8], gpu: Option<&GpuEndpoint>) -> u32 {
+pub(super) fn status(
+    command: u32,
+    request: &[u8],
+    gpu: Option<&GpuEndpoint>,
+    state: &LinkState,
+) -> u32 {
     let Some(gpu) = gpu else {
         return NV_ERR_NOT_SUPPORTED;
     };
     match command {
         GET_NVLE_LIDS if gpu.nvle_lids().is_none() => super::NV_ERR_INVALID_STATE,
+        GET_HSHUB_IDS_FOR_LINKS if word(request, 0) == 0 => NV_WARN_NOTHING_TO_DO,
+        GET_HSHUB_IDS_FOR_LINKS if word(request, 0) & !GPU_LINK_MASK != 0 => {
+            NV_ERR_INVALID_ARGUMENT
+        }
+        ENABLE_NVLINK_PEER if word(request, 0) & !PEER_ID_MASK != 0 || request[4] > 1 => {
+            NV_ERR_INVALID_ARGUMENT
+        }
+        POST_SETUP_NVLINK_PEER if word(request, 0) & !PEER_ID_MASK != 0 => NV_ERR_INVALID_ARGUMENT,
+        PRE_SETUP_NVLINK_PEER if word(request, 0) >= 8 || request[16] > 1 || request[17] > 1 => {
+            NV_ERR_INVALID_ARGUMENT
+        }
+        PRE_SETUP_NVLINK_PEER if request[16] != 0 || request[17] == 0 => NV_ERR_NOT_SUPPORTED,
+        PRE_SETUP_NVLINK_PEER => {
+            let peer_id = 1 << word(request, 0);
+            let links = double_word(request, 8);
+            if state.peer_ids & peer_id != 0
+                && links != 0
+                && links & !u64::from(gpu.trained_links()) == 0
+                && state
+                    .peer_link_masks
+                    .iter()
+                    .any(|&mask| links & !u64::from(mask) == 0)
+            {
+                NV_OK
+            } else {
+                super::NV_ERR_INVALID_STATE
+            }
+        }
         REMOVE_MAPPINGS if !matches!(word(request, 0), 1..=3) || request[8] > 1 => {
             NV_ERR_INVALID_ARGUMENT
         }
@@ -80,8 +142,19 @@ pub(super) fn status(command: u32, request: &[u8], gpu: Option<&GpuEndpoint>) ->
             super::NV_ERR_INVALID_STATE
         }
         GET_IOCTRL_INFO if word(request, 0) as usize >= IOCTRL_COUNT => NV_ERR_INVALID_ARGUMENT,
-        CORE_CALLBACK | REMOTE_LOCAL_SID | UPDATE_LINK_CONNECTION
-            if word(request, 0) as usize >= GPU_LINKS =>
+        CORE_CALLBACK | REMOTE_LOCAL_SID if word(request, 0) as usize >= GPU_LINKS => {
+            NV_ERR_INVALID_ARGUMENT
+        }
+        UPDATE_LINK_CONNECTION
+            if word(request, CONNECTION_LINK) as usize >= GPU_LINKS
+                || request[CONNECTION_ACTIVE] > 1 =>
+        {
+            NV_ERR_INVALID_ARGUMENT
+        }
+        GET_LINK_AND_CLOCK_INFO if request[8] > 1 || request[28] > 1 => NV_ERR_INVALID_ARGUMENT,
+        UPDATE_PEER_LINK_MASK
+            if word(request, 0) as usize >= ABI_MAX_GPU_INSTANCES
+                || double_word(request, 8) & !u64::from(GPU_LINK_MASK) != 0 =>
         {
             NV_ERR_INVALID_ARGUMENT
         }
@@ -119,8 +192,34 @@ pub(super) fn encode(
             put_word(response, 0, u32::from(gpu.module()));
             response[4] = 1; // NVSWITCH_SUPPORTED.
         }
-        // The fixture has no GPU peer or system memory mappings to remove.
-        REMOVE_MAPPINGS => response.copy_from_slice(request),
+        ENABLE_NVLINK_PEER => {
+            let peers = word(request, 0);
+            if request[4] != 0 {
+                state.peer_ids |= peers;
+            } else {
+                state.peer_ids &= !peers;
+                state.prepared_peer_ids &= !peers;
+                state.active_peer_ids &= !peers;
+            }
+            response.copy_from_slice(request);
+        }
+        PRE_SETUP_NVLINK_PEER => {
+            state.prepared_peer_ids |= 1 << word(request, 0);
+            response.copy_from_slice(request);
+        }
+        POST_SETUP_NVLINK_PEER => {
+            state.active_peer_ids |= word(request, 0) & state.prepared_peer_ids;
+            response.copy_from_slice(request);
+        }
+        REMOVE_MAPPINGS => {
+            if word(request, 0) & 2 != 0 {
+                let peers = word(request, 4);
+                state.peer_ids &= !peers;
+                state.prepared_peer_ids &= !peers;
+                state.active_peer_ids &= !peers;
+            }
+            response.copy_from_slice(request);
+        }
         ALI_ENABLED => response[0] = 1,
         CORE_CALLBACK => {
             response[..16].copy_from_slice(&request[..16]);
@@ -136,12 +235,16 @@ pub(super) fn encode(
         }
         UPDATE_LINK_CONNECTION => {
             response.copy_from_slice(request);
-            let mask = 1 << word(request, 0);
-            if request[23] != 0 {
+            let mask = 1 << word(request, CONNECTION_LINK);
+            if request[CONNECTION_ACTIVE] != 0 {
                 state.connection_reports |= mask;
             } else {
                 state.connection_reports &= !mask;
             }
+        }
+        UPDATE_PEER_LINK_MASK => {
+            state.peer_link_masks[word(request, 0) as usize] = word(request, 8);
+            response.copy_from_slice(request);
         }
         POST_TOPOLOGY_LINKS => {
             let enabled = word(request, 0);
@@ -270,6 +373,33 @@ pub(super) fn encode(
                 if links & (1 << link) != 0 {
                     put_word(lane_status, 0, 0xf);
                 }
+            }
+        }
+        GET_HSHUB_IDS_FOR_LINKS => {
+            // The model groups its NVLink ports behind one high-speed hub (ID 0).
+            put_word(response, 0, word(request, 0));
+        }
+        GET_LINK_AND_CLOCK_INFO => {
+            response[..24].copy_from_slice(&request[..24]);
+            response[28] = request[28];
+            let links = word(request, if request[8] == 1 { 16 } else { 0 });
+            let trained = gpu.trained_links();
+            for (link, record) in response[CLOCK_INFO_HEADER_SIZE..]
+                .chunks_exact_mut(CLOCK_INFO_LINK_SIZE)
+                .take(GPU_LINKS)
+                .enumerate()
+            {
+                let bit = 1 << link;
+                if links & bit == 0 {
+                    continue;
+                }
+                let active = trained & bit != 0;
+                record[1] = u8::from(active && state.connection_reports & bit != 0);
+                record[2] = u8::from(!active);
+                record[3] = if active { 4 } else { 0 };
+                put_word(record, 4, if active { 1 } else { 7 }); // HS or RESET.
+                put_word(record, 8, if active { 0 } else { 7 }); // TX HS or OFF.
+                put_word(record, 12, if active { 0 } else { 7 }); // RX HS or OFF.
             }
         }
         _ => unreachable!(),

@@ -650,17 +650,18 @@ impl ServerBackend for Device {
         if let Some(ls10) = &mut self.ls10 {
             ls10.reset();
         }
+        if let Some(fsp) = &mut self.fsp {
+            self.bar0_window_base = 0;
+            self.software_interrupt = SoftwareInterrupt::default();
+            fsp.reset();
+        }
         for bar in self.profile.bars() {
             if let Some(file) = &self.bars[bar.index] {
                 let clear = FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE;
                 fallocate(file, clear, 0, bar.len)?;
             }
         }
-        if let Some(fsp) = &mut self.fsp {
-            self.bar0_window_base = 0;
-            self.software_interrupt = SoftwareInterrupt::default();
-            fsp.reset();
-        } else if let Some(file) = &self.bars[0] {
+        if let Some(file) = &self.bars[0] {
             file.write_all_at(b"VFIO", 0)?;
         }
         Ok(())
@@ -833,5 +834,25 @@ mod tests {
             .region_read(0, BAR0_WINDOW_BASE_REGISTER, &mut data)
             .unwrap();
         assert_eq!(data, [0; 4]);
+    }
+
+    #[test]
+    fn gb100_fsp_fuse_status_is_independent_of_the_pramin_selector() {
+        let mut device =
+            Device::new(Profile::Nvidia(Model::Gb100), Model::Gb100.identity()).unwrap();
+        let outside_framebuffer = (NVIDIA_FRAMEBUFFER_SIZE / PRAMIN_BASE_GRANULARITY) as u32;
+        device
+            .region_write(
+                0,
+                BAR0_WINDOW_BASE_REGISTER,
+                &outside_framebuffer.to_le_bytes(),
+            )
+            .unwrap();
+
+        for fuse_register in [0x82074c, 0x8f033c] {
+            let mut data = [0xff; 4];
+            device.region_read(0, fuse_register, &mut data).unwrap();
+            assert_eq!(data, [0; 4]);
+        }
     }
 }

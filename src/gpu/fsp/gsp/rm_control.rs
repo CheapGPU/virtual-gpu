@@ -312,6 +312,14 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn active_peer_ids(&self) -> u32 {
+        if self.compute_peer_enabled {
+            self.nvlink.active_peer_ids()
+        } else {
+            0
+        }
+    }
+
     pub(super) fn new(model: Model) -> Self {
         Self {
             model,
@@ -798,9 +806,12 @@ pub(super) fn reply(
             DISPLAY_GET_IP_VERSION | GPU_GET_VMMU_SEGMENT_SIZE | GET_OEM_BOARD_INFO => {
                 NV_ERR_NOT_SUPPORTED
             }
-            _ if nvlink_size.is_some() => {
-                nvlink::status(command, request_params, state.fabric_endpoint.as_ref())
-            }
+            _ if nvlink_size.is_some() => nvlink::status(
+                command,
+                request_params,
+                state.fabric_endpoint.as_ref(),
+                &state.nvlink,
+            ),
             NVLINK_ENABLE_COMPUTE_PEER if state.fabric_endpoint.is_some() => {
                 state.compute_peer_enabled = true;
                 NV_OK
