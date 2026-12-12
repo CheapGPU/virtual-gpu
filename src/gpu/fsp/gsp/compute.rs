@@ -14,6 +14,7 @@ mod sass;
 pub(super) const QMD_BYTES: usize = 384;
 const GRID_NULL: u64 = 1;
 const GRID_CTA: u64 = 2;
+const GRID_GPC_CGA: u64 = 3;
 const MAX_CTA_THREADS: u32 = 1024;
 const MAX_DEPENDENT_GRIDS: usize = 32;
 
@@ -192,6 +193,16 @@ impl Qmd {
             *slot = Some((address, self.bits(start + 64, 64), size));
         }
         Ok(releases)
+    }
+
+    fn single_cta_gpc_cluster(&self) -> bool {
+        // QMD v4.1 encodes GPC cluster dimensions and extended dimensions.
+        // A 1×1×1 cluster has the same execution geometry as an ordinary CTA.
+        self.layout.version == QMD_4_1.version
+            && [2144, 2152, 2160]
+                .iter()
+                .all(|&first| self.bits(first, 6) == 1)
+            && self.bits(2168, 8) == 0
     }
 
     fn prepare_ctas(&self, memory: &Memory) -> io::Result<sass::Grid> {
@@ -415,6 +426,7 @@ impl Execution {
 
         let grid = match qmd.grid_type() {
             GRID_CTA => Some(qmd.prepare_ctas(memory)?),
+            GRID_GPC_CGA if qmd.single_cta_gpc_cluster() => Some(qmd.prepare_ctas(memory)?),
             GRID_NULL => None,
             _ => return Err(invalid("Unsupported QMD grid type")),
         };
@@ -527,6 +539,21 @@ mod tests {
         assert_eq!(read_word(0x8000), 0);
 
         memory.write(0x6008, &0x7004u64.to_le_bytes()).unwrap();
+        put_word(&mut qmd, 0, (GRID_GPC_CGA as u32) << 23);
+        put_word(&mut qmd, 268, 0x01_01_02);
+        memory.write(0x3000, &qmd).unwrap();
+        assert_eq!(
+            Execution::scheduled(0x3000)
+                .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 128)
+                .unwrap_err()
+                .to_string(),
+            "Unsupported QMD grid type"
+        );
+        assert_eq!(read_word(0x7000), 0);
+        assert_eq!(read_word(0x8000), 0);
+
+        put_word(&mut qmd, 268, 0x01_01_01);
+        memory.write(0x3000, &qmd).unwrap();
         let mut valid = Execution::scheduled(0x3000);
         assert!(!valid
             .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 8)
