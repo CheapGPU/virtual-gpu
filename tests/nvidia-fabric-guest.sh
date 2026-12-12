@@ -66,12 +66,17 @@ report_failure() {
 trap 'rc=$?; if [ "$rc" -ne 0 ]; then report_failure; fi' EXIT
 
 timeout --kill-after=5 90 systemctl start nvidia-fabricmanager
-# The first inventory call initializes eight GSPs before returning.
+# The first inventory call initializes all eight GSPs. Give it the
+# remaining fabric acceptance window, including on slower runners.
 deadline=$(($(date +%s) + 180))
-while [ "$(date +%s)" -lt "$deadline" ]; do
+while remaining=$((deadline - $(date +%s))) && [ "$remaining" -gt 0 ]; do
     systemctl is-active --quiet nvidia-fabricmanager
-    inventory=$(timeout --kill-after=5 120 nvidia-smi \
-        --query-gpu=pci.bus_id,name,fabric.state,fabric.status --format=csv,noheader) || exit 1
+    inventory=$(timeout --kill-after=5 "$remaining" nvidia-smi \
+        --query-gpu=pci.bus_id,name,fabric.state,fabric.status --format=csv,noheader) || {
+        rc=$?
+        printf 'nvidia-smi inventory exited with status %s\n' "$rc" >&2
+        exit "$rc"
+    }
     if printf '%s\n' "$inventory" | awk -v name="$gpu_name" -F ',[[:space:]]*' '
         NF == 4 && $1 ~ /^[[:xdigit:]]+:[[:xdigit:]]+:[[:xdigit:]]+\.[[:xdigit:]]+$/ &&
             $2 == name && $3 == "Completed" && $4 == "Success" {
