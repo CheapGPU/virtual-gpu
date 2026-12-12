@@ -14,6 +14,8 @@ use super::{
     NV_ERR_NOT_SUPPORTED, PAGE,
 };
 
+mod mme;
+
 pub(super) const PARAMS_SIZE: usize = 368;
 pub(super) const COPY_OBJECT_PARAMS_SIZE: usize = 8;
 pub(super) const ENGINE_TYPE: u32 = 13;
@@ -325,6 +327,7 @@ impl CopyState {
     ) -> io::Result<Vec<CopyCommand>> {
         let mut commands = Vec::new();
         let mut cursor = 0;
+        let mut macro_steps = mme::STEPS_PER_PUSHBUFFER;
         while cursor < methods.len() {
             let header = word(methods, cursor);
             cursor += 4;
@@ -353,6 +356,23 @@ impl CopyState {
                 || count_or_data > (methods.len() - cursor) / 4
             {
                 return Err(invalid("Unsupported copy method packet"));
+            }
+            if mme::ProgramRam::is_call(method)
+                && compute_class == Some(u32::from(self.subchannels[subchannel]))
+            {
+                if (opcode == 1 && count_or_data > 2) || (opcode == 3 && count_or_data > 1) {
+                    return Err(invalid("Unsupported MME argument packet"));
+                }
+                let end = cursor + count_or_data * 4;
+                let parameters = methods[cursor..end]
+                    .chunks_exact(4)
+                    .map(|bytes| word(bytes, 0));
+                let program = self.compute.macro_program;
+                program.run(method, parameters, &mut macro_steps, |method, value| {
+                    self.compute.method(method, value, &mut commands)
+                })?;
+                cursor = end;
+                continue;
             }
             for index in 0..count_or_data {
                 let value = word(methods, cursor);
@@ -505,7 +525,6 @@ struct TexturePool {
 }
 
 // The channel retains the compute initialization state sent by libcuda.
-// Uploads populate macro memory. Macro invocation has its own methods.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ComputeState {
     shared_memory_window: u64,
@@ -522,10 +541,7 @@ struct ComputeState {
     span_overflow_address: u64,
     span_overflow_size: u32,
     local_memory_limits: u32,
-    macro_instructions: [u32; 64],
-    macro_entries: [u32; 16],
-    macro_instruction_pointer: usize,
-    macro_entry_pointer: usize,
+    macro_program: mme::ProgramRam,
     texture_headers: TexturePool,
     texture_samplers: TexturePool,
     report: Semaphore,
@@ -555,10 +571,7 @@ impl Default for ComputeState {
             span_overflow_address: 0,
             span_overflow_size: 0,
             local_memory_limits: 0,
-            macro_instructions: [0; 64],
-            macro_entries: [0; 16],
-            macro_instruction_pointer: 0,
-            macro_entry_pointer: 0,
+            macro_program: mme::ProgramRam::default(),
             texture_headers: TexturePool::default(),
             texture_samplers: TexturePool::default(),
             report: Semaphore::default(),
@@ -585,28 +598,10 @@ impl ComputeState {
         const INLINE_QMD_LAST: u32 = INLINE_QMD_DATA + QMD_BYTES as u32 - 4;
         match method {
             0x0100 => {} // NO_OPERATION.
-            0x0114 if (value as usize) < self.macro_instructions.len() => {
-                self.macro_instruction_pointer = value as usize;
-            }
-            0x0118 => {
-                *self
-                    .macro_instructions
-                    .get_mut(self.macro_instruction_pointer)
-                    .ok_or_else(|| {
-                        invalid("MME instruction upload is outside instruction memory")
-                    })? = value;
-                self.macro_instruction_pointer += 1;
-            }
-            0x011c if (value as usize) < self.macro_entries.len() => {
-                self.macro_entry_pointer = value as usize;
-            }
-            0x0120 if (value as usize) < self.macro_instructions.len() => {
-                *self
-                    .macro_entries
-                    .get_mut(self.macro_entry_pointer)
-                    .ok_or_else(|| invalid("MME entry upload is outside entry memory"))? = value;
-                self.macro_entry_pointer += 1;
-            }
+            0x0114 => self.macro_program.set_word_pointer(value)?,
+            0x0118 => self.macro_program.upload_word(value)?,
+            0x011c => self.macro_program.set_entry_pointer(value)?,
+            0x0120 => self.macro_program.upload_entry(value)?,
             0x0180 => self.inline_length = value as usize,
             0x0184 => self.inline_lines = value,
             0x0188 if value < (1 << 25) => {
@@ -644,6 +639,9 @@ impl ComputeState {
             }
             0x0204 => self.span_overflow_address = set_low(self.span_overflow_address, value),
             0x0208 => self.span_overflow_size = value,
+            // INVALIDATE_SHADER_CACHES. Coherent backing performs writes
+            // immediately, and the model has no shader caches or cache locks.
+            0x021c if value & !0x1017 == 0 => {}
             0x023c => self.software_method_07 = value,
             0x0248 if value & !0x00ff_ff3f == 0 => {
                 self.reference_counts[(value & 0x3f) as usize] = (value >> 8) as u16;
@@ -697,6 +695,9 @@ impl ComputeState {
                 self.local_memory_window = set_high(self.local_memory_window, value);
             }
             0x07b4 => self.local_memory_window = set_low(self.local_memory_window, value),
+            // INVALIDATE_TEXTURE_DATA_CACHE selects all lines or one tag.
+            // Texture data has no cache separate from coherent GPU memory.
+            0x1338 if value & !0x03ff_fff1 == 0 => {}
             0x155c if value < (1 << 25) => {
                 self.texture_samplers.address = set_high(self.texture_samplers.address, value)
             }
@@ -1404,6 +1405,82 @@ mod tests {
         bar2.read_framebuffer(backing + 0x4000, &mut output)
             .unwrap();
         assert_eq!(&output, b"\xa50123456\xa5");
+    }
+
+    #[test]
+    fn compute_macro_repeats_inline_data_and_respects_the_dma_length() {
+        // Each instruction has two ADD slots by default, with zero operands.
+        let nop = (24u128 << 15)
+            | (24u128 << 20)
+            | (24u128 << 25)
+            | (24u128 << 51)
+            | (24u128 << 56)
+            | (24u128 << 61);
+        let select_inline_method = nop | (0x6du128 << 30) | (5u128 << 82);
+        // LOOP reads its iteration count, then LOAD0 on the body consumes
+        // one argument per iteration and forwards it to LOAD_INLINE_DATA.
+        let loop_once_per_word =
+            (nop & !(31 << 20)) | (23u128 << 10) | (28u128 << 20) | (2u128 << 30);
+        let emit_data = nop | (3u128 << 85);
+
+        let mut words = vec![
+            0x2001_2000,
+            0xcdc0, // Bind the compute subchannel.
+            0x2001_2045,
+            0,           // Instruction RAM pointer.
+            0x600f_2046, // Non-incrementing upload of five instructions.
+        ];
+        for bits in [
+            select_inline_method,
+            loop_once_per_word,
+            emit_data,
+            nop | 1,
+            nop,
+        ] {
+            words.extend([(bits >> 64) as u32, (bits >> 32) as u32, bits as u32]);
+        }
+        words.extend([
+            0x2002_2047,
+            0,
+            0, // Bind macro 0 to the uploaded entry.
+            0x2004_2060,
+            7,
+            1,
+            0,
+            0x4000, // Inline destination and length.
+            0x2001_206c,
+            0x41, // Launch the inline transfer.
+            0xa003_2e00,
+            2,
+            u32::from_le_bytes(*b"0123"),
+            u32::from_le_bytes(*b"456Z"),
+        ]);
+        let bytes: Vec<_> = words.iter().copied().flat_map(u32::to_le_bytes).collect();
+        let commands = CopyState::default()
+            .decode(&bytes, None, Some(0xcdc0))
+            .unwrap();
+        let [CopyCommand::InlineWrite {
+            destination,
+            expected,
+            bytes,
+        }] = commands.as_slice()
+        else {
+            panic!("expected an inline transfer from the compute macro");
+        };
+        assert_eq!(
+            (*destination, *expected, bytes.as_slice()),
+            (0x4000, 7, &b"0123456"[..])
+        );
+
+        // A third emission would exceed the row length, so the push is rejected.
+        let extra = words.len() - 4;
+        words[extra] = 0xa004_2e00;
+        words[extra + 1] = 3;
+        words.push(0);
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        assert!(CopyState::default()
+            .decode(&bytes, None, Some(0xcdc0))
+            .is_err());
     }
 
     fn check_scrub(model: Model) {
