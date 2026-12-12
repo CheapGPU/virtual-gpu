@@ -565,14 +565,14 @@ pub(super) fn reply(
             }
             CE_UPDATE_CLASS_DB => {
                 let engine_mask = match state.model {
-                    Model::Gb100 | Model::Gb202 => BLACKWELL_COPY_ENGINE_MASK,
+                    Model::Gb100 | Model::Gb102 | Model::Gb202 => BLACKWELL_COPY_ENGINE_MASK,
                     Model::Gh100 => (1 << 10) - 1,
                 };
                 put_word(params, 0, engine_mask & !SCRUB_LCE_MASK);
             }
             CE_GET_HUB_PCE_MASK => {
                 match state.model {
-                    Model::Gb100 | Model::Gb202 => {
+                    Model::Gb100 | Model::Gb102 | Model::Gb202 => {
                         put_word(params, 0, SCRUB_PCE_MASK);
                         put_word(params, 128, SCRUB_PCE_MASK);
                     }
@@ -734,7 +734,7 @@ fn ce_mapping_status(params: &[u8], model: Model) -> u32 {
         return NV_ERR_INVALID_ARGUMENT;
     }
     let expose_mask = match model {
-        Model::Gb100 | Model::Gb202 => SCRUB_LCE_MASK,
+        Model::Gb100 | Model::Gb102 | Model::Gb202 => SCRUB_LCE_MASK,
         // Hopper's topology calculation includes the four GR-related LCEs.
         // The class database still only enables the simulated async CE4.
         Model::Gh100 => (1 << (COPY_ENGINE_INSTANCE + 1)) - 1,

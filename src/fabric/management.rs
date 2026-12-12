@@ -259,7 +259,6 @@ impl ManagementSwitch {
                     0
                 },
             )),
-            (CHASSIS_INFO, 0, false) if self.fabric_manager.is_some() => Ok(chassis_info()),
             (HIERARCHY_INFO, port, false)
                 if self.fabric_manager.is_some() && (port as usize) < self.ports.len() =>
             {
@@ -521,9 +520,7 @@ impl FabricManagerInfo {
     }
 }
 
-fn chassis_info() -> [u8; ATTRIBUTE_SIZE] {
-    // The isolated virtual baseboard has one chassis shared by all endpoints.
-    let serial = b"VIRTUALGPU-B200";
+fn chassis_info(serial: &[u8; 15]) -> [u8; ATTRIBUTE_SIZE] {
     let mut data = [0; ATTRIBUTE_SIZE];
     data[4..4 + serial.len()].copy_from_slice(serial);
     data
@@ -680,6 +677,7 @@ enum Node<'a> {
     Host(&'a Port),
     Switch(&'a ManagementSwitch, u8),
     Gpu {
+        model: crate::gpu::Model,
         guid: u64,
         port_guid: u64,
         local: u8,
@@ -689,12 +687,14 @@ enum Node<'a> {
 fn node_data(attribute: u16, node: Node<'_>) -> [u8; ATTRIBUTE_SIZE] {
     let mut data = [0; ATTRIBUTE_SIZE];
     if attribute == NODE_DESCRIPTION {
-        let name: &[u8] = match node {
-            Node::Host(_) => b"Virtual CX7 Bridge",
-            Node::Switch(..) => b"Virtual NVLink 5 NVSwitch",
-            Node::Gpu { .. } => b"Virtual NVIDIA B200",
+        let name = match node {
+            Node::Host(_) => "CX7 Bridge",
+            Node::Switch(..) => "NVLink 5 NVSwitch",
+            Node::Gpu { model, .. } => model.names().0,
         };
-        data[..name.len()].copy_from_slice(name);
+        let prefix = b"Virtual ";
+        data[..prefix.len()].copy_from_slice(prefix);
+        data[prefix.len()..prefix.len() + name.len()].copy_from_slice(name.as_bytes());
     } else {
         let (kind, node, port, ports, local, id, oui) = match node {
             Node::Host(host) => (
@@ -716,6 +716,7 @@ fn node_data(attribute: u16, node: Node<'_>) -> [u8; ATTRIBUTE_SIZE] {
                 [0, 0, 0],
             ),
             Node::Gpu {
+                model,
                 guid,
                 port_guid,
                 local,
@@ -725,7 +726,7 @@ fn node_data(attribute: u16, node: Node<'_>) -> [u8; ATTRIBUTE_SIZE] {
                 port_guid,
                 super::GPU_LINKS as u8,
                 local,
-                0x2901,
+                model.identity().device,
                 [0, 4, 0x4b],
             ),
         };

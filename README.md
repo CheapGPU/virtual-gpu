@@ -5,14 +5,14 @@ Virtual GPU implements PCI device models in userspace and connects them to QEMU
 through [vfio-user](https://www.qemu.org/docs/master/system/devices/vfio-user.html).
 
 The [GB202 model](docs/gb202.md) presents a GeForce RTX 5090. The
-[GB100 model](docs/gb100.md) presents an NVIDIA B200 and the
-[GH100 model](docs/gh100.md) presents an H100 80GB HBM3. The
+[GB100 and GB102 models](docs/gb100.md) present NVIDIA B200 and B300 SXM6 AC
+GPUs. The [GH100 model](docs/gh100.md) presents an H100 80GB HBM3. The
 [LS10 model](docs/nvswitch.md) presents a third-generation NVSwitch.
 The `driver` test boots one Ubuntu 26.04 VM and installs the stock NVIDIA
 580.196.07 driver. It checks `nvidia-smi -L` for GPU models and opens
 `/dev/nvidia-nvswitch0` for LS10. The [HGX H100](docs/nvswitch.md#hgx-h100)
-and [HGX B200](docs/nvswitch.md#hgx-b200) tests run NVIDIA Fabric Manager
-with eight GPUs in one VM. The [CX7 Bridge test](docs/cx7-bridge.md) uses the stock Linux `mlx5`
+and [HGX B200 and B300](docs/nvswitch.md#hgx-b200-and-b300) tests run NVIDIA
+Fabric Manager with eight GPUs in one VM. The [CX7 Bridge test](docs/cx7-bridge.md) uses the stock Linux `mlx5`
 drivers to expose an InfiniBand management port. It checks that the NVIDIA
 Fabric Manager startup precheck recognizes it and that NVLSM discovers and
 programs the virtual switch. The test reads the forwarding entries back
@@ -33,10 +33,9 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu
 ```
 
 The smoke test checks the Ubuntu image against its pinned checksum. The VM
-installs packages from the Ubuntu Azure HTTPS archive. Add `--model gb100`
-for the B200 driver test, `--model gh100` for H100, `--model ls10` for standalone NVSwitch, or
-`--model hgx-h100` or `--model hgx-b200` for Fabric Manager. Use `--model cx7-bridge` for the
-ConnectX-7 management function. To run a nested test,
+installs packages from the Ubuntu Azure HTTPS archive. Add `--model` with a
+value from the table below to select a GPU, NVSwitch, or fabric test.
+To run a nested test,
 use `--profile vfio-passthrough --model gb202` for the RTX 5090 layout, or
 `--profile vfio-passthrough --model pci` for the configurable PCI fixture.
 Use `--vendor`, `--device`, and `--class-code` with that fixture.
@@ -51,9 +50,19 @@ to `/dev/kvm`. See the [CI workflow](.github/workflows/ci.yml) for an Ubuntu
 - uses: CheapGPU/virtual-gpu@main
 ```
 
-Select `model: hgx-h100` or `model: hgx-b200` to test Fabric Manager. Use `model: gb100` for a
-single B200, `model: gh100` for a single H100, `model: ls10` for a standalone NVSwitch, or `model: cx7-bridge`
-for the ConnectX-7 management function.
+Set `model` to choose the device and test.
+
+| Model | Devices | Test |
+| --- | --- | --- |
+| `gb202` | GeForce RTX 5090 | Driver enumeration |
+| `gh100` | H100 80GB HBM3 | Driver enumeration |
+| `gb100` | B200 | Driver enumeration |
+| `gb102` | B300 SXM6 AC | Driver enumeration |
+| `ls10` | Third-generation NVSwitch | Driver initialization |
+| `cx7-bridge` | ConnectX-7 Bridge | NVLSM discovery and routing |
+| `hgx-h100` | Eight H100 GPUs and four NVSwitches | Fabric Manager registration |
+| `hgx-b200` | Eight B200 GPUs and two NVSwitches | Fabric Manager and NVLSM registration |
+| `hgx-b300` | Eight B300 GPUs and two NVSwitches | Fabric Manager and NVLSM registration |
 
 ```yaml
 - uses: CheapGPU/virtual-gpu@main
@@ -106,6 +115,7 @@ interface in that order.
 | --- | --- | --- | --- |
 | NVIDIA GeForce RTX 5090 | `10de` | `2b85` | `030000` (VGA controller) |
 | NVIDIA H100 80GB HBM3 | `10de` | `2330` | `030200` (3D controller) |
+| NVIDIA B300 SXM6 AC | `10de` | `3182` | `030200` (3D controller) |
 | NVIDIA T4 | `10de` | `1eb8` | `030200` (3D controller) |
 | AMD Radeon RX 7900 XTX | `1002` | `744c` | `030000` (VGA controller) |
 | AMD Radeon RX 6800 XT | `1002` | `73bf` | `030000` (VGA controller) |

@@ -27,9 +27,14 @@ case "$model" in
         ready=HGX_H100_FABRIC_READY
         test "$(find /sys/bus/pci/drivers/nvidia-nvswitch -maxdepth 1 -name '*:*' | wc -l)" -eq 4
         ;;
-    hgx-b200)
-        gpu_name='NVIDIA B200'
-        ready=HGX_B200_FABRIC_READY
+    hgx-b200|hgx-b300)
+        if [ "$model" = hgx-b300 ]; then
+            gpu_name='NVIDIA B300 SXM6 AC'
+            ready=HGX_B300_FABRIC_READY
+        else
+            gpu_name='NVIDIA B200'
+            ready=HGX_B200_FABRIC_READY
+        fi
         apt-get install -qy --no-install-recommends curl infiniband-diags
         nvlsm_package=nvlsm_2025.12.211-1_amd64.deb
         nvlsm_sha=a1986f8f6ab8e5bf3ad0128b3757789761a8c63aadc7a918013414f33e80577e
@@ -61,12 +66,17 @@ report_failure() {
 trap 'rc=$?; if [ "$rc" -ne 0 ]; then report_failure; fi' EXIT
 
 timeout --kill-after=5 90 systemctl start nvidia-fabricmanager
-# The first inventory call initializes eight GSPs before returning.
+# The first inventory call initializes all eight GSPs. Give it the
+# remaining fabric acceptance window, including on slower runners.
 deadline=$(($(date +%s) + 180))
-while [ "$(date +%s)" -lt "$deadline" ]; do
+while remaining=$((deadline - $(date +%s))) && [ "$remaining" -gt 0 ]; do
     systemctl is-active --quiet nvidia-fabricmanager
-    inventory=$(timeout --kill-after=5 120 nvidia-smi \
-        --query-gpu=pci.bus_id,name,fabric.state,fabric.status --format=csv,noheader) || exit 1
+    inventory=$(timeout --kill-after=5 "$remaining" nvidia-smi \
+        --query-gpu=pci.bus_id,name,fabric.state,fabric.status --format=csv,noheader) || {
+        rc=$?
+        printf 'nvidia-smi inventory exited with status %s\n' "$rc" >&2
+        exit "$rc"
+    }
     if printf '%s\n' "$inventory" | awk -v name="$gpu_name" -F ',[[:space:]]*' '
         NF == 4 && $1 ~ /^[[:xdigit:]]+:[[:xdigit:]]+:[[:xdigit:]]+\.[[:xdigit:]]+$/ &&
             $2 == name && $3 == "Completed" && $4 == "Success" {

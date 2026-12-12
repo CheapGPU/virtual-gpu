@@ -47,13 +47,10 @@ where
 
 fn run_hgx(directory: &Path, layout: Hgx) -> Result<(), Box<dyn std::error::Error>> {
     let board = Arc::new(HgxFabric::new(layout));
-    let model = match layout {
-        Hgx::H100 => Model::Gh100,
-        Hgx::B200 => Model::Gb100,
-    };
+    let model = layout.gpu_model();
     let subnet = match layout {
         Hgx::H100 => None,
-        Hgx::B200 => Some(Arc::new(Mutex::new(Qm3Subnet::new(Arc::clone(&board))))),
+        Hgx::B200 | Hgx::B300 => Some(Arc::new(Mutex::new(Qm3Subnet::new(Arc::clone(&board))))),
     };
     let count = GPU_COUNT + layout.switch_count();
     let mut endpoints = Vec::with_capacity(count);
@@ -70,9 +67,9 @@ fn run_hgx(directory: &Path, layout: Hgx) -> Result<(), Box<dyn std::error::Erro
                     device.connect_switch(switch);
                     device
                 }
-                Hgx::B200 => {
+                Hgx::B200 | Hgx::B300 => {
                     let mut device = Device::new(Profile::Cx7, Cx7::IDENTITY)?;
-                    let management = ManagementPort::B200 {
+                    let management = ManagementPort::Qm3 {
                         subnet: Arc::clone(subnet.as_ref().unwrap()),
                         index: index - GPU_COUNT,
                     };
@@ -125,11 +122,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Profile::Nvidia(Model::Gb100),
             Model::Gb100.identity(),
         ),
+        [flag, socket] if flag == "--gb102" => (
+            socket,
+            Profile::Nvidia(Model::Gb102),
+            Model::Gb102.identity(),
+        ),
         [flag, directory] if flag == "--hgx-h100" => {
             return run_hgx(Path::new(directory), Hgx::H100);
         }
         [flag, directory] if flag == "--hgx-b200" => {
             return run_hgx(Path::new(directory), Hgx::B200);
+        }
+        [flag, directory] if flag == "--hgx-b300" => {
+            return run_hgx(Path::new(directory), Hgx::B300);
         }
         [flag, socket] if flag == "--ls10" => (socket, Profile::Ls10, Ls10::IDENTITY),
         [flag, socket] if flag == "--cx7-bridge" => (socket, Profile::Cx7, Cx7::IDENTITY),
@@ -149,7 +154,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Usage: virtual-gpu SOCKET VENDOR_ID DEVICE_ID CLASS_CODE\n       virtual-gpu --gb202|--gb100|--gh100|--ls10|--cx7-bridge SOCKET\n       virtual-gpu --hgx-h100|--hgx-b200 SOCKET_DIRECTORY",
+                "Usage: virtual-gpu SOCKET VENDOR_ID DEVICE_ID CLASS_CODE\n       virtual-gpu --gb202|--gb100|--gb102|--gh100|--ls10|--cx7-bridge SOCKET\n       virtual-gpu --hgx-h100|--hgx-b200|--hgx-b300 SOCKET_DIRECTORY",
             )
             .into());
         }
