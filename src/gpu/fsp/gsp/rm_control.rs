@@ -55,6 +55,7 @@ const DEVICE_SET_PERF_CUDA_LIMIT: u32 = 0x0080_2009;
 const DEVICE_DISABLE_PERF_CUDA_LIMIT: u32 = 0x0080_2004;
 const PERF_BOOST_MAX_DURATION: u32 = 3600;
 const PERF_BOOST_ALLOWED_FLAGS: u32 = 0x73;
+const GPU_GET_BRAND_CAPS: u32 = 0x0080_0294;
 const GPU_LEGACY_PEER_CAPS: u32 = 0x2080_8162;
 const GPU_LEGACY_FEATURE_QUERY: u32 = 0x2080_8159;
 const GPU_LEGACY_FEATURE_QUERY_SIZE: usize = 332;
@@ -415,6 +416,7 @@ pub(super) fn reply(
         PERF_BOOST_SET if state.model.has_compute_channels() => 8,
         DEVICE_SET_PERF_CUDA_LIMIT if state.model.has_compute_channels() => 1,
         DEVICE_DISABLE_PERF_CUDA_LIMIT if state.model.has_compute_channels() => 0,
+        GPU_GET_BRAND_CAPS => size_of::<u32>(),
         GPU_LEGACY_PEER_CAPS if state.model.has_compute_channels() => 1,
         GPU_LEGACY_FEATURE_QUERY if state.model.has_compute_channels() => {
             GPU_LEGACY_FEATURE_QUERY_SIZE
@@ -517,13 +519,14 @@ pub(super) fn reply(
             (INTERNAL_CLIENT, _) => NV_ERR_INVALID_OBJECT_HANDLE,
             _ => NV_ERR_INVALID_CLIENT,
         }
-    } else if command == DEVICE_SET_PERF_CUDA_LIMIT {
+    } else if matches!(command, DEVICE_SET_PERF_CUDA_LIMIT | GPU_GET_BRAND_CAPS) {
         match root_client
             .as_ref()
             .filter(|root| root.handle == word(header, 0))
         {
             None => NV_ERR_INVALID_CLIENT,
             Some(root) if !root.has_device(word(header, 4)) => NV_ERR_INVALID_OBJECT_HANDLE,
+            Some(_) if command == GPU_GET_BRAND_CAPS => NV_OK,
             Some(_) if request_params[0] > 1 => NV_ERR_INVALID_ARGUMENT,
             // The virtual device runs at fixed performance. NVIDIA's virtual
             // perf path also completes this control without changing clocks.
@@ -926,6 +929,11 @@ pub(super) fn reply(
             PERF_BOOST_SET => {
                 // A fixed-performance software device has no clocks to raise.
                 params.copy_from_slice(request_params);
+            }
+            GPU_GET_BRAND_CAPS => {
+                // ctrl0080gpu.h defines Quadro, NVS, and Titan brand bits.
+                // All currently implemented devices have distinct brands.
+                put_word(params, 0, 0);
             }
             GPU_LEGACY_PEER_CAPS => {
                 // CUDA combines this mask with the root client's P2P matrix.

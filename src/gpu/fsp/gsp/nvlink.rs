@@ -43,6 +43,9 @@ const CONNECTION_LINK: usize = 16;
 const CONNECTION_ACTIVE: usize = 39;
 const CLOCK_INFO_HEADER_SIZE: usize = 32;
 const CLOCK_INFO_LINK_SIZE: usize = 56;
+// CPU-RM copies the GSP link state to ctrl2080nvlink.h's public status.
+const LINK_STATE_INIT: u32 = 0;
+const LINK_STATE_ACTIVE: u32 = 3;
 const ABI_MAX_LINKS: usize = 64;
 const ABI_MAX_GPU_INSTANCES: usize = 32;
 const PEER_ID_MASK: u32 = 0xff;
@@ -402,11 +405,63 @@ pub(super) fn encode(
                 record[1] = u8::from(active && state.connection_reports & bit != 0);
                 record[2] = u8::from(!active);
                 record[3] = if active { 4 } else { 0 };
-                put_word(record, 4, if active { 1 } else { 7 }); // HS or RESET.
+                put_word(
+                    record,
+                    4,
+                    if active {
+                        LINK_STATE_ACTIVE
+                    } else {
+                        LINK_STATE_INIT
+                    },
+                );
                 put_word(record, 8, if active { 0 } else { 7 }); // TX HS or OFF.
                 put_word(record, 12, if active { 0 } else { 7 }); // RX HS or OFF.
             }
         }
         _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::fabric::{Hgx, HgxFabric};
+
+    use super::*;
+
+    #[test]
+    fn returns_public_nvlink_state_as_the_link_trains_and_drops() {
+        let fabric = Arc::new(HgxFabric::new(Hgx::B200));
+        let gpu = fabric.gpu(0);
+        // GPU 0's link 0 connects to switch 1 on the B200 board.
+        let switch = fabric.switch(1);
+        gpu.enable_links(1);
+
+        let size = size(GET_LINK_AND_CLOCK_INFO).unwrap();
+        let mut request = vec![0; size];
+        put_word(&mut request, 0, 1);
+        request[28] = 1;
+        let mut state = LinkState::default();
+
+        for (ready, expected_api_state) in [(false, 0), (true, 3), (false, 0)] {
+            switch.set_ready(ready);
+            let mut response = vec![0; size];
+            assert_eq!(
+                status(GET_LINK_AND_CLOCK_INFO, &request, Some(&gpu), &state),
+                NV_OK
+            );
+            encode(
+                GET_LINK_AND_CLOCK_INFO,
+                &request,
+                &mut response,
+                &gpu,
+                &mut state,
+            );
+            assert_eq!(
+                word(&response, CLOCK_INFO_HEADER_SIZE + 4),
+                expected_api_state
+            );
+        }
     }
 }
