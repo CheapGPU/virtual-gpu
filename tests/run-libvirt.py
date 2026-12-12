@@ -87,7 +87,7 @@ def run(work, image, gpu_binary, identity, model, driver):
     hgx = HGX_MODELS.get(model)
     peer_test = model == "hgx-b200"
     if hgx is not None:
-        extra_files = ("nvidia-cuda-guest.py",) if peer_test else ()
+        extra_files = ("nvidia-cuda-guest.py", "nvidia-nccl-guest.py") if peer_test else ()
         prepare_disks(work, image, "nvidia-fabric-guest.sh", [model], extra_files)
     elif model == "cx7-bridge":
         prepare_disks(work, image, "cx7-bridge-guest.sh", [])
@@ -126,7 +126,10 @@ def run(work, image, gpu_binary, identity, model, driver):
             env = dict(os.environ)
             # A caller's message filter must leave the acceptance trace visible.
             directives = env.get("RUST_LOG", "").partition("/")[0]
-            env["RUST_LOG"] = f"{directives},virtual_gpu::nvlink_copy=debug"
+            env["RUST_LOG"] = (
+                f"{directives},virtual_gpu::nvlink_copy=debug,"
+                "virtual_gpu::nvlink_write=debug"
+            )
             start_device(
                 stack, work, gpu_binary, sockets, [f"--{model}", "."],
                 stderr=device_stderr, env=env,
@@ -175,6 +178,18 @@ def run(work, image, gpu_binary, identity, model, driver):
                 raise RuntimeError(
                     f"CUDA verified copies {guest_copies}, but the NVLink copy engine ran {device_copies}"
                 )
+            ranks = re.findall(
+                r"\bNCCL_ALLREDUCE_RANK_(\d+)_ELEMENTS=(\d+)$", transcript, re.MULTILINE,
+            )
+            if ranks != [("0", "128"), ("1", "128")]:
+                raise RuntimeError(f"Expected both NCCL ranks to verify 128 results, got {ranks}")
+            peer_writes = re.findall(
+                r"\bNVLINK_WRITE_BYTES=(\d+)$", device_transcript, re.MULTILINE,
+            )
+            peer_bytes = sum(map(int, peer_writes))
+            if peer_bytes < 2 * 128 * 4:
+                raise RuntimeError(f"NCCL AllReduce recorded only {peer_bytes} NVLink write bytes")
+            print(f"HGX B200 NCCL AllReduce recorded {peer_bytes} NVLink write bytes")
 
 
 def main():

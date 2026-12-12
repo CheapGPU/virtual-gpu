@@ -1137,8 +1137,10 @@ impl Lane {
                 } else {
                     u64::from(left) * u64::from(right)
                 };
-                registers[usize::from(dst)] =
-                    ((product >> 32) as u32).wrapping_add(registers[usize::from(addend)]);
+                // IMAD.HI adds a 64-bit register pair before selecting
+                // the high word, including any carry from its low word.
+                let sum = product.wrapping_add(pair(registers, addend)?);
+                registers[usize::from(dst)] = (sum >> 32) as u32;
             }
             Instruction::Negate(dst, src) => {
                 registers[usize::from(dst)] = registers[usize::from(src)].wrapping_neg();

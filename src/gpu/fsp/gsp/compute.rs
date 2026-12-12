@@ -631,5 +631,30 @@ mod tests {
             .unwrap());
         assert_eq!(read_word(0x7010), 185);
         assert_eq!(read_word(0x8000), 7);
+
+        // The native integer-division sequence uses IMAD.HI with a
+        // register pair as the addend.
+        let multiply = [
+            (0x0000_0000_ff02_7b82u64, 0x0a00u64),
+            (0x0000_0200_ff04_7b82, 0x0a00),
+            (0xffff_ffff_0006_7802, 0x0f00),
+            (0x0000_0002_0007_7802, 0x0f00),
+            (0x0000_0007_0608_7227, 0x078e_0004),
+            (0x0000_0008_0200_7986, 0x0c10_1900),
+            (0x794d, 0x0380_0000),
+        ];
+        for (index, (low, high)) in multiply.into_iter().enumerate() {
+            shader[index * 16..index * 16 + 8].copy_from_slice(&low.to_le_bytes());
+            shader[index * 16 + 8..index * 16 + 16].copy_from_slice(&high.to_le_bytes());
+        }
+        memory.write(0x5000, &shader).unwrap();
+        memory.write(0x6000, &0x7020u64.to_le_bytes()).unwrap();
+        memory
+            .write(0x6008, &0x0000_0009_0000_0005u64.to_le_bytes())
+            .unwrap();
+        assert!(Execution::scheduled(0x3000)
+            .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 32)
+            .unwrap());
+        assert_eq!(read_word(0x7020), 11);
     }
 }
