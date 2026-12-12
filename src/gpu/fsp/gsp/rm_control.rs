@@ -27,6 +27,7 @@ const CE_ALL_CAPS_SIZE: usize = CE_CAPS_TABLE_SIZE + 8;
 const CE_CAP_GRCE: u8 = 1;
 const CE_CAP_SYSMEM_READ: u8 = 1 << 2;
 const CE_CAP_SYSMEM_WRITE: u8 = 1 << 3;
+const CE_CAP_NVLINK_P2P: u8 = 1 << 4;
 const CE_CAP_SYSMEM: u8 = 1 << 5;
 // ctrl2080base.h assigns legacy nonprivileged clock controls to category 0x90.
 const CLK_LEGACY_REQUEST: u32 = 0x2080_9038;
@@ -202,6 +203,7 @@ const COPY_RUNLIST_ID: u32 = copy_channel::RUNLIST_ID;
 const COPY_RUNLIST_PRI_BASE: u32 = 0x0030_0000;
 const COPY_CHRAM_PRI_BASE: u32 = 0x0031_0000;
 const SCRUB_LCE_TYPE: u32 = 3;
+const NVLINK_PEER_LCE_TYPE: u32 = 4;
 const SCRUB_PCE_MASK: u32 = 1;
 const SCRUB_LCE_MASK: u32 = 1 << COPY_ENGINE_INSTANCE;
 const BLACKWELL_COPY_ENGINE_MASK: u32 = (1 << 8) - 1;
@@ -312,6 +314,10 @@ pub(super) struct State {
 }
 
 impl State {
+    fn has_nvlink_copy_engine(&self) -> bool {
+        self.model == Model::Gb100 && self.fabric_endpoint.is_some()
+    }
+
     pub(super) fn active_peer_ids(&self) -> u32 {
         if self.compute_peer_enabled {
             self.nvlink.active_peer_ids()
@@ -969,6 +975,9 @@ pub(super) fn reply(
                     params[COPY_ENGINE_INSTANCE as usize * 2] =
                         CE_CAP_SYSMEM | CE_CAP_SYSMEM_READ | CE_CAP_SYSMEM_WRITE;
                 }
+                if state.has_nvlink_copy_engine() {
+                    params[COPY_ENGINE_INSTANCE as usize * 2] |= CE_CAP_NVLINK_P2P;
+                }
                 let present = u64::from(SCRUB_LCE_MASK | GRAPHICS_COPY_ENGINE_MASK);
                 params[CE_CAPS_TABLE_SIZE..].copy_from_slice(&present.to_le_bytes());
             }
@@ -1066,7 +1075,12 @@ pub(super) fn reply(
             }
             CE_GET_PCE_CONFIG => {
                 params[..8].copy_from_slice(&request_params[..8]);
-                if word(request_params, 0) == SCRUB_LCE_TYPE {
+                let engine_type = word(request_params, 0);
+                if engine_type == SCRUB_LCE_TYPE
+                    || (engine_type == NVLINK_PEER_LCE_TYPE && state.has_nvlink_copy_engine())
+                {
+                    // The one physical copy engine backs CE4 for framebuffer
+                    // scrubbing during boot and for routed reads after NVLink setup.
                     put_word(params, 8, SCRUB_PCE_MASK.count_ones());
                     put_word(params, 12, SCRUB_LCE_MASK.count_ones());
                     put_word(params, 16, SCRUB_PCE_MASK);

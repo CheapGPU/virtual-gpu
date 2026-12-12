@@ -4,6 +4,7 @@
 import argparse
 import contextlib
 import json
+import os
 import pathlib
 import re
 import shlex
@@ -38,8 +39,8 @@ def stop(process):
             process.wait()
 
 
-def start_device(stack, work, gpu_binary, sockets, arguments):
-    process = subprocess.Popen([gpu_binary, *arguments], cwd=work)
+def start_device(stack, work, gpu_binary, sockets, arguments, stderr=None, env=None):
+    process = subprocess.Popen([gpu_binary, *arguments], cwd=work, stderr=stderr, env=env)
     stack.callback(stop, process)
     deadline = time.monotonic() + 5
     while not all((work / socket).is_socket() for socket in sockets):
@@ -84,8 +85,9 @@ def prepare_disks(work, image, script, arguments, extra_files=()):
 
 def run(work, image, gpu_binary, identity, model, driver):
     hgx = HGX_MODELS.get(model)
+    peer_test = model == "hgx-b200"
     if hgx is not None:
-        extra_files = ("nvidia-cuda-guest.py",) if model == "hgx-b200" else ()
+        extra_files = ("nvidia-cuda-guest.py",) if peer_test else ()
         prepare_disks(work, image, "nvidia-fabric-guest.sh", [model], extra_files)
     elif model == "cx7-bridge":
         prepare_disks(work, image, "cx7-bridge-guest.sh", [])
@@ -118,7 +120,18 @@ def run(work, image, gpu_binary, identity, model, driver):
     with contextlib.ExitStack() as stack:
         count = hgx[0] if hgx else 1 if driver else 2
         sockets = [f"card{i}.sock" for i in range(1, count + 1)]
-        if hgx:
+        if peer_test:
+            device_console = work / "nvlink-copy.log"
+            device_stderr = stack.enter_context(device_console.open("w"))
+            env = dict(os.environ)
+            # A caller's message filter must leave the acceptance trace visible.
+            directives = env.get("RUST_LOG", "").partition("/")[0]
+            env["RUST_LOG"] = f"{directives},virtual_gpu::nvlink_copy=debug"
+            start_device(
+                stack, work, gpu_binary, sockets, [f"--{model}", "."],
+                stderr=device_stderr, env=env,
+            )
+        elif hgx:
             start_device(stack, work, gpu_binary, sockets, [f"--{model}", "."])
         for i, socket in enumerate(sockets, 1):
             if not hgx:
@@ -146,8 +159,22 @@ def run(work, image, gpu_binary, identity, model, driver):
         finally:
             transcript = console.read_text(errors="replace")
             print(transcript, end="", flush=True)
+            if peer_test:
+                device_transcript = device_console.read_text(errors="replace")
+                print(device_transcript, end="", flush=True)
         if "GPU_VFIO_TEST_RESULT=0" not in transcript.splitlines():
             raise RuntimeError("guest VM did not report a passing result")
+        if peer_test:
+            guest_copies = re.findall(
+                r"\bCUDA_PEER_COPY_VERIFIED_BYTES=(\d+)$", transcript, re.MULTILINE,
+            )
+            device_copies = re.findall(
+                r"\bNVLINK_COPY_BYTES=(\d+)$", device_transcript, re.MULTILINE,
+            )
+            if not guest_copies or guest_copies != device_copies:
+                raise RuntimeError(
+                    f"CUDA verified copies {guest_copies}, but the NVLink copy engine ran {device_copies}"
+                )
 
 
 def main():
