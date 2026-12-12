@@ -20,6 +20,7 @@ VECTOR_ADD = b"""
 .visible .entry vec_add(.param .u64 src_a, .param .u64 src_b, .param .u64 dst) {
     .reg .b64 %r<6>;
     .reg .b32 %v<4>;
+SHARED_DECLARATIONS
     mov.u32 %v0, %tid.x;
     mul.wide.u32 %r0, %v0, 4;
     ld.param.u64 %r1, [src_a];
@@ -31,10 +32,37 @@ VECTOR_ADD = b"""
     ld.global.u32 %v1, [%r1];
     ld.global.u32 %v2, [%r2];
     add.u32 %v3, %v1, %v2;
-    st.global.u32 [%r3], %v3;
+RESULT_STORE
     ret;
 }
 """
+
+
+SHARED_DECLARATIONS = b"""
+    .reg .b32 %s<4>;
+    .shared .align 4 .b8 shared_words[512];
+"""
+
+SHARED_RESULT_STORE = b"""
+    mov.u32 %s0, shared_words;
+    shl.b32 %s1, %v0, 2;
+    add.u32 %s2, %s0, %s1;
+    st.shared.u32 [%s2], %v3;
+    bar.sync 0;
+    xor.b32 %s1, %s1, 256;
+    add.u32 %s2, %s0, %s1;
+    ld.shared.u32 %s3, [%s2];
+    st.global.u32 [%r3], %s3;
+"""
+
+
+def vector_add_ptx(arch, shared=False):
+    ptx = VECTOR_ADD.replace(b"sm_MODEL", f"sm_{arch}".encode())
+    return ptx.replace(
+        b"SHARED_DECLARATIONS", SHARED_DECLARATIONS if shared else b"",
+    ).replace(
+        b"RESULT_STORE", SHARED_RESULT_STORE if shared else b"    st.global.u32 [%r3], %v3;",
+    )
 
 
 def allocate(call, resources, size):
@@ -44,8 +72,8 @@ def allocate(call, resources, size):
     return pointer
 
 
-def vector_add(call, ptx, peer_context=None, local_context=None):
-    threads = 64
+def vector_add(call, ptx, peer_context=None, local_context=None, *, shared=False):
+    threads = 128 if shared else 64
     words = c.c_uint32 * threads
     size = c.c_size_t(c.sizeof(words))
     with ExitStack() as resources:
@@ -81,7 +109,10 @@ def vector_add(call, ptx, peer_context=None, local_context=None):
             call("cuCtxSynchronize")
             output = words()
             call("cuMemcpyDtoH_v2", output, pointers[2], size)
-            if list(output) != [(a + b) & mask for a, b in zip(left, right)]:
+            expected = [(a + b) & mask for a, b in zip(left, right)]
+            if shared:
+                expected = expected[64:] + expected[:64]
+            if list(output) != expected:
                 raise RuntimeError("CUDA vector-add output differs from the expected sum")
 
 
@@ -139,7 +170,7 @@ def copy_peer_memory(call, source_context, destination_context):
             print(f"CUDA_PEER_COPY_VERIFIED_BYTES={length}")
 
 
-def check_peer_access(call, ptx):
+def check_peer_access(call, ptx, shared_ptx):
     source, destination = c.c_int(), c.c_int()
     call("cuDeviceGet", c.byref(source), 0)
     call("cuDeviceGet", c.byref(destination), 1)
@@ -166,6 +197,8 @@ def check_peer_access(call, ptx):
         call("cuCtxEnablePeerAccess", source_context, 0)
         resources.callback(call, "cuCtxDisablePeerAccess", source_context)
         resources.callback(call, "cuCtxSetCurrent", local_context)
+        vector_add(call, shared_ptx, shared=True)
+        print("HGX_B200_CUDA_SHARED_MEMORY_READY")
         vector_add(call, ptx, source_context, local_context)
         copy_peer_memory(call, source_context, local_context)
     print("HGX_B200_CUDA_PEER_READY")
@@ -175,7 +208,7 @@ def main(model):
     peer_test = model == "hgx-b200"
     board, capability = CUDA_MODELS["gb100" if peer_test else model]
     arch = "%d%d" % capability
-    ptx = VECTOR_ADD.replace(b"sm_MODEL", f"sm_{arch}".encode())
+    ptx = vector_add_ptx(arch)
     driver = c.CDLL("libcuda.so.1")
 
     def call(name, *args):
@@ -192,7 +225,7 @@ def main(model):
     if count.value != expected_count:
         raise RuntimeError(f"Expected {expected_count} CUDA devices, got {count.value}")
     if peer_test:
-        check_peer_access(call, ptx)
+        check_peer_access(call, ptx, vector_add_ptx(arch, shared=True))
         return
     device = c.c_int()
     call("cuDeviceGet", c.byref(device), 0)

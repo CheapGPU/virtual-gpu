@@ -2,6 +2,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, ErrorKind};
+use std::sync::OnceLock;
+use std::time::Instant;
 
 use crate::dma::DmaMappings;
 use crate::fabric::GpuEndpoint;
@@ -17,6 +19,11 @@ mod rm_alloc;
 mod rm_control;
 mod static_info;
 use static_info::StaticInfo;
+
+fn gpu_time_ns() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64
+}
 
 const PAGE: usize = 4096;
 const COT_GSP_RM_BOOT: usize = 36;

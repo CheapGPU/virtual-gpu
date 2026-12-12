@@ -2,8 +2,6 @@
 
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
-use std::time::Instant;
 
 use crate::dma::DmaMappings;
 use crate::gpu::bar2::{Bar2, VirtualDirectory};
@@ -11,8 +9,8 @@ use crate::gpu::Model;
 
 use super::compute::{ComputeQueue, Execution, QMD_BYTES};
 use super::{
-    double_word, word, GMMU_V3_VA_SIZE, NV_ERR_INVALID_ADDRESS, NV_ERR_INVALID_ARGUMENT,
-    NV_ERR_NOT_SUPPORTED, PAGE,
+    double_word, gpu_time_ns, word, GMMU_V3_VA_SIZE, NV_ERR_INVALID_ADDRESS,
+    NV_ERR_INVALID_ARGUMENT, NV_ERR_NOT_SUPPORTED, PAGE,
 };
 
 mod mme;
@@ -938,8 +936,7 @@ impl CopyCommand {
             } => {
                 if timestamp {
                     // Publish the timer before the payload that makes completion visible.
-                    static EPOCH: OnceLock<Instant> = OnceLock::new();
-                    let nanoseconds = EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64;
+                    let nanoseconds = gpu_time_ns();
                     let mut tail = [0; 12];
                     tail[4..].copy_from_slice(&nanoseconds.to_le_bytes());
                     bar2.write_virtual(directory, semaphore.address + 4, &tail, dma)?;

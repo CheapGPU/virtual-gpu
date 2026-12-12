@@ -4,15 +4,23 @@ use std::collections::BTreeMap;
 use std::io;
 use std::ops::Bound::{Excluded, Unbounded};
 
-use super::super::invalid;
+use super::super::{gpu_time_ns, invalid};
 use super::Memory;
+
+mod cta;
+mod instruction;
+
+use cta::{Cta, Dispatch, WARP_THREADS};
+use instruction::{CompareSource, Decoded, Instruction};
 
 const INSTRUCTION_BYTES: u64 = 16;
 const MAX_INSTRUCTIONS_PER_THREAD: usize = 1024;
 // The stock 256 MiB initialization fill launches 32,768 blocks of 512
 // threads. Its real instructions must fit while each service slice stays small.
 const MAX_INSTRUCTIONS_PER_GRID: usize = 1 << 31;
-const MAX_PROGRAM_INSTRUCTIONS: usize = 1024;
+// The native kernels can branch to out-of-line blocks past the entry
+// sequence. Keep the program window bounded independently of execution.
+const MAX_PROGRAM_INSTRUCTIONS: usize = 4096;
 const STAGING_PAGE_BYTES: usize = 4096;
 const WORDS_PER_PAGE: usize = STAGING_PAGE_BYTES / size_of::<u32>();
 // The largest observed stock initialization grid fills 256 MiB. Uniform
@@ -23,441 +31,9 @@ const ZERO_REGISTER: u8 = 255;
 const UNIFORM_ZERO_REGISTER: usize = 63;
 const TRUE_PREDICATE: usize = 7;
 
-#[derive(Clone, Copy)]
-struct Decoded {
-    instruction: Instruction,
-    predicate: usize,
-    inverted: bool,
-}
-
-#[derive(Clone, Copy)]
-enum Instruction {
-    LoadConstant {
-        dst: u8,
-        offset: u32,
-        width: usize,
-        uniform: bool,
-    },
-    ReadThreadX(u8),
-    ReadBlockX(u8),
-    ReadUniformBlockId {
-        dst: u8,
-        axis: u8,
-    },
-    Move(u8, u8),
-    MoveUniform(u8, u8),
-    MultiplyAdd {
-        dst: u8,
-        multiplicand: u8,
-        immediate: u32,
-        addend: u8,
-    },
-    MultiplyAddWide {
-        dst: u8,
-        multiplicand: u8,
-        immediate: u32,
-        addend: u8,
-    },
-    Add3 {
-        dst: u8,
-        operands: [u8; 3],
-        carry: usize,
-    },
-    AddUniform {
-        dst: u8,
-        left: u8,
-        right: u8,
-        carry_in: Option<usize>,
-        carry_out: usize,
-    },
-    AddWideUniform {
-        dst: u8,
-        left: u8,
-        right: u8,
-    },
-    ShiftLeftHigh {
-        dst: u8,
-        low: u8,
-        high: u8,
-        shift: u32,
-    },
-    CompareUnsigned {
-        left: u8,
-        right: u8,
-        destination: usize,
-        input: usize,
-        extended: bool,
-        uniform: bool,
-    },
-    CompareWideUnsigned {
-        left: u8,
-        right: u8,
-    },
-    LoadGlobal {
-        dst: u8,
-        address: u8,
-        descriptor: u8,
-    },
-    StoreGlobal {
-        src: u8,
-        address: u8,
-        descriptor: u8,
-    },
-    UniformMultiplyAdd {
-        dst: u8,
-        left: u8,
-        right: u8,
-        addend: u8,
-        wide: bool,
-    },
-    MultiplyWideByUniform {
-        dst: u8,
-        left: u8,
-        right: u8,
-        addend: u8,
-    },
-    UniformNegate {
-        dst: u8,
-        src: u8,
-        extended: bool,
-    },
-    UniformFunnelShiftRight {
-        dst: u8,
-        low: u8,
-        high: u8,
-        shift: u32,
-    },
-    UniformAnd {
-        dst: u8,
-        src: u8,
-        mask: u32,
-    },
-    UniformSelect {
-        dst: u8,
-        when_true: u8,
-        when_false: u8,
-        inverted: bool,
-    },
-    AddressAdd {
-        dst: u8,
-        src: u8,
-        base: u8,
-        shift: u32,
-        carry: usize,
-    },
-    AddressAddHigh {
-        dst: u8,
-        low: u8,
-        high: u8,
-        base: u8,
-        shift: u32,
-        carry: usize,
-    },
-    MultiplyAddCarry {
-        dst: u8,
-        src: u8,
-        immediate: u32,
-        addend: u8,
-        carry: usize,
-    },
-    Branch(i8),
-    Exit,
-}
-
-impl Instruction {
-    fn decode(low: u64, high: u64) -> io::Result<Decoded> {
-        // A lane executes in order, so scoreboard fields need no separate
-        // pipeline state. The low word carries its instruction predicate.
-        let opcode = 0x7000 | (low as u16 & 0x0fff);
-        let predicate = ((low >> 12) & 7) as usize;
-        let inverted = low & 0x8000 != 0;
-        let dst = (low >> 16) as u8;
-        let src = (low >> 24) as u8;
-        let operand = (low >> 32) as u32;
-        let mode = high as u32;
-        let instruction = match opcode {
-            0x7b82 if src == ZERO_REGISTER && operand & 0x3f == 0 => {
-                let width = match mode {
-                    0x800 => 4,
-                    0xa00 => 8,
-                    _ => return Err(invalid("Unsupported constant load mode")),
-                };
-                Self::LoadConstant {
-                    dst,
-                    offset: operand >> 6,
-                    width,
-                    uniform: false,
-                }
-            }
-            0x7ab9 if src == 0 && operand & 0x3f == 0 && mode == 0xa00 => Self::LoadConstant {
-                dst,
-                offset: operand >> 6,
-                width: 8,
-                uniform: true,
-            },
-            0x77ac if src == ZERO_REGISTER && operand & 0x1f == 0 => {
-                let width = match mode {
-                    0x0800_0800 => 4,
-                    0x0800_0a00 => 8,
-                    0x0800_0c00 => 16,
-                    _ => return Err(invalid("Unsupported uniform constant load mode")),
-                };
-                Self::LoadConstant {
-                    dst,
-                    offset: operand >> 5,
-                    width,
-                    uniform: true,
-                }
-            }
-            0x7919 if mode == 0x2100 && src == 0 && operand == 0 => Self::ReadThreadX(dst),
-            0x7919 if mode == 0x2500 && src == 0 && operand == 0 => Self::ReadBlockX(dst),
-            0x79c3
-                if (0x2500..=0x2700).contains(&mode)
-                    && mode & 0xff == 0
-                    && src == 0
-                    && operand == 0
-                    && dst < 64 =>
-            {
-                Self::ReadUniformBlockId {
-                    dst,
-                    axis: ((mode >> 8) - 0x25) as u8,
-                }
-            }
-            0x7c82
-                if dst < 64
-                    && src == 0
-                    && mode == 0x0800_0000
-                    && (operand < 64 || operand == 255) =>
-            {
-                Self::MoveUniform(dst, if operand == 255 { 63 } else { operand as u8 })
-            }
-            0x7224
-                if (src == ZERO_REGISTER || operand == u32::from(ZERO_REGISTER))
-                    && operand < 256
-                    && mode & !0xff == 0x078e_0000 =>
-            {
-                Self::Move(dst, mode as u8)
-            }
-            // HFMA2 Rdst, -RZ, RZ, 0, 0 clears both halves of Rdst.
-            0x7431 if src == ZERO_REGISTER && operand == 0 && mode == 0x1ff => {
-                Self::Move(dst, ZERO_REGISTER)
-            }
-            0x7824 if mode & !0xff == 0x078e_0000 => Self::MultiplyAdd {
-                dst,
-                multiplicand: src,
-                immediate: operand,
-                addend: mode as u8,
-            },
-            0x7825 if mode & !0xff == 0x078e_0000 => Self::MultiplyAddWide {
-                dst,
-                multiplicand: src,
-                immediate: operand,
-                addend: mode as u8,
-            },
-            0x7235 if mode == 0x078e_0000 && operand < 256 => Self::Add3 {
-                dst,
-                operands: [src, operand as u8, ZERO_REGISTER],
-                carry: TRUE_PREDICATE,
-            },
-            0x7210
-                if mode & !(0x000e_0000 | 0xff) == 0x07f1_e000
-                    && operand < 256
-                    && (((mode >> 17) & 7) as usize == TRUE_PREDICATE
-                        || mode as u8 == ZERO_REGISTER) =>
-            {
-                Self::Add3 {
-                    dst,
-                    operands: [src, operand as u8, mode as u8],
-                    carry: ((mode >> 17) & 7) as usize,
-                }
-            }
-            0x7c10 if mode & !0x000e_0000 == 0x0ff1_e0ff && operand < 64 => Self::AddUniform {
-                dst,
-                left: src,
-                right: operand as u8,
-                carry_in: None,
-                carry_out: ((mode >> 17) & 7) as usize,
-            },
-            0x7c10 if mode & !0x0380_0000 == 0x087f_e4ff && operand < 64 => Self::AddUniform {
-                dst,
-                left: src,
-                right: operand as u8,
-                carry_in: Some(((mode >> 23) & 7) as usize),
-                carry_out: TRUE_PREDICATE,
-            },
-            0x7c35 if mode == 0x0f8e_0200 && operand < 64 => Self::AddWideUniform {
-                dst,
-                left: src,
-                right: operand as u8,
-            },
-            0x7819 if mode & !0xff == 0x0001_0200 && operand < 64 => Self::ShiftLeftHigh {
-                dst,
-                low: src,
-                high: mode as u8,
-                shift: operand,
-            },
-            0x7c0c
-                if matches!(mode & !0x000e_0070, 0x0bf0_6000 | 0x0bf0_6100)
-                    && dst == 0
-                    && operand < 64 =>
-            {
-                Self::CompareUnsigned {
-                    left: src,
-                    right: operand as u8,
-                    destination: ((mode >> 17) & 7) as usize,
-                    input: ((mode >> 4) & 7) as usize,
-                    extended: mode & 0x100 != 0,
-                    uniform: false,
-                }
-            }
-            0x728c
-                if matches!(mode & !0x000e_0070, 0x0bf0_1000 | 0x0bf0_1100)
-                    && dst == 0
-                    && operand < 64
-                    && (src < 64 || src == ZERO_REGISTER) =>
-            {
-                Self::CompareUnsigned {
-                    left: if src == ZERO_REGISTER { 63 } else { src },
-                    right: operand as u8,
-                    destination: ((mode >> 17) & 7) as usize,
-                    input: ((mode >> 4) & 7) as usize,
-                    extended: mode & 0x100 != 0,
-                    uniform: true,
-                }
-            }
-            0x7c0c if mode == 0x0bf1_6070 && dst == 0 && operand < 64 => {
-                Self::CompareWideUnsigned {
-                    left: src,
-                    right: operand as u8,
-                }
-            }
-            0x7981 if matches!(mode, 0x0c1e_1900 | 0x0c1e_f900) && operand < 64 => {
-                Self::LoadGlobal {
-                    dst,
-                    address: src,
-                    descriptor: operand as u8,
-                }
-            }
-            0x7986 if mode & !0xff == 0x0c10_1900 && dst == 0 && operand < 256 => {
-                Self::StoreGlobal {
-                    src: operand as u8,
-                    address: src,
-                    descriptor: mode as u8,
-                }
-            }
-            0x72a5 | 0x72a4
-                if dst < 64
-                    && src < 64
-                    && operand < 64
-                    && mode & !0x3f
-                        == if opcode == 0x72a5 {
-                            0x0f8e_0000
-                        } else {
-                            0x0f8e_0200
-                        } =>
-            {
-                Self::UniformMultiplyAdd {
-                    dst,
-                    left: src,
-                    right: operand as u8,
-                    addend: (mode & 0x3f) as u8,
-                    wide: opcode == 0x72a5,
-                }
-            }
-            0x7c25 if operand < 64 && mode & !0xff == 0x0f8e_0000 => Self::MultiplyWideByUniform {
-                dst,
-                left: src,
-                right: operand as u8,
-                addend: mode as u8,
-            },
-            0x7290
-                if dst < 64
-                    && src == ZERO_REGISTER
-                    && operand & !0x3f == 0x8000_0000
-                    && matches!(mode, 0x0ff1_e0ff | 0x087f_e4ff) =>
-            {
-                Self::UniformNegate {
-                    dst,
-                    src: (operand & 0x3f) as u8,
-                    extended: mode == 0x087f_e4ff,
-                }
-            }
-            0x7899 if dst < 64 && src < 64 && operand < 32 && mode & !0x3f == 0x0800_1200 => {
-                Self::UniformFunnelShiftRight {
-                    dst,
-                    low: src,
-                    high: (mode & 0x3f) as u8,
-                    shift: operand,
-                }
-            }
-            0x7892 if dst < 64 && src < 64 && mode == 0x0f8e_c0ff => Self::UniformAnd {
-                dst,
-                src,
-                mask: operand,
-            },
-            0x7287
-                if dst < 64
-                    && src < 64
-                    && (operand < 64 || operand == 255)
-                    && matches!(mode, 0x0800_0000 | 0x0c00_0000) =>
-            {
-                Self::UniformSelect {
-                    dst,
-                    when_true: src,
-                    when_false: if operand == 255 { 63 } else { operand as u8 },
-                    inverted: mode == 0x0c00_0000,
-                }
-            }
-            0x7c11 if operand < 64 && mode & !0x000e_f800 == 0x0f80_00ff => Self::AddressAdd {
-                dst,
-                src,
-                base: operand as u8,
-                shift: (mode >> 11) & 31,
-                carry: ((mode >> 17) & 7) as usize,
-            },
-            0x7c11 if operand < 64 && mode & !0x0380_f8ff == 0x080f_0400 => Self::AddressAddHigh {
-                dst,
-                low: src,
-                high: mode as u8,
-                base: operand as u8,
-                shift: (mode >> 11) & 31,
-                carry: ((mode >> 23) & 7) as usize,
-            },
-            0x7c36 if operand < 64 && mode == 0x0800_0000 => Self::AddUniform {
-                dst,
-                left: src,
-                right: operand as u8,
-                carry_in: None,
-                carry_out: TRUE_PREDICATE,
-            },
-            0x7824 if mode & !0xff == 0x000e_0600 => Self::MultiplyAddCarry {
-                dst,
-                src,
-                immediate: operand,
-                addend: mode as u8,
-                carry: 0,
-            },
-            // This short negative displacement is in 16-byte instructions
-            // relative to the following instruction.
-            0x7947
-                if mode == 0x0383_ffff
-                    && operand == 0xffff_fffc
-                    && low & 0x00c3_0000 == 0x00c0_0000 =>
-            {
-                Self::Branch((((low >> 18) as u8 & 0x3f) | 0xc0) as i8)
-            }
-            0x794d if low >> 16 == 0 && mode == 0x0380_0000 => Self::Exit,
-            _ => {
-                log::debug!("Unsupported SASS instruction opcode={opcode:#06x}, mode={mode:#010x}");
-                return Err(invalid("Unsupported shader instruction"));
-            }
-        };
-        Ok(Decoded {
-            instruction,
-            predicate,
-            inverted,
-        })
-    }
+enum StorePublication {
+    Validate,
+    Publish,
 }
 
 pub(super) struct Grid {
@@ -465,10 +41,10 @@ pub(super) struct Grid {
     instructions: Vec<Option<Decoded>>,
     constants: Vec<u8>,
     blocks: u32,
-    threads: u32,
     block: u32,
-    thread: u32,
-    lane: Lane,
+    cta: Cta,
+    dispatch: Option<(Dispatch, Decoded)>,
+    store_publication: Option<StorePublication>,
     remaining: usize,
     writes: StagedWrites,
 }
@@ -479,6 +55,7 @@ impl Grid {
         constants: Vec<u8>,
         blocks: u32,
         threads: u32,
+        shared: usize,
     ) -> io::Result<Self> {
         if u64::from(blocks) * u64::from(threads) > MAX_INSTRUCTIONS_PER_GRID as u64 {
             return Err(invalid("grid exceeds the software execution budget"));
@@ -488,10 +65,10 @@ impl Grid {
             instructions: vec![None; MAX_PROGRAM_INSTRUCTIONS],
             constants,
             blocks,
-            threads,
             block: 0,
-            thread: 0,
-            lane: Lane::default(),
+            cta: Cta::new(threads, shared),
+            dispatch: None,
+            store_publication: None,
             remaining: MAX_INSTRUCTIONS_PER_GRID,
             writes: StagedWrites::default(),
         })
@@ -499,54 +76,139 @@ impl Grid {
 
     pub(super) fn step(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
         while self.block < self.blocks && *budget != 0 {
+            if self.dispatch.is_none() {
+                if let Some(publication) = &self.store_publication {
+                    if matches!(publication, StorePublication::Validate)
+                        && !self.writes.validate(memory, budget)?
+                    {
+                        return Ok(false);
+                    }
+                    self.store_publication = Some(StorePublication::Publish);
+                    if !self.writes.publish(memory, budget)? {
+                        return Ok(false);
+                    }
+                    self.store_publication = None;
+                    if *budget == 0 {
+                        return Ok(false);
+                    }
+                }
+            }
             if self.remaining == 0 {
                 return Err(invalid("shader exceeds the per-grid execution budget"));
             }
-            if self.lane.remaining == 0 {
+            let (mut dispatch, decoded) = match self.dispatch.take() {
+                Some(current) => current,
+                None => {
+                    let dispatch = self.cta.dispatch()?;
+                    let mut decoded = self.instruction(memory, dispatch)?;
+                    if let Instruction::BranchIfDivergent { mask, offset } = decoded.instruction {
+                        decoded.instruction = if self.cta.is_divergent(dispatch, mask)? {
+                            Instruction::Branch(offset)
+                        } else {
+                            Instruction::Nop
+                        };
+                    }
+                    self.cta.open_reconvergence(dispatch, decoded)?;
+                    (dispatch, decoded)
+                }
+            };
+            let lane = dispatch.lanes.trailing_zeros();
+            let bit = 1 << lane;
+            dispatch.lanes ^= bit;
+            if dispatch.lanes != 0 {
+                self.dispatch = Some((dispatch, decoded));
+            }
+            let thread = dispatch.warp * WARP_THREADS + lane as usize;
+            let lane = &mut self.cta.lanes[thread];
+            if lane.remaining == 0 {
                 return Err(invalid("shader exceeds the per-thread execution budget"));
             }
             *budget -= 1;
             self.remaining -= 1;
-            self.lane.remaining -= 1;
+            lane.remaining -= 1;
+            lane.pc += 1;
 
-            let instruction = self.instruction(memory)?;
-            self.lane.pc += 1;
-            if self.lane.execute(
-                instruction,
-                self.block,
-                self.thread,
-                &self.constants,
-                memory,
-                &mut self.writes,
-            )? {
-                self.lane = Lane::default();
-                self.thread += 1;
-                if self.thread == self.threads {
-                    self.thread = 0;
-                    self.block += 1;
+            if lane.enabled(decoded) {
+                match decoded.instruction {
+                    Instruction::BlockBarrier { id, count } => {
+                        let count = count.map(|register| lane.registers[usize::from(register)]);
+                        self.cta.synchronize_block(dispatch.warp, bit, id, count)?;
+                    }
+                    Instruction::Reconverge(id) => {
+                        self.cta
+                            .synchronize_warp(dispatch.warp, bit, id, dispatch.pc + 1)?;
+                    }
+                    Instruction::SynchronizeWarp => {
+                        self.cta
+                            .wait_for_warp(dispatch.warp, bit, dispatch.pc + 1)?;
+                    }
+                    _ => {
+                        if matches!(
+                            decoded.instruction,
+                            Instruction::StoreGlobal { system: true, .. }
+                        ) {
+                            // Make system-scope stores visible before issuing
+                            // another warp instruction, including a peer poll.
+                            self.store_publication = Some(StorePublication::Validate);
+                        }
+                        if lane.execute(
+                            decoded,
+                            (self.block, thread as u32),
+                            &self.constants,
+                            memory,
+                            &mut self.writes,
+                            &mut self.cta.shared,
+                        )? {
+                            self.cta.exit(dispatch.warp, bit);
+                        }
+                    }
+                }
+            }
+            if self.cta.is_done() {
+                self.block += 1;
+                if self.block < self.blocks {
+                    self.cta.reset();
                 }
             }
         }
         Ok(self.block == self.blocks)
     }
 
-    fn instruction(&mut self, memory: &Memory) -> io::Result<Decoded> {
+    fn instruction(&mut self, memory: &Memory, dispatch: Dispatch) -> io::Result<Decoded> {
+        let pc = dispatch.pc;
         let slot = self
             .instructions
-            .get_mut(self.lane.pc)
+            .get_mut(pc)
             .ok_or_else(|| invalid("shader instruction address is outside the program window"))?;
         if let Some(instruction) = *slot {
             return Ok(instruction);
         }
         let address = self
             .program
-            .checked_add(self.lane.pc as u64 * INSTRUCTION_BYTES)
+            .checked_add(pc as u64 * INSTRUCTION_BYTES)
             .ok_or_else(|| invalid("shader address wraps"))?;
         let mut bytes = [0; INSTRUCTION_BYTES as usize];
         memory.read(address, &mut bytes)?;
         let low = u64::from_le_bytes(bytes[..8].try_into().unwrap());
         let high = u64::from_le_bytes(bytes[8..].try_into().unwrap());
-        let instruction = Instruction::decode(low, high)?;
+        let predicate = ((low >> 12) & 7) as usize;
+        let inverted = low & 0x8000 != 0;
+        // A predicated-off instruction leaves architectural state untouched.
+        // A later path through the same PC may enable it, so only cache the
+        // real decode.
+        if self.cta.predicated_lanes(dispatch, predicate, inverted) == 0 {
+            return Ok(Decoded {
+                instruction: Instruction::Nop,
+                predicate,
+                inverted,
+            });
+        }
+        let instruction = Instruction::decode(low, high).inspect_err(|error| {
+            log::debug!(
+                "Shader instruction at offset {:#x} was rejected: {error}",
+                pc * INSTRUCTION_BYTES as usize
+            );
+        })?;
         *slot = Some(instruction);
         Ok(instruction)
     }
@@ -707,6 +369,10 @@ impl StagedWrites {
                 entry.remove();
             }
         }
+        if self.pages.is_empty() {
+            self.checked_through = None;
+            self.mixed_pages = 0;
+        }
         Ok(self.pages.is_empty())
     }
 }
@@ -773,32 +439,50 @@ fn global_address(
     uniform: &[u32],
     address: u8,
     descriptor: u8,
+    offset: i32,
+    width: usize,
 ) -> io::Result<u64> {
     // The stock driver supplies the flat global descriptor in constant bank 0.
     // This mode uses the complete virtual address in the general register pair.
     if pair(uniform, descriptor)? != 0 {
         return Err(invalid("Unsupported global memory descriptor"));
     }
-    let address = pair(registers, address)?;
-    if !address.is_multiple_of(4) {
+    let address = pair(registers, address)?
+        .checked_add_signed(i64::from(offset))
+        .ok_or_else(|| invalid("Global memory address wraps"))?;
+    if !address.is_multiple_of(width as u64) {
         return Err(invalid("Unaligned global address"));
     }
     Ok(address)
 }
 
+fn shared_range(
+    address: u32,
+    uniform: u32,
+    offset: i32,
+    width: usize,
+) -> io::Result<std::ops::Range<usize>> {
+    let address = address.wrapping_add(uniform).wrapping_add_signed(offset) as usize;
+    if !address.is_multiple_of(width) {
+        return Err(invalid("Unaligned CTA shared memory access"));
+    }
+    Ok(address..address + width)
+}
+
 impl Lane {
+    fn enabled(&self, decoded: Decoded) -> bool {
+        self.predicates[decoded.predicate] != decoded.inverted
+    }
+
     fn execute(
         &mut self,
         decoded: Decoded,
-        block: u32,
-        thread: u32,
+        (block, thread): (u32, u32),
         constant: &[u8],
         memory: &Memory,
         writes: &mut StagedWrites,
+        shared: &mut [u8],
     ) -> io::Result<bool> {
-        if self.predicates[decoded.predicate] == decoded.inverted {
-            return Ok(false);
-        }
         let registers = &mut self.registers;
         let uniform = &mut self.uniform;
         let predicates = &mut self.predicates;
@@ -809,6 +493,7 @@ impl Lane {
                 offset,
                 width,
                 uniform: true,
+                ..
             } => {
                 let start = usize::from(dst);
                 let words = width / 4;
@@ -825,9 +510,11 @@ impl Lane {
             Instruction::LoadConstant {
                 dst,
                 offset,
+                index,
                 width,
                 uniform: false,
             } => {
+                let offset = offset.wrapping_add(registers[usize::from(index)]);
                 let value = constant_value(constant, offset, width)?;
                 if width == 8 {
                     set_pair(registers, dst, value)?;
@@ -851,19 +538,31 @@ impl Lane {
                 multiplicand,
                 immediate,
                 addend,
+                negate_addend,
             } => {
+                let addend = registers[usize::from(addend)];
+                let addend = if negate_addend {
+                    addend.wrapping_neg()
+                } else {
+                    addend
+                };
                 registers[usize::from(dst)] = registers[usize::from(multiplicand)]
                     .wrapping_mul(immediate)
-                    .wrapping_add(registers[usize::from(addend)]);
+                    .wrapping_add(addend);
             }
             Instruction::MultiplyAddWide {
                 dst,
                 multiplicand,
                 immediate,
                 addend,
+                signed,
             } => {
-                let product =
-                    u64::from(registers[usize::from(multiplicand)]) * u64::from(immediate);
+                let left = registers[usize::from(multiplicand)];
+                let product = if signed {
+                    (i64::from(left as i32) * i64::from(immediate as i32)) as u64
+                } else {
+                    u64::from(left) * u64::from(immediate)
+                };
                 let value = product.wrapping_add(pair(registers, addend)?);
                 set_pair(registers, dst, value)?;
             }
@@ -871,11 +570,17 @@ impl Lane {
                 dst,
                 operands,
                 carry,
+                negated,
             } => {
-                let value: u64 = operands
-                    .into_iter()
-                    .map(|reg| u64::from(registers[usize::from(reg)]))
-                    .sum();
+                let mut value = 0u64;
+                for (index, reg) in operands.into_iter().enumerate() {
+                    let value_at_register = registers[usize::from(reg)];
+                    value += u64::from(if negated & (1 << index) != 0 {
+                        value_at_register.wrapping_neg()
+                    } else {
+                        value_at_register
+                    });
+                }
                 registers[usize::from(dst)] = value as u32;
                 predicates[carry] = value >> 32 != 0;
             }
@@ -1036,34 +741,360 @@ impl Lane {
                     .wrapping_add(registers[usize::from(addend)])
                     .wrapping_add(u32::from(predicates[carry]));
             }
+            Instruction::ReadClusterBlock { dst, uniform: true } => {
+                uniform[usize::from(dst)] = 0;
+            }
+            Instruction::ReadClusterBlock {
+                dst,
+                uniform: false,
+            } => {
+                registers[usize::from(dst)] = 0;
+            }
+            Instruction::MoveUniformImmediate(dst, value) => uniform[usize::from(dst)] = value,
+            Instruction::ShiftLeft(dst, src, shift) => {
+                registers[usize::from(dst)] = registers[usize::from(src)] << shift;
+            }
+            Instruction::UniformAddressAdd(dst, src, base, shift) => {
+                uniform[usize::from(dst)] =
+                    (uniform[usize::from(src)] << shift).wrapping_add(uniform[usize::from(base)]);
+            }
+            Instruction::Logic {
+                dst,
+                left,
+                right,
+                immediate,
+                truth,
+                predicate,
+            } => {
+                let a = registers[usize::from(left)];
+                let b = if immediate {
+                    right
+                } else {
+                    registers[right as usize]
+                };
+                let mut result = 0;
+                for (bit, (a, b)) in [(a, b), (a, !b), (!a, b), (!a, !b)].into_iter().enumerate() {
+                    if truth & (1 << (6 - 2 * bit)) != 0 {
+                        result |= a & b;
+                    }
+                }
+                registers[usize::from(dst)] = result;
+                predicates[predicate] = result != 0;
+            }
+            Instruction::Compare {
+                left,
+                right,
+                target,
+                kind,
+                signed,
+                source,
+                combine,
+                input,
+                extended,
+            } => {
+                let left = registers[usize::from(left)];
+                let right = match source {
+                    CompareSource::Immediate => right,
+                    CompareSource::Register => registers[right as usize],
+                    CompareSource::Uniform => uniform[right as usize],
+                };
+                let order = if signed {
+                    (left as i32).cmp(&(right as i32))
+                } else {
+                    left.cmp(&right)
+                };
+                let predicate =
+                    |encoded: u8| predicates[usize::from(encoded & 7)] ^ (encoded & 8 != 0);
+                let compared = match order {
+                    std::cmp::Ordering::Less => kind & 1 != 0,
+                    std::cmp::Ordering::Equal => extended.map_or(kind & 2 != 0, predicate),
+                    std::cmp::Ordering::Greater => kind & 4 != 0,
+                };
+                let other = predicate(input);
+                predicates[target] = match combine {
+                    0 => compared && other,
+                    1 => compared || other,
+                    _ => compared ^ other,
+                };
+            }
+            Instruction::MoveImmediate(dst, value) => registers[usize::from(dst)] = value,
+            Instruction::MoveFromUniform(dst, src) => {
+                registers[usize::from(dst)] = uniform[usize::from(src)]
+            }
+            Instruction::CountBits(dst, src) => {
+                registers[usize::from(dst)] = registers[usize::from(src)].count_ones()
+            }
+            Instruction::ShiftLeftRegister(dst, src, shift) => {
+                registers[usize::from(dst)] = registers[usize::from(src)]
+                    .checked_shl(registers[usize::from(shift)])
+                    .unwrap_or(0);
+            }
+            Instruction::ShiftRightLow(dst, low, high, shift) => {
+                let value = u64::from(registers[usize::from(low)])
+                    | (u64::from(registers[usize::from(high)]) << 32);
+                registers[usize::from(dst)] = value
+                    .checked_shr(registers[usize::from(shift)])
+                    .unwrap_or(0) as u32;
+            }
+            Instruction::ShiftLeftHighImmediate(dst, low, shift, high) => {
+                let value = u64::from(registers[usize::from(low)]) | (u64::from(high) << 32);
+                registers[usize::from(dst)] = (value
+                    .checked_shl(registers[usize::from(shift)])
+                    .unwrap_or(0)
+                    >> 32) as u32;
+            }
+            Instruction::ShiftRightImmediate(dst, src, shift) => {
+                registers[usize::from(dst)] = registers[usize::from(src)] >> shift
+            }
+            Instruction::AddUniformRegisters(dst, left, right) => {
+                uniform[usize::from(dst)] =
+                    uniform[usize::from(left)].wrapping_add(uniform[usize::from(right)]);
+            }
+            Instruction::AddImmediate(dst, src, value) => {
+                registers[usize::from(dst)] = registers[usize::from(src)].wrapping_add(value);
+            }
+            Instruction::AddCarry(dst, left, right, carry) => {
+                registers[usize::from(dst)] = registers[usize::from(left)]
+                    .wrapping_add(registers[usize::from(right)])
+                    .wrapping_add(u32::from(predicates[carry]));
+            }
+            Instruction::AddressAddRegisterHigh(dst, low, high, base, shift) => {
+                let value = u64::from(registers[usize::from(low)])
+                    | (u64::from(registers[usize::from(high)]) << 32);
+                registers[usize::from(dst)] =
+                    (((value << shift) >> 32) as u32).wrapping_add(registers[usize::from(base)]);
+            }
+            Instruction::AddImmediateCarry {
+                dst,
+                src,
+                value,
+                carry,
+            } => {
+                let (sum, overflow) = registers[usize::from(src)].overflowing_add(value);
+                registers[usize::from(dst)] = sum;
+                predicates[carry] = overflow;
+            }
+            Instruction::AddPredicate(dst, src, carry) => {
+                registers[usize::from(dst)] =
+                    registers[usize::from(src)].wrapping_add(u32::from(predicates[carry]));
+            }
+            Instruction::AddSignedHigh(dst, src, base, carry) => {
+                let extended = i64::from(registers[usize::from(src)] as i32) << 1;
+                registers[usize::from(dst)] = ((extended >> 32) as u32)
+                    .wrapping_add(registers[usize::from(base)])
+                    .wrapping_add(u32::from(predicates[carry]));
+            }
+            Instruction::ShiftLeftHighRegister(dst, low, high, shift) => {
+                let value = u64::from(registers[usize::from(low)])
+                    | (u64::from(registers[usize::from(high)]) << 32);
+                registers[usize::from(dst)] = (value
+                    .checked_shl(registers[usize::from(shift)])
+                    .unwrap_or(0)
+                    >> 32) as u32;
+            }
+            Instruction::ShiftRightLowImmediate(dst, low, high, shift) => {
+                let value = u64::from(registers[usize::from(low)])
+                    | (u64::from(registers[usize::from(high)]) << 32);
+                registers[usize::from(dst)] = (value >> shift) as u32;
+            }
+            Instruction::ShiftRightSigned(dst, src, shift) => {
+                registers[usize::from(dst)] =
+                    ((registers[usize::from(src)] as i32) >> shift) as u32;
+            }
+            Instruction::MultiplyAddRegisters {
+                dst,
+                left,
+                right,
+                addend,
+                wide,
+                uniform: use_uniform,
+            } => {
+                let left = registers[usize::from(left)];
+                let right = registers[usize::from(right)];
+                if wide {
+                    let value =
+                        (u64::from(left) * u64::from(right)).wrapping_add(pair(registers, addend)?);
+                    set_pair(registers, dst, value)?;
+                } else {
+                    let addend = if use_uniform {
+                        uniform[usize::from(addend)]
+                    } else {
+                        registers[usize::from(addend)]
+                    };
+                    registers[usize::from(dst)] = left.wrapping_mul(right).wrapping_add(addend);
+                }
+            }
+            Instruction::ReadClock(dst) => set_pair(registers, dst, gpu_time_ns())?,
+            Instruction::ClearPair(dst) => set_pair(registers, dst, 0)?,
+            Instruction::Absolute(dst, src) => {
+                registers[usize::from(dst)] = (registers[usize::from(src)] as i32).unsigned_abs();
+            }
+            Instruction::IntToFloatUp(dst, src) => {
+                let value = registers[usize::from(src)] as i32;
+                let rounded = value as f32;
+                registers[usize::from(dst)] = if f64::from(rounded) < f64::from(value) {
+                    if rounded.is_sign_negative() {
+                        rounded.to_bits() - 1
+                    } else {
+                        rounded.to_bits() + 1
+                    }
+                } else {
+                    rounded.to_bits()
+                };
+            }
+            Instruction::FloatToUnsigned(dst, src) => {
+                registers[usize::from(dst)] = f32::from_bits(registers[usize::from(src)]) as u32;
+            }
+            Instruction::Reciprocal(dst, src) => {
+                registers[usize::from(dst)] = f32::from_bits(registers[usize::from(src)])
+                    .recip()
+                    .to_bits();
+            }
+            Instruction::MultiplyHigh(dst, left, right, addend) => {
+                let product = u64::from(registers[usize::from(left)])
+                    * u64::from(registers[usize::from(right)]);
+                registers[usize::from(dst)] =
+                    ((product >> 32) as u32).wrapping_add(registers[usize::from(addend)]);
+            }
+            Instruction::Negate(dst, src) => {
+                registers[usize::from(dst)] = registers[usize::from(src)].wrapping_neg();
+            }
+            Instruction::Permute(dst, left, right, selectors) => {
+                let value = u64::from(registers[usize::from(left)])
+                    | (u64::from(registers[usize::from(right)]) << 32);
+                let bytes = std::array::from_fn(|index| {
+                    let select = (selectors >> (index * 4)) & 15;
+                    let byte = (value >> ((select & 7) * 8)) as u8;
+                    if select & 8 == 0 {
+                        byte
+                    } else {
+                        0u8.wrapping_sub(byte >> 7)
+                    }
+                });
+                registers[usize::from(dst)] = u32::from_le_bytes(bytes);
+            }
+            Instruction::AddressAddRegister(dst, src, base, shift) => {
+                registers[usize::from(dst)] = (registers[usize::from(src)] << shift)
+                    .wrapping_add(registers[usize::from(base)]);
+            }
+            Instruction::LoadShared {
+                dst,
+                address,
+                uniform: base,
+                offset,
+                width,
+            } => {
+                let range = shared_range(
+                    registers[usize::from(address)],
+                    uniform[usize::from(base)],
+                    offset,
+                    width,
+                )?;
+                let bytes = shared
+                    .get(range)
+                    .ok_or_else(|| invalid("CTA shared read exceeds allocation"))?;
+                let count = width.div_ceil(4);
+                let start = usize::from(dst);
+                if !start.is_multiple_of(count) || start + count > registers.len() {
+                    return Err(invalid("Invalid shared load destination registers"));
+                }
+                for (register, value) in registers[start..start + count]
+                    .iter_mut()
+                    .zip(bytes.chunks(4))
+                {
+                    let mut word = [0; 4];
+                    word[..value.len()].copy_from_slice(value);
+                    *register = u32::from_le_bytes(word);
+                }
+            }
+            Instruction::StoreShared {
+                src,
+                address,
+                uniform: base,
+                offset,
+                width,
+            } => {
+                let range = shared_range(
+                    registers[usize::from(address)],
+                    uniform[usize::from(base)],
+                    offset,
+                    width,
+                )?;
+                let bytes = shared
+                    .get_mut(range)
+                    .ok_or_else(|| invalid("CTA shared write exceeds allocation"))?;
+                let count = width.div_ceil(4);
+                let start = usize::from(src);
+                if !start.is_multiple_of(count) || start + count > registers.len() {
+                    return Err(invalid("Invalid shared store source registers"));
+                }
+                for (register, target) in registers[start..start + count]
+                    .iter()
+                    .zip(bytes.chunks_mut(4))
+                {
+                    target.copy_from_slice(&register.to_le_bytes()[..target.len()]);
+                }
+            }
+            Instruction::BeginReconvergence { .. } | Instruction::Nop => {}
+            Instruction::BlockBarrier { .. }
+            | Instruction::Reconverge(_)
+            | Instruction::SynchronizeWarp
+            | Instruction::BranchIfDivergent { .. } => {
+                unreachable!("block and warp synchronization is handled before scalar execution")
+            }
             Instruction::Branch(delta) => {
                 self.pc = self
                     .pc
-                    .checked_add_signed(isize::from(delta))
+                    .checked_add_signed(delta)
                     .ok_or_else(|| invalid("shader branch target underflows"))?;
             }
             Instruction::LoadGlobal {
                 dst,
                 address,
                 descriptor,
+                offset,
+                width,
             } => {
-                let address = global_address(registers, uniform, address, descriptor)?;
-                let value = if let Some(value) = writes.read(address) {
-                    value
-                } else {
-                    let mut bytes = [0; 4];
-                    memory.read(address, &mut bytes)?;
-                    u32::from_le_bytes(bytes)
-                };
-                registers[usize::from(dst)] = value;
+                let address =
+                    global_address(registers, uniform, address, descriptor, offset, width)?;
+                let words = width / 4;
+                let start = usize::from(dst);
+                if !start.is_multiple_of(words) || start + words > registers.len() {
+                    return Err(invalid("Invalid global load destination registers"));
+                }
+                let mut bytes = [0; 16];
+                let staged = std::array::from_fn::<_, 4, _>(|index| {
+                    (index < words)
+                        .then(|| writes.read(address + (index * 4) as u64))
+                        .flatten()
+                });
+                if staged[..words].iter().any(Option::is_none) {
+                    memory.read(address, &mut bytes[..width])?;
+                }
+                for (index, destination) in registers[start..start + words].iter_mut().enumerate() {
+                    *destination = staged[index].unwrap_or_else(|| {
+                        u32::from_le_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap())
+                    });
+                }
             }
             Instruction::StoreGlobal {
                 src,
                 address,
                 descriptor,
+                offset,
+                width,
+                ..
             } => {
-                let address = global_address(registers, uniform, address, descriptor)?;
-                writes.stage(address, registers[usize::from(src)])?;
+                let address =
+                    global_address(registers, uniform, address, descriptor, offset, width)?;
+                let words = width / 4;
+                let start = usize::from(src);
+                if !start.is_multiple_of(words) || start + words > registers.len() {
+                    return Err(invalid("Invalid global store source registers"));
+                }
+                for (index, value) in registers[start..start + words].iter().enumerate() {
+                    writes.stage(address + (index * 4) as u64, *value)?;
+                }
             }
             Instruction::Exit => return Ok(true),
         }
