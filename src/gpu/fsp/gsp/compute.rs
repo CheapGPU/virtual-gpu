@@ -10,10 +10,11 @@ use super::invalid;
 
 mod sass;
 
-// clcdc0qmd.h, NVCDC0_QMDV04_01. The driver uploads the full 384-byte
-// descriptor before it asks the Program Counter Address Scheduler to use it.
+// NVIDIA clcbc0qmd.h and clcdc0qmd.h describe the Hopper 4.0 and Blackwell
+// 4.1 descriptors. Both occupy 384 bytes and share the execution fields.
 pub(super) const QMD_BYTES: usize = 384;
-const QMD_VERSION_4_1: u64 = 0x41;
+const QMD_VERSION_4_0: u8 = 0x40;
+const QMD_VERSION_4_1: u8 = 0x41;
 const GRID_NULL: u64 = 1;
 const GRID_CTA: u64 = 2;
 const MAX_CTA_THREADS: u32 = 1024;
@@ -24,6 +25,7 @@ struct Memory<'a> {
     directory: VirtualDirectory,
     dma: &'a DmaMappings,
     sass_version: u8,
+    qmd_version: u8,
 }
 
 impl Memory<'_> {
@@ -49,8 +51,8 @@ impl Qmd {
     fn read(memory: &Memory, address: u64) -> io::Result<Self> {
         let mut data = Self([0; QMD_BYTES]);
         memory.read(address, &mut data.0)?;
-        if data.bits(576, 8) != QMD_VERSION_4_1 {
-            return Err(invalid("Unsupported Blackwell QMD version"));
+        if data.bits(576, 8) != u64::from(memory.qmd_version) {
+            return Err(invalid("Unsupported QMD version"));
         }
         Ok(data)
     }
@@ -74,16 +76,16 @@ impl Qmd {
             // Support plain stores with an optional system memory barrier.
             // The VFIO backing store is coherent with subsequent accesses.
             if flags & !0x100f != 0 {
-                return Err(invalid("Unsupported Blackwell QMD semaphore flags"));
+                return Err(invalid("Unsupported QMD semaphore flags"));
             }
             let size = match (flags >> 1) & 3 {
                 1 if flags & 0x1000 == 0 => 4,
                 2 if flags & 0x1000 != 0 => 8,
-                _ => return Err(invalid("Unsupported Blackwell QMD semaphore size")),
+                _ => return Err(invalid("Unsupported QMD semaphore size")),
             };
             let address = self.bits(start, 57);
             if !address.is_multiple_of(size as u64) {
-                return Err(invalid("Unaligned Blackwell QMD semaphore"));
+                return Err(invalid("Unaligned QMD semaphore"));
             }
             memory.check_write(address, size)?;
             *slot = Some((address, self.bits(start + 64, 64), size));
@@ -95,22 +97,27 @@ impl Qmd {
         let program = self.bits(1216, 57);
         let blocks = self.bits(1024, 32) as u32;
         let threads = self.bits(1152, 16) as u32;
+        let thread_depth_bits = if memory.qmd_version == QMD_VERSION_4_0 {
+            16
+        } else {
+            8
+        };
         if self.bits(536, 8) != u64::from(memory.sass_version)
             || !program.is_multiple_of(16)
             || self.bits(1056, 16) != 1
             || self.bits(1088, 16) != 1
             || self.bits(1168, 16) != 1
-            || self.bits(1184, 8) != 1
+            || self.bits(1184, thread_depth_bits) != 1
             || blocks == 0
             || !(1..=MAX_CTA_THREADS).contains(&threads)
         {
-            return Err(invalid("Unsupported Blackwell QMD grid"));
+            return Err(invalid("Unsupported QMD grid"));
         }
 
         let address = self.bits(1536, 51) << 6;
         let length = (self.bits(1587, 13) << 4) as usize;
         if self.bits(416, 1) == 0 || length == 0 {
-            return Err(invalid("Blackwell QMD has no constant bank zero"));
+            return Err(invalid("QMD has no constant bank zero"));
         }
         let mut constants = vec![0; length];
         memory.read(address, &mut constants)?;
@@ -144,12 +151,17 @@ impl ComputeQueue {
     ) -> io::Result<()> {
         let (major, minor) = model
             .compute_capability()
-            .ok_or_else(|| invalid("Unsupported Blackwell compute model"))?;
+            .ok_or_else(|| invalid("Unsupported compute model"))?;
         let memory = Memory {
             bar,
             directory,
             dma,
             sass_version: major << 4 | minor,
+            qmd_version: if model == Model::Gh100 {
+                QMD_VERSION_4_0
+            } else {
+                QMD_VERSION_4_1
+            },
         };
         let mut remaining = MAX_DEPENDENT_GRIDS;
         self.schedule(&memory, address, &mut remaining)
@@ -173,7 +185,7 @@ impl ComputeQueue {
                     .waiting
                     .iter_mut()
                     .find(|slot| slot.is_none())
-                    .ok_or_else(|| invalid("Too many pending Blackwell grids"))?;
+                    .ok_or_else(|| invalid("Too many pending grids"))?;
                 *slot = Some(WaitingGrid {
                     address,
                     remaining: pending,
@@ -182,7 +194,7 @@ impl ComputeQueue {
             return Ok(());
         }
         if pending != 0 {
-            return Err(invalid("Unsupported Blackwell compute grid dependencies"));
+            return Err(invalid("Unsupported compute grid dependencies"));
         }
         self.complete(memory, qmd, remaining)
     }
@@ -190,7 +202,7 @@ impl ComputeQueue {
     fn complete(&mut self, memory: &Memory, qmd: Qmd, remaining: &mut usize) -> io::Result<()> {
         // Bound the total work, including branches or cycles in dependent QMDs.
         if *remaining == 0 || qmd.bits(29, 1) != 0 {
-            return Err(invalid("Unsupported Blackwell QMD dependency chain"));
+            return Err(invalid("Unsupported QMD dependency chain"));
         }
         *remaining -= 1;
         let releases = qmd.releases(memory)?;
@@ -203,7 +215,7 @@ impl ComputeQueue {
             let action = (flags >> 1) & 7;
             let address = qmd.bits(448 + index * 32, 32) << 8;
             if !matches!(action, 1 | 4) || address == 0 {
-                return Err(invalid("Unsupported Blackwell QMD dependent action"));
+                return Err(invalid("Unsupported QMD dependent action"));
             }
             if action == 4
                 && !self
@@ -212,7 +224,7 @@ impl ComputeQueue {
                     .flatten()
                     .any(|waiting| waiting.address == address)
             {
-                return Err(invalid("Blackwell QMD dependency was not scheduled"));
+                return Err(invalid("QMD dependency was not scheduled"));
             }
             *slot = Some((action, address));
         }
@@ -220,7 +232,7 @@ impl ComputeQueue {
         match qmd.bits(23, 3) {
             GRID_CTA => qmd.run_ctas(memory)?,
             GRID_NULL => {}
-            _ => return Err(invalid("Unsupported Blackwell QMD grid type")),
+            _ => return Err(invalid("Unsupported QMD grid type")),
         }
         for (address, value, width) in releases.into_iter().flatten() {
             memory.write(address, &value.to_le_bytes()[..width])?;
@@ -234,7 +246,7 @@ impl ComputeQueue {
                     .waiting
                     .iter_mut()
                     .find(|slot| slot.is_some_and(|waiting| waiting.address == address))
-                    .ok_or_else(|| invalid("Blackwell QMD dependency was not scheduled"))?;
+                    .ok_or_else(|| invalid("QMD dependency was not scheduled"))?;
                 let waiting = slot.as_mut().unwrap();
                 waiting.remaining -= 1;
                 if waiting.remaining == 0 {
@@ -259,7 +271,7 @@ mod tests {
     #[test]
     fn rejects_an_unmapped_shader_store_before_publishing_data_or_completion() {
         let backing = 0x20_0000;
-        let framebuffer = File::from(memfd_create("blackwell-qmd", MemfdFlags::CLOEXEC).unwrap());
+        let framebuffer = File::from(memfd_create("gpu-qmd", MemfdFlags::CLOEXEC).unwrap());
         framebuffer
             .set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE)
             .unwrap();
@@ -273,6 +285,7 @@ mod tests {
             directory,
             dma: &dma,
             sass_version: 0xa3,
+            qmd_version: QMD_VERSION_4_1,
         };
 
         let mut qmd = [0; QMD_BYTES];
@@ -280,7 +293,7 @@ mod tests {
         put_word(&mut qmd, 40, 3); // Release a single word.
         put_word(&mut qmd, 52, 1); // Constant bank zero is valid.
         qmd[67] = memory.sass_version;
-        qmd[72] = QMD_VERSION_4_1 as u8;
+        qmd[72] = QMD_VERSION_4_1;
         put_word(&mut qmd, 80, 0x8000);
         put_word(&mut qmd, 88, 7);
         for offset in [128, 132, 136, 148] {

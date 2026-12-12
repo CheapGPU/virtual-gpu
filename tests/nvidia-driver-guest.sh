@@ -34,7 +34,7 @@ if [ "$result" -ne 0 ] || ! printf '%s\n' "$devices" |
 fi
 
 case "$1" in
-    gb100|gb102)
+    gb100|gb102|gh100)
         result=0
         timeout --kill-after=5 90 python3 -u /root/nvidia-cuda-guest.py "$1" || result=$?
         if [ "$result" -ne 0 ]; then

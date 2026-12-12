@@ -25,8 +25,9 @@ const CE_CAPS_TABLE_SIZE: usize = 64 * 2;
 const CE_ALL_CAPS_SIZE: usize = CE_CAPS_TABLE_SIZE + 8;
 // ctrl2080ce.h defines bit 0 as a copy engine sharing the GR runlist.
 const CE_CAP_GRCE: u8 = 1;
+// ctrl2080base.h assigns legacy nonprivileged clock controls to category 0x90.
+const CLK_LEGACY_REQUEST: u32 = 0x2080_9038;
 const GRAPHICS_COPY_ENGINE_INSTANCE: u32 = 0;
-const GRAPHICS_COPY_FAULT_ID: u32 = 65;
 const GRAPHICS_COPY_ENGINE_MASK: u32 = 1 << GRAPHICS_COPY_ENGINE_INSTANCE;
 const GRAPHICS_COPY_PCE_MASK: u32 = 1 << 1;
 const GRAPHICS_RUNLIST_PRI_BASE: u32 = 0x0032_0000;
@@ -146,7 +147,7 @@ const GR_CONTEXT_PATCH: usize = 0x10;
 const GR_STATIC_SM_RECORD_SIZE: usize = 18;
 const GR_STATIC_LOCAL_SM_ID: usize = 4;
 const GR_STATIC_SM_COUNT_OFFSET: usize = 240 * GR_STATIC_SM_RECORD_SIZE;
-const BLACKWELL_SMS_PER_TPC: u16 = 2;
+const SMS_PER_TPC: u16 = 2;
 const GR_INFO_SM_VERSION: usize = 0x0c;
 const GR_INFO_MAX_WARPS_PER_SM: usize = 0x0d;
 const GR_INFO_MAX_THREADS_PER_WARP: usize = 0x0e;
@@ -197,7 +198,6 @@ const COPY_RUNLIST_ID: u32 = copy_channel::RUNLIST_ID;
 // The runlist and channel RAM windows are selected by the virtual PTOP.
 const COPY_RUNLIST_PRI_BASE: u32 = 0x0030_0000;
 const COPY_CHRAM_PRI_BASE: u32 = 0x0031_0000;
-const COPY_RUNLIST_CHANNELS: u32 = copy_channel::CHANNEL_COUNT;
 const SCRUB_LCE_TYPE: u32 = 3;
 const SCRUB_PCE_MASK: u32 = 1;
 const SCRUB_LCE_MASK: u32 = 1 << COPY_ENGINE_INSTANCE;
@@ -408,6 +408,7 @@ pub(super) fn reply(
         GRMGR_GET_GR_FS_INFO if state.model.has_compute_channels() => GR_FS_INFO_SIZE,
         FB_GET_INFO_V2 if state.model.has_compute_channels() => FB_INFO_V2_SIZE,
         GPU_QUERY_ECC_STATUS if state.model.has_compute_channels() => GPU_ECC_STATUS_SIZE,
+        CLK_LEGACY_REQUEST if state.model == Model::Gh100 => 4,
         GET_CHIP_INFO => CHIP_INFO_SIZE,
         GET_OEM_BOARD_INFO => 136,
         GET_USER_REGISTER_ACCESS_MAP => REGISTER_MAP_PARAMS_SIZE,
@@ -523,6 +524,7 @@ pub(super) fn reply(
             | MC_SERVICE_INTERRUPTS
             | GRMGR_GET_GR_FS_INFO
             | GPU_QUERY_ECC_STATUS
+            | CLK_LEGACY_REQUEST
             | BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS
             | BUS_GET_C2C_INFO
     ) {
@@ -565,6 +567,8 @@ pub(super) fn reply(
                 }
                 // The model's framebuffer has no ECC controller.
                 GPU_QUERY_ECC_STATUS => NV_ERR_NOT_SUPPORTED,
+                // The software GPU has no hardware clock controller.
+                CLK_LEGACY_REQUEST => NV_ERR_NOT_SUPPORTED,
                 PERF_BOOST_SET => {
                     let flags = word(request_params, 0);
                     let duration = word(request_params, 4);
@@ -971,13 +975,12 @@ pub(super) fn reply(
             }
             FIFO_GET_NUM_CHANNELS => {
                 let runlist_id = word(request_params, 0);
-                let channels = match runlist_id {
-                    COPY_RUNLIST_ID => COPY_RUNLIST_CHANNELS,
-                    _ if state.model.has_compute_channels() => copy_channel::GRAPHICS_CHANNEL_COUNT,
-                    _ => copy_channel::CHANNEL_COUNT,
-                };
                 put_word(params, 0, runlist_id);
-                put_word(params, 4, channels);
+                put_word(
+                    params,
+                    4,
+                    copy_channel::channel_count(state.model, runlist_id),
+                );
             }
             INTR_GET_KERNEL_TABLE => encode_kernel_interrupt_table(params),
             BUS_GET_PCI_BAR_INFO => encode_pci_bar_info(params, bar_offsets),
@@ -1172,7 +1175,7 @@ pub(super) fn reply(
                 let second_sm = GR_STATIC_SM_RECORD_SIZE + GR_STATIC_LOCAL_SM_ID;
                 params[second_sm..second_sm + 2].copy_from_slice(&1u16.to_le_bytes());
                 let counts = &mut params[GR_STATIC_SM_COUNT_OFFSET..][..4];
-                counts[..2].copy_from_slice(&BLACKWELL_SMS_PER_TPC.to_le_bytes());
+                counts[..2].copy_from_slice(&SMS_PER_TPC.to_le_bytes());
                 counts[2..].copy_from_slice(&1u16.to_le_bytes());
             }
             GR_GET_INFO => {
@@ -1187,7 +1190,7 @@ pub(super) fn reply(
                         (GR_INFO_MAX_THREADS_PER_WARP, 32),
                         (GR_INFO_NUM_GPCS, 1),
                         (GR_INFO_NUM_TPC_PER_GPC, 1),
-                        (GR_INFO_NUM_SM_PER_TPC, u32::from(BLACKWELL_SMS_PER_TPC)),
+                        (GR_INFO_NUM_SM_PER_TPC, u32::from(SMS_PER_TPC)),
                     ] {
                         put_word(params, index * 8 + 4, value);
                     }
@@ -1397,7 +1400,7 @@ fn encode_register_map(params: &mut [u8]) {
 
 fn encode_device_info(params: &mut [u8], model: Model) {
     put_word(params, 0, 1); // numEntries
-    put_word(params, 4, model.copy_engine_fault_id()); // faultId
+    put_word(params, 4, model.copy_engine_fault_id(COPY_ENGINE_INSTANCE)); // faultId
     put_word(params, 8, COPY_ENGINE_INSTANCE); // instanceId
     put_word(params, 12, LOGICAL_COPY_ENGINE_TYPE); // typeEnum
     put_word(params, 24, 1); // isEngine
@@ -1466,7 +1469,7 @@ fn encode_fifo_device_info(params: &mut [u8], base_index: u32, model: Model) {
         entry[84..86].copy_from_slice(name);
         match engine_type {
             COPY_ENGINE_TYPE => {
-                put_word(entry, 16, model.copy_engine_fault_id());
+                put_word(entry, 16, model.copy_engine_fault_id(COPY_ENGINE_INSTANCE));
                 put_word(entry, 36, LOGICAL_COPY_ENGINE_TYPE);
                 put_word(entry, 40, COPY_ENGINE_INSTANCE);
                 put_word(entry, 44, COPY_RUNLIST_PRI_BASE);
@@ -1477,7 +1480,11 @@ fn encode_fifo_device_info(params: &mut [u8], base_index: u32, model: Model) {
             }
             GRAPHICS_ENGINE_TYPE | copy_channel::GRAPHICS_COPY_ENGINE_TYPE if paired => {
                 if engine_type == copy_channel::GRAPHICS_COPY_ENGINE_TYPE {
-                    put_word(entry, 16, GRAPHICS_COPY_FAULT_ID);
+                    put_word(
+                        entry,
+                        16,
+                        model.copy_engine_fault_id(GRAPHICS_COPY_ENGINE_INSTANCE),
+                    );
                     put_word(entry, 36, LOGICAL_COPY_ENGINE_TYPE);
                     put_word(entry, 40, GRAPHICS_COPY_ENGINE_INSTANCE);
                     put_word(entry, 4, 1); // FIFO tag.

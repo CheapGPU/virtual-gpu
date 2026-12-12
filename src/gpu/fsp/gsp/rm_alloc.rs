@@ -87,7 +87,6 @@ const NV_ERR_INVALID_OBJECT_PARENT: u32 = 0x36;
 const NV_ERR_INVALID_OFFSET: u32 = 0x37;
 const NV_ERR_INVALID_CLASS: u32 = 0x22;
 const VOLTA_CHANNEL_GPFIFO_A: u32 = 0xc36f;
-const BLACKWELL_COMPUTE_A: u32 = 0xcdc0;
 const GR_ALLOCATION_PARAMS_SIZE: usize = 16;
 const COMPUTE_EVENT_COUNT: usize = 4;
 
@@ -839,6 +838,7 @@ pub(super) fn reply(
     let class = word(header, CLASS);
     let channel_class = model.copy_channel_class();
     let copy_object_class = model.copy_object_class();
+    let compute_object_class = model.compute_object_class();
     let parameter_size = match class {
         // The class's four reserved bytes are optional (cl2081.h).
         NV2081_BINAPI if model.has_compute_channels() => match word(header, PARAMS_SIZE) {
@@ -847,7 +847,7 @@ pub(super) fn reply(
         },
         // NVIDIA allocates the boot object without parameters. CUDA supplies
         // NV_GR_ALLOCATION_PARAMETERS (nvos.h) for its own compute object.
-        BLACKWELL_COMPUTE_A if model.has_compute_channels() => {
+        class if Some(class) == compute_object_class => {
             if word(header, PARAMS_SIZE) == 0 {
                 0
             } else {
@@ -898,7 +898,7 @@ pub(super) fn reply(
             NV01_DEVICE_0 => allocate_device(header, root_client),
             NV20_SUBDEVICE_0 => allocate_subdevice(header, root_client),
             NV2081_BINAPI => allocate_binary_api(header, root_client),
-            BLACKWELL_COMPUTE_A => {
+            class if Some(class) == compute_object_class => {
                 allocate_graphics_object(header, root_client, &queue_parameters[..parameter_size])
             }
             FERMI_CONTEXT_SHARE_A => allocate_context_share(header, root_client, queue_parameters),
@@ -974,7 +974,7 @@ pub(super) fn reply(
                     // The fixture exposes device zero with default VA options.
                     put_word(params, DEVICE_SHARE_CLIENT, client.handle);
                 }
-                BLACKWELL_COMPUTE_A => {
+                class if Some(class) == compute_object_class => {
                     // RM copies the optional allocation record back to the
                     // client. Only version two defines caps as an output.
                     params.copy_from_slice(&queue_parameters[..parameter_size]);

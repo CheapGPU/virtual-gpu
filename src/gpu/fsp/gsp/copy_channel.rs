@@ -8,7 +8,7 @@ use crate::dma::DmaMappings;
 use crate::gpu::bar2::{Bar2, VirtualDirectory};
 use crate::gpu::Model;
 
-use super::blackwell::{ComputeQueue, QMD_BYTES};
+use super::compute::{ComputeQueue, QMD_BYTES};
 use super::{
     double_word, word, GMMU_V3_VA_SIZE, NV_ERR_INVALID_ADDRESS, NV_ERR_INVALID_ARGUMENT,
     NV_ERR_NOT_SUPPORTED, PAGE,
@@ -20,9 +20,9 @@ pub(super) const ENGINE_TYPE: u32 = 13;
 // NV2080_ENGINE_TYPE_COPY(0) for the GR0 runlist.
 pub(super) const GRAPHICS_COPY_ENGINE_TYPE: u32 = 9;
 pub(super) const RUNLIST_ID: u32 = 1;
-pub(super) const CHANNEL_COUNT: u32 = 8;
+const BOOT_CHANNEL_COUNT: u32 = 8;
 // Stock libcuda opens several graphics channels for a single context.
-pub(super) const GRAPHICS_CHANNEL_COUNT: u32 = 32;
+const COMPUTE_CHANNEL_COUNT: u32 = 32;
 
 const GP_ENTRY_SIZE: u64 = 8;
 const GP_ENTRIES_MAX: u32 = 4096;
@@ -38,6 +38,18 @@ const MAX_COPY_BYTES_PER_PUSHBUFFER: usize = 16 * 1024 * 1024;
 const NOTIFIER_SIZE: u64 = 16;
 const ADDRESS_SPACE_SYSTEM: u32 = 1;
 const ADDRESS_SPACE_FB: u32 = 2;
+
+pub(super) fn channel_count(model: Model, runlist: u32) -> u32 {
+    // Hopper allocates additional copy-runlist channels when CUDA creates its
+    // context, alongside the channels the kernel allocates during boot.
+    match runlist {
+        super::rm_alloc::GRAPHICS_RUNLIST_ID if model.has_compute_channels() => {
+            COMPUTE_CHANNEL_COUNT
+        }
+        RUNLIST_ID if model == Model::Gh100 => COMPUTE_CHANNEL_COUNT,
+        _ => BOOT_CHANNEL_COUNT,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct GpfifoChannel {
@@ -130,14 +142,8 @@ impl GpfifoChannel {
         let id = page * 8 + index;
         let fifo_va = double_word(params, 8);
         let entries = word(params, 16);
-        let channel_count =
-            if model.has_compute_channels() && runlist == super::rm_alloc::GRAPHICS_RUNLIST_ID {
-                GRAPHICS_CHANNEL_COUNT
-            } else {
-                CHANNEL_COUNT
-            };
         if flags & (1 << 21) == 0
-            || id >= channel_count
+            || id >= channel_count(model, runlist)
             || !entries.is_power_of_two()
             || entries > GP_ENTRIES_MAX
             || !fifo_va.is_multiple_of(GP_ENTRY_SIZE)
@@ -259,7 +265,8 @@ impl GpfifoChannel {
             let compute = self.runlist == super::rm_alloc::GRAPHICS_RUNLIST_ID;
             let copy_class =
                 (!compute || self.paired_copy.is_some()).then_some(self.model.copy_object_class());
-            let commands = state.decode(&methods, copy_class, compute)?;
+            let compute_class = self.model.compute_object_class().filter(|_| compute);
+            let commands = state.decode(&methods, copy_class, compute_class)?;
             for command in &commands {
                 command.validate(bar2, directory, dma)?;
             }
@@ -318,7 +325,7 @@ impl CopyState {
         &mut self,
         methods: &[u8],
         copy_class: Option<u32>,
-        compute: bool,
+        compute_class: Option<u32>,
     ) -> io::Result<Vec<CopyCommand>> {
         let mut commands = Vec::new();
         let mut cursor = 0;
@@ -340,7 +347,7 @@ impl CopyState {
                     method,
                     count_or_data as u32,
                     copy_class,
-                    compute,
+                    compute_class,
                     &mut commands,
                 )?;
                 continue;
@@ -359,7 +366,7 @@ impl CopyState {
                     method,
                     value,
                     copy_class,
-                    compute,
+                    compute_class,
                     &mut commands,
                 )?;
                 if opcode == 1 || (opcode == 5 && index == 0) {
@@ -391,11 +398,11 @@ impl CopyState {
         method: u32,
         value: u32,
         copy_class: Option<u32>,
-        compute: bool,
+        compute_class: Option<u32>,
         commands: &mut Vec<CopyCommand>,
     ) -> io::Result<()> {
         match method {
-            0 if Some(value) == copy_class || (compute && value == 0xcdc0) => {
+            0 if Some(value) == copy_class || Some(value) == compute_class => {
                 self.subchannels[subchannel] = value as u16;
                 return Ok(());
             }
@@ -436,7 +443,7 @@ impl CopyState {
                 0x300 => self.launch(value, commands)?,
                 _ => return Err(invalid("Unsupported DMA copy method")),
             },
-            _ if self.subchannels[subchannel] == 0xcdc0 => {
+            _ if Some(u32::from(self.subchannels[subchannel])) == compute_class => {
                 self.compute.method(method, value, commands)?;
             }
             _ => return Err(invalid("Unsupported channel method")),
@@ -574,7 +581,7 @@ impl ComputeState {
         value: u32,
         commands: &mut Vec<CopyCommand>,
     ) -> io::Result<()> {
-        // NVIDIA clcdc0.h defines these initialization and report methods.
+        // NVIDIA clcbc0.h and clcdc0.h define these initialization and report methods.
         match method {
             0x0100 => {} // NO_OPERATION.
             0x0114 if (value as usize) < self.macro_instructions.len() => {
@@ -695,8 +702,8 @@ impl ComputeState {
                 self.macro_shadow_scratch[((method - 0x3400) / 4) as usize] = value;
             }
             _ => {
-                log::debug!("Unsupported Blackwell compute method {method:#x}");
-                return Err(invalid("Unsupported Blackwell compute method"));
+                log::debug!("Unsupported compute method {method:#x}");
+                return Err(invalid("Unsupported compute method"));
             }
         }
         Ok(())
@@ -1341,11 +1348,13 @@ mod tests {
             methods.extend_from_slice(&value.to_le_bytes());
         }
         let incomplete = CopyState::default()
-            .decode(&methods[..methods.len() - 8], None, true)
+            .decode(&methods[..methods.len() - 8], None, Some(0xcdc0))
             .unwrap();
         assert!(incomplete[0].validate(&bar2, directory, &dma).is_err());
 
-        let commands = CopyState::default().decode(&methods, None, true).unwrap();
+        let commands = CopyState::default()
+            .decode(&methods, None, Some(0xcdc0))
+            .unwrap();
         for command in commands {
             command.validate(&bar2, directory, &dma).unwrap();
             command
