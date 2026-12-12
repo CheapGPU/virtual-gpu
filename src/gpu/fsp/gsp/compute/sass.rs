@@ -46,6 +46,11 @@ enum Instruction {
         right: u8,
         carry_in: bool,
     },
+    AddWideUniform {
+        dst: u8,
+        left: u8,
+        right: u8,
+    },
     ShiftLeftHigh {
         dst: u8,
         low: u8,
@@ -56,6 +61,10 @@ enum Instruction {
         left: u8,
         right: u8,
         extended: bool,
+    },
+    CompareWideUnsigned {
+        left: u8,
+        right: u8,
     },
     LoadGlobal {
         dst: u8,
@@ -122,6 +131,10 @@ impl Instruction {
             {
                 Self::Move(dst, mode as u8)
             }
+            // HFMA2 Rdst, -RZ, RZ, 0, 0 clears both halves of Rdst.
+            0x7431 if src == ZERO_REGISTER && operand == 0 && mode == 0x1ff => {
+                Self::Move(dst, ZERO_REGISTER)
+            }
             0x7824 if mode & !0xff == 0x078e_0000 => Self::MultiplyAdd {
                 dst,
                 multiplicand: src,
@@ -133,6 +146,10 @@ impl Instruction {
                 multiplicand: src,
                 immediate: operand,
                 addend: mode as u8,
+            },
+            0x7235 if mode == 0x078e_0000 && operand < 256 => Self::Add3 {
+                dst,
+                operands: [src, operand as u8, ZERO_REGISTER],
             },
             0x7210 if mode & !0xff == 0x07ff_e000 && operand < 256 => Self::Add3 {
                 dst,
@@ -146,6 +163,11 @@ impl Instruction {
                     carry_in: mode == 0x087f_e4ff,
                 }
             }
+            0x7c35 if mode == 0x0f8e_0200 && operand < 64 => Self::AddWideUniform {
+                dst,
+                left: src,
+                right: operand as u8,
+            },
             0x7819 if mode & !0xff == 0x0001_0200 && operand < 64 => Self::ShiftLeftHigh {
                 dst,
                 low: src,
@@ -157,6 +179,12 @@ impl Instruction {
                     left: src,
                     right: operand as u8,
                     extended: mode == 0x0bf0_6100,
+                }
+            }
+            0x7c0c if mode == 0x0bf1_6070 && dst == 0 && operand < 64 => {
+                Self::CompareWideUnsigned {
+                    left: src,
+                    right: operand as u8,
                 }
             }
             0x7981 if matches!(mode, 0x0c1e_1900 | 0x0c1e_f900) && operand < 64 => {
@@ -370,6 +398,10 @@ fn execute_thread(
                     predicate = carry;
                 }
             }
+            Instruction::AddWideUniform { dst, left, right } => {
+                let value = pair(&registers, left)?.wrapping_add(pair(&uniform, right)?);
+                set_pair(&mut registers, dst, value)?;
+            }
             Instruction::ShiftLeftHigh {
                 dst,
                 low,
@@ -392,6 +424,9 @@ fn execute_thread(
                 } else {
                     left >= right
                 };
+            }
+            Instruction::CompareWideUnsigned { left, right } => {
+                predicate = pair(&registers, left)? >= pair(&uniform, right)?;
             }
             Instruction::LoadGlobal {
                 dst,

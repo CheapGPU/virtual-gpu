@@ -25,10 +25,13 @@ const CE_CAPS_TABLE_SIZE: usize = 64 * 2;
 const CE_ALL_CAPS_SIZE: usize = CE_CAPS_TABLE_SIZE + 8;
 // ctrl2080ce.h defines bit 0 as a copy engine sharing the GR runlist.
 const CE_CAP_GRCE: u8 = 1;
+const CE_CAP_SYSMEM_READ: u8 = 1 << 2;
+const CE_CAP_SYSMEM_WRITE: u8 = 1 << 3;
+const CE_CAP_SYSMEM: u8 = 1 << 5;
 // ctrl2080base.h assigns legacy nonprivileged clock controls to category 0x90.
 const CLK_LEGACY_REQUEST: u32 = 0x2080_9038;
 const GRAPHICS_COPY_ENGINE_INSTANCE: u32 = 0;
-const GRAPHICS_COPY_ENGINE_MASK: u32 = 1 << GRAPHICS_COPY_ENGINE_INSTANCE;
+pub(super) const GRAPHICS_COPY_ENGINE_MASK: u32 = 1 << GRAPHICS_COPY_ENGINE_INSTANCE;
 const GRAPHICS_COPY_PCE_MASK: u32 = 1 << 1;
 const GRAPHICS_RUNLIST_PRI_BASE: u32 = 0x0032_0000;
 const GRAPHICS_CHRAM_PRI_BASE: u32 = 0x0033_0000;
@@ -949,6 +952,12 @@ pub(super) fn reply(
             CE_GET_ALL_PHYSICAL_CAPS => {
                 // Both entries are available, with CE0 sharing the graphics runlist.
                 params[GRAPHICS_COPY_ENGINE_INSTANCE as usize * 2] = CE_CAP_GRCE;
+                if state.model == Model::Gb202 {
+                    // The standalone copy engine can transfer between GPU VA
+                    // mappings in framebuffer and guest system memory.
+                    params[COPY_ENGINE_INSTANCE as usize * 2] =
+                        CE_CAP_SYSMEM | CE_CAP_SYSMEM_READ | CE_CAP_SYSMEM_WRITE;
+                }
                 let present = u64::from(SCRUB_LCE_MASK | GRAPHICS_COPY_ENGINE_MASK);
                 params[CE_CAPS_TABLE_SIZE..].copy_from_slice(&present.to_le_bytes());
             }
@@ -1825,7 +1834,7 @@ mod tests {
     }
 
     #[test]
-    fn fifo_table_reports_the_standalone_copy_engine_and_validates_the_page_index() {
+    fn fifo_table_distinguishes_the_graphics_copy_engine_and_standalone_copy_engine() {
         let mut request = Rpc {
             data: vec![0; PAGE],
             length: 3284,
@@ -1844,29 +1853,40 @@ mod tests {
         assert_eq!(word(&first, 56), 3284);
         assert_eq!(word(&first, 72), 9);
         assert_eq!(word(&first, 120), 0);
-        assert_eq!(word(&first, 124), 3);
+        assert_eq!(word(&first, 124), 4);
         assert_eq!(first[128], 0);
-        assert_eq!(word(&first, 132), 0xd334_df00);
-        assert_eq!(word(&first, 140), 1);
-        assert_eq!(word(&first, 164), 84);
-        assert_eq!(word(&first, 180), 0);
-        assert_eq!(word(&first, 212), 0);
-        assert_eq!(&first[216..219], b"GR\0");
-        assert_eq!(word(&first, 232), 0x793c_eb04);
-        assert_eq!(word(&first, 240), 13);
-        assert_eq!(word(&first, 244), 1);
-        assert_eq!(word(&first, 248), 69);
-        assert_eq!(word(&first, 264), 19);
-        assert_eq!(word(&first, 280), 1);
-        assert_eq!(word(&first, 304), 85);
-        assert_eq!(word(&first, 312), 1);
-        assert_eq!(&first[316..319], b"CE\0");
-        assert_eq!(word(&first, 332), 0x95a6_f500);
-        assert_eq!(word(&first, 340), 0x2d);
-        assert_eq!(word(&first, 380), 0);
-        assert_eq!(word(&first, 412), 0);
-        assert_eq!(&first[416..419], b"SW\0");
-        assert!(first[432..3332].iter().all(|&byte| byte == 0));
+        let graphics = &first[132..232];
+        let graphics_copy = &first[232..332];
+        let standalone_copy = &first[332..432];
+        let software = &first[432..532];
+
+        assert_eq!(word(graphics, 0), 0xd334_df00);
+        assert_eq!(word(graphics, 8), 1);
+        assert_eq!(word(graphics, 32), 84);
+        assert_eq!(word(graphics, 72), GRAPHICS_PBDMA_FAULT_ID);
+        assert_eq!(&graphics[84..87], b"GR\0");
+
+        assert_eq!(word(graphics_copy, 8), 9);
+        assert_eq!(word(graphics_copy, 12), word(graphics, 12));
+        assert_eq!(word(graphics_copy, 16), 65);
+        assert_eq!(word(graphics_copy, 44), word(graphics, 44));
+
+        assert_eq!(word(standalone_copy, 0), 0x793c_eb04);
+        assert_eq!(word(standalone_copy, 8), 13);
+        assert_eq!(word(standalone_copy, 12), 1);
+        assert_eq!(word(standalone_copy, 16), 69);
+        assert_eq!(word(standalone_copy, 32), 19);
+        assert_eq!(word(standalone_copy, 48), 1);
+        assert_eq!(word(standalone_copy, 72), 85);
+        assert_eq!(word(standalone_copy, 80), 1);
+        assert_eq!(&standalone_copy[84..87], b"CE\0");
+
+        assert_eq!(word(software, 0), 0x95a6_f500);
+        assert_eq!(word(software, 8), 0x2d);
+        assert_eq!(word(software, 48), 0);
+        assert_eq!(word(software, 80), 0);
+        assert_eq!(&software[84..87], b"SW\0");
+        assert!(first[532..3332].iter().all(|&byte| byte == 0));
 
         put_word(&mut request.data, 120, 32);
         let (later, status) = reply_without_dma(&request, 10).unwrap();
@@ -1902,7 +1922,7 @@ mod tests {
         assert_eq!(word(&response, 64), 0);
         assert_eq!(word(&response, 92), 0);
         assert_eq!(word(&response, 120), 0);
-        assert_eq!(word(&response, 124), 8);
+        assert_eq!(word(&response, 124), 32);
 
         put_word(&mut request.data, 120, 1);
         let (response, status) = reply_without_dma(&request, 17).unwrap();

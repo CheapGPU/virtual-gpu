@@ -90,6 +90,8 @@ const RISCV_CPUCTL: u64 = 0x111388;
 const CPUCTL_ACTIVE: u32 = 1 << 7;
 const CPUCTL_HALTED: u32 = 1 << 4;
 const COMMAND_QUEUE_HEAD: u64 = 0x110c00;
+// NV_CE_GRCE_MASK in GB202 dev_ce.h identifies copy engines on graphics runlists.
+const GB202_CE_GRCE_MASK: u64 = 0x0010_40d8;
 // GB202 and the GH100 driver's GA100 HAL use NV_VIRTUAL_FUNCTION_DOORBELL.
 const USERMODE_DOORBELL: u64 = 0x00b8_0000 + 0x0003_0090;
 
@@ -372,6 +374,9 @@ impl Gsp {
 
     pub(super) fn read(&self, offset: u64) -> Option<u32> {
         match offset {
+            GB202_CE_GRCE_MASK if self.model == Model::Gb202 => {
+                Some(rm_control::GRAPHICS_COPY_ENGINE_MASK)
+            }
             FALCON_OS => Some(self.os_version),
             FALCON_HWCFG2 => Some(RISCV_ENABLED),
             RISCV_CPUCTL => Some(if self.running {

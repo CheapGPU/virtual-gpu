@@ -20,7 +20,7 @@ impl Model {
             Self::Gb100 => Some((10, 0)),
             Self::Gb110 => Some((10, 3)),
             Self::Gh100 => Some((9, 0)),
-            _ => None,
+            Self::Gb202 => Some((12, 0)),
         }
     }
 
@@ -28,7 +28,7 @@ impl Model {
         match self {
             Self::Gb100 | Self::Gb110 => Some(0xcdc0),
             Self::Gh100 => Some(0xcbc0),
-            Self::Gb202 => None,
+            Self::Gb202 => Some(0xcec0),
         }
     }
 
@@ -105,6 +105,15 @@ impl Model {
             Self::Gb202 => 0xca6f,
             Self::Gb100 | Self::Gb110 => 0xc96f,
             Self::Gh100 => 0xc86f,
+        }
+    }
+
+    pub(super) fn compute_channel_class(self) -> u32 {
+        // GB202's stock CUDA client uses Blackwell GPFIFO A. Kernel scrub
+        // channels on that model use the separate Blackwell GPFIFO B class.
+        match self {
+            Self::Gb202 => 0xc96f,
+            _ => self.copy_channel_class(),
         }
     }
 

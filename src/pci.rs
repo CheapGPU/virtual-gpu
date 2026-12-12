@@ -779,7 +779,9 @@ mod tests {
     #[test]
     fn gb202_reset_clears_framebuffer_and_pramin_window() {
         let mut device = Device::new(Profile::Nvidia(Model::Gb202), PciIdentity::GB202).unwrap();
-        device.region_write(1, 0, b"BAR1").unwrap();
+        let framebuffer = device.bars[1].as_ref().unwrap().try_clone().unwrap();
+        framebuffer.write_all_at(b"VRAM", 0).unwrap();
+        let mut data = [0; 4];
         device
             .region_write(0, BAR0_WINDOW_BASE_REGISTER, &1u32.to_le_bytes())
             .unwrap();
@@ -787,8 +789,8 @@ mod tests {
             .region_write(0, PRAMIN_START + PRAMIN_BASE_GRANULARITY, b"PDE3")
             .unwrap();
         let mut directory = [0; 4];
-        device
-            .region_read(1, 2 * PRAMIN_BASE_GRANULARITY, &mut directory)
+        framebuffer
+            .read_exact_at(&mut directory, 2 * PRAMIN_BASE_GRANULARITY)
             .unwrap();
         assert_eq!(&directory, b"PDE3");
         device
@@ -803,11 +805,10 @@ mod tests {
             .region_read(0, fsp_emem_control, &mut directory)
             .unwrap();
         assert_eq!(u32::from_le_bytes(directory), 0x100_0004);
-        device
-            .region_read(
-                1,
-                PRAMIN_BASE_GRANULARITY + fsp_emem_control - PRAMIN_START,
+        framebuffer
+            .read_exact_at(
                 &mut directory,
+                PRAMIN_BASE_GRANULARITY + fsp_emem_control - PRAMIN_START,
             )
             .unwrap();
         assert_eq!(directory, [0; 4]);
@@ -824,14 +825,13 @@ mod tests {
             .unwrap();
         assert!(device.region_write(0, PRAMIN_START, b"BAD!").is_err());
         device.reset().unwrap();
-        for (region, offset) in [
-            (1, 0),
-            (1, 2 * PRAMIN_BASE_GRANULARITY),
-            (0, BAR0_WINDOW_BASE_REGISTER),
-        ] {
-            let mut data = [0xff; 4];
-            device.region_read(region, offset, &mut data).unwrap();
+        for offset in [0, 2 * PRAMIN_BASE_GRANULARITY] {
+            framebuffer.read_exact_at(&mut data, offset).unwrap();
             assert_eq!(data, [0; 4]);
         }
+        device
+            .region_read(0, BAR0_WINDOW_BASE_REGISTER, &mut data)
+            .unwrap();
+        assert_eq!(data, [0; 4]);
     }
 }

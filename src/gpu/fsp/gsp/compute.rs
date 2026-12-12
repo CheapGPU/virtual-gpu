@@ -10,25 +10,110 @@ use super::invalid;
 
 mod sass;
 
-// NVIDIA clcbc0qmd.h and clcdc0qmd.h describe the Hopper 4.0 and Blackwell
-// 4.1 descriptors. Both occupy 384 bytes and share the execution fields.
+// NVIDIA clcbc0qmd.h and clcdc0qmd.h define the supported 384-byte descriptors.
 pub(super) const QMD_BYTES: usize = 384;
-const QMD_VERSION_4_0: u8 = 0x40;
-const QMD_VERSION_4_1: u8 = 0x41;
 const GRID_NULL: u64 = 1;
 const GRID_CTA: u64 = 2;
 const MAX_CTA_THREADS: u32 = 1024;
 const MAX_DEPENDENT_GRIDS: usize = 32;
+
+struct QmdLayout {
+    version: u8,
+    version_bits: usize,
+    grid_control: usize,
+    wait_on_latch: usize,
+    release_control: usize,
+    release_addresses: [usize; 3],
+    dependent_control: usize,
+    dependent_stride: usize,
+    dependent_address: usize,
+    sass_version: usize,
+    program: (usize, usize, u8),
+    grid_dimensions: usize,
+    thread_dimensions: usize,
+    thread_depth_bits: usize,
+    constant_valid: usize,
+    constant_address: usize,
+}
+
+const QMD_4_1: QmdLayout = QmdLayout {
+    version: 0x41,
+    version_bits: 576,
+    grid_control: 0,
+    wait_on_latch: 29,
+    release_control: 320,
+    release_addresses: [640, 768, 896],
+    dependent_control: 368,
+    dependent_stride: 5,
+    dependent_address: 448,
+    sass_version: 536,
+    program: (1216, 57, 0),
+    grid_dimensions: 1024,
+    thread_dimensions: 1152,
+    thread_depth_bits: 8,
+    constant_valid: 416,
+    constant_address: 1536,
+};
+
+const QMD_4_0: QmdLayout = QmdLayout {
+    version: 0x40,
+    thread_depth_bits: 16,
+    ..QMD_4_1
+};
+
+const QMD_5_0: QmdLayout = QmdLayout {
+    version: 0x50,
+    version_bits: 464,
+    grid_control: 128,
+    wait_on_latch: 731,
+    release_control: 288,
+    release_addresses: [480, 768, 896],
+    dependent_control: 336,
+    dependent_stride: 8,
+    dependent_address: 384,
+    sass_version: 448,
+    program: (1024, 53, 4),
+    grid_dimensions: 1248,
+    thread_dimensions: 1088,
+    thread_depth_bits: 8,
+    constant_valid: 1856,
+    constant_address: 1344,
+};
 
 struct Memory<'a> {
     bar: &'a Bar2,
     directory: VirtualDirectory,
     dma: &'a DmaMappings,
     sass_version: u8,
-    qmd_version: u8,
+    layout: &'static QmdLayout,
 }
 
-impl Memory<'_> {
+impl<'a> Memory<'a> {
+    fn new(
+        bar: &'a Bar2,
+        directory: VirtualDirectory,
+        dma: &'a DmaMappings,
+        model: Model,
+    ) -> io::Result<Self> {
+        let (major, minor) = model
+            .compute_capability()
+            .ok_or_else(|| invalid("Unsupported compute model"))?;
+        let (layout, sass_version) = match model {
+            // Blackwell B's QMD SASS field uses an ISA identifier, and CUDA
+            // 580 uses 0xa4 for this model's sm_120 code.
+            Model::Gb202 => (&QMD_5_0, 0xa4),
+            Model::Gh100 => (&QMD_4_0, major << 4 | minor),
+            Model::Gb100 | Model::Gb110 => (&QMD_4_1, major << 4 | minor),
+        };
+        Ok(Self {
+            bar,
+            directory,
+            dma,
+            sass_version,
+            layout,
+        })
+    }
+
     fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
         self.bar
             .read_virtual(self.directory, address, bytes, self.dma)
@@ -45,16 +130,28 @@ impl Memory<'_> {
     }
 }
 
-struct Qmd([u8; QMD_BYTES]);
+struct Qmd {
+    data: [u8; QMD_BYTES],
+    layout: &'static QmdLayout,
+}
 
 impl Qmd {
     fn read(memory: &Memory, address: u64) -> io::Result<Self> {
-        let mut data = Self([0; QMD_BYTES]);
-        memory.read(address, &mut data.0)?;
-        if data.bits(576, 8) != u64::from(memory.qmd_version) {
+        let mut data = [0; QMD_BYTES];
+        memory.read(address, &mut data)?;
+        Self::decode(data, memory.layout)
+    }
+
+    fn decode(data: [u8; QMD_BYTES], layout: &'static QmdLayout) -> io::Result<Self> {
+        let qmd = Self { data, layout };
+        if qmd.bits(layout.version_bits, 8) != u64::from(layout.version) {
             return Err(invalid("Unsupported QMD version"));
         }
-        Ok(data)
+        Ok(qmd)
+    }
+
+    fn grid_type(&self) -> u64 {
+        self.bits(self.layout.grid_control + 23, 3)
     }
 
     fn bits(&self, first: usize, width: usize) -> u64 {
@@ -62,14 +159,18 @@ impl Qmd {
         let shift = first % 8;
         let count = (shift + width).div_ceil(8);
         let mut bytes = [0; 16];
-        bytes[..count].copy_from_slice(&self.0[start..start + count]);
+        bytes[..count].copy_from_slice(&self.data[start..start + count]);
         ((u128::from_le_bytes(bytes) >> shift) & ((1u128 << width) - 1)) as u64
     }
 
     fn releases(&self, memory: &Memory) -> io::Result<[Option<(u64, u64, usize)>; 3]> {
         let mut releases = [None; 3];
-        for (index, (slot, start)) in releases.iter_mut().zip([640, 768, 896]).enumerate() {
-            let flags = self.bits(320 + index * 16, 16);
+        for (index, (slot, start)) in releases
+            .iter_mut()
+            .zip(self.layout.release_addresses)
+            .enumerate()
+        {
+            let flags = self.bits(self.layout.release_control + index * 16, 16);
             if flags & 1 == 0 {
                 continue;
             }
@@ -94,29 +195,26 @@ impl Qmd {
     }
 
     fn run_ctas(&self, memory: &Memory) -> io::Result<()> {
-        let program = self.bits(1216, 57);
-        let blocks = self.bits(1024, 32) as u32;
-        let threads = self.bits(1152, 16) as u32;
-        let thread_depth_bits = if memory.qmd_version == QMD_VERSION_4_0 {
-            16
-        } else {
-            8
-        };
-        if self.bits(536, 8) != u64::from(memory.sass_version)
+        let layout = self.layout;
+        let (program_address, program_width, program_shift) = layout.program;
+        let program = self.bits(program_address, program_width) << program_shift;
+        let blocks = self.bits(layout.grid_dimensions, 32) as u32;
+        let threads = self.bits(layout.thread_dimensions, 16) as u32;
+        if self.bits(layout.sass_version, 8) != u64::from(memory.sass_version)
             || !program.is_multiple_of(16)
-            || self.bits(1056, 16) != 1
-            || self.bits(1088, 16) != 1
-            || self.bits(1168, 16) != 1
-            || self.bits(1184, thread_depth_bits) != 1
+            || self.bits(layout.grid_dimensions + 32, 16) != 1
+            || self.bits(layout.grid_dimensions + 64, 16) != 1
+            || self.bits(layout.thread_dimensions + 16, 16) != 1
+            || self.bits(layout.thread_dimensions + 32, layout.thread_depth_bits) != 1
             || blocks == 0
             || !(1..=MAX_CTA_THREADS).contains(&threads)
         {
             return Err(invalid("Unsupported QMD grid"));
         }
 
-        let address = self.bits(1536, 51) << 6;
-        let length = (self.bits(1587, 13) << 4) as usize;
-        if self.bits(416, 1) == 0 || length == 0 {
+        let address = self.bits(layout.constant_address, 51) << 6;
+        let length = (self.bits(layout.constant_address + 51, 13) << 4) as usize;
+        if self.bits(layout.constant_valid, 1) == 0 || length == 0 {
             return Err(invalid("QMD has no constant bank zero"));
         }
         let mut constants = vec![0; length];
@@ -149,28 +247,48 @@ impl ComputeQueue {
         address: u64,
         model: Model,
     ) -> io::Result<()> {
-        let (major, minor) = model
-            .compute_capability()
-            .ok_or_else(|| invalid("Unsupported compute model"))?;
-        let memory = Memory {
-            bar,
-            directory,
-            dma,
-            sass_version: major << 4 | minor,
-            qmd_version: if model == Model::Gh100 {
-                QMD_VERSION_4_0
-            } else {
-                QMD_VERSION_4_1
-            },
-        };
+        let memory = Memory::new(bar, directory, dma, model)?;
         let mut remaining = MAX_DEPENDENT_GRIDS;
         self.schedule(&memory, address, &mut remaining)
     }
 
+    pub(super) fn upload_inline(
+        &mut self,
+        bar: &Bar2,
+        directory: VirtualDirectory,
+        dma: &DmaMappings,
+        address: u64,
+        data: &[u8],
+        model: Model,
+    ) -> io::Result<()> {
+        let memory = Memory::new(bar, directory, dma, model)?;
+        let data = data
+            .try_into()
+            .map_err(|_| invalid("Incomplete inline QMD"))?;
+        let qmd = Qmd::decode(data, memory.layout)?;
+        memory.write(address, &qmd.data)?;
+        // Inline QMD data schedules the descriptor unless it asks for a
+        // separate PCAS submission.
+        if qmd.bits(memory.layout.grid_control + 30, 1) == 0 {
+            let mut remaining = MAX_DEPENDENT_GRIDS;
+            self.schedule_descriptor(&memory, address, qmd, &mut remaining)?;
+        }
+        Ok(())
+    }
+
     fn schedule(&mut self, memory: &Memory, address: u64, remaining: &mut usize) -> io::Result<()> {
-        let qmd = Qmd::read(memory, address)?;
-        let pending = qmd.bits(0, 16) as u16;
-        if qmd.bits(23, 3) == GRID_NULL && pending != 0 {
+        self.schedule_descriptor(memory, address, Qmd::read(memory, address)?, remaining)
+    }
+
+    fn schedule_descriptor(
+        &mut self,
+        memory: &Memory,
+        address: u64,
+        qmd: Qmd,
+        remaining: &mut usize,
+    ) -> io::Result<()> {
+        let pending = qmd.bits(qmd.layout.grid_control, 16) as u16;
+        if qmd.grid_type() == GRID_NULL && pending != 0 {
             let slot = self
                 .waiting
                 .iter_mut()
@@ -201,19 +319,22 @@ impl ComputeQueue {
 
     fn complete(&mut self, memory: &Memory, qmd: Qmd, remaining: &mut usize) -> io::Result<()> {
         // Bound the total work, including branches or cycles in dependent QMDs.
-        if *remaining == 0 || qmd.bits(29, 1) != 0 {
+        if *remaining == 0 || qmd.bits(qmd.layout.wait_on_latch, 1) != 0 {
             return Err(invalid("Unsupported QMD dependency chain"));
         }
         *remaining -= 1;
         let releases = qmd.releases(memory)?;
         let mut dependents = [None; 2];
         for (index, slot) in dependents.iter_mut().enumerate() {
-            let flags = qmd.bits(368 + index * 5, 5);
+            let flags = qmd.bits(
+                qmd.layout.dependent_control + index * qmd.layout.dependent_stride,
+                5,
+            );
             if flags & 1 == 0 {
                 continue;
             }
             let action = (flags >> 1) & 7;
-            let address = qmd.bits(448 + index * 32, 32) << 8;
+            let address = qmd.bits(qmd.layout.dependent_address + index * 32, 32) << 8;
             if !matches!(action, 1 | 4) || address == 0 {
                 return Err(invalid("Unsupported QMD dependent action"));
             }
@@ -229,7 +350,7 @@ impl ComputeQueue {
             *slot = Some((action, address));
         }
 
-        match qmd.bits(23, 3) {
+        match qmd.grid_type() {
             GRID_CTA => qmd.run_ctas(memory)?,
             GRID_NULL => {}
             _ => return Err(invalid("Unsupported QMD grid type")),
@@ -285,7 +406,7 @@ mod tests {
             directory,
             dma: &dma,
             sass_version: 0xa3,
-            qmd_version: QMD_VERSION_4_1,
+            layout: &QMD_4_1,
         };
 
         let mut qmd = [0; QMD_BYTES];
@@ -293,7 +414,7 @@ mod tests {
         put_word(&mut qmd, 40, 3); // Release a single word.
         put_word(&mut qmd, 52, 1); // Constant bank zero is valid.
         qmd[67] = memory.sass_version;
-        qmd[72] = QMD_VERSION_4_1;
+        qmd[72] = QMD_4_1.version;
         put_word(&mut qmd, 80, 0x8000);
         put_word(&mut qmd, 88, 7);
         for offset in [128, 132, 136, 148] {

@@ -837,6 +837,7 @@ pub(super) fn reply(
     };
     let class = word(header, CLASS);
     let channel_class = model.copy_channel_class();
+    let is_channel_class = class == channel_class || class == model.compute_channel_class();
     let copy_object_class = model.copy_object_class();
     let compute_object_class = model.compute_object_class();
     let parameter_size = match class {
@@ -865,9 +866,7 @@ pub(super) fn reply(
         FERMI_VASPACE_A => VASPACE_PARAMS_SIZE,
         FERMI_CONTEXT_SHARE_A if model.has_compute_channels() => CONTEXT_SHARE_PARAMS_SIZE,
         KEPLER_CHANNEL_GROUP_A if model.has_compute_channels() => CHANNEL_GROUP_PARAMS_SIZE,
-        class if class == channel_class || class == VOLTA_CHANNEL_GPFIFO_A => {
-            copy_channel::PARAMS_SIZE
-        }
+        _ if is_channel_class || class == VOLTA_CHANNEL_GPFIFO_A => copy_channel::PARAMS_SIZE,
         class if class == copy_object_class => copy_channel::COPY_OBJECT_PARAMS_SIZE,
         _ => {
             let sequence = word(&rpc.data, RPC_SEQUENCE);
@@ -919,9 +918,9 @@ pub(super) fn reply(
                 allocate_private_vaspace(header, root_client, queue_parameters)
             }
             FERMI_VASPACE_A => Err(super::NV_ERR_NOT_SUPPORTED),
-            class if class == channel_class || class == VOLTA_CHANNEL_GPFIFO_A => {
+            _ if is_channel_class || class == VOLTA_CHANNEL_GPFIFO_A => {
                 if model.has_compute_channels()
-                    && class == channel_class
+                    && is_channel_class
                     && root_client
                         .as_ref()
                         .and_then(|root| root.device.as_ref())
@@ -931,7 +930,7 @@ pub(super) fn reply(
                 {
                     allocate_group_channel(header, root_client, queue_parameters, dma, model)
                 } else if model.has_compute_channels()
-                    && class == channel_class
+                    && is_channel_class
                     && word(queue_parameters, 128) == GRAPHICS_ENGINE_TYPE
                 {
                     allocate_initialization_channel(
@@ -988,7 +987,7 @@ pub(super) fn reply(
                 KEPLER_CHANNEL_GROUP_A | FERMI_CONTEXT_SHARE_A | GT200_DEBUGGER => {
                     params.copy_from_slice(&queue_parameters[..parameter_size]);
                 }
-                class if class == channel_class || class == copy_object_class => {
+                _ if is_channel_class || class == copy_object_class => {
                     params.copy_from_slice(&queue_parameters[..parameter_size]);
                 }
                 FERMI_VASPACE_A if word(queue_parameters, 0) == VASPACE_INDEX_GPU_NEW => {
