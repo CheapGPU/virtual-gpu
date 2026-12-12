@@ -3,6 +3,7 @@
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import pathlib
@@ -15,6 +16,9 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 UBUNTU_ARCHIVE = "https://azure.archive.ubuntu.com/ubuntu"
+NCCL_ARCHIVE = "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2604/x86_64"
+NCCL_PACKAGE = "libnccl2_2.32.7-1+cuda13.5_amd64.deb"
+NCCL_SHA256 = "0324a2fc8ed1b29b3bbdcd3751011f3ef52d9066766823240f1e358a8b801531"
 HGX_MODELS = {
     "hgx-h100": (12, "6144M"),
     "hgx-b200": (10, "8192M"),
@@ -49,7 +53,22 @@ def start_device(stack, work, gpu_binary, sockets, arguments, stderr=None, env=N
         time.sleep(0.05)
 
 
-def prepare_disks(work, image, script, arguments, extra_files=()):
+def fetch_nccl_package(work):
+    # Fetch the large package on the runner. The hosted guest's virtio
+    # network transmit queue timed out while downloading it.
+    package = work / "nccl.deb"
+    print(f"Downloading {NCCL_PACKAGE}", flush=True)
+    subprocess.run(
+        ["curl", "-fsSL", "--retry", "2", "-o", package, f"{NCCL_ARCHIVE}/{NCCL_PACKAGE}"],
+        check=True,
+    )
+    with package.open("rb") as handle:
+        if hashlib.file_digest(handle, "sha256").hexdigest() != NCCL_SHA256:
+            raise RuntimeError(f"Unexpected SHA-256 for {NCCL_PACKAGE}")
+    return package.name
+
+
+def prepare_disks(work, image, script, arguments, extra_files=(), seed_files=()):
     subprocess.run(
         ["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2",
          "-b", image, "guest.qcow2", "8G"],
@@ -77,7 +96,7 @@ def prepare_disks(work, image, script, arguments, extra_files=()):
     )
     subprocess.run(
         ["xorriso", "-as", "mkisofs", "-quiet", "-V", "cidata", "-r", "-J",
-         "-o", "seed.iso", "user-data", "meta-data"],
+         "-o", "seed.iso", "user-data", "meta-data", *seed_files],
         cwd=work,
         check=True,
     )
@@ -88,7 +107,8 @@ def run(work, image, gpu_binary, identity, model, driver):
     peer_test = model == "hgx-b200"
     if hgx is not None:
         extra_files = ("nvidia-cuda-guest.py", "nvidia-nccl-guest.py") if peer_test else ()
-        prepare_disks(work, image, "nvidia-fabric-guest.sh", [model], extra_files)
+        seed_files = (fetch_nccl_package(work),) if peer_test else ()
+        prepare_disks(work, image, "nvidia-fabric-guest.sh", [model], extra_files, seed_files)
     elif model == "cx7-bridge":
         prepare_disks(work, image, "cx7-bridge-guest.sh", [])
     elif model == "ls10":

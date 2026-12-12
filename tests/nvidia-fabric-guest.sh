@@ -87,14 +87,11 @@ while remaining=$((deadline - $(date +%s))) && [ "$remaining" -gt 0 ]; do
         printf '%s\n' "$inventory" "$ready 8"
         if [ "$model" = hgx-b200 ]; then
             timeout --kill-after=5 90 python3 -u /root/nvidia-cuda-guest.py "$model"
-            nccl_package=libnccl2_2.32.7-1+cuda13.5_amd64.deb
-            nccl_sha=0324a2fc8ed1b29b3bbdcd3751011f3ef52d9066766823240f1e358a8b801531
-            nccl_deb=$(mktemp)
-            curl -fsSL --retry 2 -o "$nccl_deb" \
-                "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2604/x86_64/$nccl_package"
-            printf '%s  %s\n' "$nccl_sha" "$nccl_deb" | sha256sum --check
-            dpkg-deb -x "$nccl_deb" /
-            rm "$nccl_deb"
+            seed=/run/virtual-gpu-seed
+            mkdir -p "$seed"
+            mount -t iso9660 -o ro LABEL=cidata "$seed"
+            dpkg-deb -x "$seed/nccl.deb" /
+            umount "$seed"
             timeout --kill-after=5 420 python3 -u /root/nvidia-nccl-guest.py
         fi
         exit 0
