@@ -1,0 +1,42 @@
+name: Virtual GPU v0.3.0 consumer check
+
+on:
+  push:
+    branches: [verify/v0.3.0-consumer]
+
+permissions:
+  contents: read
+
+jobs:
+  b300:
+    name: Released action (${{ matrix.model }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [gb102, hgx-b300]
+    steps:
+      - name: Install dependencies
+        run: |
+          # Match the guest's Ubuntu archive as in the main acceptance workflow.
+          sudo sed -i 's|^URIs: .*|URIs: https://azure.archive.ubuntu.com/ubuntu|' \
+            /etc/apt/sources.list.d/ubuntu.sources
+          grep -qx 'URIs: https://azure.archive.ubuntu.com/ubuntu' /etc/apt/sources.list.d/ubuntu.sources
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential curl python3 \
+            qemu-system-x86 qemu-utils xorriso
+      - name: Enable KVM access for the runner user
+        run: |
+          test -c /dev/kvm
+          # Keep access when udev refreshes the device on this runner.
+          printf 'SUBSYSTEM=="misc", KERNEL=="kvm", GROUP:="%s", MODE:="0660"\n' "$(id -gn)" \
+            | sudo tee /etc/udev/rules.d/99-virtual-gpu-kvm.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --action=change --settle /sys/class/misc/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+      - name: Run the published action
+        uses: CheapGPU/virtual-gpu@v0.3.0
+        with:
+          profile: driver
+          model: ${{ matrix.model }}
