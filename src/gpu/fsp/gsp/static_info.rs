@@ -82,7 +82,7 @@ impl StaticInfo {
         data[RESERVED_FB_REGION_SIZE..RESERVED_FB_REGION_SIZE + 8]
             .copy_from_slice(&RESERVED_SIZE.to_le_bytes());
         data[FB_LENGTH..FB_LENGTH + 8].copy_from_slice(&NVIDIA_FRAMEBUFFER_SIZE.to_le_bytes());
-        if model == Model::Gb110 {
+        if model.has_compute_channels() {
             data[BAR1_PDE_BASE..BAR1_PDE_BASE + 8]
                 .copy_from_slice(&BAR1_DIRECTORY_BASE.to_le_bytes());
         }

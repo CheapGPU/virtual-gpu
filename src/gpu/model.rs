@@ -11,6 +11,18 @@ pub enum Model {
 }
 
 impl Model {
+    pub(crate) fn has_compute_channels(self) -> bool {
+        self.compute_capability().is_some()
+    }
+
+    pub(super) fn compute_capability(self) -> Option<(u8, u8)> {
+        match self {
+            Self::Gb100 => Some((10, 0)),
+            Self::Gb110 => Some((10, 3)),
+            _ => None,
+        }
+    }
+
     pub fn identity(self) -> PciIdentity {
         match self {
             Self::Gb202 => PciIdentity::GB202,

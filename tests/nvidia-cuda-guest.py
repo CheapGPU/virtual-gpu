@@ -1,12 +1,16 @@
-"""Exercise the stock CUDA driver against the B300 device model."""
+"""Exercise the stock CUDA driver against a Blackwell datacenter GPU."""
 
 import ctypes as c
+import sys
 from contextlib import ExitStack
+
+
+CUDA_MODELS = {"gb100": ("B200", (10, 0)), "gb102": ("B300", (10, 3))}
 
 
 VECTOR_ADD = b"""
 .version 8.8
-.target sm_103
+.target sm_MODEL
 .address_size 64
 .visible .entry vec_add(.param .u64 src_a, .param .u64 src_b, .param .u64 dst) {
     .reg .b64 %r<6>;
@@ -35,13 +39,13 @@ def allocate(call, resources, size):
     return pointer
 
 
-def vector_add(call):
+def vector_add(call, ptx):
     threads = 64
     words = c.c_uint32 * threads
     size = c.c_size_t(c.sizeof(words))
     with ExitStack() as resources:
         module = c.c_void_p()
-        call("cuModuleLoadData", c.byref(module), c.c_char_p(VECTOR_ADD))
+        call("cuModuleLoadData", c.byref(module), c.c_char_p(ptx))
         resources.callback(call, "cuModuleUnload", module)
         kernel = c.c_void_p()
         call("cuModuleGetFunction", c.byref(kernel), module, b"vec_add")
@@ -60,7 +64,6 @@ def vector_add(call):
             call("cuMemcpyDtoH_v2", output, pointers[2], size)
             if list(output) != [(a + b) & mask for a, b in zip(left, right)]:
                 raise RuntimeError("CUDA vector-add output differs from the expected sum")
-    print("CUDA_B300_VECTOR_ADD_READY")
 
 
 def copy_device_memory(call):
@@ -84,7 +87,10 @@ def copy_device_memory(call):
             print(f"CUDA_DTO_D_VERIFIED_BYTES={copied_bytes}")
 
 
-def main():
+def main(model):
+    board, capability = CUDA_MODELS[model]
+    arch = "%d%d" % capability
+    ptx = VECTOR_ADD.replace(b"sm_MODEL", f"sm_{arch}".encode())
     driver = c.CDLL("libcuda.so.1")
 
     def call(name, *args):
@@ -103,16 +109,20 @@ def main():
     call("cuDeviceGet", c.byref(device), 0)
     major, minor = c.c_int(), c.c_int()
     call("cuDeviceComputeCapability", c.byref(major), c.byref(minor), device)
-    if (major.value, minor.value) != (10, 3):
-        raise RuntimeError(f"Expected CUDA compute capability 10.3, got {major.value}.{minor.value}")
+    if (major.value, minor.value) != capability:
+        expected = "%d.%d" % capability
+        raise RuntimeError(
+            f"Expected CUDA compute capability {expected}, got {major.value}.{minor.value}"
+        )
     context = c.c_void_p()
     call("cuCtxCreate_v2", c.byref(context), 0, device)
     try:
-        vector_add(call)
+        vector_add(call, ptx)
+        print(f"CUDA_{board}_VECTOR_ADD_READY")
         copy_device_memory(call)
     finally:
         call("cuCtxDestroy_v2", context)
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1])

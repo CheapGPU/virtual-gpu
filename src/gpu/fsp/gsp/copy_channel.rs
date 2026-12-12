@@ -131,7 +131,7 @@ impl GpfifoChannel {
         let fifo_va = double_word(params, 8);
         let entries = word(params, 16);
         let channel_count =
-            if model == Model::Gb110 && runlist == super::rm_alloc::GRAPHICS_RUNLIST_ID {
+            if model.has_compute_channels() && runlist == super::rm_alloc::GRAPHICS_RUNLIST_ID {
                 GRAPHICS_CHANNEL_COUNT
             } else {
                 CHANNEL_COUNT
@@ -170,9 +170,9 @@ impl GpfifoChannel {
     }
 
     pub(super) fn token(self) -> u32 {
-        // GB110 uses the runlist and channel vector returned by the GB100
-        // kernel HAL. GB202's HAL also sets the runlist-doorbell enable bit.
-        let esched = u32::from(matches!(self.model, Model::Gb100 | Model::Gb202)) << 30;
+        // GB100 and GB110 use the GB100 kernel HAL token format.
+        // GB202 also sets the runlist-doorbell enable bit.
+        let esched = u32::from(self.model == Model::Gb202) << 30;
         esched | (self.runlist << 16) | self.id
     }
 
@@ -202,8 +202,8 @@ impl GpfifoChannel {
             // and points it at the next method block. The host semaphore
             // carries that same next index.
             let slot = match self.model {
-                Model::Gb100 | Model::Gb202 => self.get,
-                Model::Gb110 | Model::Gh100 => next,
+                Model::Gb202 => self.get,
+                Model::Gb100 | Model::Gb110 | Model::Gh100 => next,
             };
             let mut entry = [0; 8];
             let address = self.fifo_va + u64::from(self.get) * GP_ENTRY_SIZE;
@@ -264,7 +264,7 @@ impl GpfifoChannel {
                 command.validate(bar2, directory, dma)?;
             }
             for command in commands {
-                command.execute(bar2, directory, dma, &mut state.compute.queue)?;
+                command.execute(bar2, directory, dma, &mut state.compute.queue, self.model)?;
             }
             let next = (self.get + 1) & (self.entries - 1);
             bar2.write_framebuffer(self.userd + USERD_GP_GET, &next.to_le_bytes())?;
@@ -800,10 +800,11 @@ impl CopyCommand {
         directory: VirtualDirectory,
         dma: &DmaMappings,
         queue: &mut ComputeQueue,
+        model: Model,
     ) -> io::Result<()> {
         match self {
             Self::Acquire(_) => Ok(()),
-            Self::ScheduleQmd(address) => queue.submit(bar2, directory, dma, address),
+            Self::ScheduleQmd(address) => queue.submit(bar2, directory, dma, address, model),
             Self::Transfer {
                 source,
                 destination,
@@ -1156,6 +1157,7 @@ mod tests {
     fn clears_only_the_requested_bytes_before_reporting_completion() {
         check_scrub(Model::Gb202, 0);
         check_scrub(Model::Gh100, 1);
+        check_scrub(Model::Gb100, 1);
         check_scrub(Model::Gb110, 1);
     }
 
@@ -1347,7 +1349,13 @@ mod tests {
         for command in commands {
             command.validate(&bar2, directory, &dma).unwrap();
             command
-                .execute(&bar2, directory, &dma, &mut ComputeQueue::default())
+                .execute(
+                    &bar2,
+                    directory,
+                    &dma,
+                    &mut ComputeQueue::default(),
+                    Model::Gb110,
+                )
                 .unwrap();
         }
         let mut output = [0; 9];
