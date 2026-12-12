@@ -106,6 +106,39 @@ def copy_device_memory(call):
             print(f"CUDA_DTO_D_VERIFIED_BYTES={copied_bytes}")
 
 
+def copy_peer_memory(call, source_context, destination_context):
+    buffer_size = 64 * 1024
+    size = c.c_size_t(buffer_size)
+    data = c.c_ubyte * buffer_size
+    source = data(*(i * 7 % 251 for i in range(buffer_size)))
+    guard = data.from_buffer_copy(bytes([0xC6]) * buffer_size)
+    output = data()
+    with ExitStack() as resources:
+        call("cuCtxSetCurrent", source_context)
+        src = allocate(call, resources, size)
+        resources.callback(call, "cuCtxSetCurrent", source_context)
+        call("cuMemcpyHtoD_v2", src, source, size)
+
+        call("cuCtxSetCurrent", destination_context)
+        resources.callback(call, "cuCtxSetCurrent", destination_context)
+        dst = allocate(call, resources, size)
+        stream = c.c_void_p()
+        call("cuStreamCreate", c.byref(stream), 0)
+        resources.callback(call, "cuStreamDestroy_v2", stream)
+        for length in (buffer_size, buffer_size - 4):
+            call("cuMemcpyHtoD_v2", dst, guard, size)
+            call(
+                "cuMemcpyPeerAsync", dst, destination_context, src, source_context,
+                c.c_size_t(length), stream,
+            )
+            call("cuStreamSynchronize", stream)
+            call("cuMemcpyDtoH_v2", output, dst, size)
+            expected = bytes(source)[:length] + bytes(guard)[length:]
+            if bytes(output) != expected:
+                raise RuntimeError(f"CUDA peer copy readback failed for {length} bytes")
+            print(f"CUDA_PEER_COPY_VERIFIED_BYTES={length}")
+
+
 def check_peer_access(call, ptx):
     source, destination = c.c_int(), c.c_int()
     call("cuDeviceGet", c.byref(source), 0)
@@ -134,6 +167,7 @@ def check_peer_access(call, ptx):
         resources.callback(call, "cuCtxDisablePeerAccess", source_context)
         resources.callback(call, "cuCtxSetCurrent", local_context)
         vector_add(call, ptx, source_context, local_context)
+        copy_peer_memory(call, source_context, local_context)
     print("HGX_B200_CUDA_PEER_READY")
 
 
