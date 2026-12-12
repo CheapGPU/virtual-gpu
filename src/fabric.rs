@@ -179,7 +179,7 @@ const H100_PORTS: [[(u8, u8); GPU_LINKS]; GPU_COUNT] = [
 
 // HGX B200/B300 GPU baseboard NVLink topology. NVSwitch ports start at 1.
 // https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html#the-nvidia-hgx-b200-b300-gpu-baseboard-1
-const B200_PORTS: [[(u8, u8); GPU_LINKS]; GPU_COUNT] = [
+const QM3_PORTS: [[(u8, u8); GPU_LINKS]; GPU_COUNT] = [
     [
         (1, 2),
         (1, 10),
@@ -347,20 +347,30 @@ pub(crate) enum Hgx {
     #[default]
     H100,
     B200,
+    B300,
 }
 
 impl Hgx {
+    pub(crate) fn gpu_model(self) -> crate::gpu::Model {
+        use crate::gpu::Model;
+        match self {
+            Self::H100 => Model::Gh100,
+            Self::B200 => Model::Gb100,
+            Self::B300 => Model::Gb102,
+        }
+    }
+
     fn ports(self) -> &'static [[(u8, u8); GPU_LINKS]; GPU_COUNT] {
         match self {
             Self::H100 => &H100_PORTS,
-            Self::B200 => &B200_PORTS,
+            Self::B200 | Self::B300 => &QM3_PORTS,
         }
     }
 
     pub(crate) fn switch_count(self) -> usize {
         match self {
             Self::H100 => SWITCH_COUNT,
-            Self::B200 => 2,
+            Self::B200 | Self::B300 => 2,
         }
     }
 
@@ -368,7 +378,7 @@ impl Hgx {
         // NV2080_CTRL_NVLINK_CAPS_NVLINK_VERSION in ctrl2080nvlink.h.
         match self {
             Self::H100 => 7,
-            Self::B200 => 8,
+            Self::B200 | Self::B300 => 8,
         }
     }
 }

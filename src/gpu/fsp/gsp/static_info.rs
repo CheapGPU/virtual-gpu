@@ -56,6 +56,7 @@ impl StaticInfo {
         let gid_prefix: &[u8] = match model {
             Model::Gb202 => b"vfio-gpu:gb202:",
             Model::Gb100 => b"virtual-gpu:gb100:",
+            Model::Gb102 => b"virtual-gpu:gb102:",
             Model::Gh100 => b"virtual-gpu:gh100:",
         };
         gid.update(gid_prefix);

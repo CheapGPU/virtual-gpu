@@ -14,8 +14,12 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 UBUNTU_ARCHIVE = "https://azure.archive.ubuntu.com/ubuntu"
-HGX_MODELS = {"hgx-h100": (12, "6144M"), "hgx-b200": (10, "8192M")}
-DRIVER_MODELS = ("gb202", "gb100", "gh100", "ls10", *HGX_MODELS, "cx7-bridge")
+HGX_MODELS = {
+    "hgx-h100": (12, "6144M"),
+    "hgx-b200": (10, "8192M"),
+    "hgx-b300": (10, "8192M"),
+}
+DRIVER_MODELS = ("gb202", "gb100", "gb102", "gh100", "ls10", *HGX_MODELS, "cx7-bridge")
 
 
 def pci_hex(value, digits):

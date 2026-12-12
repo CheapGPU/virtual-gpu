@@ -27,9 +27,14 @@ case "$model" in
         ready=HGX_H100_FABRIC_READY
         test "$(find /sys/bus/pci/drivers/nvidia-nvswitch -maxdepth 1 -name '*:*' | wc -l)" -eq 4
         ;;
-    hgx-b200)
-        gpu_name='NVIDIA B200'
-        ready=HGX_B200_FABRIC_READY
+    hgx-b200|hgx-b300)
+        if [ "$model" = hgx-b300 ]; then
+            gpu_name='NVIDIA B300 SXM6 AC'
+            ready=HGX_B300_FABRIC_READY
+        else
+            gpu_name='NVIDIA B200'
+            ready=HGX_B200_FABRIC_READY
+        fi
         apt-get install -qy --no-install-recommends curl infiniband-diags
         nvlsm_package=nvlsm_2025.12.211-1_amd64.deb
         nvlsm_sha=a1986f8f6ab8e5bf3ad0128b3757789761a8c63aadc7a918013414f33e80577e

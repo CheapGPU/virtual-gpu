@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::fabric::inband::PROBE_RESPONSE_SIZE;
-use crate::fabric::{GpuEndpoint, HgxFabric, B200_PORTS, GPU_COUNT, GPU_LINKS};
+use crate::fabric::{GpuEndpoint, Hgx, HgxFabric, GPU_COUNT, GPU_LINKS, QM3_PORTS};
+use crate::gpu::Model;
 
 const SWITCHES: usize = 2;
 pub(super) const CX7_LINK: u8 = 73;
@@ -33,7 +34,7 @@ pub(crate) struct Standalone {
 
 pub(crate) enum ManagementPort {
     Standalone(Box<Standalone>),
-    B200 {
+    Qm3 {
         subnet: Arc<Mutex<Qm3Subnet>>,
         index: usize,
     },
@@ -49,19 +50,19 @@ impl ManagementPort {
     pub(crate) fn host<T>(&mut self, access: impl FnOnce(&mut Port) -> T) -> T {
         match self {
             Self::Standalone(device) => access(&mut device.host),
-            Self::B200 { subnet, index } => access(&mut subnet.lock().unwrap().hosts[*index]),
+            Self::Qm3 { subnet, index } => access(&mut subnet.lock().unwrap().hosts[*index]),
         }
     }
 
     pub(crate) fn smp(&mut self, request: &[u8; MAD_SIZE]) -> Option<[u8; MAD_SIZE]> {
         match self {
             Self::Standalone(device) => device.switch.smp(request),
-            Self::B200 { subnet, index } => subnet.lock().unwrap().smp(*index, request),
+            Self::Qm3 { subnet, index } => subnet.lock().unwrap().smp(*index, request),
         }
     }
 
     pub(crate) fn gsi(&mut self, lid: u16, packet: &[u8; MAD_SIZE]) -> Option<[u8; MAD_SIZE]> {
-        let Self::B200 { subnet, index } = self else {
+        let Self::Qm3 { subnet, index } = self else {
             return None;
         };
         subnet.lock().unwrap().gsi(*index, lid, packet)
@@ -71,7 +72,7 @@ impl ManagementPort {
         &self,
         receive: impl FnMut(u16, &[u8; MAD_SIZE]) -> io::Result<bool>,
     ) -> io::Result<()> {
-        if let Self::B200 { subnet, index } = self {
+        if let Self::Qm3 { subnet, index } = self {
             subnet.lock().unwrap().deliver_probe(*index, receive)?;
         }
         Ok(())
@@ -80,7 +81,7 @@ impl ManagementPort {
     pub(crate) fn reset(&mut self) {
         match self {
             Self::Standalone(device) => **device = Standalone::default(),
-            Self::B200 { subnet, index } => {
+            Self::Qm3 { subnet, index } => {
                 let mut subnet = subnet.lock().unwrap();
                 subnet.hosts[*index] = Port::management_host(*index as u8);
                 subnet.switches[*index] = ManagementSwitch::qm3(*index as u8);
@@ -100,11 +101,11 @@ pub(crate) struct Qm3Subnet {
 impl Qm3Subnet {
     pub(crate) fn new(board: Arc<HgxFabric>) -> Self {
         Self {
+            gpus: std::array::from_fn(|index| GpuNode::new(index, board.layout.gpu_model())),
             board,
             manager: None,
             hosts: std::array::from_fn(|index| Port::management_host(index as u8)),
             switches: std::array::from_fn(|index| ManagementSwitch::qm3(index as u8)),
-            gpus: std::array::from_fn(GpuNode::new),
         }
     }
 }
@@ -123,7 +124,7 @@ impl Target {
             (Self::Switch(index), CX7_LINK) => Some((Self::Cx7(index), 1)),
             (Self::Switch(index), SWITCH_LINK) => Some((Self::Switch(1 - index), SWITCH_LINK)),
             (Self::Switch(index), port @ 1..=72) => {
-                B200_PORTS.iter().enumerate().find_map(|(module, ports)| {
+                QM3_PORTS.iter().enumerate().find_map(|(module, ports)| {
                     ports
                         .iter()
                         .position(|&link| link == (index as u8, port))
@@ -161,7 +162,7 @@ impl Qm3Subnet {
             if !receive(lid, &packet)? {
                 break;
             }
-            log::debug!("CX7 delivered GB100 fabric probe from PLID {lid:#06x}");
+            log::debug!("CX7 delivered Blackwell fabric probe from PLID {lid:#06x}");
             gpu.sent_probe = Some(request_id);
         }
         Ok(())
@@ -172,7 +173,7 @@ impl Qm3Subnet {
         self.gpus[gpu]
             .ports
             .iter()
-            .zip(B200_PORTS[gpu])
+            .zip(QM3_PORTS[gpu])
             .enumerate()
             .find_map(|(index, (port, (switch, _)))| {
                 let switch = usize::from(switch);
@@ -239,7 +240,7 @@ impl Qm3Subnet {
         let mut ingress = 0;
         let mut return_path = [0; 64];
         for hop in 1..=hops {
-            // A channel adapter (including GB100) can terminate an SMP.
+            // A channel adapter (including a GPU) can terminate an SMP.
             // Only a switch can forward it to another hop.
             if hop != 1 && !matches!(target, Target::Switch(_)) {
                 return None;
@@ -248,6 +249,17 @@ impl Qm3Subnet {
             return_path[hop] = ingress;
         }
         let result = match target {
+            Target::Switch(_) | Target::Gpu(_)
+                if (message.attribute, message.modifier, message.set)
+                    == (CHASSIS_INFO, 0, false) =>
+            {
+                let serial = match self.board.layout {
+                    Hgx::H100 => unreachable!("HGX H100 has no QM3 subnet"),
+                    Hgx::B200 => b"VIRTUALGPU-B200",
+                    Hgx::B300 => b"VIRTUALGPU-B300",
+                };
+                Ok(chassis_info(serial))
+            }
             Target::Cx7(index) => self.hosts[index].host_attribute(message),
             Target::Switch(index) => self.switches[index].attribute(message, ingress),
             Target::Gpu(index) => self.gpus[index].attribute(message, ingress),
@@ -262,6 +274,7 @@ impl Qm3Subnet {
 }
 
 struct GpuNode {
+    model: Model,
     module: u8,
     guid: u64,
     ports: [Port; GPU_LINKS],
@@ -273,9 +286,10 @@ struct GpuNode {
 }
 
 impl GpuNode {
-    fn new(index: usize) -> Self {
+    fn new(index: usize, model: Model) -> Self {
         let guid = GPU_GUID_BASE + (index as u64) * 0x20;
         Self {
+            model,
             module: index as u8,
             guid,
             anycast_lids: [0; ANYCAST_LID_ENTRIES],
@@ -457,7 +471,7 @@ impl GpuNode {
         }
         if count != 0 {
             log::debug!(
-                "GB100 module {} unicast remap: modifier {:#010x}, flags {:02x?}, entries {:02x?}",
+                "Blackwell module {} unicast remap: modifier {:#010x}, flags {:02x?}, entries {:02x?}",
                 self.module,
                 u32::from_be_bytes(request[20..24].try_into().unwrap()),
                 &request[0x24..0x28],
@@ -471,6 +485,7 @@ impl GpuNode {
             (NODE_INFO | NODE_DESCRIPTION, 0, false) => Ok(node_data(
                 message.attribute,
                 Node::Gpu {
+                    model: self.model,
                     guid: self.guid,
                     port_guid: self.ports[usize::from(ingress - 1)].port_guid,
                     local: ingress,
@@ -479,7 +494,6 @@ impl GpuNode {
             (GENERAL_INFO, CAPABILITY_MASK, false) => {
                 Ok(capabilities(EXTENDED_NODE_INFO_CAP, 0, CHASSIS_INFO_CAP))
             }
-            (CHASSIS_INFO, 0, false) => Ok(chassis_info()),
             (HIERARCHY_INFO, port, false) if (port as usize) <= GPU_LINKS => {
                 let port = if port == 0 { ingress } else { port as u8 };
                 Ok(hierarchy_info(
