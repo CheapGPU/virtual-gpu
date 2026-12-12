@@ -10,14 +10,63 @@ use crate::pci::{
 use super::copy_channel;
 use super::global_va::{self, GlobalDirectory};
 use super::nvlink;
-use super::rm_alloc::RootClient;
+use super::rm_alloc::{
+    ComputePreemption, RootClient, FAULT_BUFFER_PARAMS_SIZE, GRAPHICS_RUNLIST_ID,
+    PROMOTE_CONTEXT_PARAMS_SIZE, SUBCONTEXT_COUNT,
+};
 use super::{
-    double_word, put_word, word, Rpc, INTERNAL_CLIENT, INTERNAL_SUBDEVICE, NV_ERR_INVALID_ADDRESS,
-    NV_ERR_INVALID_ARGUMENT, NV_ERR_INVALID_CLIENT, NV_ERR_INVALID_DATA,
+    double_word, put_word, word, Rpc, INTERNAL_CLIENT, INTERNAL_DEVICE, INTERNAL_SUBDEVICE,
+    NV_ERR_INVALID_ADDRESS, NV_ERR_INVALID_ARGUMENT, NV_ERR_INVALID_CLIENT, NV_ERR_INVALID_DATA,
     NV_ERR_INVALID_OBJECT_HANDLE, NV_ERR_NOT_SUPPORTED, NV_OK, PAGE, RPC_SEQUENCE,
 };
 
+const CE_GET_ALL_PHYSICAL_CAPS: u32 = 0x2080_2a0b;
+const CE_CAPS_TABLE_SIZE: usize = 64 * 2;
+const CE_ALL_CAPS_SIZE: usize = CE_CAPS_TABLE_SIZE + 8;
+// ctrl2080ce.h defines bit 0 as a copy engine sharing the GR runlist.
+const CE_CAP_GRCE: u8 = 1;
+const GRAPHICS_COPY_ENGINE_INSTANCE: u32 = 0;
+const GRAPHICS_COPY_FAULT_ID: u32 = 65;
+const GRAPHICS_COPY_ENGINE_MASK: u32 = 1 << GRAPHICS_COPY_ENGINE_INSTANCE;
+const GRAPHICS_COPY_PCE_MASK: u32 = 1 << 1;
+const GRAPHICS_RUNLIST_PRI_BASE: u32 = 0x0032_0000;
+const GRAPHICS_CHRAM_PRI_BASE: u32 = 0x0033_0000;
+const GRAPHICS_PBDMA_FAULT_ID: u32 = COPY_PBDMA_FAULT_ID + 1;
+
+const FB_GET_INFO_V2: u32 = 0x2080_1303;
+const FB_INFO_ENTRIES: usize = 128;
+const FB_INFO_V2_SIZE: usize = 4 + FB_INFO_ENTRIES * 8;
+const FB_INFO_BUS_WIDTH: u32 = 0x0b;
+const FB_INFO_RAM_TYPE: u32 = 0x0d;
+const FB_INFO_FBP_COUNT: u32 = 0x19;
+const FB_INFO_FBP_MASK: u32 = 0x1a;
+const FB_INFO_LTC_COUNT: u32 = 0x22;
+const FB_INFO_LTS_COUNT: u32 = 0x23;
+const FB_INFO_L2_CACHE_SIZE: u32 = 0x1b;
+
+const GROUP_PROMOTE_FAULT_METHOD_BUFFERS: u32 = 0xa06c_010a;
+const PERF_BOOST_SET: u32 = 0x2080_0a9a;
+const DEVICE_SET_PERF_CUDA_LIMIT: u32 = 0x0080_2009;
+const DEVICE_DISABLE_PERF_CUDA_LIMIT: u32 = 0x0080_2004;
+const PERF_BOOST_MAX_DURATION: u32 = 3600;
+const PERF_BOOST_ALLOWED_FLAGS: u32 = 0x73;
+const GPU_LEGACY_PEER_CAPS: u32 = 0x2080_8162;
+const GPU_LEGACY_FEATURE_QUERY: u32 = 0x2080_8159;
+const GPU_LEGACY_FEATURE_QUERY_SIZE: usize = 332;
+const GSP_GET_FEATURES: u32 = 0x2080_3601;
+const GSP_FEATURES_SIZE: usize = 72;
+const GPU_GET_INFO_V2: u32 = 0x2080_0102;
+const GPU_QUERY_ECC_STATUS: u32 = 0x2080_012f;
+const GPU_ECC_STATUS_SIZE: usize = 1464;
+const GPU_INFO_ENTRIES: usize = 0x46;
+const GPU_INFO_V2_SIZE: usize = 4 + GPU_INFO_ENTRIES * 8;
+// CPU-RM sets bit 31 when a value needs to come from GSP-RM.
+const GPU_INFO_FORWARD_TO_PHYSICAL: u32 = 1 << 31;
 const GET_CHIP_INFO: u32 = 0x2080_0a36;
+const BINAPI_GET_LICENSABLE_FEATURES: u32 = 0x2081_0108;
+const BINAPI_LICENSABLE_FEATURES_SIZE: usize = 992;
+const BINAPI_FEATURE_COUNT: usize = 0x84;
+const BINAPI_HAS_FEATURE_INFO: usize = 0x3d8;
 const GET_OEM_BOARD_INFO: u32 = 0x2080_013f;
 const GET_USER_REGISTER_ACCESS_MAP: u32 = 0x2080_0a41;
 const GET_CONSTRUCTED_FALCON_INFO: u32 = 0x2080_01b0;
@@ -35,6 +84,14 @@ const INTR_GET_KERNEL_TABLE: u32 = 0x2080_0a5c;
 const MEMSYS_GET_STATIC_CONFIG: u32 = 0x2080_0a1c;
 const GET_PCIE_P2P_CAPS: u32 = 0x2080_0ab8;
 const BUS_GET_PCI_BAR_INFO: u32 = 0x2080_1803;
+const BUS_GET_INFO_V2: u32 = 0x2080_1823;
+const BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS: u32 = 0x2080_182a;
+const BUS_GET_C2C_INFO: u32 = 0x2080_182b;
+const BUS_PCIE_GPU_ATOMICS_SIZE: usize = 8 + 13 * 8;
+const BUS_C2C_INFO_SIZE: usize = 28;
+const BUS_INFO_ENTRIES: usize = 52;
+const BUS_INFO_V2_SIZE: usize = 4 + BUS_INFO_ENTRIES * 8;
+const BUS_INFO_PCIE_GEN: u32 = 0x2d;
 const DISPLAY_GET_IP_VERSION: u32 = 0x2080_0a4b;
 const GPU_GET_SMC_MODE: u32 = 0x2080_0a4c;
 const GPU_SMC_MODE_UNSUPPORTED: u32 = 0;
@@ -49,6 +106,7 @@ const CE_GET_PCE_CONFIG: u32 = 0x2080_2a0f;
 const CE_IS_DECOMP_LCE_ENABLED: u32 = 0x2080_2a12;
 const INIT_USER_SHARED_DATA: u32 = 0x2080_0afe;
 const USER_SHARED_DATA_SET_DATA_POLL: u32 = 0x2080_0aff;
+const MC_SERVICE_INTERRUPTS: u32 = 0x2080_1702;
 const EVENT_SET_NOTIFICATION: u32 = 0x2080_0301;
 const GMMU_GET_STATIC_INFO: u32 = 0x2080_0a59;
 const MEMSYS_L2_INVALIDATE_EVICT: u32 = 0x2080_0a6c;
@@ -56,10 +114,48 @@ const BUS_FLUSH_WITH_SYSMEMBAR: u32 = 0x2080_0a70;
 const PERF_GPU_BOOST_SYNC_GET_INFO: u32 = 0x2080_0a80;
 const GR_GET_FECS_TRACE_HW_ENABLE: u32 = 0x2080_0a38;
 const CHANNEL_SCHEDULE: u32 = 0xa06f_0103;
+const GROUP_SCHEDULE: u32 = 0xa06c_0101;
+const GROUP_SET_TIMESLICE: u32 = 0xa06c_0103;
+const GROUP_GET_TIMESLICE: u32 = 0xa06c_0104;
+const GROUP_PREEMPT: u32 = 0xa06c_0105;
+const DEBUG_SET_EXCEPTION_MASK: u32 = 0x83de_0309;
+const GROUP_PREEMPT_PARAMS_SIZE: usize = 8;
+const GROUP_PREEMPT_MAX_TIMEOUT_US: u32 = 1_000_000;
 const CHANNEL_WORK_SUBMIT_TOKEN: u32 = 0xc36f_0301;
+const GRMGR_GET_GR_FS_INFO: u32 = 0x2080_3801;
+const GR_FS_QUERY_COUNT: usize = 96;
+const GR_FS_QUERY_SIZE: usize = 20;
+const GR_FS_INFO_SIZE: usize = 8 + GR_FS_QUERY_COUNT * GR_FS_QUERY_SIZE;
+const GR_FS_QUERY_GPC_COUNT: u32 = 1;
+const GR_FS_QUERY_CHIPLET_GPC_MAP: u32 = 2;
+const GR_FS_QUERY_TPC_MASK: u32 = 3;
+const GR_SET_CTXSW_PREEMPTION_MODE: u32 = 0x2080_1210;
+const GR_PREEMPTION_MODE_PARAMS_SIZE: usize = 32;
+const GR_GET_SM_ISSUE_RATE_MODIFIER: u32 = 0x2080_0a34;
+const GR_GET_FLOORSWEEPING_MASKS: u32 = 0x2080_0a26;
+const GR_STATIC_MAX_GPCS: usize = 16;
+const GR_TPC_MASKS: usize = 4;
+const GR_TPC_COUNTS: usize = GR_TPC_MASKS + GR_STATIC_MAX_GPCS * 4;
+const GR_PHYSICAL_GPC_MASK: usize = GR_TPC_COUNTS + GR_STATIC_MAX_GPCS * 4;
+const GR_GET_GLOBAL_SM_ORDER: u32 = 0x2080_0a22;
+const GR_GET_CONTEXT_BUFFERS_INFO: u32 = 0x2080_0a32;
+const GPU_PROMOTE_CONTEXT: u32 = 0x2080_012b;
+const GR_CONTEXT_BUFFER_RECORD_SIZE: usize = 8;
+const GR_CONTEXT_MAIN: usize = 0;
+const GR_CONTEXT_PATCH: usize = 0x10;
+const GR_STATIC_SM_RECORD_SIZE: usize = 18;
+const GR_STATIC_LOCAL_SM_ID: usize = 4;
+const GR_STATIC_SM_COUNT_OFFSET: usize = 240 * GR_STATIC_SM_RECORD_SIZE;
+const GB110_SMS_PER_TPC: u16 = 2;
+const GR_INFO_SM_VERSION: usize = 0x0c;
+const GR_INFO_MAX_WARPS_PER_SM: usize = 0x0d;
+const GR_INFO_MAX_THREADS_PER_WARP: usize = 0x0e;
+const GR_INFO_NUM_GPCS: usize = 0x14;
+const GR_INFO_NUM_TPC_PER_GPC: usize = 0x17;
+const GR_INFO_NUM_SM_PER_TPC: usize = 0x20;
+const GR_INFO_SM_VERSION_10_3: u32 = 0x0a03;
 const GR_GET_INFO: u32 = 0x2080_0a2a;
 const GR_INFO_MAX_SUBCONTEXT_COUNT: usize = 0x2c;
-const LEGACY_SUBCONTEXT_COUNT: u32 = 2;
 const CCU_GET_SAMPLE_INFO: u32 = 0x2080_0ab2;
 const CCU_MAP: u32 = 0x2080_0ab3;
 const CCU_UNMAP: u32 = 0x2080_0ab4;
@@ -188,10 +284,7 @@ const FIFO_MAX_DEVICES: u32 = 256;
 const GRAPHICS_ENGINE_DESCRIPTOR: u32 = 0xd334_df00;
 const GRAPHICS_ENGINE_TYPE: u32 = 1;
 const GRAPHICS_ENGINE_INDEX: u32 = 84;
-const GRAPHICS_RUNLIST_ID: u32 = 0;
-// One USERD page gives CPU-RM space to account for its channels after
-// reserving the first ID for firmware. Graphics submission is unsupported.
-const GRAPHICS_RUNLIST_CHANNELS: u32 = 8;
+
 // ENG_SW and RM_ENGINE_TYPE_SW in NVIDIA 580.196.07.
 const SOFTWARE_ENGINE_DESCRIPTOR: u32 = 0x95a6_f500;
 const SOFTWARE_ENGINE_TYPE: u32 = 0x2d;
@@ -290,9 +383,30 @@ pub(super) fn reply(
         ));
     };
     let command = word(header, COMMAND);
-    let graphics_query = graphics_static_query(command);
+    let graphics_query = graphics_static_query(command, state.model);
     let nvlink_size = nvlink::size(command);
     let params_size = match command {
+        BINAPI_GET_LICENSABLE_FEATURES if state.model == Model::Gb110 => {
+            BINAPI_LICENSABLE_FEATURES_SIZE
+        }
+        GROUP_PROMOTE_FAULT_METHOD_BUFFERS if state.model == Model::Gb110 => {
+            FAULT_BUFFER_PARAMS_SIZE
+        }
+        GPU_PROMOTE_CONTEXT if state.model == Model::Gb110 => PROMOTE_CONTEXT_PARAMS_SIZE,
+        GR_SET_CTXSW_PREEMPTION_MODE if state.model == Model::Gb110 => {
+            GR_PREEMPTION_MODE_PARAMS_SIZE
+        }
+        PERF_BOOST_SET if state.model == Model::Gb110 => 8,
+        DEVICE_SET_PERF_CUDA_LIMIT if state.model == Model::Gb110 => 1,
+        DEVICE_DISABLE_PERF_CUDA_LIMIT if state.model == Model::Gb110 => 0,
+        GPU_LEGACY_PEER_CAPS if state.model == Model::Gb110 => 1,
+        GPU_LEGACY_FEATURE_QUERY if state.model == Model::Gb110 => GPU_LEGACY_FEATURE_QUERY_SIZE,
+        GSP_GET_FEATURES if state.model == Model::Gb110 => GSP_FEATURES_SIZE,
+        GPU_GET_INFO_V2 if state.model == Model::Gb110 => GPU_INFO_V2_SIZE,
+        CE_GET_ALL_PHYSICAL_CAPS if state.model == Model::Gb110 => CE_ALL_CAPS_SIZE,
+        GRMGR_GET_GR_FS_INFO if state.model == Model::Gb110 => GR_FS_INFO_SIZE,
+        FB_GET_INFO_V2 if state.model == Model::Gb110 => FB_INFO_V2_SIZE,
+        GPU_QUERY_ECC_STATUS if state.model == Model::Gb110 => GPU_ECC_STATUS_SIZE,
         GET_CHIP_INFO => CHIP_INFO_SIZE,
         GET_OEM_BOARD_INFO => 136,
         GET_USER_REGISTER_ACCESS_MAP => REGISTER_MAP_PARAMS_SIZE,
@@ -303,6 +417,11 @@ pub(super) fn reply(
         INTR_GET_KERNEL_TABLE => KERNEL_INTERRUPT_TABLE_SIZE,
         MEMSYS_GET_STATIC_CONFIG => MEMSYS_STATIC_CONFIG_SIZE,
         BUS_GET_PCI_BAR_INFO => PCI_BAR_INFO_SIZE,
+        BUS_GET_INFO_V2 if state.model == Model::Gb110 => BUS_INFO_V2_SIZE,
+        BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS if state.model == Model::Gb110 => {
+            BUS_PCIE_GPU_ATOMICS_SIZE
+        }
+        BUS_GET_C2C_INFO if state.model == Model::Gb110 => BUS_C2C_INFO_SIZE,
         GET_PCIE_P2P_CAPS => 3,
         FLA_BIND_INSTANCE_BLOCK | NVLINK_FABRIC_ADDRESS => 16,
         START_FABRIC_PROBE => 2,
@@ -323,7 +442,13 @@ pub(super) fn reply(
         INIT_USER_SHARED_DATA => USER_SHARED_DATA_PARAMS_SIZE,
         USER_SHARED_DATA_SET_DATA_POLL => USER_SHARED_DATA_POLL_PARAMS_SIZE,
         EVENT_SET_NOTIFICATION => EVENT_NOTIFICATION_PARAMS_SIZE,
-        CHANNEL_SCHEDULE => 3,
+        MC_SERVICE_INTERRUPTS if state.model == Model::Gb110 => 4,
+        CHANNEL_SCHEDULE | GROUP_SCHEDULE => 3,
+        GROUP_SET_TIMESLICE | GROUP_GET_TIMESLICE if state.model == Model::Gb110 => {
+            size_of::<u64>()
+        }
+        GROUP_PREEMPT if state.model == Model::Gb110 => GROUP_PREEMPT_PARAMS_SIZE,
+        DEBUG_SET_EXCEPTION_MASK if state.model == Model::Gb110 => size_of::<u32>(),
         CHANNEL_WORK_SUBMIT_TOKEN => 4,
         GMMU_GET_STATIC_INFO => GMMU_STATIC_INFO_SIZE,
         MEMSYS_L2_INVALIDATE_EVICT => L2_INVALIDATE_EVICT_PARAMS_SIZE,
@@ -357,8 +482,128 @@ pub(super) fn reply(
         ));
     }
 
-    let status = if let Some((_, graphics_status)) = graphics_query {
-        match root_client.filter(|root| root.handle == word(header, 0)) {
+    let mut group_timeslice = 0;
+    let status = if command == BINAPI_GET_LICENSABLE_FEATURES {
+        match root_client
+            .as_ref()
+            .filter(|root| root.handle == word(header, 0))
+        {
+            None => NV_ERR_INVALID_CLIENT,
+            Some(root) if !root.has_binary_api(word(header, 4)) => NV_ERR_INVALID_OBJECT_HANDLE,
+            Some(_) => NV_OK,
+        }
+    } else if command == DEVICE_DISABLE_PERF_CUDA_LIMIT {
+        match (word(header, 0), word(header, 4)) {
+            (INTERNAL_CLIENT, INTERNAL_DEVICE) => NV_OK,
+            (INTERNAL_CLIENT, _) => NV_ERR_INVALID_OBJECT_HANDLE,
+            _ => NV_ERR_INVALID_CLIENT,
+        }
+    } else if command == DEVICE_SET_PERF_CUDA_LIMIT {
+        match root_client
+            .as_ref()
+            .filter(|root| root.handle == word(header, 0))
+        {
+            None => NV_ERR_INVALID_CLIENT,
+            Some(root) if !root.has_device(word(header, 4)) => NV_ERR_INVALID_OBJECT_HANDLE,
+            Some(_) if request_params[0] > 1 => NV_ERR_INVALID_ARGUMENT,
+            // The virtual device runs at fixed performance. NVIDIA's virtual
+            // perf path also completes this control without changing clocks.
+            Some(_) => NV_OK,
+        }
+    } else if matches!(
+        command,
+        GPU_GET_INFO_V2
+            | GSP_GET_FEATURES
+            | GPU_LEGACY_FEATURE_QUERY
+            | GPU_LEGACY_PEER_CAPS
+            | PERF_BOOST_SET
+            | FB_GET_INFO_V2
+            | CE_GET_ALL_PHYSICAL_CAPS
+            | MC_SERVICE_INTERRUPTS
+            | GRMGR_GET_GR_FS_INFO
+            | GPU_QUERY_ECC_STATUS
+            | BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS
+            | BUS_GET_C2C_INFO
+    ) {
+        match root_client
+            .as_ref()
+            .filter(|root| root.handle == word(header, 0))
+        {
+            None => NV_ERR_INVALID_CLIENT,
+            Some(root) if !root.has_subdevice(word(header, 4)) => NV_ERR_INVALID_OBJECT_HANDLE,
+            Some(_) => match command {
+                CE_GET_ALL_PHYSICAL_CAPS | GSP_GET_FEATURES | GPU_LEGACY_PEER_CAPS => NV_OK,
+                // Commands retire synchronously and status events are published
+                // when produced, so a valid poll has no deferred firmware ISR.
+                MC_SERVICE_INTERRUPTS => match word(request_params, 0) {
+                    1 | u32::MAX => NV_OK,
+                    _ => NV_ERR_INVALID_ARGUMENT,
+                },
+                GRMGR_GET_GR_FS_INFO => {
+                    let count = word(request_params, 0) & 0xffff;
+                    if (1..=GR_FS_QUERY_COUNT as u32).contains(&count) {
+                        NV_OK
+                    } else {
+                        NV_ERR_INVALID_ARGUMENT
+                    }
+                }
+                GPU_GET_INFO_V2 => gpu_info_status(request_params),
+                FB_GET_INFO_V2 => {
+                    let count = word(request_params, 0) as usize;
+                    if !(1..=FB_INFO_ENTRIES).contains(&count) {
+                        NV_ERR_INVALID_ARGUMENT
+                    } else if request_params[4..]
+                        .chunks_exact(8)
+                        .take(count)
+                        .all(|entry| fb_info_value(word(entry, 0)).is_some())
+                    {
+                        NV_OK
+                    } else {
+                        NV_ERR_NOT_SUPPORTED
+                    }
+                }
+                // The model's framebuffer has no ECC controller.
+                GPU_QUERY_ECC_STATUS => NV_ERR_NOT_SUPPORTED,
+                PERF_BOOST_SET => {
+                    let flags = word(request_params, 0);
+                    let duration = word(request_params, 4);
+                    if flags & !PERF_BOOST_ALLOWED_FLAGS != 0
+                        || (flags & 3) == 3
+                        || (duration > PERF_BOOST_MAX_DURATION && duration != u32::MAX)
+                    {
+                        NV_ERR_INVALID_ARGUMENT
+                    } else {
+                        NV_OK
+                    }
+                }
+                GPU_LEGACY_FEATURE_QUERY => {
+                    let count = word(request_params, 0) as usize;
+                    if !(1..=(GPU_LEGACY_FEATURE_QUERY_SIZE - 4) / 8).contains(&count) {
+                        NV_ERR_INVALID_ARGUMENT
+                    } else if request_params[4..]
+                        .chunks_exact(8)
+                        .take(count)
+                        .all(|entry| matches!(word(entry, 0), 0x0c | 0x25))
+                    {
+                        NV_OK
+                    } else {
+                        NV_ERR_NOT_SUPPORTED
+                    }
+                }
+                BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS => match word(request_params, 0) {
+                    0 | 1 => NV_OK,            // System memory and GPU-local capability.
+                    2 => NV_ERR_NOT_SUPPORTED, // There is no PCIe peer.
+                    _ => NV_ERR_INVALID_ARGUMENT,
+                },
+                BUS_GET_C2C_INFO => NV_OK,
+                _ => unreachable!(),
+            },
+        }
+    } else if let Some((_, graphics_status)) = graphics_query {
+        match root_client
+            .as_ref()
+            .filter(|root| root.handle == word(header, 0))
+        {
             None => NV_ERR_INVALID_CLIENT,
             Some(root) if !root.has_subdevice(word(header, 4)) => NV_ERR_INVALID_OBJECT_HANDLE,
             Some(_) => graphics_status,
@@ -369,7 +614,7 @@ pub(super) fn reply(
         match (client, subdevice) {
             (INTERNAL_CLIENT, INTERNAL_SUBDEVICE) => NV_OK,
             (INTERNAL_CLIENT, _) => NV_ERR_INVALID_OBJECT_HANDLE,
-            _ => match root_client.filter(|root| root.handle == client) {
+            _ => match root_client.as_ref().filter(|root| root.handle == client) {
                 None => NV_ERR_INVALID_CLIENT,
                 Some(root) if !root.has_subdevice(subdevice) => NV_ERR_INVALID_OBJECT_HANDLE,
                 Some(_) => NV_OK,
@@ -381,7 +626,7 @@ pub(super) fn reply(
             .filter(|root| root.handle == word(header, 0))
             .ok_or(NV_ERR_INVALID_CLIENT)
             .and_then(|root| {
-                let channel = root.copy_channel_mut(word(header, 4))?;
+                let channel = root.channel_mut(word(header, 4))?;
                 if command == CHANNEL_SCHEDULE {
                     match request_params {
                         [0, 0, 0] => channel.enabled = false,
@@ -391,6 +636,115 @@ pub(super) fn reply(
                 }
                 Ok(())
             });
+        result.err().unwrap_or(NV_OK)
+    } else if command == GROUP_SCHEDULE {
+        root_client
+            .as_mut()
+            .filter(|root| root.handle == word(header, 0))
+            .ok_or(NV_ERR_INVALID_CLIENT)
+            .and_then(|root| match request_params {
+                [enable @ 0..=1, 0, 0] => root.schedule_group(word(header, 4), *enable == 1),
+                _ => Err(NV_ERR_INVALID_ARGUMENT),
+            })
+            .err()
+            .unwrap_or(NV_OK)
+    } else if matches!(command, GROUP_SET_TIMESLICE | GROUP_GET_TIMESLICE) {
+        let result = root_client
+            .as_mut()
+            .filter(|root| root.handle == word(header, 0))
+            .ok_or(NV_ERR_INVALID_CLIENT)
+            .and_then(|root| {
+                let requested =
+                    (command == GROUP_SET_TIMESLICE).then(|| double_word(request_params, 0));
+                root.group_timeslice(word(header, 4), requested)
+            });
+        match result {
+            Ok(timeslice) => {
+                group_timeslice = timeslice;
+                NV_OK
+            }
+            Err(status) => status,
+        }
+    } else if command == DEBUG_SET_EXCEPTION_MASK {
+        let result = root_client
+            .as_mut()
+            .filter(|root| root.handle == word(header, 0))
+            .ok_or(NV_ERR_INVALID_CLIENT)
+            .and_then(|root| {
+                root.set_debug_exception_mask(word(header, 4), word(request_params, 0))
+            });
+        result.err().unwrap_or(NV_OK)
+    } else if command == GROUP_PREEMPT {
+        match root_client
+            .as_ref()
+            .filter(|root| root.handle == word(header, 0))
+        {
+            None => NV_ERR_INVALID_CLIENT,
+            Some(root) if !root.has_channel_group(word(header, 4)) => NV_ERR_INVALID_OBJECT_HANDLE,
+            Some(_)
+                if request_params[0] > 1
+                    || request_params[1] > 1
+                    || (request_params[1] == 1
+                        && word(request_params, 4) > GROUP_PREEMPT_MAX_TIMEOUT_US) =>
+            {
+                NV_ERR_INVALID_ARGUMENT
+            }
+            // Doorbell servicing is synchronous. By the time the RM control
+            // runs, this group has already reached a wait-for-idle boundary.
+            Some(_) => NV_OK,
+        }
+    } else if command == GPU_PROMOTE_CONTEXT {
+        root_client
+            .as_mut()
+            .filter(|root| root.handle == word(header, 0))
+            .ok_or(NV_ERR_INVALID_CLIENT)
+            .and_then(|root| {
+                if !root.has_subdevice(word(header, 4)) {
+                    return Err(NV_ERR_INVALID_OBJECT_HANDLE);
+                }
+                root.promote_graphics_context(request_params)
+            })
+            .err()
+            .unwrap_or(NV_OK)
+    } else if command == GR_SET_CTXSW_PREEMPTION_MODE {
+        let flags = word(request_params, 0);
+        log::trace!(
+            "Graphics preemption flags={flags:#x}, graphics={}, compute={}",
+            word(request_params, 8),
+            word(request_params, 12)
+        );
+        let result = root_client
+            .as_mut()
+            .filter(|root| root.handle == word(header, 0))
+            .ok_or(NV_ERR_INVALID_CLIENT)
+            .and_then(|root| {
+                if !root.has_subdevice(word(header, 4)) {
+                    return Err(NV_ERR_INVALID_OBJECT_HANDLE);
+                }
+                if flags & !3 != 0
+                    || word(request_params, 16) != 0
+                    || double_word(request_params, 24) != 0
+                {
+                    return Err(NV_ERR_INVALID_ARGUMENT);
+                }
+                if flags & 2 != 0 && word(request_params, 8) != 0 {
+                    return Err(NV_ERR_NOT_SUPPORTED);
+                }
+                let mode = match (flags & 1, word(request_params, 12)) {
+                    (0, _) => None,
+                    (_, 0) => Some(ComputePreemption::WaitForIdle),
+                    (_, 2) => Some(ComputePreemption::Instruction),
+                    _ => return Err(NV_ERR_NOT_SUPPORTED),
+                };
+                root.set_compute_preemption(word(request_params, 4), mode)
+            });
+        result.err().unwrap_or(NV_OK)
+    } else if command == GROUP_PROMOTE_FAULT_METHOD_BUFFERS {
+        let result = root_client
+            .as_mut()
+            .filter(|root| root.handle == word(header, 0))
+            .ok_or(NV_ERR_INVALID_CLIENT)
+            .and_then(|root| root.set_group_fault_buffers(word(header, 4), request_params, dma));
         result.err().unwrap_or(NV_OK)
     } else if command == VASPACE_COPY_RESERVED_PDES {
         let result = root_client
@@ -462,7 +816,11 @@ pub(super) fn reply(
             FLA_BIND_INSTANCE_BLOCK => state.bind_fla(request_params, dma),
             NVLINK_FABRIC_ADDRESS => state.program_fabric_address(request_params),
             FIFO_GET_DEVICE_INFO_TABLE => fifo_device_info_status(word(request_params, 0)),
-            CE_GET_PCE_MASK if word(request_params, 0) != COPY_ENGINE_TYPE => {
+            CE_GET_PCE_MASK
+                if word(request_params, 0) != COPY_ENGINE_TYPE
+                    && !(state.model == Model::Gb110
+                        && word(request_params, 0) == copy_channel::GRAPHICS_COPY_ENGINE_TYPE) =>
+            {
                 NV_ERR_INVALID_ARGUMENT
             }
             CE_GET_HUB_PCE_MASK if word(request_params, CE_HUB_SHIM) != 0 => {
@@ -480,6 +838,7 @@ pub(super) fn reply(
             {
                 NV_ERR_INVALID_ARGUMENT
             }
+            BUS_GET_INFO_V2 => bus_info_status(request_params),
             INIT_USER_SHARED_DATA => user_shared_data_status(request_params, dma),
             CCU_MAP => ccu_map_status(request_params, &mut state.ccu_buffer, dma),
             CCU_UNMAP => match request_params {
@@ -521,7 +880,7 @@ pub(super) fn reply(
             _ => NV_OK,
         }
     };
-    if !matches!(status, NV_OK | NV_ERR_NOT_SUPPORTED) {
+    if status != NV_OK {
         let sequence = word(&rpc.data, RPC_SEQUENCE);
         log::debug!("GSP RM control {command:#010x}, sequence {sequence}, returned {status:#x}");
     }
@@ -532,6 +891,77 @@ pub(super) fn reply(
     if status == NV_OK {
         let params = &mut body[HEADER_SIZE..];
         match command {
+            BINAPI_GET_LICENSABLE_FEATURES => {
+                // Report the standalone PCI model's absence of vGPU features.
+                params.copy_from_slice(request_params);
+                params[0] = 0;
+                put_word(params, BINAPI_FEATURE_COUNT, 0);
+                params[BINAPI_HAS_FEATURE_INFO] = 0;
+            }
+            PERF_BOOST_SET => {
+                // A fixed-performance software device has no clocks to raise.
+                params.copy_from_slice(request_params);
+            }
+            GPU_LEGACY_PEER_CAPS => {
+                // CUDA combines this mask with the root client's P2P matrix.
+                // The standalone endpoint contributes no extra peer capabilities.
+            }
+            GPU_LEGACY_FEATURE_QUERY => {
+                // CUDA 580 reads the low bit of each indexed capability.
+                // Neither optional capability is enabled on this model.
+                let count = word(request_params, 0) as usize;
+                put_word(params, 0, count as u32);
+                for index in 0..count {
+                    let offset = 4 + index * 8;
+                    put_word(params, offset, word(request_params, offset));
+                }
+            }
+            GSP_GET_FEATURES => {
+                // The GPU uses the modeled GSP, with both optional features clear.
+                params[4..6].fill(1);
+                const VERSION: &[u8] =
+                    concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION")).as_bytes();
+                params[6..6 + VERSION.len()].copy_from_slice(VERSION);
+            }
+            GPU_GET_INFO_V2 => {
+                params.copy_from_slice(request_params);
+                let count = word(params, 0) as usize;
+                for entry in params[4..].chunks_exact_mut(8).take(count) {
+                    if word(entry, 0) & GPU_INFO_FORWARD_TO_PHYSICAL != 0 {
+                        // CUDA 580 consumes this GSP capability as a boolean.
+                        put_word(entry, 4, 0);
+                    }
+                }
+            }
+            FB_GET_INFO_V2 => {
+                params.copy_from_slice(request_params);
+                let count = word(params, 0) as usize;
+                for entry in params[4..].chunks_exact_mut(8).take(count) {
+                    let value = fb_info_value(word(entry, 0)).unwrap();
+                    put_word(entry, 4, value);
+                }
+            }
+            CE_GET_ALL_PHYSICAL_CAPS => {
+                // Both entries are available, with CE0 sharing the graphics runlist.
+                params[GRAPHICS_COPY_ENGINE_INSTANCE as usize * 2] = CE_CAP_GRCE;
+                let present = u64::from(SCRUB_LCE_MASK | GRAPHICS_COPY_ENGINE_MASK);
+                params[CE_CAPS_TABLE_SIZE..].copy_from_slice(&present.to_le_bytes());
+            }
+            BUS_GET_INFO_V2 => {
+                params.copy_from_slice(request_params);
+                let count = word(params, 0) as usize;
+                for entry in params[4..].chunks_exact_mut(8).take(count) {
+                    // Gen1 is the baseline for the model's unnegotiated link.
+                    put_word(entry, 4, 0);
+                }
+            }
+            BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS => {
+                // Each capability bit is clear for this PCI endpoint.
+                params[..8].copy_from_slice(&request_params[..8]);
+            }
+            BUS_GET_C2C_INFO => {
+                // The test attaches the GPU over PCIe, with no C2C links.
+            }
             GET_CHIP_INFO => encode_chip_info(params, pci, state.model),
             GET_USER_REGISTER_ACCESS_MAP => encode_register_map(params),
             GET_DEVICE_INFO_TABLE => encode_device_info(params, state.model),
@@ -542,7 +972,8 @@ pub(super) fn reply(
                 let runlist_id = word(request_params, 0);
                 let channels = match runlist_id {
                     COPY_RUNLIST_ID => COPY_RUNLIST_CHANNELS,
-                    _ => GRAPHICS_RUNLIST_CHANNELS,
+                    _ if state.model == Model::Gb110 => copy_channel::GRAPHICS_CHANNEL_COUNT,
+                    _ => copy_channel::CHANNEL_COUNT,
                 };
                 put_word(params, 0, runlist_id);
                 put_word(params, 4, channels);
@@ -551,28 +982,54 @@ pub(super) fn reply(
             BUS_GET_PCI_BAR_INFO => encode_pci_bar_info(params, bar_offsets),
             GPU_GET_SMC_MODE => put_word(params, 0, GPU_SMC_MODE_UNSUPPORTED),
             CE_GET_FAULT_METHOD_BUFFER_SIZE => put_word(params, 0, CE_FAULT_METHOD_BUFFER_BYTES),
-            CHANNEL_SCHEDULE => params.copy_from_slice(request_params),
+            GPU_PROMOTE_CONTEXT
+            | GR_SET_CTXSW_PREEMPTION_MODE
+            | CHANNEL_SCHEDULE
+            | GROUP_SCHEDULE
+            | GROUP_PREEMPT
+            | DEBUG_SET_EXCEPTION_MASK
+            | DEVICE_DISABLE_PERF_CUDA_LIMIT
+            | DEVICE_SET_PERF_CUDA_LIMIT
+            | MC_SERVICE_INTERRUPTS => params.copy_from_slice(request_params),
+            GROUP_SET_TIMESLICE | GROUP_GET_TIMESLICE => {
+                params.copy_from_slice(&group_timeslice.to_le_bytes());
+            }
             CHANNEL_WORK_SUBMIT_TOKEN => {
                 let channel = root_client
-                    .as_ref()
-                    .and_then(RootClient::copy_channel)
+                    .as_mut()
+                    .unwrap()
+                    .channel_mut(word(header, 4))
                     .unwrap();
                 put_word(params, 0, channel.token());
             }
             CE_GET_PCE_MASK => {
-                put_word(params, 0, COPY_ENGINE_TYPE);
-                put_word(params, 4, SCRUB_PCE_MASK);
+                let engine = word(request_params, 0);
+                put_word(params, 0, engine);
+                put_word(
+                    params,
+                    4,
+                    if engine == COPY_ENGINE_TYPE {
+                        SCRUB_PCE_MASK
+                    } else {
+                        GRAPHICS_COPY_PCE_MASK
+                    },
+                );
             }
             CE_UPDATE_CLASS_DB => {
                 let engine_mask = match state.model {
-                    Model::Gb100 | Model::Gb102 | Model::Gb202 => BLACKWELL_COPY_ENGINE_MASK,
+                    Model::Gb100 | Model::Gb110 | Model::Gb202 => BLACKWELL_COPY_ENGINE_MASK,
                     Model::Gh100 => (1 << 10) - 1,
                 };
-                put_word(params, 0, engine_mask & !SCRUB_LCE_MASK);
+                let enabled = if state.model == Model::Gb110 {
+                    SCRUB_LCE_MASK | GRAPHICS_COPY_ENGINE_MASK
+                } else {
+                    SCRUB_LCE_MASK
+                };
+                put_word(params, 0, engine_mask & !enabled);
             }
             CE_GET_HUB_PCE_MASK => {
                 match state.model {
-                    Model::Gb100 | Model::Gb102 | Model::Gb202 => {
+                    Model::Gb100 | Model::Gb110 | Model::Gb202 => {
                         put_word(params, 0, SCRUB_PCE_MASK);
                         put_word(params, 128, SCRUB_PCE_MASK);
                     }
@@ -641,7 +1098,11 @@ pub(super) fn reply(
                 // Context-switch trace hardware is disabled for the default engine.
             }
             CCU_GET_SAMPLE_INFO => put_word(params, 0, CCU_SAMPLE_SIZE),
-            CCU_MAP | CCU_UNMAP | GMMU_COPY_RESERVED_GLOBAL_VA | VASPACE_COPY_RESERVED_PDES => {
+            CCU_MAP
+            | CCU_UNMAP
+            | GMMU_COPY_RESERVED_GLOBAL_VA
+            | VASPACE_COPY_RESERVED_PDES
+            | GROUP_PROMOTE_FAULT_METHOD_BUFFERS => {
                 params.copy_from_slice(request_params);
             }
             MEMSYS_GET_STATIC_CONFIG => {
@@ -660,18 +1121,82 @@ pub(super) fn reply(
             GET_CONSTRUCTED_FALCON_INFO => {
                 // No constructed Falcon engines are exposed to CPU-RM.
             }
+            GRMGR_GET_GR_FS_INFO => {
+                params.copy_from_slice(request_params);
+                let count = (word(params, 0) & 0xffff) as usize;
+                for query in params[8..].chunks_exact_mut(GR_FS_QUERY_SIZE).take(count) {
+                    // The compute model has a single GPC and TPC on chiplet zero.
+                    let status = match (word(query, 0) & 0xffff, word(query, 8)) {
+                        (GR_FS_QUERY_GPC_COUNT, _) => {
+                            put_word(query, 8, 1);
+                            NV_OK
+                        }
+                        (GR_FS_QUERY_CHIPLET_GPC_MAP, 0) => {
+                            put_word(query, 12, 0);
+                            NV_OK
+                        }
+                        (GR_FS_QUERY_TPC_MASK, 0) => {
+                            put_word(query, 12, 1);
+                            NV_OK
+                        }
+                        (GR_FS_QUERY_CHIPLET_GPC_MAP | GR_FS_QUERY_TPC_MASK, _) => {
+                            NV_ERR_INVALID_ARGUMENT
+                        }
+                        _ => NV_ERR_NOT_SUPPORTED,
+                    };
+                    put_word(query, 4, status);
+                }
+            }
+            GR_GET_SM_ISSUE_RATE_MODIFIER => {
+                // Each zero field selects the base rate without a throttle.
+            }
+            GR_GET_FLOORSWEEPING_MASKS if state.model == Model::Gb110 => {
+                // Only GPC zero and its TPC zero are enabled on the compute model.
+                for offset in [0, GR_TPC_MASKS, GR_TPC_COUNTS, GR_PHYSICAL_GPC_MASK] {
+                    put_word(params, offset, 1);
+                }
+            }
+            GR_GET_CONTEXT_BUFFERS_INFO if state.model == Model::Gb110 => {
+                // The stock driver allocates both mandatory GR0 context
+                // buffers. The virtual engine uses one page for each.
+                for index in [GR_CONTEXT_MAIN, GR_CONTEXT_PATCH] {
+                    let offset = index * GR_CONTEXT_BUFFER_RECORD_SIZE;
+                    put_word(params, offset, PAGE as u32);
+                    put_word(params, offset + 4, PAGE as u32);
+                }
+            }
+            GR_GET_GLOBAL_SM_ORDER if state.model == Model::Gb110 => {
+                // Expose one complete TPC on GPC zero. Stock CUDA derives
+                // its usable TPC count by grouping the two local SMs.
+                let second_sm = GR_STATIC_SM_RECORD_SIZE + GR_STATIC_LOCAL_SM_ID;
+                params[second_sm..second_sm + 2].copy_from_slice(&1u16.to_le_bytes());
+                let counts = &mut params[GR_STATIC_SM_COUNT_OFFSET..][..4];
+                counts[..2].copy_from_slice(&GB110_SMS_PER_TPC.to_le_bytes());
+                counts[2..].copy_from_slice(&1u16.to_le_bytes());
+            }
             GR_GET_INFO => {
                 // The primary graphics record identifies each information slot.
-                // This model exposes no runnable execution units.
                 for (index, entry) in params[..58 * 8].chunks_exact_mut(8).enumerate() {
                     put_word(entry, 0, index as u32);
+                }
+                if state.model == Model::Gb110 {
+                    for (index, value) in [
+                        (GR_INFO_SM_VERSION, GR_INFO_SM_VERSION_10_3),
+                        (GR_INFO_MAX_WARPS_PER_SM, 1),
+                        (GR_INFO_MAX_THREADS_PER_WARP, 32),
+                        (GR_INFO_NUM_GPCS, 1),
+                        (GR_INFO_NUM_TPC_PER_GPC, 1),
+                        (GR_INFO_NUM_SM_PER_TPC, u32::from(GB110_SMS_PER_TPC)),
+                    ] {
+                        put_word(params, index * 8 + 4, value);
+                    }
                 }
                 // CPU-RM obtains the FIFO's subcontext capacity from GR info.
                 // The scrubber's legacy channel uses sync and async subcontexts.
                 put_word(
                     params,
                     GR_INFO_MAX_SUBCONTEXT_COUNT * 8 + 4,
-                    LEGACY_SUBCONTEXT_COUNT,
+                    SUBCONTEXT_COUNT as u32,
                 );
             }
             START_FABRIC_PROBE | SYNC_EXTERNAL_FABRIC_MANAGEMENT | FLA_BIND_INSTANCE_BLOCK => {
@@ -706,27 +1231,83 @@ pub(super) fn reply(
     Some((rpc.reply(&body, NV_OK, status_sequence), status))
 }
 
-fn graphics_static_query(command: u32) -> Option<(usize, u32)> {
+fn graphics_static_query(command: u32, model: Model) -> Option<(usize, u32)> {
     // NVIDIA 580.196.07 NV2080_CTRL_INTERNAL_STATIC_KGR_* parameter sizes.
     // CPU-RM accepts NV_ERR_NOT_SUPPORTED for the optional properties.
     let query = match command {
         0x2080_0a1f => (184, NV_OK), // caps
         GR_GET_INFO => (3712, NV_OK),
-        0x2080_0a26 => (3008, NV_OK),  // floorsweeping masks
-        0x2080_0a22 => (34592, NV_OK), // global SM order
+        GR_GET_FLOORSWEEPING_MASKS => (3008, NV_OK),
+        GR_GET_GLOBAL_SM_ORDER => (34592, NV_OK),
         0x2080_0a30 => (512, NV_ERR_NOT_SUPPORTED), // PPC masks
-        0x2080_0a2c => (320, NV_OK),   // ZCULL info
-        0x2080_0a2e => (96, NV_OK),    // ROP info
-        0x2080_0a34 => (72, NV_ERR_NOT_SUPPORTED), // SM issue rate modifier
+        0x2080_0a2c => (320, NV_OK),                // ZCULL info
+        0x2080_0a2e => (96, NV_OK),                 // ROP info
+        GR_GET_SM_ISSUE_RATE_MODIFIER => (
+            72,
+            if model == Model::Gb110 {
+                NV_OK
+            } else {
+                NV_ERR_NOT_SUPPORTED
+            },
+        ),
         0x2080_0b03 => (16352, NV_ERR_NOT_SUPPORTED), // SM issue rate modifier V2
         0x2080_0b05 => (16352, NV_ERR_NOT_SUPPORTED), // SM issue throttle control
-        0x2080_0a3d => (32, NV_OK),    // FECS record size
-        0x2080_0a3f => (256, NV_ERR_NOT_SUPPORTED), // FECS trace defines
-        0x2080_0a48 => (8, NV_OK),     // PDB properties
-        0x2080_0a32 => (1664, NV_OK),  // context buffer sizes and alignments
+        0x2080_0a3d => (32, NV_OK),                   // FECS record size
+        0x2080_0a3f => (256, NV_ERR_NOT_SUPPORTED),   // FECS trace defines
+        0x2080_0a48 => (8, NV_OK),                    // PDB properties
+        GR_GET_CONTEXT_BUFFERS_INFO => (1664, NV_OK), // context buffer sizes and alignments
         _ => return None,
     };
     Some(query)
+}
+
+fn fb_info_value(index: u32) -> Option<u32> {
+    match index {
+        // One framebuffer aperture is backed by host memory.
+        FB_INFO_FBP_COUNT | FB_INFO_FBP_MASK => Some(1),
+        FB_INFO_BUS_WIDTH
+        | FB_INFO_RAM_TYPE
+        | FB_INFO_L2_CACHE_SIZE
+        | FB_INFO_LTC_COUNT
+        | FB_INFO_LTS_COUNT => Some(0),
+        _ => {
+            log::debug!("Unrecognized framebuffer information index {index:#x}");
+            None
+        }
+    }
+}
+
+fn bus_info_status(params: &[u8]) -> u32 {
+    let count = word(params, 0) as usize;
+    if !(1..=BUS_INFO_ENTRIES).contains(&count) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    if params[4..]
+        .chunks_exact(8)
+        .take(count)
+        .any(|entry| word(entry, 0) != BUS_INFO_PCIE_GEN)
+    {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+    NV_OK
+}
+
+fn gpu_info_status(params: &[u8]) -> u32 {
+    let count = word(params, 0) as usize;
+    if !(1..=GPU_INFO_ENTRIES).contains(&count) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    for entry in params[4..].chunks_exact(8).take(count) {
+        let index = word(entry, 0);
+        if (index & !GPU_INFO_FORWARD_TO_PHYSICAL) as usize >= GPU_INFO_ENTRIES {
+            return NV_ERR_INVALID_ARGUMENT;
+        }
+        if index & GPU_INFO_FORWARD_TO_PHYSICAL != 0 && index != GPU_INFO_FORWARD_TO_PHYSICAL | 0x11
+        {
+            return NV_ERR_NOT_SUPPORTED;
+        }
+    }
+    NV_OK
 }
 
 fn ce_mapping_status(params: &[u8], model: Model) -> u32 {
@@ -734,7 +1315,7 @@ fn ce_mapping_status(params: &[u8], model: Model) -> u32 {
         return NV_ERR_INVALID_ARGUMENT;
     }
     let expose_mask = match model {
-        Model::Gb100 | Model::Gb102 | Model::Gb202 => SCRUB_LCE_MASK,
+        Model::Gb100 | Model::Gb110 | Model::Gb202 => SCRUB_LCE_MASK,
         // Hopper's topology calculation includes the four GR-related LCEs.
         // The class database still only enables the simulated async CE4.
         Model::Gh100 => (1 << (COPY_ENGINE_INSTANCE + 1)) - 1,
@@ -835,49 +1416,80 @@ fn encode_fifo_device_info(params: &mut [u8], base_index: u32, model: Model) {
         return;
     }
 
-    // Graphics participates in framebuffer accounting. The asynchronous
-    // copy engine has a separate runlist for the driver's scrubber channel.
-    // CPU-RM expects the software entry after the hardware entries.
+    // Keep entries for the paired GR and CE adjacent. The asynchronous
+    // scrubber has its own runlist. CPU-RM expects software at the end.
+    let graphics = (
+        GRAPHICS_ENGINE_DESCRIPTOR,
+        GRAPHICS_ENGINE_TYPE,
+        GRAPHICS_ENGINE_INDEX,
+        GRAPHICS_RUNLIST_ID,
+        b"GR",
+    );
+    let graphics_copy = (
+        COPY_ENGINE_DESCRIPTOR & !COPY_ENGINE_INSTANCE,
+        copy_channel::GRAPHICS_COPY_ENGINE_TYPE,
+        15 + GRAPHICS_COPY_ENGINE_INSTANCE,
+        GRAPHICS_RUNLIST_ID,
+        b"CE",
+    );
+    let scrub = (
+        COPY_ENGINE_DESCRIPTOR,
+        COPY_ENGINE_TYPE,
+        COPY_ENGINE_INDEX,
+        COPY_RUNLIST_ID,
+        b"CE",
+    );
+    let software = (
+        SOFTWARE_ENGINE_DESCRIPTOR,
+        SOFTWARE_ENGINE_TYPE,
+        0,
+        0,
+        b"SW",
+    );
+    let paired = model == Model::Gb110;
     let engines = [
-        (
-            GRAPHICS_ENGINE_DESCRIPTOR,
-            GRAPHICS_ENGINE_TYPE,
-            GRAPHICS_ENGINE_INDEX,
-            GRAPHICS_RUNLIST_ID,
-            b"GR",
-        ),
-        (
-            COPY_ENGINE_DESCRIPTOR,
-            COPY_ENGINE_TYPE,
-            COPY_ENGINE_INDEX,
-            COPY_RUNLIST_ID,
-            b"CE",
-        ),
-        (
-            SOFTWARE_ENGINE_DESCRIPTOR,
-            SOFTWARE_ENGINE_TYPE,
-            0,
-            0,
-            b"SW",
-        ),
+        Some(graphics),
+        paired.then_some(graphics_copy),
+        Some(scrub),
+        Some(software),
     ];
-    put_word(params, 4, engines.len() as u32);
+    put_word(params, 4, if paired { 4 } else { 3 });
     let entries = params[12..].chunks_exact_mut(FIFO_DEVICE_ENTRY_SIZE);
-    for (entry, (descriptor, engine_type, engine_index, runlist, name)) in entries.zip(engines) {
+    for (entry, (descriptor, engine_type, engine_index, runlist, name)) in
+        entries.zip(engines.into_iter().flatten())
+    {
         put_word(entry, 0, descriptor);
         put_word(entry, 8, engine_type);
         put_word(entry, 12, runlist);
         put_word(entry, 32, engine_index);
         entry[84..86].copy_from_slice(name);
-        if engine_type == COPY_ENGINE_TYPE {
-            put_word(entry, 16, model.copy_engine_fault_id());
-            put_word(entry, 36, LOGICAL_COPY_ENGINE_TYPE);
-            put_word(entry, 40, COPY_ENGINE_INSTANCE);
-            put_word(entry, 44, COPY_RUNLIST_PRI_BASE);
-            put_word(entry, 48, 1); // IS_HOST_DRIVEN_ENGINE
-            put_word(entry, 56, COPY_CHRAM_PRI_BASE);
-            put_word(entry, 72, COPY_PBDMA_FAULT_ID);
-            put_word(entry, 80, 1); // PBDMA 0 fetches the copy runlist's commands.
+        match engine_type {
+            COPY_ENGINE_TYPE => {
+                put_word(entry, 16, model.copy_engine_fault_id());
+                put_word(entry, 36, LOGICAL_COPY_ENGINE_TYPE);
+                put_word(entry, 40, COPY_ENGINE_INSTANCE);
+                put_word(entry, 44, COPY_RUNLIST_PRI_BASE);
+                put_word(entry, 48, 1);
+                put_word(entry, 56, COPY_CHRAM_PRI_BASE);
+                put_word(entry, 72, COPY_PBDMA_FAULT_ID);
+                put_word(entry, 80, 1);
+            }
+            GRAPHICS_ENGINE_TYPE | copy_channel::GRAPHICS_COPY_ENGINE_TYPE if paired => {
+                if engine_type == copy_channel::GRAPHICS_COPY_ENGINE_TYPE {
+                    put_word(entry, 16, GRAPHICS_COPY_FAULT_ID);
+                    put_word(entry, 36, LOGICAL_COPY_ENGINE_TYPE);
+                    put_word(entry, 40, GRAPHICS_COPY_ENGINE_INSTANCE);
+                    put_word(entry, 4, 1); // FIFO tag.
+                    put_word(entry, 52, 1); // RL engine slot after GR0.
+                }
+                put_word(entry, 44, GRAPHICS_RUNLIST_PRI_BASE);
+                put_word(entry, 48, 1);
+                put_word(entry, 56, GRAPHICS_CHRAM_PRI_BASE);
+                put_word(entry, 60, 1); // Both engines on this runlist use PBDMA 1.
+                put_word(entry, 72, GRAPHICS_PBDMA_FAULT_ID);
+                put_word(entry, 80, 1);
+            }
+            _ => {}
         }
     }
 }

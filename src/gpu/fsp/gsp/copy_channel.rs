@@ -1,11 +1,14 @@
 /* SPDX-License-Identifier: MIT */
 
 use std::io;
+use std::sync::OnceLock;
+use std::time::Instant;
 
 use crate::dma::DmaMappings;
 use crate::gpu::bar2::{Bar2, VirtualDirectory};
 use crate::gpu::Model;
 
+use super::blackwell::{ComputeQueue, QMD_BYTES};
 use super::{
     double_word, word, GMMU_V3_VA_SIZE, NV_ERR_INVALID_ADDRESS, NV_ERR_INVALID_ARGUMENT,
     NV_ERR_NOT_SUPPORTED, PAGE,
@@ -14,8 +17,12 @@ use super::{
 pub(super) const PARAMS_SIZE: usize = 368;
 pub(super) const COPY_OBJECT_PARAMS_SIZE: usize = 8;
 pub(super) const ENGINE_TYPE: u32 = 13;
+// NV2080_ENGINE_TYPE_COPY(0) for the GR0 runlist.
+pub(super) const GRAPHICS_COPY_ENGINE_TYPE: u32 = 9;
 pub(super) const RUNLIST_ID: u32 = 1;
 pub(super) const CHANNEL_COUNT: u32 = 8;
+// Stock libcuda opens several graphics channels for a single context.
+pub(super) const GRAPHICS_CHANNEL_COUNT: u32 = 32;
 
 const GP_ENTRY_SIZE: u64 = 8;
 const GP_ENTRIES_MAX: u32 = 4096;
@@ -23,31 +30,98 @@ const USERD_SIZE: u64 = 512;
 const USERD_GP_GET: u64 = 34 * 4;
 const USERD_GP_PUT: u64 = 35 * 4;
 const FAST_SCRUB_SEGMENT_SIZE: usize = 0x94;
+// NVC96F_GP_ENTRY1_LENGTH is a 21-bit count of DWORDs. It includes
+// packet headers and method arguments around an inline transfer.
+const GP_ENTRY_LENGTH_MASK: usize = (1 << 21) - 1;
+const MAX_COPY_PUSHBUFFER_BYTES: usize = GP_ENTRY_LENGTH_MASK * size_of::<u32>();
+const MAX_COPY_BYTES_PER_PUSHBUFFER: usize = 16 * 1024 * 1024;
 const NOTIFIER_SIZE: u64 = 16;
 const ADDRESS_SPACE_SYSTEM: u32 = 1;
 const ADDRESS_SPACE_FB: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct CopyChannel {
+pub(super) struct GpfifoChannel {
     pub(super) handle: u32,
     pub(super) id: u32,
+    pub(super) runlist: u32,
     pub(super) fifo_va: u64,
     pub(super) entries: u32,
     pub(super) userd: u64,
-    pub(super) notifier: u64,
     pub(super) object: Option<u32>,
+    pub(super) paired_copy: Option<u32>,
     pub(super) enabled: bool,
     model: Model,
+    scrub: bool,
+    copy: CopyState,
     get: u32,
 }
 
-impl CopyChannel {
+impl GpfifoChannel {
     pub(super) fn from_params(
         handle: u32,
         params: &[u8],
         dma: &DmaMappings,
         model: Model,
     ) -> Result<Self, u32> {
+        if word(params, 128) != ENGINE_TYPE || word(params, 28) != 0 {
+            return Err(NV_ERR_NOT_SUPPORTED);
+        }
+        let mut channel = Self::parse(handle, params, dma, model, RUNLIST_ID)?;
+        channel.scrub = true;
+        Ok(channel)
+    }
+
+    pub(super) fn parse(
+        handle: u32,
+        params: &[u8],
+        dma: &DmaMappings,
+        model: Model,
+        runlist: u32,
+    ) -> Result<Self, u32> {
+        let notifier = double_word(params, 248);
+        if word(params, 264) != ADDRESS_SPACE_SYSTEM
+            || double_word(params, 256) < 2 * NOTIFIER_SIZE
+            || !notifier.is_multiple_of(NOTIFIER_SIZE)
+            || dma
+                .check_write(notifier, (2 * NOTIFIER_SIZE) as usize)
+                .is_err()
+        {
+            return Err(NV_ERR_INVALID_ADDRESS);
+        }
+        Self::parse_ring(handle, params, model, runlist)
+    }
+
+    pub(super) fn parse_initialization(
+        handle: u32,
+        params: &[u8],
+        dma: &DmaMappings,
+        model: Model,
+    ) -> Result<Self, u32> {
+        // The stock graphics initialization channel deliberately has no
+        // command ring address, subcontext, or error notifier descriptor.
+        if double_word(params, 8) != 0
+            || word(params, 24) != 0
+            || params[248..272].iter().any(|&byte| byte != 0)
+        {
+            return Err(NV_ERR_INVALID_ARGUMENT);
+        }
+        let ramfc = framebuffer_descriptor(params, 192, USERD_SIZE)?;
+        let method = double_word(params, 216);
+        let method_size = double_word(params, 224);
+        if !ramfc.is_multiple_of(USERD_SIZE)
+            || word(params, 232) != ADDRESS_SPACE_SYSTEM
+            || method_size < PAGE as u64
+            || !method.is_multiple_of(PAGE as u64)
+            || usize::try_from(method_size)
+                .ok()
+                .is_none_or(|size| dma.check_write(method, size).is_err())
+        {
+            return Err(NV_ERR_INVALID_ADDRESS);
+        }
+        Self::parse_ring(handle, params, model, super::rm_alloc::GRAPHICS_RUNLIST_ID)
+    }
+
+    fn parse_ring(handle: u32, params: &[u8], model: Model, runlist: u32) -> Result<Self, u32> {
         // 580.196.07 alloc_channel.h and kernel_channel.c encode the
         // CPU-RM-assigned channel ID in the fixed USERD page and index fields.
         let flags = word(params, 20);
@@ -56,11 +130,14 @@ impl CopyChannel {
         let id = page * 8 + index;
         let fifo_va = double_word(params, 8);
         let entries = word(params, 16);
-        if word(params, 128) != ENGINE_TYPE || word(params, 28) != 0 {
-            return Err(NV_ERR_NOT_SUPPORTED);
-        }
+        let channel_count =
+            if model == Model::Gb110 && runlist == super::rm_alloc::GRAPHICS_RUNLIST_ID {
+                GRAPHICS_CHANNEL_COUNT
+            } else {
+                CHANNEL_COUNT
+            };
         if flags & (1 << 21) == 0
-            || id >= CHANNEL_COUNT
+            || id >= channel_count
             || !entries.is_power_of_two()
             || entries > GP_ENTRIES_MAX
             || !fifo_va.is_multiple_of(GP_ENTRY_SIZE)
@@ -75,37 +152,28 @@ impl CopyChannel {
         if !instance.is_multiple_of(PAGE as u64) || !userd.is_multiple_of(USERD_SIZE) {
             return Err(NV_ERR_INVALID_ADDRESS);
         }
-        let notifier = double_word(params, 248);
-        if word(params, 264) != ADDRESS_SPACE_SYSTEM
-            || double_word(params, 256) < 2 * NOTIFIER_SIZE
-            || !notifier.is_multiple_of(NOTIFIER_SIZE)
-            || dma
-                .check_write(notifier, (2 * NOTIFIER_SIZE) as usize)
-                .is_err()
-        {
-            return Err(NV_ERR_INVALID_ADDRESS);
-        }
         Ok(Self {
             handle,
             id,
+            runlist,
             fifo_va,
             entries,
             userd,
-            notifier,
             object: None,
+            paired_copy: None,
             enabled: false,
             model,
+            scrub: false,
+            copy: CopyState::default(),
             get: 0,
         })
     }
 
     pub(super) fn token(self) -> u32 {
-        // Blackwell sets SUBMIT_TO_ESCHED. GH100 uses the GA100 runlist/channel token.
-        let esched = u32::from(matches!(
-            self.model,
-            Model::Gb100 | Model::Gb102 | Model::Gb202
-        )) << 30;
-        esched | (RUNLIST_ID << 16) | self.id
+        // GB110 uses the runlist and channel vector returned by the GB100
+        // kernel HAL. GB202's HAL also sets the runlist-doorbell enable bit.
+        let esched = u32::from(matches!(self.model, Model::Gb100 | Model::Gb202)) << 30;
+        esched | (self.runlist << 16) | self.id
     }
 
     pub(super) fn service(
@@ -120,6 +188,9 @@ impl CopyChannel {
         if put >= self.entries {
             return Err(invalid("Copy channel put index is outside its ring"));
         }
+        if !self.scrub {
+            return self.service_copy(bar2, directory, dma, put);
+        }
         let pushbuffer = self
             .fifo_va
             .checked_sub(u64::from(self.entries) * FAST_SCRUB_SEGMENT_SIZE as u64)
@@ -127,12 +198,12 @@ impl CopyChannel {
         let host_semaphore = self.fifo_va + u64::from(self.entries) * GP_ENTRY_SIZE;
         while self.get != put {
             let next = (self.get + 1) & (self.entries - 1);
-            // Hopper's channelFillGpFifo writes into the current ring entry
+            // channelFillGpFifo writes into the current ring entry
             // and points it at the next method block. The host semaphore
             // carries that same next index.
             let slot = match self.model {
-                Model::Gb100 | Model::Gb102 | Model::Gb202 => self.get,
-                Model::Gh100 => next,
+                Model::Gb100 | Model::Gb202 => self.get,
+                Model::Gb110 | Model::Gh100 => next,
             };
             let mut entry = [0; 8];
             let address = self.fifo_va + u64::from(self.get) * GP_ENTRY_SIZE;
@@ -156,6 +227,638 @@ impl CopyChannel {
             self.get = next;
         }
         Ok(())
+    }
+
+    fn service_copy(
+        &mut self,
+        bar2: &Bar2,
+        directory: VirtualDirectory,
+        dma: &DmaMappings,
+        put: u32,
+    ) -> io::Result<()> {
+        while self.get != put {
+            let mut entry = [0; 8];
+            let ring_address = self.fifo_va + u64::from(self.get) * GP_ENTRY_SIZE;
+            bar2.read_virtual(directory, ring_address, &mut entry, dma)?;
+            let low = word(&entry, 0);
+            let high = word(&entry, 4);
+            let bytes = ((high >> 10) as usize & GP_ENTRY_LENGTH_MASK) * size_of::<u32>();
+            // LEVEL_SUBROUTINE still supplies a bounded fetch address and
+            // length. We process the segment in order without a nested fetch.
+            if low & 3 != 0 || high & 0x8000_0100 != 0 || bytes == 0 {
+                log::trace!(
+                    "Copy FIFO entry runlist={} channel={} index={} low_flags={:#x} high_flags={:#x} bytes={bytes}",
+                    self.runlist, self.id, self.get, low & 3, high & 0x8000_0300
+                );
+                return Err(invalid("Unsupported copy pushbuffer entry"));
+            }
+            let address = (u64::from(high & 0xff) << 32) | u64::from(low);
+            let mut methods = vec![0; bytes];
+            bar2.read_virtual(directory, address, &mut methods, dma)?;
+            let mut state = self.copy;
+            let compute = self.runlist == super::rm_alloc::GRAPHICS_RUNLIST_ID;
+            let copy_class =
+                (!compute || self.paired_copy.is_some()).then_some(self.model.copy_object_class());
+            let commands = state.decode(&methods, copy_class, compute)?;
+            for command in &commands {
+                command.validate(bar2, directory, dma)?;
+            }
+            for command in commands {
+                command.execute(bar2, directory, dma, &mut state.compute.queue)?;
+            }
+            let next = (self.get + 1) & (self.entries - 1);
+            bar2.write_framebuffer(self.userd + USERD_GP_GET, &next.to_le_bytes())?;
+            log::trace!(
+                "GPU channel {}:{} consumed copy queue entry {}",
+                self.runlist,
+                self.id,
+                self.get
+            );
+            self.copy = state;
+            self.get = next;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Semaphore {
+    address: u64,
+    payload: u32,
+}
+
+impl Semaphore {
+    fn release(self, timestamp: bool) -> io::Result<CopyCommand> {
+        let width = if timestamp { 16 } else { 4 };
+        if self.address == 0 || !self.address.is_multiple_of(width) {
+            return Err(invalid("Invalid copy semaphore address"));
+        }
+        Ok(CopyCommand::Release {
+            semaphore: self,
+            timestamp,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CopyState {
+    subchannels: [u16; 8],
+    source: u64,
+    destination: u64,
+    length: usize,
+    copy_semaphore: Semaphore,
+    host_semaphore: Semaphore,
+    remap_value: u32,
+    remap_components: u32,
+    compute: ComputeState,
+}
+
+impl CopyState {
+    fn decode(
+        &mut self,
+        methods: &[u8],
+        copy_class: Option<u32>,
+        compute: bool,
+    ) -> io::Result<Vec<CopyCommand>> {
+        let mut commands = Vec::new();
+        let mut cursor = 0;
+        while cursor < methods.len() {
+            let header = word(methods, cursor);
+            cursor += 4;
+            if header == 0 {
+                continue; // NV906F_DMA_NOP.
+            }
+            let opcode = header >> 29;
+            let count_or_data = ((header >> 16) & 0x1fff) as usize;
+            let subchannel = ((header >> 13) & 7) as usize;
+            let mut method = (header & 0xfff) * 4;
+            // cl906f.h defines incrementing, non-incrementing, immediate,
+            // and increment-once method formats.
+            if opcode == 4 {
+                self.method(
+                    subchannel,
+                    method,
+                    count_or_data as u32,
+                    copy_class,
+                    compute,
+                    &mut commands,
+                )?;
+                continue;
+            }
+            if !matches!(opcode, 1 | 3 | 5)
+                || count_or_data == 0
+                || count_or_data > (methods.len() - cursor) / 4
+            {
+                return Err(invalid("Unsupported copy method packet"));
+            }
+            for index in 0..count_or_data {
+                let value = word(methods, cursor);
+                cursor += 4;
+                self.method(
+                    subchannel,
+                    method,
+                    value,
+                    copy_class,
+                    compute,
+                    &mut commands,
+                )?;
+                if opcode == 1 || (opcode == 5 && index == 0) {
+                    method += 4;
+                }
+            }
+        }
+        let length: u64 = commands
+            .iter()
+            .map(|command| match command {
+                CopyCommand::Transfer { length, .. } | CopyCommand::Fill { length, .. } => {
+                    *length as u64
+                }
+                CopyCommand::InlineWrite { expected, .. } => *expected as u64,
+                CopyCommand::Acquire(_)
+                | CopyCommand::Release { .. }
+                | CopyCommand::ScheduleQmd(_) => 0,
+            })
+            .sum();
+        if length > MAX_COPY_BYTES_PER_PUSHBUFFER as u64 {
+            return Err(invalid("DMA copy exceeds the pushbuffer transfer limit"));
+        }
+        Ok(commands)
+    }
+
+    fn method(
+        &mut self,
+        subchannel: usize,
+        method: u32,
+        value: u32,
+        copy_class: Option<u32>,
+        compute: bool,
+        commands: &mut Vec<CopyCommand>,
+    ) -> io::Result<()> {
+        match method {
+            0 if Some(value) == copy_class || (compute && value == 0xcdc0) => {
+                self.subchannels[subchannel] = value as u16;
+                return Ok(());
+            }
+            0x008 => return Ok(()), // NV906F_NOP.
+            0x05c => self.host_semaphore.address = set_low(self.host_semaphore.address, value),
+            0x060 if value < (1 << 25) => {
+                self.host_semaphore.address = set_high(self.host_semaphore.address, value)
+            }
+            0x064 => self.host_semaphore.payload = value,
+            0x068 if value == 0 => {}
+            // A circular 32-bit acquire guards the memory operations in
+            // this push. If it is waiting, leave the FIFO entry unconsumed.
+            0x06c if value == 0x1003 && commands.is_empty() => {
+                if self.host_semaphore.address == 0
+                    || !self.host_semaphore.address.is_multiple_of(4)
+                {
+                    return Err(invalid("Invalid GPU acquire address"));
+                }
+                commands.push(CopyCommand::Acquire(self.host_semaphore));
+            }
+            0x06c if matches!(value, 1 | 0x0010_0001) => {
+                commands.push(self.host_semaphore.release(false)?)
+            }
+            _ if Some(u32::from(self.subchannels[subchannel])) == copy_class => match method {
+                0x240 if value < (1 << 25) => {
+                    self.copy_semaphore.address = set_high(self.copy_semaphore.address, value)
+                }
+                0x244 => self.copy_semaphore.address = set_low(self.copy_semaphore.address, value),
+                0x248 => self.copy_semaphore.payload = value,
+                0x400 if value < (1 << 25) => self.source = set_high(self.source, value),
+                0x404 => self.source = set_low(self.source, value),
+                0x408 if value < (1 << 25) => self.destination = set_high(self.destination, value),
+                0x40c => self.destination = set_low(self.destination, value),
+                0x418 => self.length = value as usize,
+                0x41c if value == 1 => {}
+                0x700 => self.remap_value = value,
+                0x708 if value == 0x0003_0004 => self.remap_components = value,
+                0x300 => self.launch(value, commands)?,
+                _ => return Err(invalid("Unsupported DMA copy method")),
+            },
+            _ if self.subchannels[subchannel] == 0xcdc0 => {
+                self.compute.method(method, value, commands)?;
+            }
+            _ => return Err(invalid("Unsupported channel method")),
+        }
+        Ok(())
+    }
+
+    fn launch(&self, flags: u32, commands: &mut Vec<CopyCommand>) -> io::Result<()> {
+        // clc9b5.h defines linear copies and one- or four-word releases.
+        const PITCH: u32 = 3 << 7;
+        const TRANSFER: u32 = 3;
+        const SEMAPHORE_TYPE: u32 = 3 << 3;
+        const RELEASE_WORD: u32 = 1 << 3;
+        const RELEASE_TIMESTAMP: u32 = 2 << 3;
+        const FLUSH: u32 = (1 << 2) | (1 << 25);
+        const DISABLE_PLC: u32 = 1 << 26;
+        const REMAP: u32 = 1 << 10;
+        let release = flags & SEMAPHORE_TYPE;
+        if flags & !(TRANSFER | PITCH | SEMAPHORE_TYPE | FLUSH | DISABLE_PLC | REMAP) != 0
+            || !matches!(release, 0 | RELEASE_WORD | RELEASE_TIMESTAMP)
+        {
+            return Err(invalid("Unsupported DMA copy launch flags"));
+        }
+        match flags & TRANSFER {
+            0 if release != 0 => {}
+            1 | 2 if flags & PITCH == PITCH && self.length != 0 => {
+                if flags & REMAP == 0 {
+                    commands.push(CopyCommand::Transfer {
+                        source: self.source,
+                        destination: self.destination,
+                        length: self.length,
+                    });
+                } else if self.remap_components == 0x0003_0004 && self.destination.is_multiple_of(4)
+                {
+                    // LINE_LENGTH_IN counts components in CONST_A remap mode.
+                    let length = self
+                        .length
+                        .checked_mul(4)
+                        .ok_or_else(|| invalid("DMA fill is too large"))?;
+                    commands.push(CopyCommand::Fill {
+                        destination: self.destination,
+                        value: self.remap_value,
+                        length,
+                    });
+                } else {
+                    return Err(invalid("Unsupported DMA remap mode"));
+                }
+            }
+            _ => return Err(invalid("Unsupported DMA copy launch")),
+        }
+        if release != 0 {
+            commands.push(self.copy_semaphore.release(release == RELEASE_TIMESTAMP)?);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TexturePool {
+    address: u64,
+    maximum_index: u32,
+}
+
+// The channel retains the compute initialization state sent by libcuda.
+// Uploads populate macro memory. Macro invocation has its own methods.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ComputeState {
+    shared_memory_window: u64,
+    pcas_qmd: u64,
+    queue: ComputeQueue,
+    local_memory: u64,
+    local_memory_window: u64,
+    shader_local_memory_size: u64,
+    spa_version: u16,
+    texture_header_version: u8,
+    qmd_version: u32,
+    reference_counts: [u16; 64],
+    software_method_07: u32,
+    span_overflow_address: u64,
+    span_overflow_size: u32,
+    local_memory_limits: u32,
+    macro_instructions: [u32; 64],
+    macro_entries: [u32; 16],
+    macro_instruction_pointer: usize,
+    macro_entry_pointer: usize,
+    texture_headers: TexturePool,
+    texture_samplers: TexturePool,
+    report: Semaphore,
+    trap_handler: u64,
+    falcon04: u32,
+    macro_shadow_scratch: [u32; 3],
+    inline_destination: u64,
+    inline_length: usize,
+    inline_lines: u32,
+}
+
+impl Default for ComputeState {
+    fn default() -> Self {
+        Self {
+            shared_memory_window: 0,
+            pcas_qmd: 0,
+            queue: ComputeQueue::default(),
+            local_memory: 0,
+            local_memory_window: 0,
+            shader_local_memory_size: 0,
+            spa_version: 0,
+            texture_header_version: 0,
+            qmd_version: 0,
+            reference_counts: [0; 64],
+            software_method_07: 0,
+            span_overflow_address: 0,
+            span_overflow_size: 0,
+            local_memory_limits: 0,
+            macro_instructions: [0; 64],
+            macro_entries: [0; 16],
+            macro_instruction_pointer: 0,
+            macro_entry_pointer: 0,
+            texture_headers: TexturePool::default(),
+            texture_samplers: TexturePool::default(),
+            report: Semaphore::default(),
+            trap_handler: 0,
+            falcon04: 0,
+            macro_shadow_scratch: [0; 3],
+            inline_destination: 0,
+            inline_length: 0,
+            inline_lines: 0,
+        }
+    }
+}
+
+impl ComputeState {
+    fn method(
+        &mut self,
+        method: u32,
+        value: u32,
+        commands: &mut Vec<CopyCommand>,
+    ) -> io::Result<()> {
+        // NVIDIA clcdc0.h defines these initialization and report methods.
+        match method {
+            0x0100 => {} // NO_OPERATION.
+            0x0114 if (value as usize) < self.macro_instructions.len() => {
+                self.macro_instruction_pointer = value as usize;
+            }
+            0x0118 => {
+                *self
+                    .macro_instructions
+                    .get_mut(self.macro_instruction_pointer)
+                    .ok_or_else(|| {
+                        invalid("MME instruction upload is outside instruction memory")
+                    })? = value;
+                self.macro_instruction_pointer += 1;
+            }
+            0x011c if (value as usize) < self.macro_entries.len() => {
+                self.macro_entry_pointer = value as usize;
+            }
+            0x0120 if (value as usize) < self.macro_instructions.len() => {
+                *self
+                    .macro_entries
+                    .get_mut(self.macro_entry_pointer)
+                    .ok_or_else(|| invalid("MME entry upload is outside entry memory"))? = value;
+                self.macro_entry_pointer += 1;
+            }
+            0x0180 => self.inline_length = value as usize,
+            0x0184 => self.inline_lines = value,
+            0x0188 if value < (1 << 25) => {
+                self.inline_destination = set_high(self.inline_destination, value);
+            }
+            0x018c => self.inline_destination = set_low(self.inline_destination, value),
+            0x01b0 if value == 0x41 => {
+                // One pitched row with inline data and a separate completion
+                // method. The packet supplies all data before it can retire.
+                if self.inline_lines != 1
+                    || self.inline_length == 0
+                    || self.inline_length > MAX_COPY_PUSHBUFFER_BYTES
+                {
+                    return Err(invalid("Invalid compute inline DMA range"));
+                }
+                commands.push(CopyCommand::InlineWrite {
+                    destination: self.inline_destination,
+                    expected: self.inline_length,
+                    bytes: Vec::new(),
+                });
+            }
+            0x01b4 => match commands.last_mut() {
+                Some(CopyCommand::InlineWrite {
+                    bytes, expected, ..
+                }) if bytes.len() < *expected => {
+                    // The FIFO carries DWORDs even when the row ends
+                    // partway through the last word.
+                    let count = (*expected - bytes.len()).min(4);
+                    bytes.extend_from_slice(&value.to_le_bytes()[..count]);
+                }
+                _ => return Err(invalid("Inline data exceeds the compute DMA launch")),
+            },
+            0x0200 if value <= 0xff => {
+                self.span_overflow_address = set_high(self.span_overflow_address, value)
+            }
+            0x0204 => self.span_overflow_address = set_low(self.span_overflow_address, value),
+            0x0208 => self.span_overflow_size = value,
+            0x023c => self.software_method_07 = value,
+            0x0248 if value & !0x00ff_ff3f == 0 => {
+                self.reference_counts[(value & 0x3f) as usize] = (value >> 8) as u16;
+            }
+            0x0288 => self.qmd_version = value,
+            0x02a0 if value < (1 << 17) => {
+                self.shared_memory_window = set_high(self.shared_memory_window, value)
+            }
+            0x02a4 => self.shared_memory_window = set_low(self.shared_memory_window, value),
+            0x02b4 => self.pcas_qmd = u64::from(value) << 8,
+            0x02c0 if matches!(value, 2 | 0x0a) && self.pcas_qmd != 0 => {
+                commands.push(CopyCommand::ScheduleQmd(self.pcas_qmd));
+            }
+            0x02e4 if value <= 0xff => {
+                self.shader_local_memory_size = set_high(self.shader_local_memory_size, value);
+            }
+            0x02e8 => self.shader_local_memory_size = set_low(self.shader_local_memory_size, value),
+            0x02ec if value & !0xffff_01ff == 0 => self.local_memory_limits = value,
+            0x0310 if value <= 0xffff => self.spa_version = value as u16,
+            0x0510 => self.falcon04 = value,
+            0x0790 if value < (1 << 25) => {
+                self.local_memory = set_high(self.local_memory, value);
+            }
+            0x0794 => self.local_memory = set_low(self.local_memory, value),
+            0x07ac if value <= 0xff => self.texture_header_version = value as u8,
+            0x07b0 if value < (1 << 17) => {
+                self.local_memory_window = set_high(self.local_memory_window, value);
+            }
+            0x07b4 => self.local_memory_window = set_low(self.local_memory_window, value),
+            0x155c if value < (1 << 25) => {
+                self.texture_samplers.address = set_high(self.texture_samplers.address, value)
+            }
+            0x1560 => self.texture_samplers.address = set_low(self.texture_samplers.address, value),
+            0x1564 => self.texture_samplers.maximum_index = value,
+            0x1574 if value < (1 << 25) => {
+                self.texture_headers.address = set_high(self.texture_headers.address, value)
+            }
+            0x1578 => self.texture_headers.address = set_low(self.texture_headers.address, value),
+            0x157c => self.texture_headers.maximum_index = value,
+            // Instruction, global-data, and constant caches are coherent in
+            // the software model, so none retain data across this invalidation.
+            0x1698 if value & !0x1011 == 0 => {}
+            0x1b00 if value < (1 << 25) => {
+                self.report.address = set_high(self.report.address, value)
+            }
+            0x1b04 => self.report.address = set_low(self.report.address, value),
+            0x1b08 => self.report.payload = value,
+            // FLUSH_DISABLE can be set because writes use coherent backing.
+            0x1b0c if value & !0x1000_0004 == 0 => {
+                commands.push(self.report.release(value & 0x1000_0000 == 0)?);
+            }
+            0x25f8 if value < (1 << 25) => {
+                self.trap_handler = set_high(self.trap_handler, value);
+            }
+            0x25fc => self.trap_handler = set_low(self.trap_handler, value),
+            0x3400 | 0x3404 | 0x3408 => {
+                self.macro_shadow_scratch[((method - 0x3400) / 4) as usize] = value;
+            }
+            _ => {
+                log::debug!("Unsupported Blackwell compute method {method:#x}");
+                return Err(invalid("Unsupported Blackwell compute method"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn set_low(address: u64, value: u32) -> u64 {
+    (address & !u64::from(u32::MAX)) | u64::from(value)
+}
+
+fn set_high(address: u64, value: u32) -> u64 {
+    (address & u64::from(u32::MAX)) | (u64::from(value) << 32)
+}
+
+enum CopyCommand {
+    Acquire(Semaphore),
+    ScheduleQmd(u64),
+    Transfer {
+        source: u64,
+        destination: u64,
+        length: usize,
+    },
+    Fill {
+        destination: u64,
+        value: u32,
+        length: usize,
+    },
+    InlineWrite {
+        destination: u64,
+        expected: usize,
+        bytes: Vec<u8>,
+    },
+    Release {
+        semaphore: Semaphore,
+        timestamp: bool,
+    },
+}
+
+impl CopyCommand {
+    fn validate(
+        &self,
+        bar2: &Bar2,
+        directory: VirtualDirectory,
+        dma: &DmaMappings,
+    ) -> io::Result<()> {
+        match *self {
+            Self::ScheduleQmd(address) => {
+                bar2.check_virtual_read(directory, address, QMD_BYTES, dma)
+            }
+            Self::Acquire(semaphore) => {
+                bar2.check_virtual_read(directory, semaphore.address, 4, dma)?;
+                let mut value = [0; 4];
+                bar2.read_virtual(directory, semaphore.address, &mut value, dma)?;
+                if u32::from_le_bytes(value).wrapping_sub(semaphore.payload) < (1 << 31) {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "GPU acquire is waiting",
+                    ))
+                }
+            }
+            Self::Transfer {
+                source,
+                destination,
+                length,
+            } => {
+                bar2.check_virtual_read(directory, source, length, dma)?;
+                bar2.check_virtual_write(directory, destination, length, dma)
+            }
+            Self::Fill {
+                destination,
+                length,
+                ..
+            } => bar2.check_virtual_write(directory, destination, length, dma),
+            Self::InlineWrite {
+                destination,
+                expected,
+                ref bytes,
+            } => {
+                if bytes.len() != expected {
+                    return Err(invalid("Compute inline DMA is missing data"));
+                }
+                bar2.check_virtual_write(directory, destination, expected, dma)
+            }
+            Self::Release {
+                semaphore,
+                timestamp,
+            } => bar2.check_virtual_write(
+                directory,
+                semaphore.address,
+                if timestamp { 16 } else { 4 },
+                dma,
+            ),
+        }
+    }
+
+    fn execute(
+        self,
+        bar2: &Bar2,
+        directory: VirtualDirectory,
+        dma: &DmaMappings,
+        queue: &mut ComputeQueue,
+    ) -> io::Result<()> {
+        match self {
+            Self::Acquire(_) => Ok(()),
+            Self::ScheduleQmd(address) => queue.submit(bar2, directory, dma, address),
+            Self::Transfer {
+                source,
+                destination,
+                length,
+            } => {
+                // Read the source first so aliased GPU mappings copy correctly.
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(length).map_err(io::Error::other)?;
+                bytes.resize(length, 0);
+                bar2.read_virtual(directory, source, &mut bytes, dma)?;
+                bar2.write_virtual(directory, destination, &bytes, dma)
+            }
+            Self::Fill {
+                destination,
+                value,
+                length,
+            } => {
+                let pattern = value.to_le_bytes();
+                let mut bytes = [0; 4096];
+                for word in bytes.chunks_exact_mut(4) {
+                    word.copy_from_slice(&pattern);
+                }
+                for offset in (0..length).step_by(bytes.len()) {
+                    bar2.write_virtual(
+                        directory,
+                        destination + offset as u64,
+                        &bytes[..(length - offset).min(bytes.len())],
+                        dma,
+                    )?;
+                }
+                Ok(())
+            }
+            Self::InlineWrite {
+                destination, bytes, ..
+            } => bar2.write_virtual(directory, destination, &bytes, dma),
+            Self::Release {
+                semaphore,
+                timestamp,
+            } => {
+                if timestamp {
+                    // Publish the timer before the payload that makes completion visible.
+                    static EPOCH: OnceLock<Instant> = OnceLock::new();
+                    let nanoseconds = EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64;
+                    let mut tail = [0; 12];
+                    tail[4..].copy_from_slice(&nanoseconds.to_le_bytes());
+                    bar2.write_virtual(directory, semaphore.address + 4, &tail, dma)?;
+                }
+                bar2.write_virtual(
+                    directory,
+                    semaphore.address,
+                    &semaphore.payload.to_le_bytes(),
+                    dma,
+                )
+            }
+        }
     }
 }
 
@@ -453,6 +1156,7 @@ mod tests {
     fn clears_only_the_requested_bytes_before_reporting_completion() {
         check_scrub(Model::Gb202, 0);
         check_scrub(Model::Gh100, 1);
+        check_scrub(Model::Gb110, 1);
     }
 
     #[test]
@@ -493,6 +1197,165 @@ mod tests {
         assert_eq!(&bytes, b"copy");
     }
 
+    #[test]
+    fn copies_from_framebuffer_to_guest_memory_before_releasing_the_semaphore() {
+        let backing = 0x0020_0000u64;
+        let system_address = 0x0040_0000u64;
+        let framebuffer =
+            File::from(memfd_create("copy-framebuffer", MemfdFlags::CLOEXEC).unwrap());
+        framebuffer
+            .set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE)
+            .unwrap();
+        let bar2 = Bar2::new(framebuffer);
+        let system = File::from(memfd_create("copy-system", MemfdFlags::CLOEXEC).unwrap());
+        system.set_len(PAGE as u64).unwrap();
+        let mut dma = DmaMappings::default();
+        dma.map(
+            DmaMapFlags::READ | DmaMapFlags::WRITE,
+            0,
+            system_address,
+            PAGE as u64,
+            Some(system),
+        )
+        .unwrap();
+
+        let root = 0x1000;
+        let directory = VirtualDirectory::new(root, false, 21);
+        bar2.write_framebuffer(root, &(backing | 1).to_le_bytes())
+            .unwrap();
+        bar2.write_framebuffer(root + 16, &(system_address | 0x25).to_le_bytes())
+            .unwrap();
+        let mut channel = GpfifoChannel {
+            handle: 1,
+            id: 0,
+            runlist: super::super::rm_alloc::GRAPHICS_RUNLIST_ID,
+            fifo_va: 0x4000,
+            entries: 4,
+            userd: 0x8000,
+            object: Some(2),
+            paired_copy: Some(3),
+            enabled: true,
+            model: Model::Gb110,
+            scrub: false,
+            copy: CopyState::default(),
+            get: 0,
+        };
+        let push = 0x6000u64;
+        let source = 0x7000u64;
+        let destination = 0x0020_0000u64;
+        let semaphore = 0x5000u64;
+        let fill = 0x7100u64;
+        let pattern = 0x7856_3412u32;
+        let mut program = Vec::new();
+        for (method, value) in [
+            (0x000, channel.model.copy_object_class()),
+            (0x700, pattern),
+            (0x708, 0x0003_0004),
+            (0x408, 0),
+            (0x40c, fill as u32),
+            (0x418, 2),
+            (0x300, 0x582),
+            (0x400, 0),
+            (0x404, source as u32),
+            (0x408, 0),
+            (0x40c, destination as u32),
+            (0x418, 4),
+            (0x240, 0),
+            (0x244, semaphore as u32),
+            (0x248, 7),
+            (0x300, 0x18a),
+        ] {
+            let header = 0x2001_8000u32 | (method / 4);
+            program.extend_from_slice(&header.to_le_bytes());
+            program.extend_from_slice(&value.to_le_bytes());
+        }
+        let entry = push | (1 << 41) | (((program.len() / 4) as u64) << 42);
+        bar2.write_virtual(directory, channel.fifo_va, &entry.to_le_bytes(), &dma)
+            .unwrap();
+        bar2.write_virtual(directory, push, &program, &dma).unwrap();
+        bar2.write_virtual(directory, source, b"copy", &dma)
+            .unwrap();
+        bar2.write_framebuffer(channel.userd + USERD_GP_PUT, &1u32.to_le_bytes())
+            .unwrap();
+
+        assert_eq!(
+            channel.service(&bar2, directory, &dma).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let mut result = [0; 4];
+        bar2.read_virtual(directory, semaphore, &mut result, &dma)
+            .unwrap();
+        assert_eq!(result, [0; 4]);
+        let mut filled = [0; 12];
+        bar2.read_virtual(directory, fill, &mut filled, &dma)
+            .unwrap();
+        assert_eq!(filled, [0; 12]);
+        assert_eq!(channel.get, 0);
+        dma.read_exact(system_address, &mut result).unwrap();
+        assert_eq!(result, [0; 4]);
+
+        bar2.write_framebuffer(root + 16, &(system_address | 5).to_le_bytes())
+            .unwrap();
+        channel.service(&bar2, directory, &dma).unwrap();
+        dma.read_exact(system_address, &mut result).unwrap();
+        assert_eq!(&result, b"copy");
+        bar2.read_virtual(directory, semaphore, &mut result, &dma)
+            .unwrap();
+        assert_eq!(result, 7u32.to_le_bytes());
+        bar2.read_virtual(directory, fill, &mut filled, &dma)
+            .unwrap();
+        assert_eq!(&filled[..4], &pattern.to_le_bytes());
+        assert_eq!(&filled[4..8], &pattern.to_le_bytes());
+        assert_eq!(filled[8..], [0; 4]);
+        assert_eq!(channel.get, 1);
+    }
+
+    #[test]
+    fn compute_inline_dma_preserves_bytes_after_a_partial_final_word() {
+        let file = File::from(memfd_create("inline-copy", MemfdFlags::CLOEXEC).unwrap());
+        file.set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE).unwrap();
+        let bar2 = Bar2::new(file);
+        let dma = DmaMappings::default();
+        let directory = VirtualDirectory::new(0x1000, false, 21);
+        let backing = 0x0020_0000u64;
+        bar2.write_framebuffer(0x1000, &(backing | 1).to_le_bytes())
+            .unwrap();
+        bar2.write_framebuffer(backing + 0x4000, &[0xa5; 9])
+            .unwrap();
+
+        let mut methods = Vec::new();
+        for (method, value) in [
+            (0x000, 0xcdc0),
+            (0x180, 7),
+            (0x184, 1),
+            (0x188, 0),
+            (0x18c, 0x4001),
+            (0x1b0, 0x41),
+            (0x1b4, u32::from_le_bytes(*b"0123")),
+            (0x1b4, u32::from_le_bytes(*b"456P")),
+        ] {
+            let packet = 0x2001_2000u32 | (method / 4);
+            methods.extend_from_slice(&packet.to_le_bytes());
+            methods.extend_from_slice(&value.to_le_bytes());
+        }
+        let incomplete = CopyState::default()
+            .decode(&methods[..methods.len() - 8], None, true)
+            .unwrap();
+        assert!(incomplete[0].validate(&bar2, directory, &dma).is_err());
+
+        let commands = CopyState::default().decode(&methods, None, true).unwrap();
+        for command in commands {
+            command.validate(&bar2, directory, &dma).unwrap();
+            command
+                .execute(&bar2, directory, &dma, &mut ComputeQueue::default())
+                .unwrap();
+        }
+        let mut output = [0; 9];
+        bar2.read_framebuffer(backing + 0x4000, &mut output)
+            .unwrap();
+        assert_eq!(&output, b"\xa50123456\xa5");
+    }
+
     fn check_scrub(model: Model, slot: u32) {
         let file = File::from(memfd_create("scrub-framebuffer", MemfdFlags::CLOEXEC).unwrap());
         file.set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE).unwrap();
@@ -503,16 +1366,19 @@ mod tests {
         let backing = 0x0020_0000u64;
         bar2.write_framebuffer(root, &(backing | 1).to_le_bytes())
             .unwrap();
-        let mut channel = CopyChannel {
+        let mut channel = GpfifoChannel {
             handle: 1,
             id: 0,
+            runlist: RUNLIST_ID,
             fifo_va: 0x4000,
             entries: 4,
             userd: 0x8000,
-            notifier: 0,
             object: Some(2),
+            paired_copy: None,
             enabled: true,
             model,
+            scrub: true,
+            copy: CopyState::default(),
             get: 0,
         };
 

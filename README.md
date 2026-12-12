@@ -5,7 +5,7 @@ Virtual GPU implements PCI device models in userspace and connects them to QEMU
 through [vfio-user](https://www.qemu.org/docs/master/system/devices/vfio-user.html).
 
 The [GB202 model](docs/gb202.md) presents a GeForce RTX 5090. The
-[GB100 and GB102 models](docs/gb100.md) present NVIDIA B200 and B300 SXM6 AC
+[GB100 and GB110 models](docs/gb100.md) present NVIDIA B200 and B300 SXM6 AC
 GPUs. The [GH100 model](docs/gh100.md) presents an H100 80GB HBM3. The
 [LS10 model](docs/nvswitch.md) presents a third-generation NVSwitch.
 The `driver` test boots one Ubuntu 26.04 VM and installs the stock NVIDIA
@@ -57,7 +57,7 @@ Set `model` to choose the device and test.
 | `gb202` | GeForce RTX 5090 | Driver enumeration |
 | `gh100` | H100 80GB HBM3 | Driver enumeration |
 | `gb100` | B200 | Driver enumeration |
-| `gb102` | B300 SXM6 AC | Driver enumeration |
+| `gb102` | B300 SXM6 AC | Driver enumeration, CUDA vector addition, and device-to-device copy |
 | `ls10` | Third-generation NVSwitch | Driver initialization |
 | `cx7-bridge` | ConnectX-7 Bridge | NVLSM discovery and routing |
 | `hgx-h100` | Eight H100 GPUs and four NVSwitches | Fabric Manager registration |

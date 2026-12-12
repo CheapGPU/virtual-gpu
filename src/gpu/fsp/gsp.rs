@@ -9,6 +9,7 @@ use crate::gpu::bar2::{Bar2, DIRECTORY_SHIFT, RPC_BAR_TYPE};
 use crate::gpu::Model;
 use crate::pci::PciIdentity;
 
+mod blackwell;
 mod copy_channel;
 mod global_va;
 mod nvlink;
@@ -399,20 +400,34 @@ impl Gsp {
                     log::debug!("GSP command queue unavailable: {error}");
                 }
             }
-            USERMODE_DOORBELL => {
-                if let Some((channel, directory)) = self
-                    .root_clients
-                    .values_mut()
-                    .find_map(|client| client.copy_channel_for_token(value))
-                {
-                    if let Err(error) = channel.service(&self.bar2, directory, dma) {
-                        log::debug!("GPU copy channel rejected submission: {error}");
-                    }
-                }
-            }
+            USERMODE_DOORBELL => self.submit_channel(value, dma),
             _ => return false,
         }
         true
+    }
+
+    pub(super) fn write_bar1(
+        &mut self,
+        offset: u64,
+        buffer: &[u8],
+        dma: &DmaMappings,
+    ) -> io::Result<()> {
+        if let Some(token) = self.bar2.write_bar1(offset, buffer, dma)? {
+            self.submit_channel(token, dma);
+        }
+        Ok(())
+    }
+
+    fn submit_channel(&mut self, token: u32, dma: &DmaMappings) {
+        if let Some((channel, directory)) = self
+            .root_clients
+            .values_mut()
+            .find_map(|client| client.channel_for_token(token))
+        {
+            if let Err(error) = channel.service(&self.bar2, directory, dma) {
+                log::debug!("GPU channel {token:#x} rejected submission: {error}");
+            }
+        }
     }
 
     fn service_commands(&mut self, dma: &DmaMappings) -> io::Result<()> {
@@ -437,8 +452,8 @@ impl Gsp {
                 _ => None,
             };
             let previous_root =
-                client_handle.and_then(|handle| self.root_clients.get(&handle).copied());
-            let mut root_client = previous_root;
+                client_handle.and_then(|handle| self.root_clients.get(&handle).cloned());
+            let mut root_client = previous_root.clone();
             let mut controls = self.controls.clone();
             let mut bar2_update = None;
             let mut unload = false;
@@ -483,20 +498,25 @@ impl Gsp {
                     response
                 }
                 GSP_RM_ALLOC => {
-                    let Some((reply, status, client)) =
-                        rm_alloc::reply(&rpc, previous_root, dma, self.model, self.status_sequence)
-                    else {
+                    let Some((reply, status, client)) = rm_alloc::reply(
+                        &rpc,
+                        previous_root.clone(),
+                        dma,
+                        self.model,
+                        self.status_sequence,
+                    ) else {
                         return Ok(());
                     };
-                    let duplicate_channel = client.is_some_and(|new_client| {
-                        new_client.copy_channel().is_some_and(|channel| {
-                            self.root_clients.values().any(|existing| {
-                                existing.handle != new_client.handle
-                                    && existing
-                                        .copy_channel()
-                                        .is_some_and(|current| current.id == channel.id)
+                    let duplicate_channel = client.as_ref().is_some_and(|new_client| {
+                        self.root_clients
+                            .values()
+                            .filter(|existing| existing.handle != new_client.handle)
+                            .flat_map(rm_alloc::RootClient::fifo_channels)
+                            .any(|current| {
+                                new_client.fifo_channels().any(|channel| {
+                                    current.runlist == channel.runlist && current.id == channel.id
+                                })
                             })
-                        })
                     });
                     let no_client_capacity = client.is_some()
                         && previous_root.is_none()

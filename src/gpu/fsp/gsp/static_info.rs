@@ -2,7 +2,7 @@
 
 use sha2::{Digest, Sha384};
 
-use crate::gpu::bar2::{DIRECTORY_BASE, RESERVED_SIZE};
+use crate::gpu::bar2::{BAR1_DIRECTORY_BASE, DIRECTORY_BASE, RESERVED_SIZE};
 use crate::gpu::Model;
 use crate::pci::NVIDIA_FRAMEBUFFER_SIZE;
 
@@ -28,6 +28,7 @@ const FB_LENGTH: usize = 1352;
 const GPU_NAME: usize = 1388;
 const GPU_SHORT_NAME: usize = 1452;
 const GPU_NAME_UTF16: usize = 1516;
+const BAR1_PDE_BASE: usize = 1664;
 const BAR2_DIRECTORY_BASE: usize = 1672;
 const INTERNAL_CLIENT_OFFSET: usize = 1728;
 const INTERNAL_DEVICE_OFFSET: usize = 1732;
@@ -56,7 +57,7 @@ impl StaticInfo {
         let gid_prefix: &[u8] = match model {
             Model::Gb202 => b"vfio-gpu:gb202:",
             Model::Gb100 => b"virtual-gpu:gb100:",
-            Model::Gb102 => b"virtual-gpu:gb102:",
+            Model::Gb110 => b"virtual-gpu:gb102:",
             Model::Gh100 => b"virtual-gpu:gh100:",
         };
         gid.update(gid_prefix);
@@ -81,6 +82,10 @@ impl StaticInfo {
         data[RESERVED_FB_REGION_SIZE..RESERVED_FB_REGION_SIZE + 8]
             .copy_from_slice(&RESERVED_SIZE.to_le_bytes());
         data[FB_LENGTH..FB_LENGTH + 8].copy_from_slice(&NVIDIA_FRAMEBUFFER_SIZE.to_le_bytes());
+        if model == Model::Gb110 {
+            data[BAR1_PDE_BASE..BAR1_PDE_BASE + 8]
+                .copy_from_slice(&BAR1_DIRECTORY_BASE.to_le_bytes());
+        }
         data[BAR2_DIRECTORY_BASE..BAR2_DIRECTORY_BASE + 8]
             .copy_from_slice(&DIRECTORY_BASE.to_le_bytes());
 

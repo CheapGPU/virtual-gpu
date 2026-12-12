@@ -367,11 +367,17 @@ impl Device {
                 } else {
                     self.bar(index).map_or(0, |bar| bar.len)
                 };
-                let mmap_fd = self
-                    .bars
-                    .get(index as usize)
-                    .and_then(Option::as_ref)
-                    .map(AsRawFd::as_raw_fd);
+                // GB110 CPU-RM manages BAR1 mappings, including its message
+                // page. Keep the framebuffer file private to the backend.
+                let mmap_fd = if index == 1 && matches!(self.profile, Profile::Nvidia(Model::Gb110))
+                {
+                    None
+                } else {
+                    self.bars
+                        .get(index as usize)
+                        .and_then(Option::as_ref)
+                        .map(AsRawFd::as_raw_fd)
+                };
                 let mut flags = 0;
                 if length != 0 {
                     flags |= VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE;
@@ -496,6 +502,14 @@ impl ServerBackend for Device {
             ls10.read(offset, data);
             return Ok(());
         }
+        if let (1, Profile::Nvidia(Model::Gb110), Some(fsp)) = (region, self.profile, &self.fsp) {
+            return fsp.read_bar1(offset, data, &self.dma).inspect_err(|error| {
+                log::debug!(
+                    "BAR1 read at {offset:#x} of {} bytes failed: {error}",
+                    data.len()
+                );
+            });
+        }
         if let Some(file) = self.bars.get(region as usize).and_then(Option::as_ref) {
             return file.read_exact_at(data, offset);
         }
@@ -556,6 +570,17 @@ impl ServerBackend for Device {
         if let Some(ls10) = &mut self.ls10 {
             ls10.write(offset, data, &self.dma);
             return Ok(());
+        }
+        if let (1, Profile::Nvidia(Model::Gb110), Some(fsp)) = (region, self.profile, &mut self.fsp)
+        {
+            return fsp
+                .write_bar1(offset, data, &self.dma)
+                .inspect_err(|error| {
+                    log::debug!(
+                        "BAR1 write at {offset:#x} of {} bytes failed: {error}",
+                        data.len()
+                    );
+                });
         }
         if let Some(file) = self.bars.get(region as usize).and_then(Option::as_ref) {
             return file.write_all_at(data, offset);
