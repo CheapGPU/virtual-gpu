@@ -1,4 +1,4 @@
-"""Verify the stock NCCL AllReduce results on two GPUs in one HGX guest."""
+"""Verify the stock NCCL AllReduce results in one HGX guest."""
 
 import ctypes as c
 import sys
@@ -8,7 +8,6 @@ from time import monotonic
 
 NCCL_INT32 = 2
 NCCL_SUM = 0
-RANKS = 2
 ELEMENTS = 128
 
 
@@ -18,7 +17,7 @@ def checked_call(library, name, *args):
         raise RuntimeError(f"{name} returned {status}")
 
 
-def main(model):
+def main(model, rank_count):
     marker = model.replace("-", "_").upper()
     phase_start = monotonic()
 
@@ -54,24 +53,28 @@ def main(model):
     driver("cuDeviceGetCount", c.byref(count))
     if count.value != 8:
         raise RuntimeError(f"Expected eight CUDA devices on {model}, got {count.value}")
-    devices = (c.c_int * RANKS)()
-    for ordinal in range(RANKS):
+    devices = (c.c_int * rank_count)()
+    for rank in range(rank_count):
         device = c.c_int()
-        driver("cuDeviceGet", c.byref(device), ordinal)
-        devices[ordinal] = device.value
+        # The runner puts GPU module n on PCI bus n + 1.
+        pci_address = f"0000:{rank + 1:02x}:00.0".encode("ascii")
+        driver("cuDeviceGetByPCIBusId", c.byref(device), pci_address)
+        devices[rank] = device.value
 
-    if devices[0] == devices[1]:
+    if len(set(devices)) != rank_count:
         raise RuntimeError("Expected distinct CUDA devices for the NCCL ranks")
     report_phase("CUDA_DISCOVERY")
 
     values = c.c_int32 * ELEMENTS
     size = c.c_size_t(c.sizeof(values))
+    # Each rank contributes a distinct stripe, so drops and duplicates change
+    # different output elements even when they leave the total rank count equal.
     inputs = [
-        values(*(i * (rank + 2) + rank + 7 for i in range(ELEMENTS)))
-        for rank in range(RANKS)
+        values(*(i + (256 if i % rank_count == rank else 0) for i in range(ELEMENTS)))
+        for rank in range(rank_count)
     ]
-    expected = [left + right for left, right in zip(*inputs)]
-    comms = (c.c_void_p * RANKS)()
+    expected = [sum(elements) for elements in zip(*inputs)]
+    comms = (c.c_void_p * rank_count)()
     contexts = []
     registrations = []
 
@@ -83,7 +86,7 @@ def main(model):
             contexts.append(context)
         report_phase("CUDA_CONTEXTS")
         print("NCCL_COMM_INIT_START")
-        collective("ncclCommInitAll", comms, RANKS, devices)
+        collective("ncclCommInitAll", comms, rank_count, devices)
         report_phase("COMM_INIT")
 
         # Register destruction with its owning context before allocating work
@@ -131,4 +134,4 @@ def main(model):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(sys.argv[1], int(sys.argv[2]))

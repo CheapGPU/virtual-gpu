@@ -7,6 +7,9 @@ inputs:
   model:
     description: Device model (gb202, gb100, gb102, gh100, ls10, hgx-h100, hgx-b200, hgx-b300, cx7-bridge, or pci)
     default: gb202
+  nccl-ranks:
+    description: NCCL rank count for hgx-b200 and hgx-b300 (2, 4, or 8)
+    default: ''
   vendor-id:
     description: PCI vendor ID as four hex digits for the pci model
     default: ''
@@ -24,11 +27,13 @@ runs:
       env:
         GPU_PROFILE: ${{ inputs.profile }}
         GPU_MODEL: ${{ inputs.model }}
+        NCCL_RANKS: ${{ inputs['nccl-ranks'] }}
         PCI_VENDOR_ID: ${{ inputs['vendor-id'] }}
         PCI_DEVICE_ID: ${{ inputs['device-id'] }}
         PCI_CLASS_CODE: ${{ inputs['class-code'] }}
       run: |
         args=(--profile "$GPU_PROFILE" --model "$GPU_MODEL")
+        if [[ -n "$NCCL_RANKS" ]]; then args+=(--nccl-ranks "$NCCL_RANKS"); fi
         if [[ -n "$PCI_VENDOR_ID" ]]; then args+=(--vendor "$PCI_VENDOR_ID"); fi
         if [[ -n "$PCI_DEVICE_ID" ]]; then args+=(--device "$PCI_DEVICE_ID"); fi
         if [[ -n "$PCI_CLASS_CODE" ]]; then args+=(--class-code "$PCI_CLASS_CODE"); fi

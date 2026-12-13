@@ -96,7 +96,7 @@ while remaining=$((deadline - $(date +%s))) && [ "$remaining" -gt 0 ]; do
             printf '%s\n' NCCL_PACKAGE_EXTRACT_READY
             # Hosted B200 used 412 seconds through successful NCCL cleanup.
             # Allow CUDA process teardown within the 20-minute VM deadline (#52).
-            timeout --kill-after=5 600 python3 -u /root/nvidia-nccl-guest.py "$model"
+            timeout --kill-after=5 600 python3 -u /root/nvidia-nccl-guest.py "$model" "$2"
         fi
         exit 0
     fi

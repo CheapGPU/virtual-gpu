@@ -13,9 +13,9 @@ pub enum Model {
 impl Model {
     pub(crate) const fn framebuffer_bytes(self) -> u64 {
         match self {
-            // Stock NCCL can open 32 channels with 10 MiB buffers per direction.
-            // Leave space for driver allocations and the reserved GSP area.
-            Self::Gb100 | Self::Gb110 => 1024 * 1024 * 1024,
+            // Four-rank stock NCCL exhausted the 1 GiB BAR while allocating
+            // its 256 MiB shared transport buffer. Use the next PCI BAR size.
+            Self::Gb100 | Self::Gb110 => 2 * 1024 * 1024 * 1024,
             _ => NVIDIA_FRAMEBUFFER_SIZE,
         }
     }

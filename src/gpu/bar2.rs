@@ -396,13 +396,15 @@ impl Bar2 {
                 Address::Video(address) => self.framebuffer.write_all_at(segment, address)?,
                 Address::System(address) => dma.write_all(address, segment)?,
                 Address::Peer { id, address } => {
-                    self.peer_endpoint()?.with_peer_framebuffer(
-                        id,
-                        address,
-                        count,
-                        |framebuffer, offset| framebuffer.write_all_at(segment, offset),
-                    )?;
-                    log::debug!(target: "virtual_gpu::nvlink_write", "NVLINK_WRITE_BYTES={count}");
+                    let source = self.peer_endpoint()?;
+                    source.with_peer_framebuffer(id, address, count, |framebuffer, offset| {
+                        framebuffer.write_all_at(segment, offset)
+                    })?;
+                    log::debug!(
+                        target: "virtual_gpu::nvlink_write",
+                        "NVLINK_WRITE_GPU={} NVLINK_WRITE_BYTES={count}",
+                        source.module()
+                    );
                 }
                 Address::Register(_) => unreachable!(),
             }
