@@ -12,7 +12,6 @@ printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
 chmod 0755 /usr/sbin/policy-rc.d
 apt-get update -q
 apt-get install -qy --no-install-recommends \
-    curl \
     "linux-modules-nvidia-580-server-open-$kernel" \
     "nvidia-utils-580-server=$package_version" \
     "nvidia-fabricmanager-580=$package_version" \
@@ -36,7 +35,7 @@ case "$model" in
             gpu_name='NVIDIA B200'
             ready=HGX_B200_FABRIC_READY
         fi
-        apt-get install -qy --no-install-recommends infiniband-diags
+        apt-get install -qy --no-install-recommends curl infiniband-diags
         nvlsm_package=nvlsm_2025.12.211-1_amd64.deb
         nvlsm_sha=a1986f8f6ab8e5bf3ad0128b3757789761a8c63aadc7a918013414f33e80577e
         nvlsm_deb=$(mktemp)
@@ -91,16 +90,15 @@ while remaining=$((deadline - $(date +%s))) && [ "$remaining" -gt 0 ]; do
         printf '%s\n' CUDA_PEER_TEST_START
         timeout --verbose --kill-after=5 120 python3 -u /root/nvidia-cuda-guest.py "$model"
         nccl_package=libnccl2_2.32.7-1+cuda13.5_amd64.deb
-        nccl_sha=0324a2fc8ed1b29b3bbdcd3751011f3ef52d9066766823240f1e358a8b801531
-        nccl_deb=$(mktemp)
+        nccl_deb="/var/tmp/$nccl_package"
         printf '%s\n' NCCL_PACKAGE_DOWNLOAD_START
-        curl -fsSL --retry 2 -o "$nccl_deb" \
-            "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2604/x86_64/$nccl_package"
-        printf '%s  %s\n' "$nccl_sha" "$nccl_deb" | sha256sum --check
-        printf '%s\n' NCCL_PACKAGE_EXTRACT_START
-        dpkg-deb -x "$nccl_deb" /
+        /usr/lib/apt/apt-helper download-file \
+            "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2604/x86_64/$nccl_package" \
+            "$nccl_deb" SHA256:0324a2fc8ed1b29b3bbdcd3751011f3ef52d9066766823240f1e358a8b801531
+        printf '%s\n' NCCL_PACKAGE_INSTALL_START
+        apt-get install -qy --no-install-recommends "$nccl_deb"
         rm "$nccl_deb"
-        printf '%s\n' NCCL_PACKAGE_EXTRACT_READY
+        printf '%s\n' NCCL_PACKAGE_INSTALL_READY
         timeout --verbose --kill-after=5 "$3" python3 -u /root/nvidia-nccl-guest.py "$model" "$2"
         printf '%s\n' NCCL_PROCESS_EXITED
         exit 0
