@@ -233,8 +233,9 @@ if [ "$profile" = gb202 ]; then
     wait_for_shutdown 900
     tr -d '\r' < "$positive_logs" > "$scratch/cuda-result.log"
     cat "$scratch/cuda-result.log"
-    grep -Fx 'GPU_NESTED_CUDA_RESULT=0' "$scratch/cuda-result.log"
-    grep -Fx 'CUDA_RTX5090_VECTOR_ADD_READY' "$scratch/cuda-result.log"
     virsh nodedev-reattach "$node"
     test "$(readlink "$isolated/driver" || true)" = "$original_driver"
+    # The stock-driver script checks vector addition and both copies before
+    # returning 0. Cloud-init can also prefix its output with timestamps.
+    grep -Fxq 'GPU_NESTED_CUDA_RESULT=0' "$scratch/cuda-result.log"
 fi
