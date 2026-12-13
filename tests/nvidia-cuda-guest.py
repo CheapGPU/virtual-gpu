@@ -111,6 +111,10 @@ def vector_add(call, ptx, peer_context=None, local_context=None, *, shared=False
                 call("cuCtxSetCurrent", peer_context)
             try:
                 call("cuMemcpyHtoD_v2", left_ptr, left, size)
+                if peer_context is not None:
+                    # A pageable upload can return before DMA completes.
+                    # Wait on the source context before the peer kernel reads it.
+                    call("cuCtxSynchronize")
             finally:
                 if peer_context is not None:
                     call("cuCtxSetCurrent", local_context)
@@ -184,6 +188,8 @@ def copy_peer_memory(call, source_context, destination_context):
         src = allocate(call, resources, size)
         resources.callback(call, "cuCtxSetCurrent", source_context)
         call("cuMemcpyHtoD_v2", src, source, size)
+        # The destination stream does not order work in the source context.
+        call("cuCtxSynchronize")
 
         call("cuCtxSetCurrent", destination_context)
         resources.callback(call, "cuCtxSetCurrent", destination_context)
