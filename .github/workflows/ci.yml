@@ -33,8 +33,8 @@ jobs:
             nccl_ranks: '4'
           - model: hgx-b300
             nccl_ranks: '8'
-    # Allow the stock-driver VM 20 minutes after runner setup.
-    timeout-minutes: 30
+    # The four- and eight-rank cases allow ten more minutes for NCCL (#56).
+    timeout-minutes: ${{ matrix.nccl_ranks && 40 || 30 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

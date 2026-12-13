@@ -107,11 +107,17 @@ def prepare_disks(work, image, script, arguments, extra_files=(), seed_files=())
 def run(work, image, gpu_binary, identity, model, driver, nccl_ranks):
     hgx = HGX_MODELS.get(model)
     peer_test = model in NCCL_MODELS
+    # Hosted four- and eight-rank runs reached the 10-minute deadline during
+    # communicator initialization. Allow ten more minutes for NCCL and leave
+    # the existing time for VM setup and shutdown (#56).
+    extended_nccl = peer_test and nccl_ranks > 2
     if hgx is not None:
         extra_files = ("nvidia-cuda-guest.py", "nvidia-nccl-guest.py") if peer_test else ()
         seed_files = (fetch_nccl_package(work),) if peer_test else ()
+        nccl_seconds = 1200 if extended_nccl else 600
         prepare_disks(
-            work, image, "nvidia-fabric-guest.sh", [model, str(nccl_ranks)], extra_files, seed_files,
+            work, image, "nvidia-fabric-guest.sh",
+            [model, str(nccl_ranks), str(nccl_seconds)], extra_files, seed_files,
         )
     elif model == "cx7-bridge":
         prepare_disks(work, image, "cx7-bridge-guest.sh", [])
@@ -180,6 +186,8 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks):
         # The 76 MB firmware download took over seven minutes on a hosted
         # runner. Allow time to download all 145 MB and initialize the driver.
         timeout_seconds = 20 * 60 if driver else 12 * 60
+        if extended_nccl:
+            timeout_seconds += 10 * 60
         try:
             with subprocess.Popen(["tee", console], stdin=subprocess.PIPE) as serial:
                 try:
