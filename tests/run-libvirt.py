@@ -145,6 +145,9 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks):
         # Leave RAM for the supplier kernel and libvirt while VFIO pins the inner VM's RAM.
         memory = "3072M"
     cpus = "4" if hgx else "2"
+    # Use wider Linux memset stores when the HGX driver fills GPU page tables
+    # through trapped BAR writes. AMD Linux also derives FSRS from FSRM.
+    cpu = "host,fsrm=off,fsrs=off" if hgx else "host"
     system_disk = ["-drive", "if=virtio,format=qcow2,file=guest.qcow2"]
     if nested_cuda:
         # SeaBIOS can pick the read-only inner image instead of the supplier disk.
@@ -156,7 +159,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks):
         "qemu-system-x86_64",
         "-machine", "q35,accel=kvm,kernel-irqchip=split,memory-backend=ram",
         "-object", f"memory-backend-memfd,id=ram,size={memory},share=on",
-        "-cpu", "host", "-smp", cpus, "-m", memory,
+        "-cpu", cpu, "-smp", cpus, "-m", memory,
         "-nodefaults", "-display", "none", "-serial", "stdio",
         *system_disk,
         "-drive", "if=virtio,format=raw,readonly=on,file=seed.iso",
