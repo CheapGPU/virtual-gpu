@@ -282,6 +282,7 @@ pub(super) enum Instruction {
     },
     Negate(u8, u8),
     Permute(u8, u8, u8, u16),
+    Yield,
     Nop,
     Exit,
 }
@@ -939,11 +940,7 @@ impl Instruction {
                 Self::MultiplyHigh(dst, src, right, mode as u8, mode & 0x200 != 0)
             }
             0x7918 if low >> 16 == 0 && mode == 0 => Self::Nop,
-            0x7946 if low >> 16 == 0 && matches!(mode, 0 | 0x0380_0000) => {
-                // The CTA scheduler rotates among ready warps on every
-                // dispatch, including the issue slot following YIELD.
-                Self::Nop
-            }
+            0x7946 if low >> 16 == 0 && matches!(mode, 0 | 0x0380_0000) => Self::Yield,
             0x7984 if mode & !0x0800_0000 <= 0xc00 && (operand as u8) < 64 => Self::LoadShared {
                 dst,
                 address: src,

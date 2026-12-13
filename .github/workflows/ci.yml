@@ -16,14 +16,26 @@ permissions:
 
 jobs:
   acceptance:
+    name: acceptance (${{ matrix.model }}${{ matrix.nccl_ranks && format(', {0} ranks', matrix.nccl_ranks) || '' }})
     runs-on: ubuntu-26.04
     strategy:
       # Collect the driver result for every model.
       fail-fast: false
       matrix:
         model: [gb202, gb100, gb102, gh100, ls10, hgx-h100, hgx-b200, hgx-b300, cx7-bridge]
-    # The GB202 job boots both the direct and nested stock-driver scenarios.
-    timeout-minutes: ${{ matrix.model == 'gb202' && 50 || 30 }}
+        nccl_ranks: ['']
+        include:
+          - model: hgx-b200
+            nccl_ranks: '4'
+          - model: hgx-b200
+            nccl_ranks: '8'
+          - model: hgx-b300
+            nccl_ranks: '4'
+          - model: hgx-b300
+            nccl_ranks: '8'
+    # GB202 boots both direct and nested stock-driver scenarios. The four-
+    # and eight-rank cases keep the extra NCCL time from #56.
+    timeout-minutes: ${{ matrix.model == 'gb202' && 50 || matrix.nccl_ranks && 40 || 30 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,6 +65,7 @@ jobs:
         uses: ./
         with:
           model: ${{ matrix.model }}
+          nccl-ranks: ${{ matrix.nccl_ranks }}
       - name: Test PCI passthrough and group rejection
         if: matrix.model == 'gb202' && github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough
         uses: ./
