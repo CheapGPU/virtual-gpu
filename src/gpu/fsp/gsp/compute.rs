@@ -656,5 +656,31 @@ mod tests {
             .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 32)
             .unwrap());
         assert_eq!(read_word(0x7020), 11);
+
+        // Each lane writes its index to a different word. Use slices shorter
+        // than the dispatch and require the result from every lane.
+        put_word(&mut qmd, 144, 0x0001_0004);
+        memory.write(0x3000, &qmd).unwrap();
+        shader.clear();
+        for (low, high) in [
+            (0x0000_0000_ff02_7b82u64, 0x0a00u64), // Load the base pointer.
+            (0x0000_0000_0007_7919, 0x2100),       // Read the thread index.
+            (0x0000_0004_0702_7825, 0x078e_0002),  // Index a word from the base.
+            (0x0000_0007_0200_7986, 0x0c10_1900),
+            (0x794d, 0x0380_0000),
+        ] {
+            shader.extend_from_slice(&low.to_le_bytes());
+            shader.extend_from_slice(&high.to_le_bytes());
+        }
+        memory.write(0x5000, &shader).unwrap();
+        memory.write(0x6000, &0x7040u64.to_le_bytes()).unwrap();
+        memory.write(0x7040, &[0xff; 16]).unwrap();
+        let mut batched = Execution::scheduled(0x3000);
+        assert!((0..16).any(|_| batched
+            .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 3)
+            .unwrap()));
+        for lane in 0..4 {
+            assert_eq!(read_word(0x7040 + 4 * lane), lane as u32);
+        }
     }
 }

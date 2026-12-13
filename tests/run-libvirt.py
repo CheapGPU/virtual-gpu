@@ -177,14 +177,20 @@ def run(work, image, gpu_binary, identity, model, driver):
         # runner. Allow time to download all 145 MB and initialize the driver.
         timeout_seconds = 20 * 60 if driver else 12 * 60
         try:
-            with console.open("w") as output:
-                subprocess.run(qemu, cwd=work, stdout=output, timeout=timeout_seconds, check=True)
+            with subprocess.Popen(["tee", console], stdin=subprocess.PIPE) as serial:
+                try:
+                    subprocess.run(
+                        qemu, cwd=work, stdout=serial.stdin, timeout=timeout_seconds, check=True,
+                    )
+                finally:
+                    serial.stdin.close()
+                if serial.wait():
+                    raise subprocess.CalledProcessError(serial.returncode, serial.args)
         finally:
-            transcript = console.read_text(errors="replace")
-            print(transcript, end="", flush=True)
             if peer_test:
                 device_transcript = device_console.read_text(errors="replace")
                 print(device_transcript, end="", flush=True)
+        transcript = console.read_text(errors="replace")
         if "GPU_VFIO_TEST_RESULT=0" not in transcript.splitlines():
             raise RuntimeError("guest VM did not report a passing result")
         if peer_test:
