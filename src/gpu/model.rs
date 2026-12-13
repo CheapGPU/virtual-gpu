@@ -13,11 +13,9 @@ pub enum Model {
 impl Model {
     pub(crate) const fn framebuffer_bytes(self) -> u64 {
         match self {
-            // Four-rank stock NCCL exhausted the 1 GiB BAR while allocating
-            // its 256 MiB shared transport buffer. Use the next PCI BAR size.
-            Self::Gb100 | Self::Gb110 => 2 * 1024 * 1024 * 1024,
-            // Two-rank H100 exhausted the 256 MiB BAR while allocating NCCL peer buffers.
-            Self::Gh100 => 1024 * 1024 * 1024,
+            // Four-rank stock NCCL on Hopper and Blackwell exhausted the
+            // 1 GiB BAR while allocating a 256 MiB transport buffer.
+            Self::Gb100 | Self::Gb110 | Self::Gh100 => 2 * 1024 * 1024 * 1024,
             _ => NVIDIA_FRAMEBUFFER_SIZE,
         }
     }

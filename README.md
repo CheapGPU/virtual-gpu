@@ -24,13 +24,14 @@ tests use the stock 580.196.07 driver. The CX7 Bridge test uses Linux `mlx5`.
 | `gb102` | [B300 SXM6 AC](docs/gb100.md) | `nvidia-smi -L` | `sm_103` vector addition and device-to-device copies | — |
 | `ls10` | [Third-generation NVSwitch](docs/nvswitch.md) | `nvidia-nvswitch` bind, device open, and unbind | — | — |
 | `cx7-bridge` | [ConnectX-7 Bridge](docs/cx7-bridge.md) | Fabric Manager precheck and NVLSM forwarding-table readback | — | — |
-| `hgx-h100` | [8 H100 GPUs and 4 NVSwitches](docs/nvswitch.md#hgx-h100) | Fabric Manager registration | Shared memory, NVLink peer reads, and asynchronous peer copies | 2 ranks |
+| `hgx-h100` | [8 H100 GPUs and 4 NVSwitches](docs/nvswitch.md#hgx-h100) | Fabric Manager registration | Shared memory, NVLink peer reads, and asynchronous peer copies | 2, 4, or 8 ranks |
 | `hgx-b200` | [8 B200 GPUs and 2 NVSwitches](docs/nvswitch.md#hgx-b200-and-b300) | Fabric Manager and NVLSM registration | Shared memory, NVLink peer reads, and asynchronous peer copies | 2, 4, or 8 ranks |
 | `hgx-b300` | [8 B300 GPUs and 2 NVSwitches](docs/nvswitch.md#hgx-b200-and-b300) | Fabric Manager and NVLSM registration | Shared memory, NVLink peer reads, and asynchronous peer copies | 2, 4, or 8 ranks |
 
-The [`v0.6.0` release](https://github.com/CheapGPU/virtual-gpu/releases/tag/v0.6.0)
-covers HGX H100 fabric registration and 2-, 4-, and 8-rank NCCL AllReduce
-on HGX B200 and B300.
+The matrix above describes `main`. The
+[`v0.7.0` support matrix](https://github.com/CheapGPU/virtual-gpu/blob/v0.7.0/README.md#support-matrix)
+covers the two-rank HGX H100 test and the two-, four-, and eight-rank HGX B200
+and B300 tests.
 
 ### Nested VFIO passthrough
 
@@ -75,10 +76,9 @@ to `/dev/kvm`. See the [CI workflow](.github/workflows/ci.yml) for an Ubuntu
 - uses: CheapGPU/virtual-gpu@main
 ```
 
-Set `model` to a value in the [support matrix](#support-matrix). HGX H100 runs
-with two NCCL ranks. On HGX B200 and B300, set `nccl-ranks` to `2`, `4`, or
-`8`. The default is two. Use `--nccl-ranks` with `scripts/smoke-test.sh` to
-select the same test locally.
+Set `model` to a value in the [support matrix](#support-matrix). On HGX H100,
+B200, and B300, set `nccl-ranks` to `2`, `4`, or `8`. The default is two.
+Use `--nccl-ranks` with `scripts/smoke-test.sh` to select the same test locally.
 
 ```yaml
 - uses: CheapGPU/virtual-gpu@main
