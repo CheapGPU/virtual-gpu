@@ -15,7 +15,57 @@ permissions:
   contents: read
 
 jobs:
+  rust-quality:
+    name: Rust formatting and lint
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust quality tools
+        run: rustup component add rustfmt clippy
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+  rust-coverage:
+    name: Rust unit tests and coverage
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust coverage tools
+        run: |
+          rustup component add llvm-tools-preview
+          tools="$RUNNER_TEMP/rust-coverage-tools"
+          mkdir -p "$tools"
+          archive="$tools/cargo-llvm-cov.tar.gz"
+          curl --proto '=https' -fsSL -o "$archive" \
+            https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.1/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz
+          printf '%s  %s\n' b3f68e625481fed9b16444174f3fa5ebcdbde4a1878803a35eabe2dcefcdc41a "$archive" \
+            | sha256sum --check
+          tar -xzf "$archive" -C "$tools" cargo-llvm-cov
+          printf '%s\n' "$tools" >> "$GITHUB_PATH"
+      - name: Run Rust tests and generate coverage
+        run: cargo llvm-cov --locked --html --output-dir build/coverage
+      - name: Add coverage summary
+        run: |
+          {
+            printf '### Rust unit test coverage\n\n```text\n'
+            cargo llvm-cov report --summary-only
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload Rust coverage report
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: rust-coverage
+          path: build/coverage/html/
+          if-no-files-found: error
+
   acceptance:
+    needs: rust-quality
     name: acceptance (${{ matrix.model }}${{ matrix.nccl_ranks && format(', {0} ranks', matrix.nccl_ranks) || '' }})
     runs-on: ubuntu-26.04
     strategy:
@@ -62,9 +112,6 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --action=change --settle /sys/class/misc/kvm
           test -r /dev/kvm && test -w /dev/kvm
-      - name: Test the device model
-        if: matrix.model == 'gb202'
-        run: make test
       - name: Test ${{ matrix.model }} with the stock driver
         uses: ./
         with:
