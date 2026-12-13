@@ -258,6 +258,7 @@ def report_failure(console, args, error):
     prefix = args.model.replace("-", "_").upper()
     stages = {
         "NVLSM_PACKAGE_INSTALL_START": "NVLSM package download and installation",
+        "FABRIC_MANAGER_START": "Fabric Manager startup",
         f"{prefix}_FABRIC_READY": "Fabric Manager ready",
         "CUDA_PEER_TEST_START": "CUDA peer test",
         f"{prefix}_CUDA_PEER_READY": "CUDA peer transfers verified",

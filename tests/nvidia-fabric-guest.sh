@@ -58,7 +58,14 @@ report_failure() {
 }
 trap 'rc=$?; if [ "$rc" -ne 0 ]; then report_failure; fi' EXIT
 
-timeout --kill-after=5 90 systemctl start nvidia-fabricmanager
+# The NVLSM dependencies can upgrade libc and reexecute systemd asynchronously.
+printf '%s\n' FABRIC_MANAGER_START
+timeout --kill-after=5 90 sh -ec '
+    until systemctl show --property=Version >/dev/null; do
+        sleep 1
+    done
+    exec systemctl start nvidia-fabricmanager
+'
 # The first inventory call initializes all eight GSPs. Give it the
 # remaining fabric acceptance window, including on slower runners.
 deadline=$(($(date +%s) + 180))
