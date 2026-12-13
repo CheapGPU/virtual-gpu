@@ -2,6 +2,7 @@
 
 import ctypes as c
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from time import monotonic
 
@@ -86,6 +87,7 @@ def main(model, rank_count):
             resources.callback(driver, "cuDevicePrimaryCtxRelease_v2", device)
             contexts.append(context)
             print(f"NCCL_RANK_{rank}_CUDA_CONTEXT_READY")
+        resources.callback(driver, "cuCtxSetCurrent", None)
         report_phase("CUDA_CONTEXTS")
         print("NCCL_COMM_INIT_START")
         collective("ncclCommInitAll", comms, rank_count, devices)
@@ -133,6 +135,21 @@ def main(model, rank_count):
         report_phase("ALLREDUCE_READBACK")
 
     report_phase("CLEANUP")
+
+    # NCCL's CUDA runtime can keep the primary contexts active after the
+    # driver API releases above. The communicators and application buffers
+    # are gone, so release the remaining per-device resources before exiting.
+    def reset_context(rank, device):
+        print(f"NCCL_RESET_RANK_{rank}_START")
+        driver("cuDevicePrimaryCtxReset_v2", device)
+        print(f"NCCL_RESET_RANK_{rank}_READY")
+
+    with ThreadPoolExecutor(max_workers=rank_count) as pool:
+        resets = [pool.submit(reset_context, rank, device) for rank, device in enumerate(devices)]
+        for reset in resets:
+            reset.result()
+
+    report_phase("PRIMARY_CONTEXT_RESET")
     print(f"{marker}_NCCL_ALLREDUCE_READY")
 
 
