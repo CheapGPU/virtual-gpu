@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, ErrorKind};
 use std::ops::Bound::{Excluded, Unbounded};
 
 use super::super::{gpu_time_ns, invalid};
@@ -164,6 +164,7 @@ impl Grid {
             let count = count.min(*budget).min(self.remaining);
             *budget -= count;
             self.remaining -= count;
+            let mut yielded = false;
             for _ in 0..count {
                 let lane = dispatch.lanes.trailing_zeros();
                 let bit = 1 << lane;
@@ -181,6 +182,7 @@ impl Grid {
 
                 if lane.enabled(decoded) {
                     match decoded.instruction {
+                        Instruction::Yield => yielded = true,
                         Instruction::BlockBarrier { id, count } => {
                             let count = count.map(|register| lane.registers[usize::from(register)]);
                             self.cta.synchronize_block(dispatch.warp, bit, id, count)?;
@@ -226,6 +228,12 @@ impl Grid {
             }
             if dispatch.lanes != 0 {
                 self.dispatch = Some((dispatch, decoded));
+            }
+            if yielded {
+                // A peer GPU or guest thread may need to run before a
+                // polling warp can make progress. Resume this job through
+                // the same scheduler path as an acquire waiting on memory.
+                return Err(ErrorKind::WouldBlock.into());
             }
             if self.cta.is_done() {
                 self.block += 1;
@@ -1231,7 +1239,8 @@ impl Lane {
                 }
             }
             Instruction::BeginReconvergence { .. } | Instruction::Nop => {}
-            Instruction::BlockBarrier { .. }
+            Instruction::Yield
+            | Instruction::BlockBarrier { .. }
             | Instruction::Reconverge(_)
             | Instruction::SynchronizeWarp
             | Instruction::BeginCollective { .. }
