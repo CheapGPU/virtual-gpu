@@ -169,7 +169,8 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks):
         *system_disk,
         "-drive", "if=virtio,format=raw,readonly=on,file=seed.iso",
         "-smbios", "type=1,serial=ds=nocloud",
-        "-nic", "user,model=virtio", "-boot", "c",
+        # Exclude routed IPv6 traffic while investigating guest queue stalls (#40).
+        "-nic", "user,model=virtio,ipv6=off", "-boot", "c",
     ]
     if nested_cuda:
         # AMD-IOMMU runs can fail during GB202 firmware DMA setup (#60).
