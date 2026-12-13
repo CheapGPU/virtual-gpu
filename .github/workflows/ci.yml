@@ -77,6 +77,12 @@ jobs:
         model: [gb202, gb100, gb102, gh100, ls10, hgx-h100, hgx-b200, hgx-b300, cx7-bridge]
         nccl_ranks: ['']
         include:
+          - model: gb202
+            coverage_source: src/gpu/fsp/gsp/compute/sass.rs
+          - model: ls10
+            coverage_source: src/nvswitch.rs
+          - model: cx7-bridge
+            coverage_source: src/cx7/command.rs
           - model: hgx-h100
             nccl_ranks: '4'
           - model: hgx-h100
@@ -114,20 +120,84 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --action=change --settle /sys/class/misc/kvm
           test -r /dev/kvm && test -w /dev/kvm
+      - name: Enable QEMU acceptance coverage
+        if: matrix.coverage_source
+        run: |
+          rustup component add llvm-tools-preview
+          profiles=$(mktemp -d "$RUNNER_TEMP/qemu-profiles.XXXXXX")
+          {
+            printf 'VIRTUAL_GPU_ACCEPTANCE_COVERAGE=1\n'
+            printf 'QEMU_COVERAGE_PROFILES=%s\n' "$profiles"
+            printf 'LLVM_PROFILE_FILE=%s/device-%%p%%c.profraw\n' "$profiles"
+          } >> "$GITHUB_ENV"
       - name: Test ${{ matrix.model }} with the stock driver
         uses: ./
         with:
           model: ${{ matrix.model }}
           nccl-ranks: ${{ matrix.nccl_ranks }}
       - name: Test PCI passthrough and group rejection
+        id: nested_pci
         if: matrix.model == 'gb202' && github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough
         uses: ./
         with:
           profile: vfio-passthrough
           model: pci
       - name: Test GB202 VFIO assignment and CUDA in the inner guest
+        id: nested_gb202
         if: matrix.model == 'gb202'
         uses: ./
         with:
           profile: vfio-passthrough
           model: gb202
+      - name: Generate QEMU acceptance coverage
+        if: matrix.coverage_source
+        shell: bash
+        env:
+          COVERAGE_MODEL: ${{ matrix.model }}
+          COVERAGE_SOURCE: ${{ matrix.coverage_source }}
+          COVERAGE_NESTED_GPU: ${{ steps.nested_gb202.outcome == 'success' }}
+          COVERAGE_NESTED_PCI: ${{ steps.nested_pci.outcome == 'success' }}
+        run: |
+          shopt -s nullglob
+          profiles=("$QEMU_COVERAGE_PROFILES"/*.profraw)
+          if (( ${#profiles[@]} == 0 )); then
+            printf 'No LLVM coverage profiles were written by %s\n' "$COVERAGE_MODEL" >&2
+            exit 1
+          fi
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          llvm="$(rustc --print sysroot)/lib/rustlib/$host/bin"
+          profile="$QEMU_COVERAGE_PROFILES/device.profdata"
+          "$llvm/llvm-profdata" merge -sparse "${profiles[@]}" -o "$profile"
+
+          object=(build/virtual-gpu "-instr-profile=$profile")
+          if ! "$llvm/llvm-cov" export "${object[@]}" -summary-only |
+            jq -e --arg source "$COVERAGE_SOURCE" '
+              any(.data[].files[];
+                (.filename == $source or (.filename | endswith("/" + $source)))
+                and .summary.lines.covered > 0
+              )' >/dev/null; then
+            printf 'No executed lines in %s for %s\n' "$COVERAGE_SOURCE" "$COVERAGE_MODEL" >&2
+            exit 1
+          fi
+
+          scenarios="$COVERAGE_MODEL stock driver"
+          if [[ "$COVERAGE_NESTED_GPU" == true ]]; then
+            scenarios+=", GB202 nested VFIO and CUDA"
+          fi
+          if [[ "$COVERAGE_NESTED_PCI" == true ]]; then
+            scenarios+=", configurable PCI nested VFIO"
+          fi
+          "$llvm/llvm-cov" show "${object[@]}" -format=html -output-dir=build/qemu-coverage \
+            "-project-title=$scenarios ($GITHUB_SHA)"
+          {
+            printf '### QEMU acceptance coverage\n\n%s at `%s`\n\n```text\n' "$scenarios" "$GITHUB_SHA"
+            "$llvm/llvm-cov" report "${object[@]}"
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload QEMU acceptance coverage
+        if: matrix.coverage_source
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: qemu-coverage-${{ matrix.model }}
+          path: build/qemu-coverage/
+          if-no-files-found: error

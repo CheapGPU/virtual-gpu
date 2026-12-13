@@ -79,8 +79,9 @@ def vector_add(call, ptx, peer_context=None, local_context=None, *, shared=False
     with ExitStack() as resources:
         if peer_context is not None:
             call("cuCtxSetCurrent", peer_context)
-        left_ptr = allocate(call, resources, size)
+        left_ptrs = [allocate(call, resources, size)]
         if peer_context is not None:
+            left_ptrs.append(allocate(call, resources, size))
             resources.callback(call, "cuCtxSetCurrent", peer_context)
             call("cuCtxSetCurrent", local_context)
             resources.callback(call, "cuCtxSetCurrent", local_context)
@@ -89,14 +90,22 @@ def vector_add(call, ptx, peer_context=None, local_context=None, *, shared=False
         resources.callback(call, "cuModuleUnload", module)
         kernel = c.c_void_p()
         call("cuModuleGetFunction", c.byref(kernel), module, b"vec_add")
-        # The kernel uses the first allocation's pointer directly, including across contexts.
-        pointers = [left_ptr, allocate(call, resources, size), allocate(call, resources, size)]
-        arguments = (c.c_void_p * 3)(*(c.addressof(pointer) for pointer in pointers))
+        right_ptr = allocate(call, resources, size)
+        output_ptr = allocate(call, resources, size)
         mask = (1 << 32) - 1
-        for left, right in (
+        vectors = [
             (words(*(i * 3 for i in range(threads))), words(*(i * i + 5 for i in range(threads)))),
             (words(*(mask - i for i in range(threads))), words(*(2 * i + 1 for i in range(threads)))),
-        ):
+        ]
+        if peer_context is not None:
+            # Return to the first peer allocation after reading a different
+            # live allocation. Its replacement data must be visible.
+            vectors.append((words(*(17 + i * 7 for i in range(threads))), vectors[0][1]))
+        for index, (left, right) in enumerate(vectors):
+            left_ptr = left_ptrs[index % len(left_ptrs)]
+            arguments = (c.c_void_p * 3)(
+                c.addressof(left_ptr), c.addressof(right_ptr), c.addressof(output_ptr)
+            )
             if peer_context is not None:
                 call("cuCtxSetCurrent", peer_context)
             try:
@@ -104,16 +113,20 @@ def vector_add(call, ptx, peer_context=None, local_context=None, *, shared=False
             finally:
                 if peer_context is not None:
                     call("cuCtxSetCurrent", local_context)
-            call("cuMemcpyHtoD_v2", pointers[1], right, size)
+            call("cuMemcpyHtoD_v2", right_ptr, right, size)
             call("cuLaunchKernel", kernel, 1, 1, 1, threads, 1, 1, 0, None, arguments, None)
             call("cuCtxSynchronize")
             output = words()
-            call("cuMemcpyDtoH_v2", output, pointers[2], size)
+            call("cuMemcpyDtoH_v2", output, output_ptr, size)
             expected = [(a + b) & mask for a, b in zip(left, right)]
             if shared:
                 expected = expected[64:] + expected[:64]
-            if list(output) != expected:
-                raise RuntimeError("CUDA vector-add output differs from the expected sum")
+            for offset, (observed, wanted) in enumerate(zip(output, expected)):
+                if observed != wanted:
+                    raise RuntimeError(
+                        f"CUDA vector-add case {index + 1}, index {offset}: "
+                        f"expected 0x{wanted:08x}, got 0x{observed:08x}"
+                    )
 
 
 def copy_device_memory(call):
@@ -201,6 +214,7 @@ def check_peer_access(call, ptx, shared_ptx, model):
         vector_add(call, shared_ptx, shared=True)
         print(f"{marker}_CUDA_SHARED_MEMORY_READY")
         vector_add(call, ptx, source_context, local_context)
+        print(f"{marker}_CUDA_PEER_VECTOR_ADD_READY")
         copy_peer_memory(call, source_context, local_context)
     print(f"{marker}_CUDA_PEER_READY")
 
