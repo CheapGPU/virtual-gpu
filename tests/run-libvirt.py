@@ -164,7 +164,10 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks):
         "-smbios", "type=1,serial=ds=nocloud",
         "-nic", "user,model=virtio", "-boot", "c",
     ]
-    if not driver:
+    if nested_cuda:
+        # AMD-IOMMU runs can fail during GB202 firmware DMA setup (#60).
+        qemu += ["-device", "intel-iommu,intremap=on,caching-mode=on"]
+    elif not driver:
         qemu += ["-device", "amd-iommu,intremap=on,dma-remap=on"]
     if nested_cuda:
         qemu += [
