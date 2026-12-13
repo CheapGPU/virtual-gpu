@@ -3,6 +3,7 @@ set -eu
 
 export LC_ALL=C
 export DEBIAN_FRONTEND=noninteractive
+. /root/nvidia-packages-guest.sh
 scratch=$(mktemp -d)
 nvlsm_pid=
 cleanup() {
@@ -68,9 +69,9 @@ finally:
 print("Opened the UMAD port and registered a subnet management agent")
 PYCODE
 
-(cd "$scratch" && apt-get download nvidia-fabricmanager-580=580.196.07-0ubuntu0.26.04.1)
+(cd "$scratch" && apt-get download "$nvidia_fabricmanager_package")
 # The stock precheck only needs the script, not the NVIDIA kernel modules.
-dpkg-deb --fsys-tarfile "$scratch"/nvidia-fabricmanager-580_*.deb |
+dpkg-deb --fsys-tarfile "$scratch"/nvidia-fabricmanager-"$nvidia_driver_branch"_*.deb |
     tar -xOf - ./usr/bin/nvidia-fabricmanager-start.sh > "$scratch/fabricmanager-start.sh"
 status=$(ibstat "$ib_device")
 printf '%s\n' "$status"

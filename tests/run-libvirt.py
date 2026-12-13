@@ -97,28 +97,30 @@ def prepare_disks(work, image, script, arguments, extra_files=(), seed_files=())
 def run(work, image, gpu_binary, identity, model, driver, nccl_ranks):
     hgx = HGX_MODELS.get(model)
     nested_cuda = not driver and model == "gb202"
+    nvidia_packages = ("nvidia-packages-guest.sh",)
+    driver_and_cuda = (*nvidia_packages, "nvidia-cuda-guest.py")
     # Hosted four- and eight-rank runs reached the 10-minute deadline during
     # communicator initialization. Allow ten more minutes for NCCL and leave
     # the existing time for VM setup and shutdown (#56).
     extended_nccl = hgx is not None and nccl_ranks > 2
     if hgx is not None:
-        extra_files = ("nvidia-cuda-guest.py", "nvidia-nccl-guest.py", "install-nvlsm-guest.sh")
+        extra_files = (*driver_and_cuda, "nvidia-nccl-guest.py", "install-nvlsm-guest.sh")
         nccl_seconds = 1200 if extended_nccl else 600
         prepare_disks(
             work, image, "nvidia-fabric-guest.sh",
             [model, str(nccl_ranks), str(nccl_seconds)], extra_files,
         )
     elif model == "cx7-bridge":
-        prepare_disks(work, image, "cx7-bridge-guest.sh", [], ("install-nvlsm-guest.sh",))
+        prepare_disks(work, image, "cx7-bridge-guest.sh", [],
+                      (*nvidia_packages, "install-nvlsm-guest.sh"))
     elif model == "ls10":
-        prepare_disks(work, image, "nvidia-nvswitch-guest.sh", [])
+        prepare_disks(work, image, "nvidia-nvswitch-guest.sh", [], nvidia_packages)
     elif driver:
-        extra_files = ("nvidia-cuda-guest.py",) if model in ("gb202", "gb100", "gb102", "gh100") else ()
-        prepare_disks(work, image, "nvidia-driver-guest.sh", [model], extra_files)
+        prepare_disks(work, image, "nvidia-driver-guest.sh", [model], driver_and_cuda)
     else:
         seed_files = ()
         if nested_cuda:
-            prepare_seed(work, "nvidia-driver-guest.sh", [model], ("nvidia-cuda-guest.py",),
+            prepare_seed(work, "nvidia-driver-guest.sh", [model], driver_and_cuda,
                          name="inner-seed.iso", result_marker="GPU_NESTED_CUDA_RESULT")
             seed_files = ("inner-seed.iso",)
         prepare_disks(work, image, "libvirt-guest.sh",
