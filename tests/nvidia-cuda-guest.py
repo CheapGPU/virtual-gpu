@@ -1,6 +1,7 @@
 """Exercise the stock CUDA driver against a virtual NVIDIA GPU."""
 
 import ctypes as c
+import json
 import sys
 from contextlib import ExitStack
 
@@ -123,6 +124,27 @@ def vector_add(call, ptx, peer_context=None, local_context=None, *, shared=False
                 expected = expected[64:] + expected[:64]
             for offset, (observed, wanted) in enumerate(zip(output, expected)):
                 if observed != wanted:
+                    if peer_context is not None:
+                        print("CUDA_PEER_VECTOR_MISMATCH=" + json.dumps({
+                            "case": index + 1,
+                            "index": offset,
+                            "written_peer_input": list(left),
+                            "written_local_input": list(right),
+                            "expected_output": expected,
+                            "observed_output": list(output),
+                        }), flush=True)
+                        # Read back inputs after preserving the failed result.
+                        sample = words()
+                        try:
+                            call("cuMemcpyDtoH_v2", sample, right_ptr, size)
+                            print("CUDA_PEER_LOCAL_INPUT=" + json.dumps(list(sample)), flush=True)
+                            with ExitStack() as restore:
+                                restore.callback(call, "cuCtxSetCurrent", local_context)
+                                call("cuCtxSetCurrent", peer_context)
+                                call("cuMemcpyDtoH_v2", sample, left_ptr, size)
+                                print("CUDA_PEER_SOURCE_INPUT=" + json.dumps(list(sample)), flush=True)
+                        except RuntimeError as error:
+                            print(f"CUDA_PEER_INPUT_READBACK_ERROR={error}", flush=True)
                     raise RuntimeError(
                         f"CUDA vector-add case {index + 1}, index {offset}: "
                         f"expected 0x{wanted:08x}, got 0x{observed:08x}"
