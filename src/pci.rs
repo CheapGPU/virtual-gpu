@@ -44,6 +44,8 @@ const SOFTWARE_VECTOR: u32 = 129;
 const SOFTWARE_LEAF: u64 = (SOFTWARE_VECTOR / 32) as u64 * 4;
 const SOFTWARE_BIT: u32 = 1 << (SOFTWARE_VECTOR % 32);
 const SOFTWARE_SUBTREE: u32 = 1 << (SOFTWARE_VECTOR / 64);
+const PCI_STATUS: u64 = 0x06;
+const PCI_STATUS_INTERRUPT: u8 = 1 << 3;
 const INTR_LEAF: u64 = INTR_BASE + 0x1000 + SOFTWARE_LEAF;
 const INTR_LEAF_EN_SET: u64 = INTR_BASE + 0x1200 + SOFTWARE_LEAF;
 const INTR_LEAF_EN_CLEAR: u64 = INTR_BASE + 0x1400 + SOFTWARE_LEAF;
@@ -501,7 +503,16 @@ fn checked_offset(size: u64, offset: u64, len: usize) -> io::Result<usize> {
 impl ServerBackend for Device {
     fn region_read(&mut self, region: u32, offset: u64, data: &mut [u8]) -> io::Result<()> {
         if region == VFIO_PCI_CONFIG_REGION_INDEX {
-            return self.config.read(offset, data);
+            self.config.read(offset, data)?;
+            // Linux VFIO checks PCI status before forwarding a shared INTx.
+            if let Some(status) = PCI_STATUS
+                .checked_sub(offset)
+                .filter(|_| self.software_interrupt.asserted())
+                .and_then(|index| data.get_mut(index as usize))
+            {
+                *status |= PCI_STATUS_INTERRUPT;
+            }
+            return Ok(());
         }
         self.check_bar(region, offset, data.len())?;
         if let Some(cx7) = &self.cx7 {
@@ -762,6 +773,11 @@ mod tests {
         }
         input.read_exact(&mut signal).unwrap();
         assert_eq!(u64::from_ne_bytes(signal), 1);
+        let mut command_status = [0; 4];
+        device
+            .region_read(VFIO_PCI_CONFIG_REGION_INDEX, 4, &mut command_status)
+            .unwrap();
+        assert_ne!(command_status[2] & PCI_STATUS_INTERRUPT, 0);
         let mut leaf = [0; 4];
         device.region_read(0, INTR_LEAF, &mut leaf).unwrap();
         assert_eq!(u32::from_le_bytes(leaf), SOFTWARE_BIT);
@@ -770,6 +786,10 @@ mod tests {
             .unwrap();
         device.region_read(0, INTR_TOP, &mut leaf).unwrap();
         assert_eq!(u32::from_le_bytes(leaf), 0);
+        device
+            .region_read(VFIO_PCI_CONFIG_REGION_INDEX, 4, &mut command_status)
+            .unwrap();
+        assert_eq!(command_status[2] & PCI_STATUS_INTERRUPT, 0);
         assert_eq!(
             input.read(&mut signal).unwrap_err().kind(),
             io::ErrorKind::WouldBlock,

@@ -22,6 +22,8 @@ programs the virtual switch. The test reads the forwarding entries back
 through the same management port.
 The `vfio-passthrough` test uses an outer VM to assign a device to an inner VM with Linux VFIO and
 libvirt. It covers assignment, release, reattachment, and IOMMU group rejection.
+The GB202 case also boots Ubuntu in the inner VM, installs the stock NVIDIA
+driver, and verifies CUDA vector addition and device-to-device copies.
 
 ## Run locally
 

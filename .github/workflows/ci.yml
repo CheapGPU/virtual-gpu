@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       vfio_passthrough:
-        description: Also run the nested VFIO passthrough tests
+        description: Also run the configurable PCI fixture's nested passthrough test
         type: boolean
         default: false
 
@@ -22,8 +22,8 @@ jobs:
       fail-fast: false
       matrix:
         model: [gb202, gb100, gb102, gh100, ls10, hgx-h100, hgx-b200, hgx-b300, cx7-bridge]
-    # Allow the stock-driver VM 20 minutes after runner setup.
-    timeout-minutes: 30
+    # The GB202 job boots both the direct and nested stock-driver scenarios.
+    timeout-minutes: ${{ matrix.model == 'gb202' && 50 || 30 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -59,8 +59,8 @@ jobs:
         with:
           profile: vfio-passthrough
           model: pci
-      - name: Test GB202 PCI resources in the inner guest
-        if: matrix.model == 'gb202' && github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough
+      - name: Test GB202 VFIO assignment and CUDA in the inner guest
+        if: matrix.model == 'gb202'
         uses: ./
         with:
           profile: vfio-passthrough

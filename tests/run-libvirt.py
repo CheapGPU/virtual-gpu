@@ -68,13 +68,8 @@ def fetch_nccl_package(work):
     return package.name
 
 
-def prepare_disks(work, image, script, arguments, extra_files=(), seed_files=()):
-    subprocess.run(
-        ["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2",
-         "-b", image, "guest.qcow2", "8G"],
-        cwd=work,
-        check=True,
-    )
+def prepare_seed(work, script, arguments, extra_files=(), seed_files=(), *,
+                 name="seed.iso", result_marker="GPU_VFIO_TEST_RESULT"):
     script_path = f"/root/{script}"
     command = shlex.join(["sh", script_path, *arguments])
     mirror = [{"arches": ["default"], "uri": UBUNTU_ARCHIVE}]
@@ -85,8 +80,7 @@ def prepare_disks(work, image, script, arguments, extra_files=(), seed_files=())
             for file in (script, *extra_files)
         ],
         "runcmd": [
-            f"{command}; rc=$?; "
-            'echo "GPU_VFIO_TEST_RESULT=$rc" > /dev/ttyS0; poweroff',
+            f'{command}; rc=$?; echo "{result_marker}=$rc" > /dev/ttyS0; poweroff',
         ],
         "output": {"all": "| tee -a /var/log/cloud-init-output.log /dev/ttyS0"},
     }
@@ -96,15 +90,26 @@ def prepare_disks(work, image, script, arguments, extra_files=(), seed_files=())
     )
     subprocess.run(
         ["xorriso", "-as", "mkisofs", "-quiet", "-V", "cidata", "-r", "-J",
-         "-o", "seed.iso", "user-data", "meta-data", *seed_files],
+         "-o", name, "user-data", "meta-data", *seed_files],
         cwd=work,
         check=True,
     )
 
 
+def prepare_disks(work, image, script, arguments, extra_files=(), seed_files=()):
+    subprocess.run(
+        ["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2",
+         "-b", image, "guest.qcow2", "8G"],
+        cwd=work,
+        check=True,
+    )
+    prepare_seed(work, script, arguments, extra_files, seed_files)
+
+
 def run(work, image, gpu_binary, identity, model, driver):
     hgx = HGX_MODELS.get(model)
     peer_test = model in ("hgx-b200", "hgx-b300")
+    nested_cuda = not driver and model == "gb202"
     if hgx is not None:
         extra_files = ("nvidia-cuda-guest.py", "nvidia-nccl-guest.py") if peer_test else ()
         seed_files = (fetch_nccl_package(work),) if peer_test else ()
@@ -117,25 +122,47 @@ def run(work, image, gpu_binary, identity, model, driver):
         extra_files = ("nvidia-cuda-guest.py",) if model in ("gb202", "gb100", "gb102", "gh100") else ()
         prepare_disks(work, image, "nvidia-driver-guest.sh", [model], extra_files)
     else:
+        seed_files = ()
+        if nested_cuda:
+            prepare_seed(work, "nvidia-driver-guest.sh", [model], ("nvidia-cuda-guest.py",),
+                         name="inner-seed.iso", result_marker="GPU_NESTED_CUDA_RESULT")
+            seed_files = ("inner-seed.iso",)
         prepare_disks(work, image, "libvirt-guest.sh",
-                      [*identity, "gb202" if model == "gb202" else "generic"])
+                      [*identity, "gb202" if nested_cuda else "generic"], seed_files=seed_files)
 
     # HGX boots eight separate GSP instances in the guest.
     memory = hgx[1] if hgx else "2048M"
+    if nested_cuda:
+        # Leave RAM for the supplier kernel and libvirt while VFIO pins the inner VM's RAM.
+        memory = "3072M"
     cpus = "4" if hgx else "2"
+    system_disk = ["-drive", "if=virtio,format=qcow2,file=guest.qcow2"]
+    if nested_cuda:
+        # SeaBIOS can pick the read-only inner image instead of the supplier disk.
+        system_disk = [
+            "-drive", "if=none,id=outer-system,format=qcow2,file=guest.qcow2",
+            "-device", "virtio-blk-pci,drive=outer-system,bootindex=1",
+        ]
     qemu = [
         "qemu-system-x86_64",
         "-machine", "q35,accel=kvm,kernel-irqchip=split,memory-backend=ram",
         "-object", f"memory-backend-memfd,id=ram,size={memory},share=on",
         "-cpu", "host", "-smp", cpus, "-m", memory,
         "-nodefaults", "-display", "none", "-serial", "stdio",
-        "-drive", "if=virtio,format=qcow2,file=guest.qcow2",
+        *system_disk,
         "-drive", "if=virtio,format=raw,readonly=on,file=seed.iso",
         "-smbios", "type=1,serial=ds=nocloud",
         "-nic", "user,model=virtio", "-boot", "c",
     ]
     if not driver:
         qemu += ["-device", "amd-iommu,intremap=on,dma-remap=on"]
+    if nested_cuda:
+        qemu += [
+            # Keep the assigned GB202 out of the supplier firmware's VGA role.
+            "-device", "VGA",
+            "-drive", f"if=none,id=inner-base,format=raw,readonly=on,file={image}",
+            "-device", "virtio-blk-pci,drive=inner-base,serial=inner-cuda-base",
+        ]
 
     with contextlib.ExitStack() as stack:
         count = hgx[0] if hgx else 1 if driver else 2
@@ -175,7 +202,7 @@ def run(work, image, gpu_binary, identity, model, driver):
         console = work / "guest.log"
         # The 76 MB firmware download took over seven minutes on a hosted
         # runner. Allow time to download all 145 MB and initialize the driver.
-        timeout_seconds = 20 * 60 if driver else 12 * 60
+        timeout_seconds = 20 * 60 if driver or nested_cuda else 12 * 60
         try:
             with subprocess.Popen(["tee", console], stdin=subprocess.PIPE) as serial:
                 try:
