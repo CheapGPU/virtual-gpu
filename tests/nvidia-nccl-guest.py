@@ -2,6 +2,7 @@
 
 import ctypes as c
 from contextlib import ExitStack
+from time import monotonic
 
 
 NCCL_INT32 = 2
@@ -17,6 +18,15 @@ def checked_call(library, name, *args):
 
 
 def main():
+    phase_start = monotonic()
+
+    def report_phase(phase):
+        nonlocal phase_start
+        now = monotonic()
+        print(f"NCCL_PHASE_{phase}_SECONDS={now - phase_start:.3f}")
+        phase_start = now
+
+    print("NCCL_CUDA_DISCOVERY_START")
     cuda = c.CDLL("libcuda.so.1")
     nccl = c.CDLL("libnccl.so.2")
 
@@ -32,9 +42,11 @@ def main():
     if version.value != 23207:
         raise RuntimeError(f"Expected NCCL 2.32.7, got {version.value}")
 
-    def destroy_comm(context, comm):
+    def destroy_comm(rank, context, comm):
+        print(f"NCCL_DESTROY_RANK_{rank}_START")
         driver("cuCtxSetCurrent", context)
         collective("ncclCommDestroy", comm)
+        print(f"NCCL_DESTROY_RANK_{rank}_READY")
 
     count = c.c_int()
     driver("cuDeviceGetCount", c.byref(count))
@@ -48,6 +60,7 @@ def main():
 
     if devices[0] == devices[1]:
         raise RuntimeError("Expected distinct CUDA devices for the NCCL ranks")
+    report_phase("CUDA_DISCOVERY")
 
     values = c.c_int32 * ELEMENTS
     size = c.c_size_t(c.sizeof(values))
@@ -66,12 +79,15 @@ def main():
             driver("cuDevicePrimaryCtxRetain", c.byref(context), device)
             resources.callback(driver, "cuDevicePrimaryCtxRelease_v2", device)
             contexts.append(context)
+        report_phase("CUDA_CONTEXTS")
+        print("NCCL_COMM_INIT_START")
         collective("ncclCommInitAll", comms, RANKS, devices)
+        report_phase("COMM_INIT")
 
         # Register destruction with its owning context before allocating work
         # buffers. Destroy the comms even if a later allocation fails.
-        for context, comm in zip(contexts, comms):
-            resources.callback(destroy_comm, context, c.c_void_p(comm))
+        for rank, (context, comm) in enumerate(zip(contexts, comms)):
+            resources.callback(destroy_comm, rank, context, c.c_void_p(comm))
 
         for context, comm, source in zip(contexts, comms, inputs):
             driver("cuCtxSetCurrent", context)
@@ -87,6 +103,7 @@ def main():
             driver("cuMemsetD32_v2", receive, 0x7fff_ffff, c.c_size_t(ELEMENTS))
             registrations.append((context, c.c_void_p(comm), send, receive, stream))
 
+        report_phase("BUFFER_SETUP")
         print("HGX_B200_NCCL_ALLREDUCE_START")
         collective("ncclGroupStart")
         for context, comm, send, receive, stream in registrations:
@@ -105,7 +122,9 @@ def main():
             if list(output) != expected:
                 raise RuntimeError(f"NCCL rank {rank} AllReduce readback mismatch")
             print(f"NCCL_ALLREDUCE_RANK_{rank}_ELEMENTS={ELEMENTS}")
+        report_phase("ALLREDUCE_READBACK")
 
+    report_phase("CLEANUP")
     print("HGX_B200_NCCL_ALLREDUCE_READY")
 
 

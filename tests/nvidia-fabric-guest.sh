@@ -90,8 +90,10 @@ while remaining=$((deadline - $(date +%s))) && [ "$remaining" -gt 0 ]; do
             seed=/run/virtual-gpu-seed
             mkdir -p "$seed"
             mount -t iso9660 -o ro LABEL=cidata "$seed"
+            printf '%s\n' NCCL_PACKAGE_EXTRACT_START
             dpkg-deb -x "$seed/nccl.deb" /
             umount "$seed"
+            printf '%s\n' NCCL_PACKAGE_EXTRACT_READY
             timeout --kill-after=5 420 python3 -u /root/nvidia-nccl-guest.py
         fi
         exit 0
