@@ -4,26 +4,45 @@ Run GPU driver and management software tests in QEMU on a CPU-only Linux host.
 Virtual GPU implements PCI device models in userspace and connects them to QEMU
 through [vfio-user](https://www.qemu.org/docs/master/system/devices/vfio-user.html).
 
-The [GB202 model](docs/gb202.md) presents a GeForce RTX 5090. The
-[GB100 and GB110 models](docs/gb100.md) present NVIDIA B200 and B300 SXM6 AC
-GPUs. The [GH100 model](docs/gh100.md) presents an H100 80GB HBM3. The
-[LS10 model](docs/nvswitch.md) presents a third-generation NVSwitch.
-The `driver` test boots one Ubuntu 26.04 VM and installs the stock NVIDIA
-580.196.07 driver. It checks `nvidia-smi -L` for GPU models and opens
-`/dev/nvidia-nvswitch0` for LS10. The [HGX H100](docs/nvswitch.md#hgx-h100)
-and [HGX B200 and B300](docs/nvswitch.md#hgx-b200-and-b300) tests run NVIDIA
-Fabric Manager with eight GPUs in one VM. The `hgx-b200` and `hgx-b300` tests also
-check CUDA peer reads, asynchronous NVLink copies, and stock NCCL AllReduce
-on two, four, or eight GPUs in the same guest.
-The [CX7 Bridge test](docs/cx7-bridge.md) uses the stock Linux `mlx5`
-drivers to expose an InfiniBand management port. It checks that the NVIDIA
-Fabric Manager startup precheck recognizes it and that NVLSM discovers and
-programs the virtual switch. The test reads the forwarding entries back
-through the same management port.
-The `vfio-passthrough` test uses an outer VM to assign a device to an inner VM with Linux VFIO and
-libvirt. It covers assignment, release, reattachment, and IOMMU group rejection.
-The GB202 case also boots Ubuntu in the inner VM, installs the stock NVIDIA
-driver, and verifies CUDA vector addition and device-to-device copies.
+## Support matrix
+
+The matrix shows the acceptance checks for each model on `main`. A dash
+marks a capability outside a model's acceptance coverage.
+See the [release notes](https://github.com/CheapGPU/virtual-gpu/releases) for
+coverage at a version tag.
+
+### Stock driver
+
+The `driver` profile boots one Ubuntu 26.04 VM. The NVIDIA GPU and NVSwitch
+tests use the stock 580.196.07 driver. The CX7 Bridge test uses Linux `mlx5`.
+
+| Model | Virtual hardware | Driver and fabric checks | CUDA checks | NCCL AllReduce |
+| --- | --- | --- | --- | --- |
+| `gb202` | [GeForce RTX 5090](docs/gb202.md) | `nvidia-smi -L` | `sm_120` vector addition and device-to-device copies | — |
+| `gh100` | [H100 80GB HBM3](docs/gh100.md) | `nvidia-smi -L` | `sm_90` vector addition and device-to-device copies | — |
+| `gb100` | [B200](docs/gb100.md) | `nvidia-smi -L` | `sm_100` vector addition and device-to-device copies | — |
+| `gb102` | [B300 SXM6 AC](docs/gb100.md) | `nvidia-smi -L` | `sm_103` vector addition and device-to-device copies | — |
+| `ls10` | [Third-generation NVSwitch](docs/nvswitch.md) | `nvidia-nvswitch` bind, device open, and unbind | — | — |
+| `cx7-bridge` | [ConnectX-7 Bridge](docs/cx7-bridge.md) | Fabric Manager precheck and NVLSM forwarding-table readback | — | — |
+| `hgx-h100` | [8 H100 GPUs and 4 NVSwitches](docs/nvswitch.md#hgx-h100) | Fabric Manager registration | — | — |
+| `hgx-b200` | [8 B200 GPUs and 2 NVSwitches](docs/nvswitch.md#hgx-b200-and-b300) | Fabric Manager and NVLSM registration | Shared memory, NVLink peer reads, and asynchronous peer copies | 2, 4, or 8 ranks |
+| `hgx-b300` | [8 B300 GPUs and 2 NVSwitches](docs/nvswitch.md#hgx-b200-and-b300) | Fabric Manager and NVLSM registration | Shared memory, NVLink peer reads, and asynchronous peer copies | 2, 4, or 8 ranks |
+
+The [`v0.5.0` release](https://github.com/CheapGPU/virtual-gpu/releases/tag/v0.5.0)
+runs NCCL AllReduce with two ranks on `hgx-b200` and `hgx-b300`.
+
+### Nested VFIO passthrough
+
+The `vfio-passthrough` profile uses Linux VFIO and libvirt in an outer VM to
+assign a device to an inner VM. Both models check PCI identity and IRQ
+assignment in the inner guest, release and reattachment, and rejection of a
+shared IOMMU group. CI runs the GB202 case on pushes and pull requests. Run
+the configurable PCI fixture via the workflow's `vfio_passthrough` input.
+
+| Model | Virtual hardware | Inner-guest checks |
+| --- | --- | --- |
+| `gb202` | RTX 5090 with emulated VT-d | BAR sizes and flags, stock NVIDIA driver, CUDA vector addition, and device-to-device copies |
+| `pci` | Configurable PCI fixture | Selected vendor ID, device ID, and class code |
 
 ## Run locally
 
@@ -39,10 +58,10 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu
 
 The smoke test checks the Ubuntu image against its pinned checksum. The VM
 installs packages from the Ubuntu Azure HTTPS archive. Add `--model` with a
-value from the table below to select a GPU, NVSwitch, or fabric test.
-To run a nested test,
-use `--profile vfio-passthrough --model gb202` for the RTX 5090 layout, or
-`--profile vfio-passthrough --model pci` for the configurable PCI fixture.
+value from the [support matrix](#support-matrix) to select a test.
+For a nested test, use `--profile vfio-passthrough --model gb202` for the
+RTX 5090 driver and CUDA test, or `--profile vfio-passthrough --model pci` for the
+configurable PCI fixture.
 Use `--vendor`, `--device`, and `--class-code` with that fixture.
 
 ## Use in GitHub Actions
@@ -55,22 +74,10 @@ to `/dev/kvm`. See the [CI workflow](.github/workflows/ci.yml) for an Ubuntu
 - uses: CheapGPU/virtual-gpu@main
 ```
 
-Set `model` to choose the device and test.
-
-| Model | Devices | Test |
-| --- | --- | --- |
-| `gb202` | GeForce RTX 5090 | Driver enumeration, CUDA vector addition, and device-to-device copy |
-| `gh100` | H100 80GB HBM3 | Driver enumeration, CUDA vector addition, and device-to-device copy |
-| `gb100` | B200 | Driver enumeration, CUDA vector addition, and device-to-device copy |
-| `gb102` | B300 SXM6 AC | Driver enumeration, CUDA vector addition, and device-to-device copy |
-| `ls10` | Third-generation NVSwitch | Driver initialization |
-| `cx7-bridge` | ConnectX-7 Bridge | NVLSM discovery and routing |
-| `hgx-h100` | Eight H100 GPUs and four NVSwitches | Fabric Manager registration |
-| `hgx-b200` | Eight B200 GPUs and two NVSwitches | Fabric Manager and NVLSM registration, CUDA peer access, and NCCL AllReduce |
-| `hgx-b300` | Eight B300 GPUs and two NVSwitches | Fabric Manager and NVLSM registration, CUDA peer access, and NCCL AllReduce |
-
-Set `nccl-ranks` to `2`, `4`, or `8` on `hgx-b200` or `hgx-b300`. The default is
-two. Use `--nccl-ranks` with `scripts/smoke-test.sh` to select the same test locally.
+Set `model` to a value in the [support matrix](#support-matrix). On
+`hgx-b200` and `hgx-b300`, set `nccl-ranks` to `2`, `4`, or `8`. The default
+is two. Use `--nccl-ranks` with `scripts/smoke-test.sh` to select the same
+test locally.
 
 ```yaml
 - uses: CheapGPU/virtual-gpu@main
