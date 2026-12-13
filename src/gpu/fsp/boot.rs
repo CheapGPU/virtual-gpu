@@ -11,6 +11,8 @@ use sha2::{Digest, Sha384};
 use crate::dma::DmaMappings;
 use crate::gpu::Model;
 
+use super::BOOT_LOG_TARGET;
+
 mod gb100;
 mod gh100;
 
@@ -165,6 +167,7 @@ impl<const K: usize, const S: usize> CotRequest<K, S> {
         let mut fmc = vec![0; image.size];
         dma.read_exact(self.fmc_address, &mut fmc)
             .map_err(|error| {
+                log::debug!(target: BOOT_LOG_TARGET, "FSP FMC DMA read failed ({:?})", error.kind());
                 io::Error::new(error.kind(), format!("FMC DMA read failed: {error}"))
             })?;
         let digest: [u8; 48] = Sha384::digest(&fmc).into();
@@ -179,6 +182,7 @@ impl<const K: usize, const S: usize> CotRequest<K, S> {
         let mut gsp_arguments = [0; GSP_ARGUMENTS_SIZE];
         dma.read_exact(self.gsp_address, &mut gsp_arguments)
             .map_err(|error| {
+                log::debug!(target: BOOT_LOG_TARGET, "FSP GSP boot arguments DMA read failed ({:?})", error.kind());
                 io::Error::new(
                     error.kind(),
                     format!("GSP boot arguments DMA read failed: {error}"),

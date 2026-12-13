@@ -35,6 +35,7 @@ const NVDM_RESPONSE: u32 = 0x15;
 const FSP_OK: u32 = 0;
 const FSP_NOT_SUPPORTED: u32 = 0xa0;
 const FSP_INVALID_STATE: u32 = 0x9e;
+const BOOT_LOG_TARGET: &str = "virtual_gpu::fsp_boot";
 
 pub struct Mailbox {
     model: Model,
@@ -213,9 +214,11 @@ impl Mailbox {
                         gsp.connect_fabric(endpoint.clone());
                     }
                     self.gsp = Some(gsp);
+                    log::debug!(target: BOOT_LOG_TARGET, "FSP chain-of-trust command completed");
                     FSP_OK
                 })
                 .unwrap_or_else(|error| {
+                    log::debug!(target: BOOT_LOG_TARGET, "FSP chain-of-trust command rejected ({:?})", error.kind());
                     log::debug!("COT boot unavailable: {error}");
                     FSP_INVALID_STATE
                 })
@@ -240,6 +243,7 @@ impl Mailbox {
             return Err(io::Error::other("GSP has already started"));
         }
         let inputs = boot::BootInputs::read(self.model, payload, dma)?;
+        log::debug!(target: BOOT_LOG_TARGET, "FSP boot inputs verified");
         log::debug!(
             "COT boot inputs read: verified FMC signature ({} bytes), GSP arguments {} bytes",
             inputs.fmc.len(),

@@ -145,6 +145,10 @@ jobs:
       - name: Test GB202 VFIO assignment and CUDA in the inner guest
         id: nested_gb202
         if: matrix.model == 'gb202'
+        env:
+          # The stock driver only reported a generic FSP boot error in #92.
+          # Record the device model's boot milestones and error kinds.
+          RUST_LOG: virtual_gpu::fsp_boot=debug
         uses: ./
         with:
           profile: vfio-passthrough
