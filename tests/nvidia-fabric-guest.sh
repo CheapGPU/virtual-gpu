@@ -94,7 +94,9 @@ while remaining=$((deadline - $(date +%s))) && [ "$remaining" -gt 0 ]; do
             dpkg-deb -x "$seed/nccl.deb" /
             umount "$seed"
             printf '%s\n' NCCL_PACKAGE_EXTRACT_READY
-            timeout --kill-after=5 420 python3 -u /root/nvidia-nccl-guest.py
+            # Hosted B200 used 412 seconds through successful NCCL cleanup.
+            # Allow CUDA process teardown within the 20-minute VM deadline (#52).
+            timeout --kill-after=5 600 python3 -u /root/nvidia-nccl-guest.py
         fi
         exit 0
     fi
