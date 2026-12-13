@@ -7,16 +7,17 @@ version=580.196.07
 kernel=$(uname -r)
 package_version="$version-0ubuntu0.26.04.1"
 
-# Start the packaged service explicitly after loading the packaged driver.
-printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
-chmod 0755 /usr/sbin/policy-rc.d
 apt-get update -q
+case "$model" in
+    hgx-b200|hgx-b300)
+        apt-get install -qy --no-install-recommends infiniband-diags
+        sh /root/install-nvlsm-guest.sh
+        ;;
+esac
 apt-get install -qy --no-install-recommends \
     "linux-modules-nvidia-580-server-open-$kernel" \
     "nvidia-utils-580-server=$package_version" \
-    "nvidia-fabricmanager-580=$package_version" \
     "libnvidia-nscq-580=$package_version"
-rm /usr/sbin/policy-rc.d
 
 test "$(modinfo -F version nvidia)" = "$version"
 modprobe nvidia
@@ -35,8 +36,6 @@ case "$model" in
             gpu_name='NVIDIA B200'
             ready=HGX_B200_FABRIC_READY
         fi
-        apt-get install -qy --no-install-recommends infiniband-diags
-        sh /root/install-nvlsm-guest.sh
         modprobe mlx5_ib
         modprobe ib_umad
         udevadm settle --timeout=15
@@ -58,14 +57,9 @@ report_failure() {
 }
 trap 'rc=$?; if [ "$rc" -ne 0 ]; then report_failure; fi' EXIT
 
-# The NVLSM dependencies can upgrade libc and reexecute systemd asynchronously.
-printf '%s\n' FABRIC_MANAGER_START
-timeout --kill-after=5 90 sh -ec '
-    until systemctl show --property=Version >/dev/null; do
-        sleep 1
-    done
-    exec systemctl start nvidia-fabricmanager
-'
+# The package starts Fabric Manager against the prepared driver and fabric devices.
+printf '%s\n' FABRIC_MANAGER_INSTALL_START
+apt-get install -qy --no-install-recommends "nvidia-fabricmanager-580=$package_version"
 # The first inventory call initializes all eight GSPs. Give it the
 # remaining fabric acceptance window, including on slower runners.
 deadline=$(($(date +%s) + 180))
