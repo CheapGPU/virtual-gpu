@@ -3,7 +3,9 @@
 use std::io;
 
 use p384::ecdsa::{signature::hazmat::PrehashVerifier, Signature, VerifyingKey};
-use rsa::{pss, BigUint, RsaPublicKey};
+use rsa::{
+    pss, sha2::Sha384 as RsaSha384, signature::hazmat::PrehashVerifier as _, BoxedUint, PublicKey,
+};
 use sha2::{Digest, Sha384};
 
 use crate::dma::DmaMappings;
@@ -196,12 +198,13 @@ fn verify_p384(key: &[u8; 97], signature: &[u8; 96], digest: &[u8; 48]) -> io::R
 }
 
 fn verify_rsa_pss(key: &[u8; 384], signature: &[u8; 384], digest: &[u8; 48]) -> io::Result<()> {
-    let key = RsaPublicKey::new(BigUint::from_bytes_be(key), BigUint::from(65537u32))
+    let modulus = BoxedUint::from_be_slice_vartime(key);
+    let key = PublicKey::new(modulus, BoxedUint::from(65537u32))
         .map_err(|_| io::Error::other("Invalid built-in FMC RSA public key"))?;
     let signature = pss::Signature::try_from(signature.as_slice())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid FMC RSA signature"))?;
     // SHA-384 also specifies the mask generator digest and 48-byte salt here.
-    pss::VerifyingKey::<Sha384>::new(key)
+    pss::VerifyingKey::<RsaSha384>::new(key)
         .verify_prehash(digest, &signature)
         .map_err(|_| verification_failed())
 }
