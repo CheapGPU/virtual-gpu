@@ -76,18 +76,27 @@ def main(model, rank_count):
     ]
     expected = [sum(elements) for elements in zip(*inputs)]
     comms = (c.c_void_p * rank_count)()
-    contexts = []
     registrations = []
 
+    def retain_context(rank, device, cleanup):
+        sys.stdout.write(f"NCCL_RANK_{rank}_CUDA_CONTEXT_START\n")
+        context = c.c_void_p()
+        driver("cuDevicePrimaryCtxRetain", c.byref(context), device)
+        cleanup.callback(driver, "cuDevicePrimaryCtxRelease_v2", device)
+        sys.stdout.write(f"NCCL_RANK_{rank}_CUDA_CONTEXT_READY\n")
+        return context
+
     with ExitStack() as resources:
-        for rank, device in enumerate(devices):
-            print(f"NCCL_RANK_{rank}_CUDA_CONTEXT_START")
-            context = c.c_void_p()
-            driver("cuDevicePrimaryCtxRetain", c.byref(context), device)
-            resources.callback(driver, "cuDevicePrimaryCtxRelease_v2", device)
-            contexts.append(context)
-            print(f"NCCL_RANK_{rank}_CUDA_CONTEXT_READY")
+        # Each worker owns its cleanup stack until the executor joins. The
+        # outer stack releases every successful retain even if a rank fails.
+        rank_cleanup = [resources.enter_context(ExitStack()) for _ in devices]
         resources.callback(driver, "cuCtxSetCurrent", None)
+        with ThreadPoolExecutor(max_workers=rank_count) as pool:
+            pending = [
+                pool.submit(retain_context, rank, device, cleanup)
+                for rank, (device, cleanup) in enumerate(zip(devices, rank_cleanup))
+            ]
+            contexts = [context.result() for context in pending]
         report_phase("CUDA_CONTEXTS")
         print("NCCL_COMM_INIT_START")
         collective("ncclCommInitAll", comms, rank_count, devices)
@@ -136,20 +145,6 @@ def main(model, rank_count):
 
     report_phase("CLEANUP")
 
-    # NCCL's CUDA runtime can keep the primary contexts active after the
-    # driver API releases above. The communicators and application buffers
-    # are gone, so release the remaining per-device resources before exiting.
-    def reset_context(rank, device):
-        print(f"NCCL_RESET_RANK_{rank}_START")
-        driver("cuDevicePrimaryCtxReset_v2", device)
-        print(f"NCCL_RESET_RANK_{rank}_READY")
-
-    with ThreadPoolExecutor(max_workers=rank_count) as pool:
-        resets = [pool.submit(reset_context, rank, device) for rank, device in enumerate(devices)]
-        for reset in resets:
-            reset.result()
-
-    report_phase("PRIMARY_CONTEXT_RESET")
     print(f"{marker}_NCCL_ALLREDUCE_READY")
 
 
