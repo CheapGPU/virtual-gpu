@@ -35,6 +35,7 @@ struct Warp {
     ready: u32,
     live: u32,
     next_lane: u32,
+    shared_pc: bool,
     active_reconvergence: u32,
     reconvergence: [Reconvergence; BARRIERS + 1],
     collective: Option<Box<WarpCollective>>,
@@ -130,14 +131,18 @@ impl Cta {
             warp.next_lane = (first + 1) % WARP_THREADS as u32;
             let lanes = &self.lanes[self.next_warp * WARP_THREADS..];
             let pc = lanes[first as usize].pc;
-            let mut ready = warp.ready;
-            let mut selected = 0;
-            while ready != 0 {
-                let bit = 1 << ready.trailing_zeros();
-                ready ^= bit;
-                if lanes[bit.trailing_zeros() as usize].pc == pc {
-                    selected |= bit;
+            let mut selected = warp.ready;
+            if !warp.shared_pc {
+                selected = 0;
+                let mut ready = warp.ready;
+                while ready != 0 {
+                    let lane = ready.trailing_zeros();
+                    ready &= ready - 1;
+                    if lanes[lane as usize].pc == pc {
+                        selected |= 1 << lane;
+                    }
                 }
+                warp.shared_pc = selected == warp.ready;
             }
             return Ok(Dispatch {
                 warp: self.next_warp,
@@ -146,6 +151,12 @@ impl Cta {
             });
         }
         Err(invalid("thread block has no runnable lanes"))
+    }
+
+    // Sequential execution preserves a common PC across ready lanes.
+    // Invalidate it when control flow changes or when parked lanes resume.
+    pub fn invalidate_shared_pc(&mut self, warp: usize) {
+        self.warps[warp].shared_pc = false;
     }
 
     pub fn is_divergent(&self, dispatch: Dispatch, mask: u8) -> io::Result<bool> {
@@ -233,6 +244,7 @@ impl Cta {
             .ok_or_else(|| invalid("Invalid warp collective continuation"))?;
         let participants = warp.live & mask;
         if participants & lane == 0 {
+            warp.shared_pc = false;
             self.lanes[warp_index * WARP_THREADS + lane_index].pc = after;
             return Ok(());
         }
@@ -282,6 +294,7 @@ impl Cta {
                 self.lanes[warp_index * WARP_THREADS + lane].pc = collective.body.0;
             }
             warp.ready |= collective.participants;
+            warp.shared_pc = false;
         }
     }
 
@@ -300,6 +313,7 @@ impl Cta {
         collective.arrived |= lane;
         if collective.arrived == collective.participants {
             warp.ready |= collective.participants;
+            warp.shared_pc = false;
             warp.collective = None;
         }
         Ok(())
@@ -327,6 +341,7 @@ impl Cta {
         let point = &mut warp.reconvergence[id];
         if point.participating == point.arrived {
             warp.ready |= point.arrived;
+            warp.shared_pc = false;
             warp.active_reconvergence &= !(1 << id);
             *point = Reconvergence::default();
         }
@@ -389,7 +404,10 @@ impl Cta {
         let barrier = &mut self.barriers[id];
         if barrier.arrived != 0 && barrier.arrived == barrier.count.unwrap_or(self.live) {
             for (warp, waiting) in self.warps.iter_mut().zip(barrier.waiting) {
-                warp.ready |= waiting;
+                if waiting != 0 {
+                    warp.ready |= waiting;
+                    warp.shared_pc = false;
+                }
             }
             *barrier = Barrier::default();
             self.active_barriers &= !(1 << id);
@@ -426,10 +444,11 @@ mod tests {
             inverted: false,
         };
         block.open_reconvergence(dispatch, begin).unwrap();
+        block.invalidate_shared_pc(0);
         block.lanes[0].pc = 4;
         block.lanes[2].pc = 4;
         block.synchronize_warp(0, 1, 0, 4).unwrap();
-        assert_ne!(block.dispatch().unwrap().lanes & 1, 1);
+        assert_eq!(block.dispatch().unwrap().lanes, 2);
 
         block.exit(0, 2).unwrap();
         assert_eq!(block.dispatch().unwrap().lanes, 4);
@@ -456,5 +475,8 @@ mod tests {
         block.end_collective(0, 2, 24).unwrap();
         assert_eq!(block.lanes[0].pc, 13);
         assert_eq!(block.lanes[1].pc, 24);
+        let resumed = block.dispatch().unwrap();
+        assert_eq!(resumed.pc, 13);
+        assert_eq!(resumed.lanes, 1);
     }
 }

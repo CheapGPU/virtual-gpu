@@ -142,6 +142,14 @@ impl Grid {
                         decoded.instruction = Instruction::MoveUniformImmediate(dst, value);
                     }
                     self.cta.open_reconvergence(dispatch, decoded)?;
+                    if matches!(
+                        decoded.instruction,
+                        Instruction::Branch(..)
+                            | Instruction::JumpImmediate(_)
+                            | Instruction::JumpRegister(_)
+                    ) {
+                        self.cta.invalidate_shared_pc(dispatch.warp);
+                    }
                     (dispatch, decoded)
                 }
             };

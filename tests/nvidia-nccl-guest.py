@@ -86,6 +86,7 @@ def main(model, rank_count):
             resources.callback(driver, "cuDevicePrimaryCtxRelease_v2", device)
             contexts.append(context)
             print(f"NCCL_RANK_{rank}_CUDA_CONTEXT_READY")
+        resources.callback(driver, "cuCtxSetCurrent", None)
         report_phase("CUDA_CONTEXTS")
         print("NCCL_COMM_INIT_START")
         collective("ncclCommInitAll", comms, rank_count, devices)
@@ -133,6 +134,7 @@ def main(model, rank_count):
         report_phase("ALLREDUCE_READBACK")
 
     report_phase("CLEANUP")
+
     print(f"{marker}_NCCL_ALLREDUCE_READY")
 
 
