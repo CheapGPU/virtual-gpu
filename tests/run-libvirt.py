@@ -102,14 +102,14 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks):
     # the existing time for VM setup and shutdown (#56).
     extended_nccl = hgx is not None and nccl_ranks > 2
     if hgx is not None:
-        extra_files = ("nvidia-cuda-guest.py", "nvidia-nccl-guest.py")
+        extra_files = ("nvidia-cuda-guest.py", "nvidia-nccl-guest.py", "install-nvlsm-guest.sh")
         nccl_seconds = 1200 if extended_nccl else 600
         prepare_disks(
             work, image, "nvidia-fabric-guest.sh",
             [model, str(nccl_ranks), str(nccl_seconds)], extra_files,
         )
     elif model == "cx7-bridge":
-        prepare_disks(work, image, "cx7-bridge-guest.sh", [])
+        prepare_disks(work, image, "cx7-bridge-guest.sh", [], ("install-nvlsm-guest.sh",))
     elif model == "ls10":
         prepare_disks(work, image, "nvidia-nvswitch-guest.sh", [])
     elif driver:
@@ -257,6 +257,8 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks):
 def report_failure(console, args, error):
     prefix = args.model.replace("-", "_").upper()
     stages = {
+        "NVLSM_PACKAGE_INSTALL_START": "NVLSM package download and installation",
+        "FABRIC_MANAGER_INSTALL_START": "Fabric Manager installation and startup",
         f"{prefix}_FABRIC_READY": "Fabric Manager ready",
         "CUDA_PEER_TEST_START": "CUDA peer test",
         f"{prefix}_CUDA_PEER_READY": "CUDA peer transfers verified",

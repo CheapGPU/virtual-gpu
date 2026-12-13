@@ -46,7 +46,7 @@ done
 test -c "$umad"
 test -c "/dev/infiniband/issm${umad##*umad}"
 apt-get update -q
-apt-get install -qy --no-install-recommends curl infiniband-diags pciutils
+apt-get install -qy --no-install-recommends infiniband-diags pciutils
 # Register and release a subnet management agent through the stock UMAD library.
 python3 - "$ib_device" <<'PYCODE'
 import ctypes
@@ -82,14 +82,7 @@ printf '%s\n' "$precheck"
 printf '%s\n' "$precheck" | grep -Fq 'Polling for at least one Infiniband device'
 printf '%s\n' 'CX7_BRIDGE_MANAGEMENT_READY'
 
-# NVLSM is supplied by NVIDIA's Ubuntu 26.04 CUDA repository. The driver,
-# Fabric Manager, and userspace libraries still come from the Ubuntu archive.
-nvlsm_package=nvlsm_2025.12.211-1_amd64.deb
-nvlsm_sha=a1986f8f6ab8e5bf3ad0128b3757789761a8c63aadc7a918013414f33e80577e
-curl -fsSL --retry 2 -o "$scratch/$nvlsm_package" \
-    "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2604/x86_64/$nvlsm_package"
-printf '%s  %s\n' "$nvlsm_sha" "$scratch/$nvlsm_package" | sha256sum --check
-dpkg-deb -x "$scratch/$nvlsm_package" /
+sh /root/install-nvlsm-guest.sh
 port_guid=$(printf '%s\n' "$status" | awk '/Port GUID:/ { print $3; exit }')
 test -n "$port_guid"
 

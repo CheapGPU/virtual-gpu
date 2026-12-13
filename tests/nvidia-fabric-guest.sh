@@ -7,16 +7,17 @@ version=580.196.07
 kernel=$(uname -r)
 package_version="$version-0ubuntu0.26.04.1"
 
-# Start the packaged service explicitly after loading the packaged driver.
-printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
-chmod 0755 /usr/sbin/policy-rc.d
 apt-get update -q
+case "$model" in
+    hgx-b200|hgx-b300)
+        apt-get install -qy --no-install-recommends infiniband-diags
+        sh /root/install-nvlsm-guest.sh
+        ;;
+esac
 apt-get install -qy --no-install-recommends \
     "linux-modules-nvidia-580-server-open-$kernel" \
     "nvidia-utils-580-server=$package_version" \
-    "nvidia-fabricmanager-580=$package_version" \
     "libnvidia-nscq-580=$package_version"
-rm /usr/sbin/policy-rc.d
 
 test "$(modinfo -F version nvidia)" = "$version"
 modprobe nvidia
@@ -35,15 +36,6 @@ case "$model" in
             gpu_name='NVIDIA B200'
             ready=HGX_B200_FABRIC_READY
         fi
-        apt-get install -qy --no-install-recommends curl infiniband-diags
-        nvlsm_package=nvlsm_2025.12.211-1_amd64.deb
-        nvlsm_sha=a1986f8f6ab8e5bf3ad0128b3757789761a8c63aadc7a918013414f33e80577e
-        nvlsm_deb=$(mktemp)
-        curl -fsSL --retry 2 -o "$nvlsm_deb" \
-            "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2604/x86_64/$nvlsm_package"
-        printf '%s  %s\n' "$nvlsm_sha" "$nvlsm_deb" | sha256sum --check
-        dpkg-deb -x "$nvlsm_deb" /
-        rm "$nvlsm_deb"
         modprobe mlx5_ib
         modprobe ib_umad
         udevadm settle --timeout=15
@@ -65,7 +57,9 @@ report_failure() {
 }
 trap 'rc=$?; if [ "$rc" -ne 0 ]; then report_failure; fi' EXIT
 
-timeout --kill-after=5 90 systemctl start nvidia-fabricmanager
+# The package starts Fabric Manager against the prepared driver and fabric devices.
+printf '%s\n' FABRIC_MANAGER_INSTALL_START
+apt-get install -qy --no-install-recommends "nvidia-fabricmanager-580=$package_version"
 # The first inventory call initializes all eight GSPs. Give it the
 # remaining fabric acceptance window, including on slower runners.
 deadline=$(($(date +%s) + 180))
