@@ -85,7 +85,10 @@ while remaining=$((deadline - $(date +%s))) && [ "$remaining" -gt 0 ]; do
         END { exit !(NR == 8 && registered == 8) }
     '; then
         printf '%s\n' "$inventory" "$ready 8"
-        timeout --kill-after=5 90 python3 -u /root/nvidia-cuda-guest.py "$model"
+        # Hosted B200 reached CUDA_PEER_READY at 84 s, then hit the deadline
+        # before Python exited. Allow 120 s for CUDA discovery, testing, and exit.
+        printf '%s\n' CUDA_PEER_TEST_START
+        timeout --verbose --kill-after=5 120 python3 -u /root/nvidia-cuda-guest.py "$model"
         seed=/run/virtual-gpu-seed
         mkdir -p "$seed"
         mount -t iso9660 -o ro LABEL=cidata "$seed"
