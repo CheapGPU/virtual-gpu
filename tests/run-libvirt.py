@@ -10,6 +10,7 @@ import pathlib
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 import time
 from collections import Counter
@@ -264,10 +265,94 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks):
             print(f"{board} {nccl_ranks}-rank NCCL AllReduce recorded {total_bytes} NVLink write bytes")
 
 
+def report_failure(console, args, error):
+    prefix = args.model.replace("-", "_").upper()
+    stages = {
+        f"{prefix}_FABRIC_READY": "Fabric Manager ready",
+        "CUDA_PEER_TEST_START": "CUDA peer test",
+        f"{prefix}_CUDA_PEER_READY": "CUDA peer transfers verified",
+        "NCCL_PACKAGE_EXTRACT_START": "NCCL package extraction",
+        "NCCL_PACKAGE_EXTRACT_READY": "NCCL package extracted",
+        "NCCL_CUDA_DISCOVERY_START": "NCCL CUDA discovery",
+        "NCCL_PHASE_CUDA_DISCOVERY_SECONDS": "NCCL CUDA context setup",
+        "NCCL_COMM_INIT_START": "NCCL communicator initialization",
+        "NCCL_PHASE_COMM_INIT_SECONDS": "NCCL communicators initialized",
+        "NCCL_PHASE_BUFFER_SETUP_SECONDS": "NCCL buffers ready",
+        f"{prefix}_NCCL_ALLREDUCE_START": "NCCL AllReduce",
+        "NCCL_PHASE_ALLREDUCE_READBACK_SECONDS": "NCCL cleanup",
+        "NCCL_PHASE_CLEANUP_SECONDS": "NCCL cleanup complete, awaiting process exit",
+        f"{prefix}_NCCL_ALLREDUCE_READY": "NCCL cleanup complete, awaiting process exit",
+        "NCCL_PROCESS_EXITED": "NCCL process exited",
+        "VFIO_TEST_CARD_GUEST_FOUND": "VFIO guest found the PCI device",
+        "VFIO_TEST_CARD_RELEASED": "VFIO device released",
+        "VFIO_TEST_CARD_SHARED_GROUP_REJECTED": "Shared VFIO group rejected",
+        "NVSWITCH_DRIVER_READY": "NVSwitch driver ready",
+        "CX7_BRIDGE_MANAGEMENT_READY": "ConnectX-7 management ready",
+        "CX7_NVLSM_DISCOVERED": "ConnectX-7 discovered by NVLSM",
+        "CX7_NVLSM_CONFIGURED": "ConnectX-7 configured by NVLSM",
+    }
+    stage = "Preparing the guest VM"
+    exit_codes = {}
+    try:
+        transcript = console.read_text(errors="replace")
+    except OSError:
+        transcript = None
+    if transcript is not None:
+        stage = "Guest boot and setup" if transcript else "Launching QEMU"
+        for raw in transcript.splitlines():
+            # Nested guests can add a second cloud-init timestamp.
+            line = re.sub(r"^(?:\[\s*\d+\.\d+\]\s+cloud-init\[\d+\]:\s*)+", "", raw)
+            if result := re.fullmatch(r"(GPU_(?:VFIO_TEST|NESTED_CUDA)_RESULT)=(\d{1,3})", line):
+                name, code = result.groups()
+                exit_codes[name] = int(code)
+                if name == "GPU_NESTED_CUDA_RESULT":
+                    stage = "Nested CUDA guest exited"
+                continue
+            if re.fullmatch(r"CUDA_[A-Z0-9]+_VECTOR_ADD_READY", line):
+                stage = "CUDA vector addition verified"
+            elif re.fullmatch(r"nvidia-smi -L exit status: \d{1,3}", line):
+                stage = "NVIDIA driver inventory"
+            else:
+                marker = re.split(r"[ =]", line, maxsplit=1)[0]
+                stage = stages.get(marker, stage)
+
+    details = [
+        "### Virtual GPU acceptance failed",
+        "",
+        f"- Scenario `{args.profile}` with model `{args.model}`",
+        f"- Last stage **{stage}**",
+    ]
+    if args.model in HGX_MODELS:
+        details.append(f"- NCCL ranks {args.nccl_ranks or 2}")
+    exit_code = exit_codes.get("GPU_VFIO_TEST_RESULT", "unavailable")
+    details.append(f"- Guest exit code `{exit_code}`")
+    if "GPU_NESTED_CUDA_RESULT" in exit_codes:
+        details.append(f"- Nested CUDA guest exit code `{exit_codes['GPU_NESTED_CUDA_RESULT']}`")
+    if isinstance(error, subprocess.TimeoutExpired):
+        details.append(f"- Host process timed out after {error.timeout:g} seconds")
+    elif isinstance(error, subprocess.CalledProcessError):
+        details.append(f"- Host process exit code `{error.returncode}`")
+    elif exit_code == 0:
+        details.append("- Host acceptance checks failed after the guest exited")
+
+    # Export fixed stage labels and validated options and exit codes.
+    report = "\n".join(details)
+    print(report, file=sys.stderr)
+    if path := os.getenv("GITHUB_STEP_SUMMARY"):
+        try:
+            with pathlib.Path(path).open("a", encoding="utf-8") as summary:
+                summary.write(report + "\n")
+        except OSError:
+            print("Could not append the Actions summary.", file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("image", type=pathlib.Path, help="Ubuntu 26.04 minimal amd64 qcow2 image")
-    parser.add_argument("--gpu-binary", type=pathlib.Path, required=True,
+    parser.add_argument("--validate-only", action="store_true",
+                        help="validate test options without starting a VM")
+    parser.add_argument("image", type=pathlib.Path, nargs="?",
+                        help="Ubuntu 26.04 minimal amd64 qcow2 image")
+    parser.add_argument("--gpu-binary", type=pathlib.Path,
                         help="path to the virtual-gpu executable")
     parser.add_argument("--profile", choices=("driver", "vfio-passthrough"), default="driver")
     parser.add_argument("--model", choices=(*DRIVER_MODELS, "pci"), default="gb202")
@@ -288,13 +373,22 @@ def main():
         parser.error("--nccl-ranks requires an HGX model")
     if args.model != "pci" and any((args.vendor, args.device, args.class_code)):
         parser.error(f"the {args.model} model supplies its own PCI identity")
+    if args.validate_only:
+        return
+    if args.image is None or args.gpu_binary is None:
+        parser.error("image and --gpu-binary are required to run the test")
     identity = (["10de", "2b85", "030000"] if args.model == "gb202" else
                 [args.vendor or "10de", args.device or "1ff2", args.class_code or "030200"])
     image = args.image.resolve(strict=True)
     gpu_binary = args.gpu_binary.resolve(strict=True)
     scratch = ROOT / ".work"
     with tempfile.TemporaryDirectory(prefix="vm-", dir=scratch) as tmp:
-        run(pathlib.Path(tmp), image, gpu_binary, identity, args.model, driver, args.nccl_ranks or 2)
+        work = pathlib.Path(tmp)
+        try:
+            run(work, image, gpu_binary, identity, args.model, driver, args.nccl_ranks or 2)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            report_failure(work / "guest.log", args, error)
+            raise
 
 
 if __name__ == "__main__":

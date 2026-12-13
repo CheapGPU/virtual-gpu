@@ -28,6 +28,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test Action input validation and failure reporting
+        run: python3 -m unittest discover -s tests -p 'test_*.py'
 
   rust-coverage:
     name: Rust unit tests and coverage

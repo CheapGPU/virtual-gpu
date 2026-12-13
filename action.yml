@@ -22,22 +22,17 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Run virtual GPU test
+    - name: Validate test inputs
       shell: bash
       env:
-        GPU_PROFILE: ${{ inputs.profile }}
-        GPU_MODEL: ${{ inputs.model }}
-        NCCL_RANKS: ${{ inputs['nccl-ranks'] }}
-        PCI_VENDOR_ID: ${{ inputs['vendor-id'] }}
-        PCI_DEVICE_ID: ${{ inputs['device-id'] }}
-        PCI_CLASS_CODE: ${{ inputs['class-code'] }}
+        VIRTUAL_GPU_ACTION_INPUTS: ${{ toJSON(inputs) }}
+      run: python3 "$GITHUB_ACTION_PATH/scripts/action-test.py" --validate-only
+    - name: Build virtual GPU
+      shell: bash
       run: |
-        args=(--profile "$GPU_PROFILE" --model "$GPU_MODEL")
-        if [[ -n "$NCCL_RANKS" ]]; then args+=(--nccl-ranks "$NCCL_RANKS"); fi
-        if [[ -n "$PCI_VENDOR_ID" ]]; then args+=(--vendor "$PCI_VENDOR_ID"); fi
-        if [[ -n "$PCI_DEVICE_ID" ]]; then args+=(--device "$PCI_DEVICE_ID"); fi
-        if [[ -n "$PCI_CLASS_CODE" ]]; then args+=(--class-code "$PCI_CLASS_CODE"); fi
-
         "$GITHUB_ACTION_PATH/scripts/build.sh"
-        "$GITHUB_ACTION_PATH/scripts/smoke-test.sh" \
-          --gpu-binary "$GITHUB_ACTION_PATH/build/virtual-gpu" "${args[@]}"
+    - name: Run QEMU acceptance test
+      shell: bash
+      env:
+        VIRTUAL_GPU_ACTION_INPUTS: ${{ toJSON(inputs) }}
+      run: python3 "$GITHUB_ACTION_PATH/scripts/action-test.py"

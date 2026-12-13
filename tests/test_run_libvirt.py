@@ -1,0 +1,123 @@
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("run_libvirt", ROOT / "tests/run-libvirt.py")
+runner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(runner)
+
+
+class TestActionInputs(unittest.TestCase):
+    def validate(self, inputs):
+        env = {**os.environ, "VIRTUAL_GPU_ACTION_INPUTS": json.dumps(inputs)}
+        return subprocess.run(
+            [sys.executable, str(ROOT / "scripts/action-test.py"), "--validate-only"],
+            env=env, capture_output=True, text=True,
+        )
+
+    def test_validation_accepts_modes_before_build(self):
+        for inputs in (
+            {"model": "hgx-h100", "nccl-ranks": "8"},
+            {"profile": "vfio-passthrough", "model": "pci", "vendor-id": "1002",
+             "device-id": "73bF", "class-code": "030000"},
+        ):
+            with self.subTest(inputs=inputs):
+                result = self.validate(inputs)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_invalid_combinations_and_identity_are_rejected(self):
+        for inputs, message in (
+            ({"model": "pci"}, "the driver profile requires a stock-driver device model"),
+            ({"profile": ""}, "argument --profile: invalid choice"),
+            ({"model": "gb202", "nccl-ranks": "4"}, "--nccl-ranks requires an HGX model"),
+            ({"profile": "vfio-passthrough", "model": "pci", "vendor-id": "100"},
+             "argument --vendor: expected 4 hex digits"),
+        ):
+            with self.subTest(inputs=inputs):
+                result = self.validate(inputs)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr)
+
+
+class TestFailureSummary(unittest.TestCase):
+    def report(self, transcript, *, profile="driver", model="hgx-b200", error=None):
+        error = error or RuntimeError("guest test failed")
+
+        def fail(work, *_):
+            if transcript is not None:
+                (work / "guest.log").write_bytes(transcript.encode())
+            raise error
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / ".work").mkdir()
+            image = root / "image"
+            binary = root / "binary"
+            image.touch()
+            binary.touch()
+            summary = root / "summary.md"
+            argv = ["run-libvirt.py", str(image), "--gpu-binary", str(binary),
+                    "--profile", profile, "--model", model]
+            if model.startswith("hgx-"):
+                argv.extend(("--nccl-ranks", "8"))
+            stderr = io.StringIO()
+            with (
+                patch.object(runner, "ROOT", root),
+                patch.object(runner, "run", fail),
+                patch.object(sys, "argv", argv),
+                patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(summary)),
+                contextlib.redirect_stderr(stderr),
+                self.assertRaises(type(error)) as caught,
+            ):
+                runner.main()
+            self.assertIs(caught.exception, error)
+            report = summary.read_text()
+            self.assertEqual(report, stderr.getvalue())
+            return report
+
+    def test_nccl_cleanup_and_exit_code_are_reported_from_serial_output(self):
+        report = self.report(
+            "[  320.200] cloud-init[272]: NCCL_COMM_INIT_START\r\n"
+            "[  340.300] cloud-init[272]: NCCL_PHASE_CLEANUP_SECONDS=8.0\r\n"
+            "[  340.400] cloud-init[272]: HGX_B200_NCCL_ALLREDUCE_READY\r\n"
+            "unrelated fixture credential=synthetic-secret\r\n"
+            "GPU_VFIO_TEST_RESULT=137\r\n"
+        )
+        self.assertIn("NCCL cleanup complete, awaiting process exit", report)
+        self.assertIn("Guest exit code `137`", report)
+        self.assertIn("NCCL ranks 8", report)
+        self.assertNotIn("synthetic-secret", report)
+
+    def test_single_gpu_reports_the_last_cuda_milestone(self):
+        report = self.report(
+            "nvidia-smi -L exit status: 0\nCUDA_RTX5090_VECTOR_ADD_READY\n"
+            "GPU_VFIO_TEST_RESULT=1\n",
+            model="gb202",
+        )
+        self.assertIn("CUDA vector addition verified", report)
+        self.assertIn("Guest exit code `1`", report)
+
+    def test_nested_exit_and_host_timeout_have_separate_results(self):
+        report = self.report(
+            "[   10.110] cloud-init[12]: [ 4.200] cloud-init[20]: GPU_NESTED_CUDA_RESULT=137\n",
+            profile="vfio-passthrough", model="gb202",
+            error=subprocess.TimeoutExpired(["qemu-system-x86_64"], 1800),
+        )
+        self.assertIn("Nested CUDA guest exited", report)
+        self.assertIn("Nested CUDA guest exit code `137`", report)
+        self.assertIn("Guest exit code `unavailable`", report)
+        self.assertIn("Host process timed out after 1800 seconds", report)
+
+
+if __name__ == "__main__":
+    unittest.main()
