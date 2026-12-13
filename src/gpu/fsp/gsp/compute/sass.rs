@@ -40,9 +40,15 @@ enum StorePublication {
     Publish,
 }
 
+#[derive(Clone, Copy)]
+enum CachedInstruction {
+    Encoded { low: u64, high: u64 },
+    Decoded(Decoded),
+}
+
 pub(super) struct Grid {
     entry: usize,
-    entry_instructions: Vec<Option<Decoded>>,
+    entry_instructions: Vec<Option<CachedInstruction>>,
     external_instructions: BTreeMap<usize, Decoded>,
     constants: Vec<u8>,
     blocks: u32,
@@ -252,28 +258,41 @@ impl Grid {
             .filter(|&offset| offset < ENTRY_CACHE_INSTRUCTIONS);
         let cached = match entry_index {
             Some(offset) => self.entry_instructions[offset],
-            None => self.external_instructions.get(&pc).copied(),
+            None => self
+                .external_instructions
+                .get(&pc)
+                .copied()
+                .map(CachedInstruction::Decoded),
         };
-        if let Some(instruction) = cached {
-            return Ok(instruction);
-        }
-        if entry_index.is_none() && self.external_instructions.len() == EXTERNAL_CACHE_INSTRUCTIONS
-        {
-            return Err(invalid("Shader exceeds external instruction limit"));
-        }
-        let address = (pc as u64)
-            .checked_mul(INSTRUCTION_BYTES)
-            .ok_or_else(|| invalid("Shader address wraps"))?;
-        let mut bytes = [0; INSTRUCTION_BYTES as usize];
-        memory.read(address, &mut bytes)?;
-        let low = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-        let high = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+        let (low, high) = match cached {
+            Some(CachedInstruction::Decoded(instruction)) => return Ok(instruction),
+            Some(CachedInstruction::Encoded { low, high }) => (low, high),
+            None => {
+                if entry_index.is_none()
+                    && self.external_instructions.len() == EXTERNAL_CACHE_INSTRUCTIONS
+                {
+                    return Err(invalid("Shader exceeds external instruction limit"));
+                }
+                let address = (pc as u64)
+                    .checked_mul(INSTRUCTION_BYTES)
+                    .ok_or_else(|| invalid("Shader address wraps"))?;
+                let mut bytes = [0; INSTRUCTION_BYTES as usize];
+                memory.read(address, &mut bytes)?;
+                (
+                    u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+                    u64::from_le_bytes(bytes[8..].try_into().unwrap()),
+                )
+            }
+        };
         let predicate = ((low >> 12) & 7) as usize;
         let inverted = low & 0x8000 != 0;
-        // A predicated-off instruction leaves architectural state untouched.
-        // A later path through the same PC may enable it, so only cache the
-        // real decode.
+        // A later warp or block may enable this instruction. Retain its
+        // encoding in the entry cache so disabled warps need no new page
+        // walk, and defer decoding until a lane actually executes it.
         if self.cta.predicated_lanes(dispatch, predicate, inverted) == 0 {
+            if let (Some(offset), None) = (entry_index, cached) {
+                self.entry_instructions[offset] = Some(CachedInstruction::Encoded { low, high });
+            }
             return Ok(Decoded {
                 instruction: Instruction::Nop,
                 predicate,
@@ -287,7 +306,9 @@ impl Grid {
             );
         })?;
         match entry_index {
-            Some(offset) => self.entry_instructions[offset] = Some(instruction),
+            Some(offset) => {
+                self.entry_instructions[offset] = Some(CachedInstruction::Decoded(instruction))
+            }
             None => {
                 self.external_instructions.insert(pc, instruction);
             }
@@ -1334,5 +1355,50 @@ impl Lane {
         predicates[TRUE_PREDICATE] = true;
         uniform_predicates[TRUE_PREDICATE] = true;
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+
+    use rustix::fs::{memfd_create, MemfdFlags};
+
+    use super::*;
+    use crate::dma::DmaMappings;
+    use crate::gpu::{bar2::Bar2, bar2::VirtualDirectory, Model};
+
+    #[test]
+    fn an_instruction_skipped_by_one_warp_is_decoded_when_enabled() {
+        let model = Model::Gb110;
+        let backing = 0x20_0000u64;
+        let framebuffer = File::from(memfd_create("gpu-predication", MemfdFlags::CLOEXEC).unwrap());
+        framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        bar.write_framebuffer(0x1000, &(backing | 1).to_le_bytes())
+            .unwrap();
+        let dma = DmaMappings::default();
+        let directory = VirtualDirectory::new(0x1000, false, 21);
+        let memory = Memory::new(&bar, directory, &dma, model).unwrap();
+        let program = 0x3000;
+
+        for (low, high, supported) in [(0x094du64, 0x0380_0000u64, true), (0, 0, false)] {
+            memory.write(program, &low.to_le_bytes()).unwrap();
+            memory.write(program + 8, &high.to_le_bytes()).unwrap();
+            let mut grid = Grid::new(program, Vec::new(), 1, 64, 0).unwrap();
+            grid.cta.lanes[32].predicates[0] = true;
+            let first = grid.cta.dispatch().unwrap();
+            assert!(matches!(
+                grid.instruction(&memory, first).unwrap().instruction,
+                Instruction::Nop
+            ));
+            let second = grid.cta.dispatch().unwrap();
+            let active = grid.instruction(&memory, second);
+            if supported {
+                assert!(matches!(active.unwrap().instruction, Instruction::Exit));
+            } else {
+                assert_eq!(active.err().unwrap().kind(), ErrorKind::InvalidData);
+            }
+        }
     }
 }

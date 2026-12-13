@@ -79,11 +79,13 @@ def main(model, rank_count):
     registrations = []
 
     with ExitStack() as resources:
-        for device in devices:
+        for rank, device in enumerate(devices):
+            print(f"NCCL_RANK_{rank}_CUDA_CONTEXT_START")
             context = c.c_void_p()
             driver("cuDevicePrimaryCtxRetain", c.byref(context), device)
             resources.callback(driver, "cuDevicePrimaryCtxRelease_v2", device)
             contexts.append(context)
+            print(f"NCCL_RANK_{rank}_CUDA_CONTEXT_READY")
         report_phase("CUDA_CONTEXTS")
         print("NCCL_COMM_INIT_START")
         collective("ncclCommInitAll", comms, rank_count, devices)
@@ -93,6 +95,7 @@ def main(model, rank_count):
         # buffers. Destroy the comms even if a later allocation fails.
         for rank, (context, comm) in enumerate(zip(contexts, comms)):
             resources.callback(destroy_comm, rank, context, c.c_void_p(comm))
+            print(f"NCCL_RANK_{rank}_COMM_READY")
 
         for context, comm, source in zip(contexts, comms, inputs):
             driver("cuCtxSetCurrent", context)
