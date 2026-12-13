@@ -142,9 +142,13 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks):
             "-drive", "if=none,id=outer-system,format=qcow2,file=guest.qcow2",
             "-device", "virtio-blk-pci,drive=outer-system,bootindex=1",
         ]
+    machine = "q35,accel=kvm,memory-backend=ram"
+    if not driver:
+        # Interrupt remapping for nested VFIO requires the split irqchip.
+        machine += ",kernel-irqchip=split"
     qemu = [
         "qemu-system-x86_64",
-        "-machine", "q35,accel=kvm,kernel-irqchip=split,memory-backend=ram",
+        "-machine", machine,
         "-object", f"memory-backend-memfd,id=ram,size={memory},share=on",
         "-cpu", cpu, "-smp", cpus, "-m", memory,
         "-nodefaults", "-display", "none", "-serial", "stdio",
