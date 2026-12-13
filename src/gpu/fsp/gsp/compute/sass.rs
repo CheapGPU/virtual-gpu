@@ -139,7 +139,8 @@ impl Grid {
                     (dispatch, decoded)
                 }
             };
-            if matches!(decoded.instruction, Instruction::ReduceAdd64 { .. })
+            let atomic = matches!(decoded.instruction, Instruction::ReduceAdd64 { .. });
+            if atomic
                 && !self.writes.pages.is_empty()
                 && self
                     .cta
@@ -152,67 +153,79 @@ impl Grid {
                 self.dispatch = Some((dispatch, decoded));
                 continue;
             }
-            let lane = dispatch.lanes.trailing_zeros();
-            let bit = 1 << lane;
-            dispatch.lanes ^= bit;
-            if dispatch.lanes != 0 {
-                self.dispatch = Some((dispatch, decoded));
-            }
-            let thread = dispatch.warp * WARP_THREADS + lane as usize;
-            let lane = &mut self.cta.lanes[thread];
-            if lane.remaining == 0 {
-                let offset = (lane.pc as i128 - self.entry as i128) * i128::from(INSTRUCTION_BYTES);
-                log::debug!("Shader thread {thread} of block {} exhausted its work budget at offset {offset:#x}", self.block);
-                return Err(invalid("shader exceeds the per-thread execution budget"));
-            }
-            *budget -= 1;
-            self.remaining -= 1;
-            lane.remaining -= 1;
-            lane.pc += 1;
+            // A dispatch already selects lanes at one PC. Keep that instruction
+            // in the local loop until the slice runs out or the lanes finish.
+            // Revisit the store-ordering check before each atomic lane.
+            let count = if atomic {
+                1
+            } else {
+                dispatch.lanes.count_ones() as usize
+            };
+            let count = count.min(*budget).min(self.remaining);
+            *budget -= count;
+            self.remaining -= count;
+            for _ in 0..count {
+                let lane = dispatch.lanes.trailing_zeros();
+                let bit = 1 << lane;
+                dispatch.lanes ^= bit;
+                let thread = dispatch.warp * WARP_THREADS + lane as usize;
+                let lane = &mut self.cta.lanes[thread];
+                if lane.remaining == 0 {
+                    let offset =
+                        (lane.pc as i128 - self.entry as i128) * i128::from(INSTRUCTION_BYTES);
+                    log::debug!("Shader thread {thread} of block {} exhausted its work budget at offset {offset:#x}", self.block);
+                    return Err(invalid("shader exceeds the per-thread execution budget"));
+                }
+                lane.remaining -= 1;
+                lane.pc += 1;
 
-            if lane.enabled(decoded) {
-                match decoded.instruction {
-                    Instruction::BlockBarrier { id, count } => {
-                        let count = count.map(|register| lane.registers[usize::from(register)]);
-                        self.cta.synchronize_block(dispatch.warp, bit, id, count)?;
-                    }
-                    Instruction::Reconverge(id) => {
-                        self.cta
-                            .synchronize_warp(dispatch.warp, bit, id, dispatch.pc + 1)?;
-                    }
-                    Instruction::BeginCollective { mask, end } => {
-                        let mask = lane.registers[usize::from(mask)];
-                        self.cta.begin_collective(dispatch.warp, bit, mask, end)?;
-                    }
-                    Instruction::EndCollective => {
-                        self.cta
-                            .end_collective(dispatch.warp, bit, dispatch.pc + 1)?;
-                    }
-                    Instruction::SynchronizeWarp => {
-                        self.cta
-                            .wait_for_warp(dispatch.warp, bit, dispatch.pc + 1)?;
-                    }
-                    _ => {
-                        if matches!(
-                            decoded.instruction,
-                            Instruction::StoreGlobal { system: true, .. }
-                        ) {
-                            // Make system-scope stores visible before issuing
-                            // another warp instruction, including a peer poll.
-                            self.store_publication = Some(StorePublication::Validate);
+                if lane.enabled(decoded) {
+                    match decoded.instruction {
+                        Instruction::BlockBarrier { id, count } => {
+                            let count = count.map(|register| lane.registers[usize::from(register)]);
+                            self.cta.synchronize_block(dispatch.warp, bit, id, count)?;
                         }
-                        if lane.execute(
-                            decoded,
-                            (self.block, thread as u32),
-                            &self.constants,
-                            memory,
-                            &mut self.writes,
-                            &mut self.cta.shared,
-                        )? {
-                            self.cta.exit(dispatch.warp, bit)?;
+                        Instruction::Reconverge(id) => {
+                            self.cta
+                                .synchronize_warp(dispatch.warp, bit, id, dispatch.pc + 1)?;
+                        }
+                        Instruction::BeginCollective { mask, end } => {
+                            let mask = lane.registers[usize::from(mask)];
+                            self.cta.begin_collective(dispatch.warp, bit, mask, end)?;
+                        }
+                        Instruction::EndCollective => {
+                            self.cta
+                                .end_collective(dispatch.warp, bit, dispatch.pc + 1)?;
+                        }
+                        Instruction::SynchronizeWarp => {
+                            self.cta
+                                .wait_for_warp(dispatch.warp, bit, dispatch.pc + 1)?;
+                        }
+                        _ => {
+                            if matches!(
+                                decoded.instruction,
+                                Instruction::StoreGlobal { system: true, .. }
+                            ) {
+                                // Make system-scope stores visible before issuing
+                                // another warp instruction, including a peer poll.
+                                self.store_publication = Some(StorePublication::Validate);
+                            }
+                            if lane.execute(
+                                decoded,
+                                (self.block, thread as u32),
+                                &self.constants,
+                                memory,
+                                &mut self.writes,
+                                &mut self.cta.shared,
+                            )? {
+                                self.cta.exit(dispatch.warp, bit)?;
+                            }
                         }
                     }
                 }
+            }
+            if dispatch.lanes != 0 {
+                self.dispatch = Some((dispatch, decoded));
             }
             if self.cta.is_done() {
                 self.block += 1;
