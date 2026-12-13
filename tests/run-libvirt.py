@@ -76,7 +76,12 @@ def prepare_seed(work, script, arguments, extra_files=(), seed_files=(), *,
     command = shlex.join(["sh", script_path, *arguments])
     mirror = [{"arches": ["default"], "uri": UBUNTU_ARCHIVE}]
     config = {
-        "apt": {"primary": mirror, "security": mirror},
+        "apt": {
+            "primary": mirror,
+            "security": mirror,
+            # Avoid the IPv6 Ubuntu mirror timeouts observed on CI runners.
+            "conf": 'Acquire::ForceIPv4 "true";\n',
+        },
         "write_files": [
             {"path": f"/root/{file}", "content": (ROOT / "tests" / file).read_text()}
             for file in (script, *extra_files)
