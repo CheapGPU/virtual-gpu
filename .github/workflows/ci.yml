@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       vfio_passthrough:
-        description: Also run the nested VFIO passthrough tests
+        description: Also run the configurable PCI fixture's nested passthrough test
         type: boolean
         default: false
 
@@ -33,8 +33,9 @@ jobs:
             nccl_ranks: '4'
           - model: hgx-b300
             nccl_ranks: '8'
-    # The four- and eight-rank cases allow ten more minutes for NCCL (#56).
-    timeout-minutes: ${{ matrix.nccl_ranks && 40 || 30 }}
+    # GB202 boots both direct and nested stock-driver scenarios. The four-
+    # and eight-rank cases keep the extra NCCL time from #56.
+    timeout-minutes: ${{ matrix.model == 'gb202' && 50 || matrix.nccl_ranks && 40 || 30 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -71,8 +72,8 @@ jobs:
         with:
           profile: vfio-passthrough
           model: pci
-      - name: Test GB202 PCI resources in the inner guest
-        if: matrix.model == 'gb202' && github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough
+      - name: Test GB202 VFIO assignment and CUDA in the inner guest
+        if: matrix.model == 'gb202'
         uses: ./
         with:
           profile: vfio-passthrough

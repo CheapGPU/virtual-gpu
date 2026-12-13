@@ -36,12 +36,12 @@ runs NCCL AllReduce with two ranks on `hgx-b200` and `hgx-b300`.
 The `vfio-passthrough` profile uses Linux VFIO and libvirt in an outer VM to
 assign a device to an inner VM. Both models check PCI identity and IRQ
 assignment in the inner guest, release and reattachment, and rejection of a
-shared IOMMU group. The repository's CI workflow runs these checks with its
-`vfio_passthrough` input.
+shared IOMMU group. CI runs the GB202 case on pushes and pull requests. Run
+the configurable PCI fixture via the workflow's `vfio_passthrough` input.
 
-| Model | Virtual hardware | PCI coverage |
+| Model | Virtual hardware | Inner-guest checks |
 | --- | --- | --- |
-| `gb202` | RTX 5090 PCI layout | Inner-guest BAR sizes and flags |
+| `gb202` | RTX 5090 with emulated VT-d | BAR sizes and flags, stock NVIDIA driver, CUDA vector addition, and device-to-device copies |
 | `pci` | Configurable PCI fixture | Selected vendor ID, device ID, and class code |
 
 ## Run locally
@@ -60,7 +60,7 @@ The smoke test checks the Ubuntu image against its pinned checksum. The VM
 installs packages from the Ubuntu Azure HTTPS archive. Add `--model` with a
 value from the [support matrix](#support-matrix) to select a test.
 For a nested test, use `--profile vfio-passthrough --model gb202` for the
-RTX 5090 layout, or `--profile vfio-passthrough --model pci` for the
+RTX 5090 driver and CUDA test, or `--profile vfio-passthrough --model pci` for the
 configurable PCI fixture.
 Use `--vendor`, `--device`, and `--class-code` with that fixture.
 
