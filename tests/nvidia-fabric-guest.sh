@@ -35,15 +35,8 @@ case "$model" in
             gpu_name='NVIDIA B200'
             ready=HGX_B200_FABRIC_READY
         fi
-        apt-get install -qy --no-install-recommends curl infiniband-diags
-        nvlsm_package=nvlsm_2025.12.211-1_amd64.deb
-        nvlsm_sha=a1986f8f6ab8e5bf3ad0128b3757789761a8c63aadc7a918013414f33e80577e
-        nvlsm_deb=$(mktemp)
-        curl -fsSL --retry 2 -o "$nvlsm_deb" \
-            "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2604/x86_64/$nvlsm_package"
-        printf '%s  %s\n' "$nvlsm_sha" "$nvlsm_deb" | sha256sum --check
-        dpkg-deb -x "$nvlsm_deb" /
-        rm "$nvlsm_deb"
+        apt-get install -qy --no-install-recommends infiniband-diags
+        sh /root/install-nvlsm-guest.sh
         modprobe mlx5_ib
         modprobe ib_umad
         udevadm settle --timeout=15
