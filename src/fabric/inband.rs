@@ -70,7 +70,7 @@ fn pending_groups(ports: u64) -> u16 {
 
 impl GpuEndpoint {
     pub(crate) fn attach_framebuffer(&self, framebuffer: Arc<File>) {
-        if matches!(self.board.layout, Hgx::B200) {
+        if matches!(self.board.layout, Hgx::B200 | Hgx::B300) {
             self.board.inband_gpus[usize::from(self.module)]
                 .lock()
                 .unwrap()
@@ -415,7 +415,14 @@ mod tests {
 
     #[test]
     fn peer_reads_follow_the_registered_vram_window() {
-        let board = Arc::new(HgxFabric::new(Hgx::B200));
+        for layout in [Hgx::B200, Hgx::B300] {
+            check_peer_window(layout);
+        }
+    }
+
+    fn check_peer_window(layout: Hgx) {
+        let board = Arc::new(HgxFabric::new(layout));
+        let framebuffer_size = layout.gpu_model().usable_framebuffer_bytes();
         board.switch(0).set_ready(true);
         let source = board.gpu(0);
         let target = board.gpu(1);
@@ -426,9 +433,7 @@ mod tests {
         {
             let framebuffer =
                 File::from(memfd_create("hgx-peer-test", MemfdFlags::CLOEXEC).unwrap());
-            framebuffer
-                .set_len(Hgx::B200.gpu_model().usable_framebuffer_bytes())
-                .unwrap();
+            framebuffer.set_len(framebuffer_size).unwrap();
             framebuffer.write_all_at(&[index as u8], 0).unwrap();
             gpu.attach_framebuffer(Arc::new(framebuffer));
             gpu.enable_links(GPU_LINK_MASK);
@@ -458,11 +463,7 @@ mod tests {
         source.set_active_peer_ids(1);
         assert_eq!(read(0, target_base).unwrap(), 1);
         assert!(read(1, target_base).is_err());
-        assert!(read(
-            0,
-            target_base + Hgx::B200.gpu_model().usable_framebuffer_bytes()
-        )
-        .is_err());
+        assert!(read(0, target_base + framebuffer_size).is_err());
         assert!(read(0, 2 << 39).is_err());
         target.stop_probe();
         assert!(read(0, target_base).is_err());

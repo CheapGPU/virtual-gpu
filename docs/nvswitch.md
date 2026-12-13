@@ -65,15 +65,19 @@ its Fabric Manager plugin. The test requires eight distinct GPUs of the
 selected type reporting fabric state `Completed` and status `Success` in
 `nvidia-smi`. Set `model` to `hgx-b200` or `hgx-b300` in the GitHub Action.
 
-The `hgx-b200` test also enables CUDA peer access and runs a kernel on GPU 1
-that reads directly from a GPU 0 allocation. It checks every element of the
-vector-add result in GPU 1 memory for two input patterns. The model supports
-NVLink peer reads within the registered fabric partition.
+Both tests enable CUDA peer access and run a kernel on GPU 1 that reads
+directly from a GPU 0 allocation. They check every element of the vector-add
+result in GPU 1 memory for two input patterns. NVLink peer reads use the
+registered fabric partition.
 
-The same test copies memory from GPU 0 into GPU 1 with `cuMemcpyPeerAsync` on
-a GPU 1 stream. It compares every byte of the destination, including a guard
-after the shorter transfer, and checks the device model's copy-engine trace
-for the NVLink transfers.
+Each test copies memory from GPU 0 into GPU 1 with `cuMemcpyPeerAsync` on a GPU 1
+stream. It compares every byte of the destination, including a guard after
+the shorter transfer, and checks the device model's copy-engine trace.
+
+The guest runs NCCL 2.32.7 on GPU 0 and GPU 1. Both ranks read back 128 integer
+sums from `ncclAllReduce`, and the runner checks the modeled NVLink writes.
+Each GPU has a 1 GiB virtual framebuffer for the stock library's transport
+buffers and the driver's allocations.
 
 For a custom QEMU setup, run `build/virtual-gpu` with `--hgx-b200` or
 `--hgx-b300` and an existing socket directory. Attach `card1.sock` through `card8.sock` as the

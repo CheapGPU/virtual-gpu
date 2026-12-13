@@ -1,6 +1,7 @@
 """Verify the stock NCCL AllReduce results on two GPUs in one HGX guest."""
 
 import ctypes as c
+import sys
 from contextlib import ExitStack
 from time import monotonic
 
@@ -17,7 +18,8 @@ def checked_call(library, name, *args):
         raise RuntimeError(f"{name} returned {status}")
 
 
-def main():
+def main(model):
+    marker = model.replace("-", "_").upper()
     phase_start = monotonic()
 
     def report_phase(phase):
@@ -51,7 +53,7 @@ def main():
     count = c.c_int()
     driver("cuDeviceGetCount", c.byref(count))
     if count.value != 8:
-        raise RuntimeError(f"Expected eight B200 devices, got {count.value}")
+        raise RuntimeError(f"Expected eight CUDA devices on {model}, got {count.value}")
     devices = (c.c_int * RANKS)()
     for ordinal in range(RANKS):
         device = c.c_int()
@@ -104,7 +106,7 @@ def main():
             registrations.append((context, c.c_void_p(comm), send, receive, stream))
 
         report_phase("BUFFER_SETUP")
-        print("HGX_B200_NCCL_ALLREDUCE_START")
+        print(f"{marker}_NCCL_ALLREDUCE_START")
         collective("ncclGroupStart")
         for context, comm, send, receive, stream in registrations:
             driver("cuCtxSetCurrent", context)
@@ -125,8 +127,8 @@ def main():
         report_phase("ALLREDUCE_READBACK")
 
     report_phase("CLEANUP")
-    print("HGX_B200_NCCL_ALLREDUCE_READY")
+    print(f"{marker}_NCCL_ALLREDUCE_READY")
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1])

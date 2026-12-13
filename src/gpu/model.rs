@@ -15,7 +15,7 @@ impl Model {
         match self {
             // Stock NCCL can open 32 channels with 10 MiB buffers per direction.
             // Leave space for driver allocations and the reserved GSP area.
-            Self::Gb100 => 1024 * 1024 * 1024,
+            Self::Gb100 | Self::Gb110 => 1024 * 1024 * 1024,
             _ => NVIDIA_FRAMEBUFFER_SIZE,
         }
     }

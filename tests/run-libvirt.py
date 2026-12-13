@@ -104,7 +104,7 @@ def prepare_disks(work, image, script, arguments, extra_files=(), seed_files=())
 
 def run(work, image, gpu_binary, identity, model, driver):
     hgx = HGX_MODELS.get(model)
-    peer_test = model == "hgx-b200"
+    peer_test = model in ("hgx-b200", "hgx-b300")
     if hgx is not None:
         extra_files = ("nvidia-cuda-guest.py", "nvidia-nccl-guest.py") if peer_test else ()
         seed_files = (fetch_nccl_package(work),) if peer_test else ()
@@ -215,7 +215,8 @@ def run(work, image, gpu_binary, identity, model, driver):
             peer_bytes = sum(map(int, peer_writes))
             if peer_bytes < 2 * 128 * 4:
                 raise RuntimeError(f"NCCL AllReduce recorded only {peer_bytes} NVLink write bytes")
-            print(f"HGX B200 NCCL AllReduce recorded {peer_bytes} NVLink write bytes")
+            board = model.replace("-", " ").upper()
+            print(f"{board} NCCL AllReduce recorded {peer_bytes} NVLink write bytes")
 
 
 def main():
