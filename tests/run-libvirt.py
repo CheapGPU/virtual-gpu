@@ -3,7 +3,6 @@
 
 import argparse
 import contextlib
-import hashlib
 import json
 import os
 import pathlib
@@ -18,9 +17,6 @@ from collections import Counter
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 UBUNTU_ARCHIVE = "https://azure.archive.ubuntu.com/ubuntu"
-NCCL_ARCHIVE = "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2604/x86_64"
-NCCL_PACKAGE = "libnccl2_2.32.7-1+cuda13.5_amd64.deb"
-NCCL_SHA256 = "0324a2fc8ed1b29b3bbdcd3751011f3ef52d9066766823240f1e358a8b801531"
 HGX_MODELS = {
     "hgx-h100": (12, "6144M"),
     "hgx-b200": (10, "8192M"),
@@ -53,21 +49,6 @@ def start_device(stack, work, gpu_binary, sockets, arguments, stderr=None, env=N
         if process.poll() is not None or time.monotonic() >= deadline:
             raise RuntimeError(f"device process did not open {', '.join(sockets)}")
         time.sleep(0.05)
-
-
-def fetch_nccl_package(work):
-    # Fetch the large package on the runner. The hosted guest's virtio
-    # network transmit queue timed out while downloading it.
-    package = work / "nccl.deb"
-    print(f"Downloading {NCCL_PACKAGE}", flush=True)
-    subprocess.run(
-        ["curl", "-fsSL", "--retry", "2", "-o", package, f"{NCCL_ARCHIVE}/{NCCL_PACKAGE}"],
-        check=True,
-    )
-    with package.open("rb") as handle:
-        if hashlib.file_digest(handle, "sha256").hexdigest() != NCCL_SHA256:
-            raise RuntimeError(f"Unexpected SHA-256 for {NCCL_PACKAGE}")
-    return package.name
 
 
 def prepare_seed(work, script, arguments, extra_files=(), seed_files=(), *,
@@ -122,11 +103,10 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks):
     extended_nccl = hgx is not None and nccl_ranks > 2
     if hgx is not None:
         extra_files = ("nvidia-cuda-guest.py", "nvidia-nccl-guest.py")
-        seed_files = (fetch_nccl_package(work),)
         nccl_seconds = 1200 if extended_nccl else 600
         prepare_disks(
             work, image, "nvidia-fabric-guest.sh",
-            [model, str(nccl_ranks), str(nccl_seconds)], extra_files, seed_files,
+            [model, str(nccl_ranks), str(nccl_seconds)], extra_files,
         )
     elif model == "cx7-bridge":
         prepare_disks(work, image, "cx7-bridge-guest.sh", [])
@@ -280,8 +260,9 @@ def report_failure(console, args, error):
         f"{prefix}_FABRIC_READY": "Fabric Manager ready",
         "CUDA_PEER_TEST_START": "CUDA peer test",
         f"{prefix}_CUDA_PEER_READY": "CUDA peer transfers verified",
-        "NCCL_PACKAGE_EXTRACT_START": "NCCL package extraction",
-        "NCCL_PACKAGE_EXTRACT_READY": "NCCL package extracted",
+        "NCCL_PACKAGE_DOWNLOAD_START": "NCCL package download and verification",
+        "NCCL_PACKAGE_INSTALL_START": "NCCL package installation",
+        "NCCL_PACKAGE_INSTALL_READY": "NCCL package installed",
         "NCCL_CUDA_DISCOVERY_START": "NCCL CUDA discovery",
         "NCCL_PHASE_CUDA_DISCOVERY_SECONDS": "NCCL CUDA context setup",
         "NCCL_COMM_INIT_START": "NCCL communicator initialization",

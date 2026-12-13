@@ -89,13 +89,16 @@ while remaining=$((deadline - $(date +%s))) && [ "$remaining" -gt 0 ]; do
         # before Python exited. Allow 120 s for CUDA discovery, testing, and exit.
         printf '%s\n' CUDA_PEER_TEST_START
         timeout --verbose --kill-after=5 120 python3 -u /root/nvidia-cuda-guest.py "$model"
-        seed=/run/virtual-gpu-seed
-        mkdir -p "$seed"
-        mount -t iso9660 -o ro LABEL=cidata "$seed"
-        printf '%s\n' NCCL_PACKAGE_EXTRACT_START
-        dpkg-deb -x "$seed/nccl.deb" /
-        umount "$seed"
-        printf '%s\n' NCCL_PACKAGE_EXTRACT_READY
+        nccl_package=libnccl2_2.32.7-1+cuda13.5_amd64.deb
+        nccl_deb="/var/tmp/$nccl_package"
+        printf '%s\n' NCCL_PACKAGE_DOWNLOAD_START
+        /usr/lib/apt/apt-helper download-file \
+            "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2604/x86_64/$nccl_package" \
+            "$nccl_deb" SHA256:0324a2fc8ed1b29b3bbdcd3751011f3ef52d9066766823240f1e358a8b801531
+        printf '%s\n' NCCL_PACKAGE_INSTALL_START
+        apt-get install -qy --no-install-recommends "$nccl_deb"
+        rm "$nccl_deb"
+        printf '%s\n' NCCL_PACKAGE_INSTALL_READY
         timeout --verbose --kill-after=5 "$3" python3 -u /root/nvidia-nccl-guest.py "$model" "$2"
         printf '%s\n' NCCL_PROCESS_EXITED
         exit 0
