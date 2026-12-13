@@ -76,6 +76,7 @@ pub(super) enum Instruction {
         input: usize,
         extended: bool,
         uniform: bool,
+        greater_or_equal: bool,
     },
     CompareWideUnsigned {
         left: u8,
@@ -125,6 +126,7 @@ pub(super) enum Instruction {
         low: u8,
         high: u8,
         shift: u32,
+        high_result: bool,
     },
     UniformAnd {
         dst: u8,
@@ -211,6 +213,7 @@ pub(super) enum Instruction {
         third: u8,
         truth: u8,
         predicate: usize,
+        predicate_input: u8,
     },
     PredicateLogic {
         input: [u8; 3],
@@ -238,7 +241,12 @@ pub(super) enum Instruction {
     ShiftRightLow(u8, u8, u8, u8),
     ShiftLeftHighImmediate(u8, u8, u8, u32),
     ShiftRightImmediate(u8, u8, u32),
-    AddUniformRegisters(u8, u8, u8),
+    AddUniformRegisters {
+        dst: u8,
+        left: u8,
+        right: u8,
+        negate_left: bool,
+    },
     AddImmediate(u8, u8, u32),
     AddPredicate(u8, u8, usize, bool),
     ShiftLeftHighRegister(u8, u8, u8, u8),
@@ -273,7 +281,7 @@ pub(super) enum Instruction {
         dst: u8,
         low: u8,
         high: u8,
-        base: u8,
+        base: Addend,
         shift: u32,
         output_high: bool,
         signed: bool,
@@ -326,13 +334,15 @@ impl Instruction {
                     uniform: false,
                 }
             }
-            0x7ab9 if src == 0 && operand & 0x3f == 0 && mode == 0xa00 => Self::LoadConstant {
-                dst,
-                offset: operand >> 6,
-                index: ZERO_REGISTER,
-                width: 8,
-                uniform: true,
-            },
+            0x7ab9 if src == 0 && operand & 0x3f == 0 && matches!(mode, 0x800 | 0xa00) => {
+                Self::LoadConstant {
+                    dst,
+                    offset: operand >> 6,
+                    index: ZERO_REGISTER,
+                    width: if mode == 0xa00 { 8 } else { 4 },
+                    uniform: true,
+                }
+            }
             0x77ac if src == ZERO_REGISTER && operand & 0x1f == 0 => {
                 let width = match mode {
                     0x0800_0800 => 4,
@@ -377,8 +387,8 @@ impl Instruction {
             {
                 Self::Move(dst, mode as u8)
             }
-            // HFMA2 Rdst, -RZ, RZ, 0, 0 clears both halves of Rdst.
-            0x7431 if src == ZERO_REGISTER && operand <= 0x7ff && mode == 0x1ff => {
+            // These HFMA2 forms add literal halves to a product of zero operands.
+            0x7431 | 0x7435 if src == ZERO_REGISTER && operand <= 0x7ff && mode == 0x1ff => {
                 Self::MoveImmediate(dst, operand)
             }
             0x7824 if mode & !0xff == 0x078e_0000 => Self::MultiplyAdd {
@@ -466,11 +476,14 @@ impl Instruction {
                     input: ((mode >> 4) & 7) as usize,
                     extended: mode & 0x100 != 0,
                     uniform: false,
+                    greater_or_equal: true,
                 }
             }
             0x728c
-                if matches!(mode & !0x000e_0070, 0x0bf0_1000 | 0x0bf0_1100)
-                    && dst == 0
+                if matches!(
+                    mode & !0x000e_0070,
+                    0x0bf0_1000 | 0x0bf0_1100 | 0x0bf0_6000 | 0x0bf0_6100
+                ) && dst == 0
                     && operand < 64
                     && (src < 64 || src == ZERO_REGISTER) =>
             {
@@ -481,6 +494,7 @@ impl Instruction {
                     input: ((mode >> 4) & 7) as usize,
                     extended: mode & 0x100 != 0,
                     uniform: true,
+                    greater_or_equal: mode & 0x4000 != 0,
                 }
             }
             0x7c0c if mode == 0x0bf1_6070 && dst == 0 && operand < 64 => {
@@ -570,19 +584,27 @@ impl Instruction {
                     extended: mode == 0x087f_e4ff,
                 }
             }
-            0x7899 if dst < 64 && src < 64 && operand < 32 && mode & !0x3f == 0x0800_1200 => {
+            0x7899
+                if dst < 64
+                    && src < 64
+                    && operand < 32
+                    && matches!(mode & !0x3f, 0x0800_1200 | 0x0801_1600) =>
+            {
                 Self::UniformFunnelShiftRight {
                     dst,
                     low: src,
                     high: (mode & 0x3f) as u8,
                     shift: operand,
+                    high_result: mode & 0x400 != 0,
                 }
             }
-            0x7892 if dst < 64 && src < 64 && mode == 0x0f8e_c0ff => Self::UniformAnd {
-                dst,
-                src,
-                mask: operand,
-            },
+            0x7892 if dst < 64 && src < 64 && matches!(mode, 0x0f8e_c03f | 0x0f8e_c0ff) => {
+                Self::UniformAnd {
+                    dst,
+                    src,
+                    mask: operand,
+                }
+            }
             0x7287
                 if dst < 64
                     && src < 64
@@ -700,12 +722,16 @@ impl Instruction {
             }
             0x7882 if mode == 0 && src == 0 && dst < 64 => Self::MoveUniformImmediate(dst, operand),
             0x7819 if mode == 0x6ff && operand < 32 => Self::ShiftLeft(dst, src, operand as u8),
-            0x7291 if mode & !(31 << 11) == 0x0f8e_00ff && dst < 64 && src < 64 && operand < 64 => {
+            0x7291
+                if matches!(mode & !(31 << 11), 0x0f8e_003f | 0x0f8e_00ff)
+                    && dst < 64
+                    && src < 64
+                    && operand < 64 =>
+            {
+                // Hopper and Blackwell emit different encodings for the same ULEA form.
                 Self::UniformAddressAdd(dst, src, operand as u8, (mode >> 11) & 31)
             }
-            0x7812 | 0x7212
-                if (opcode == 0x7812 || operand < 256) && mode & !0x000e_ffff == 0x0780_0000 =>
-            {
+            0x7812 | 0x7212 if (opcode == 0x7812 || operand < 256) && mode & !0x078e_ffff == 0 => {
                 Self::Logic {
                     dst,
                     left: src,
@@ -714,6 +740,7 @@ impl Instruction {
                     third: mode as u8,
                     truth: (mode >> 8) as u8,
                     predicate: ((mode >> 17) & 7) as usize,
+                    predicate_input: ((mode >> 23) & 15) as u8,
                 }
             }
             0x781c if src == 0 && operand == 0 && mode & !0x07ff_ffff == 0 => {
@@ -783,8 +810,18 @@ impl Instruction {
             0x7819 if mode & !0xff == 0x0001_1600 && src == ZERO_REGISTER && operand < 32 => {
                 Self::ShiftRightImmediate(dst, mode as u8, operand)
             }
-            0x7290 if mode == 0x0fff_e0ff && dst < 64 && src < 64 && operand < 64 => {
-                Self::AddUniformRegisters(dst, src, operand as u8)
+            0x7290
+                if matches!(mode & !0x100, 0x0fff_e03f | 0x0fff_e0ff)
+                    && dst < 64
+                    && src < 64
+                    && operand < 64 =>
+            {
+                Self::AddUniformRegisters {
+                    dst,
+                    left: src,
+                    right: operand as u8,
+                    negate_left: mode & 0x100 != 0,
+                }
             }
             0x7224
                 if mode & !(0x0380_0000 | 0x8ff) == 0x000e_0600
@@ -868,7 +905,7 @@ impl Instruction {
                     dst,
                     low: src,
                     high: mode as u8,
-                    base: operand as u8,
+                    base: Addend::Register(operand as u8),
                     shift: (mode >> 11) & 31,
                     output_high: mode & 0x10000 != 0,
                     signed: mode & 0x200 != 0,
@@ -880,6 +917,17 @@ impl Instruction {
                     carry_out: ((mode >> 17) & 7) as usize,
                 }
             }
+            0x7811 if mode & !0xf800 == 0x078e_00ff => Self::AddressInteger {
+                dst,
+                low: src,
+                high: ZERO_REGISTER,
+                base: Addend::Immediate(operand),
+                shift: (mode >> 11) & 31,
+                output_high: false,
+                signed: false,
+                carry_in: 15,
+                carry_out: TRUE_PREDICATE,
+            },
             0x7224 if mode & !0xff == 0x078e_0a00 && src == ZERO_REGISTER && operand == 255 => {
                 Self::Negate(dst, mode as u8)
             }
@@ -970,7 +1018,9 @@ impl Instruction {
             },
             0x794d if low >> 16 == 0 && mode == 0x0380_0000 => Self::Exit,
             _ => {
-                log::debug!("Unsupported SASS instruction opcode={opcode:#06x}, mode={mode:#010x}");
+                log::debug!(
+                    "Unsupported SASS instruction opcode={opcode:#06x}, encoding={low:#018x}/{high:#018x}"
+                );
                 return Err(invalid("Unsupported shader instruction"));
             }
         };
