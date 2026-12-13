@@ -26,7 +26,6 @@ HGX_MODELS = {
     "hgx-b300": (10, "8192M"),
 }
 DRIVER_MODELS = ("gb202", "gb100", "gb102", "gh100", "ls10", *HGX_MODELS, "cx7-bridge")
-NCCL_MODELS = ("hgx-b200", "hgx-b300")
 
 
 def pci_hex(value, digits):
@@ -110,15 +109,14 @@ def prepare_disks(work, image, script, arguments, extra_files=(), seed_files=())
 
 def run(work, image, gpu_binary, identity, model, driver, nccl_ranks):
     hgx = HGX_MODELS.get(model)
-    peer_test = model in NCCL_MODELS
     nested_cuda = not driver and model == "gb202"
     # Hosted four- and eight-rank runs reached the 10-minute deadline during
     # communicator initialization. Allow ten more minutes for NCCL and leave
     # the existing time for VM setup and shutdown (#56).
-    extended_nccl = peer_test and nccl_ranks > 2
+    extended_nccl = hgx is not None and nccl_ranks > 2
     if hgx is not None:
-        extra_files = ("nvidia-cuda-guest.py", "nvidia-nccl-guest.py") if peer_test else ()
-        seed_files = (fetch_nccl_package(work),) if peer_test else ()
+        extra_files = ("nvidia-cuda-guest.py", "nvidia-nccl-guest.py")
+        seed_files = (fetch_nccl_package(work),)
         nccl_seconds = 1200 if extended_nccl else 600
         prepare_disks(
             work, image, "nvidia-fabric-guest.sh",
@@ -180,7 +178,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks):
     with contextlib.ExitStack() as stack:
         count = hgx[0] if hgx else 1 if driver else 2
         sockets = [f"card{i}.sock" for i in range(1, count + 1)]
-        if peer_test:
+        if hgx:
             device_console = work / "nvlink-copy.log"
             device_stderr = stack.enter_context(device_console.open("w"))
             env = dict(os.environ)
@@ -194,8 +192,6 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks):
                 stack, work, gpu_binary, sockets, [f"--{model}", "."],
                 stderr=device_stderr, env=env,
             )
-        elif hgx:
-            start_device(stack, work, gpu_binary, sockets, [f"--{model}", "."])
         for i, socket in enumerate(sockets, 1):
             if not hgx:
                 args = [socket, *identity] if model == "pci" else [f"--{model}", socket]
@@ -229,13 +225,13 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks):
                 if serial.wait():
                     raise subprocess.CalledProcessError(serial.returncode, serial.args)
         finally:
-            if peer_test:
+            if hgx:
                 device_transcript = device_console.read_text(errors="replace")
                 print(device_transcript, end="", flush=True)
         transcript = console.read_text(errors="replace")
         if "GPU_VFIO_TEST_RESULT=0" not in transcript.splitlines():
             raise RuntimeError("guest VM did not report a passing result")
-        if peer_test:
+        if hgx:
             guest_copies = re.findall(
                 r"\bCUDA_PEER_COPY_VERIFIED_BYTES=(\d+)$", transcript, re.MULTILINE,
             )
@@ -277,7 +273,7 @@ def main():
     parser.add_argument("--model", choices=(*DRIVER_MODELS, "pci"), default="gb202")
     parser.add_argument(
         "--nccl-ranks", type=int, choices=(2, 4, 8),
-        help="NCCL ranks for an HGX B200 or B300 guest (default: 2)",
+        help="NCCL ranks for an HGX guest (default: 2, H100 supports 2)",
     )
     parser.add_argument("--vendor", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--device", type=lambda x: pci_hex(x, 4))
@@ -288,8 +284,11 @@ def main():
         parser.error("the driver profile requires a stock-driver device model")
     if not driver and args.model not in ("gb202", "pci"):
         parser.error(f"the {args.model} model supports the driver profile")
-    if args.nccl_ranks is not None and args.model not in NCCL_MODELS:
-        parser.error("--nccl-ranks requires hgx-b200 or hgx-b300")
+    if args.nccl_ranks is not None:
+        if args.model not in HGX_MODELS:
+            parser.error("--nccl-ranks requires an HGX model")
+        if args.model == "hgx-h100" and args.nccl_ranks != 2:
+            parser.error("hgx-h100 supports two NCCL ranks")
     if args.model != "pci" and any((args.vendor, args.device, args.class_code)):
         parser.error(f"the {args.model} model supplies its own PCI identity")
     identity = (["10de", "2b85", "030000"] if args.model == "gb202" else

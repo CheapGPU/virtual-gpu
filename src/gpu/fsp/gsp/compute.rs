@@ -204,13 +204,13 @@ impl Qmd {
     }
 
     fn single_cta_gpc_cluster(&self) -> bool {
-        // QMD v4.1 encodes GPC cluster dimensions and extended dimensions.
-        // A 1×1×1 cluster has the same execution geometry as an ordinary CTA.
-        self.layout.version == QMD_4_1.version
+        // Hopper QMD v4.0 and Blackwell QMD v4.1 have the same GPC cluster
+        // dimensions. A 1×1×1 cluster executes like an ordinary CTA.
+        (self.layout.version == QMD_4_0.version || self.layout.version == QMD_4_1.version)
             && [2144, 2152, 2160]
                 .iter()
                 .all(|&first| self.bits(first, 6) == 1)
-            && self.bits(2168, 8) == 0
+            && (self.layout.version != QMD_4_1.version || self.bits(2168, 8) == 0)
     }
 
     fn prepare_ctas(&self, memory: &Memory) -> io::Result<sass::Grid> {
@@ -477,30 +477,30 @@ mod tests {
 
     #[test]
     fn resumable_shader_validates_and_orders_stores_and_releases() {
+        for model in [Model::Gh100, Model::Gb110] {
+            check_resumable_shader(model);
+        }
+    }
+
+    fn check_resumable_shader(model: Model) {
         let backing = 0x20_0000;
         let framebuffer = File::from(memfd_create("gpu-qmd", MemfdFlags::CLOEXEC).unwrap());
         framebuffer
             .set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE)
             .unwrap();
-        let bar = Bar2::new(framebuffer, Model::Gb110);
+        let bar = Bar2::new(framebuffer, model);
         let dma = DmaMappings::default();
         let directory = VirtualDirectory::new(0x1000, false, 21);
         bar.write_framebuffer(0x1000, &(backing | 1u64).to_le_bytes())
             .unwrap();
-        let memory = Memory {
-            bar: &bar,
-            directory,
-            dma: &dma,
-            sass_version: 0xa3,
-            layout: &QMD_4_1,
-        };
+        let memory = Memory::new(&bar, directory, &dma, model).unwrap();
 
         let mut qmd = [0; QMD_BYTES];
         put_word(&mut qmd, 0, (GRID_CTA as u32) << 23);
         put_word(&mut qmd, 40, 3); // Release a single word.
         put_word(&mut qmd, 52, 1); // Constant bank zero is valid.
         qmd[67] = memory.sass_version;
-        qmd[72] = QMD_4_1.version;
+        qmd[72] = memory.layout.version;
         put_word(&mut qmd, 80, 0x8000);
         put_word(&mut qmd, 88, 7);
         for offset in [128, 132, 136, 148] {
@@ -539,11 +539,11 @@ mod tests {
         };
         let mut rejected = Execution::scheduled(0x3000);
         assert!(!rejected
-            .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 8)
+            .step(&bar, directory, &dma, model, &mut queue, &mut 8)
             .unwrap());
         assert_eq!(read_word(0x7000), 0);
         assert!(rejected
-            .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 3)
+            .step(&bar, directory, &dma, model, &mut queue, &mut 3)
             .is_err());
         assert_eq!(read_word(0x7000), 0);
         assert_eq!(read_word(0x8000), 0);
@@ -554,7 +554,7 @@ mod tests {
         memory.write(0x3000, &qmd).unwrap();
         assert_eq!(
             Execution::scheduled(0x3000)
-                .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 128)
+                .step(&bar, directory, &dma, model, &mut queue, &mut 128)
                 .unwrap_err()
                 .to_string(),
             "Unsupported QMD grid type"
@@ -566,23 +566,23 @@ mod tests {
         memory.write(0x3000, &qmd).unwrap();
         let mut valid = Execution::scheduled(0x3000);
         assert!(!valid
-            .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 8)
+            .step(&bar, directory, &dma, model, &mut queue, &mut 8)
             .unwrap());
         assert_eq!(read_word(0x7000), 0);
         assert_eq!(read_word(0x8000), 0);
         assert!(!valid
-            .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 2)
+            .step(&bar, directory, &dma, model, &mut queue, &mut 2)
             .unwrap());
         assert_eq!(read_word(0x7000), 0);
         assert_eq!(read_word(0x8000), 0);
         assert!(!valid
-            .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 1)
+            .step(&bar, directory, &dma, model, &mut queue, &mut 1)
             .unwrap());
         assert_eq!(read_word(0x7000), 92);
         assert_eq!(read_word(0x7004), 0);
         assert_eq!(read_word(0x8000), 0);
         assert!(valid
-            .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 1)
+            .step(&bar, directory, &dma, model, &mut queue, &mut 1)
             .unwrap());
         assert_eq!(read_word(0x7000), 92);
         assert_eq!(read_word(0x7004), 93);
@@ -597,20 +597,20 @@ mod tests {
         memory.write(0x8000, &0u32.to_le_bytes()).unwrap();
         let mut visible = Execution::scheduled(0x3000);
         assert!(!visible
-            .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 6)
+            .step(&bar, directory, &dma, model, &mut queue, &mut 6)
             .unwrap());
         assert_eq!(read_word(0x7008), 0);
         assert!(!visible
-            .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 1)
+            .step(&bar, directory, &dma, model, &mut queue, &mut 1)
             .unwrap());
         assert!(!visible
-            .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 2)
+            .step(&bar, directory, &dma, model, &mut queue, &mut 2)
             .unwrap());
         assert_eq!(read_word(0x7008), 92);
         assert_eq!(read_word(0x700c), 0);
         assert_eq!(read_word(0x8000), 0);
         assert!(visible
-            .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 32)
+            .step(&bar, directory, &dma, model, &mut queue, &mut 32)
             .unwrap());
         assert_eq!(read_word(0x700c), 93);
         assert_eq!(read_word(0x8000), 7);
@@ -627,7 +627,7 @@ mod tests {
         memory.write(0x8000, &0u32.to_le_bytes()).unwrap();
         let mut atomic = Execution::scheduled(0x3000);
         assert!(atomic
-            .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 32)
+            .step(&bar, directory, &dma, model, &mut queue, &mut 32)
             .unwrap());
         assert_eq!(read_word(0x7010), 185);
         assert_eq!(read_word(0x8000), 7);
@@ -653,7 +653,7 @@ mod tests {
             .write(0x6008, &0x0000_0009_0000_0005u64.to_le_bytes())
             .unwrap();
         assert!(Execution::scheduled(0x3000)
-            .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 32)
+            .step(&bar, directory, &dma, model, &mut queue, &mut 32)
             .unwrap());
         assert_eq!(read_word(0x7020), 11);
 
@@ -678,18 +678,18 @@ mod tests {
         memory.write(0x7040, &[0xff; 16]).unwrap();
         let mut batched = Execution::scheduled(0x3000);
         assert!(!batched
-            .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 3)
+            .step(&bar, directory, &dma, model, &mut queue, &mut 3)
             .unwrap());
         assert_eq!(
             batched
-                .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 128)
+                .step(&bar, directory, &dma, model, &mut queue, &mut 128)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::WouldBlock
         );
         assert_eq!(read_word(0x7040), u32::MAX);
         assert!(batched
-            .step(&bar, directory, &dma, Model::Gb110, &mut queue, &mut 128)
+            .step(&bar, directory, &dma, model, &mut queue, &mut 128)
             .unwrap());
         for lane in 0..4 {
             assert_eq!(read_word(0x7040 + 4 * lane), lane as u32);

@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::sync::Arc;
 
-use super::{GpuEndpoint, Hgx, SwitchEndpoint};
+use super::{GpuEndpoint, SwitchEndpoint};
 
 const PACKET_BYTES: usize = 256; // nvlink_inband_drv_header.h transfer size.
 const PROBE_REQ_SIZE: usize = 105;
@@ -35,6 +35,27 @@ struct PeerWindow {
     group: FabricPartition,
     base: u64,
     size: u64,
+}
+
+impl PeerWindow {
+    fn from_probe_response(body: &[u8], framebuffer_size: u64) -> Option<Self> {
+        let body: &[u8; PROBE_RESPONSE_SIZE] = body.try_into().ok()?;
+        // nvlink_inband_gpu_probe_rsp_t contains the fabric partition and GPA range.
+        let base = u64::from_le_bytes(body[38..46].try_into().unwrap());
+        let size = u64::from_le_bytes(body[46..54].try_into().unwrap()).min(framebuffer_size);
+        if size == 0 || base.checked_add(size).is_none() {
+            return None;
+        }
+        Some(Self {
+            group: FabricPartition {
+                cluster: body[20..36].try_into().unwrap(),
+                partition: u16::from_le_bytes(body[36..38].try_into().unwrap()),
+                clique: u32::from_le_bytes(body[74..78].try_into().unwrap()),
+            },
+            base,
+            size,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -70,12 +91,10 @@ fn pending_groups(ports: u64) -> u16 {
 
 impl GpuEndpoint {
     pub(crate) fn attach_framebuffer(&self, framebuffer: Arc<File>) {
-        if matches!(self.board.layout, Hgx::B200 | Hgx::B300) {
-            self.board.inband_gpus[usize::from(self.module)]
-                .lock()
-                .unwrap()
-                .framebuffer = Some(framebuffer);
-        }
+        self.board.inband_gpus[usize::from(self.module)]
+            .lock()
+            .unwrap()
+            .framebuffer = Some(framebuffer);
     }
 
     pub(crate) fn set_active_peer_ids(&self, mask: u32) {
@@ -257,21 +276,10 @@ impl GpuEndpoint {
         probe.outstanding = None;
         probe.nvle_lids = lids;
         if status == 0 && lids.is_some() && probe.framebuffer.is_some() {
-            // The in-band registration response supplies the address span routed by NVLSM.
-            let base = u64::from_le_bytes(body[38..46].try_into().unwrap());
-            let size = u64::from_le_bytes(body[46..54].try_into().unwrap())
-                .min(self.board.layout.gpu_model().usable_framebuffer_bytes());
-            if size != 0 && base.checked_add(size).is_some() {
-                probe.peer_window = Some(PeerWindow {
-                    group: FabricPartition {
-                        cluster: body[20..36].try_into().unwrap(),
-                        partition: u16::from_le_bytes(body[36..38].try_into().unwrap()),
-                        clique: u32::from_le_bytes(body[74..78].try_into().unwrap()),
-                    },
-                    base,
-                    size,
-                });
-            }
+            probe.peer_window = PeerWindow::from_probe_response(
+                body,
+                self.board.layout.gpu_model().usable_framebuffer_bytes(),
+            );
         }
         probe.response = Some(packet);
         true
@@ -370,13 +378,20 @@ impl SwitchEndpoint {
         if probe.outstanding != Some((request_id, self.position, port)) {
             return false;
         }
+        let status = u32::from_le_bytes(wire[10..14].try_into().unwrap());
         log::debug!(
             "Switch {} sent GPU {} a fabric response with status {:#x}",
             self.position + 1,
             module + 1,
-            u32::from_le_bytes(wire[10..14].try_into().unwrap())
+            status
         );
         probe.outstanding = None;
+        if status == 0 && probe.framebuffer.is_some() {
+            probe.peer_window = PeerWindow::from_probe_response(
+                &wire[PROBE_HEADER_SIZE..],
+                self.board.layout.gpu_model().usable_framebuffer_bytes(),
+            );
+        }
         probe.response = Some(wire);
         true
     }
@@ -385,7 +400,7 @@ impl SwitchEndpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fabric::{HgxFabric, GPU_LINK_MASK};
+    use crate::fabric::{Hgx, HgxFabric, GPU_LINK_MASK};
     use rustix::fs::{memfd_create, MemfdFlags};
     use std::os::unix::fs::FileExt;
 
@@ -415,7 +430,7 @@ mod tests {
 
     #[test]
     fn peer_reads_follow_the_registered_vram_window() {
-        for layout in [Hgx::B200, Hgx::B300] {
+        for layout in [Hgx::H100, Hgx::B200, Hgx::B300] {
             check_peer_window(layout);
         }
     }
@@ -443,12 +458,25 @@ mod tests {
             response[38..46].copy_from_slice(&base.to_le_bytes());
             response[46..54].copy_from_slice(&(1u64 << 39).to_le_bytes());
             response[74..78].copy_from_slice(&clique.to_le_bytes());
-            assert!(gpu.receive_managed_probe(
-                gpu.sid(),
-                0,
-                &response,
-                Some((index as u32, 1025 + index as u16))
-            ));
+            if matches!(layout, Hgx::H100) {
+                let switch = board.switch(0);
+                let &(_, port) = layout.ports()[index]
+                    .iter()
+                    .find(|&&(switch, _)| switch == 0)
+                    .unwrap();
+                let mut wire = switch.receive_probe(port).unwrap()[..PROBE_HEADER_SIZE].to_vec();
+                wire[14..16].copy_from_slice(&PROBE_RESPONSE.to_le_bytes());
+                wire[16..20].copy_from_slice(&(PROBE_RESPONSE_SIZE as u32).to_le_bytes());
+                wire.extend_from_slice(&response);
+                assert!(switch.reply_to_probe(port, wire));
+            } else {
+                assert!(gpu.receive_managed_probe(
+                    gpu.sid(),
+                    0,
+                    &response,
+                    Some((index as u32, 1025 + index as u16))
+                ));
+            }
         }
 
         let read = |peer, address| {

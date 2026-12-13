@@ -85,17 +85,15 @@ while remaining=$((deadline - $(date +%s))) && [ "$remaining" -gt 0 ]; do
         END { exit !(NR == 8 && registered == 8) }
     '; then
         printf '%s\n' "$inventory" "$ready 8"
-        if [ "$model" = hgx-b200 ] || [ "$model" = hgx-b300 ]; then
-            timeout --kill-after=5 90 python3 -u /root/nvidia-cuda-guest.py "$model"
-            seed=/run/virtual-gpu-seed
-            mkdir -p "$seed"
-            mount -t iso9660 -o ro LABEL=cidata "$seed"
-            printf '%s\n' NCCL_PACKAGE_EXTRACT_START
-            dpkg-deb -x "$seed/nccl.deb" /
-            umount "$seed"
-            printf '%s\n' NCCL_PACKAGE_EXTRACT_READY
-            timeout --kill-after=5 "$3" python3 -u /root/nvidia-nccl-guest.py "$model" "$2"
-        fi
+        timeout --kill-after=5 90 python3 -u /root/nvidia-cuda-guest.py "$model"
+        seed=/run/virtual-gpu-seed
+        mkdir -p "$seed"
+        mount -t iso9660 -o ro LABEL=cidata "$seed"
+        printf '%s\n' NCCL_PACKAGE_EXTRACT_START
+        dpkg-deb -x "$seed/nccl.deb" /
+        umount "$seed"
+        printf '%s\n' NCCL_PACKAGE_EXTRACT_READY
+        timeout --kill-after=5 "$3" python3 -u /root/nvidia-nccl-guest.py "$model" "$2"
         exit 0
     fi
     sleep 2

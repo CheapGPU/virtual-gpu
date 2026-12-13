@@ -8,7 +8,7 @@ inputs:
     description: Device model (gb202, gb100, gb102, gh100, ls10, hgx-h100, hgx-b200, hgx-b300, cx7-bridge, or pci)
     default: gb202
   nccl-ranks:
-    description: NCCL rank count for hgx-b200 and hgx-b300 (2, 4, or 8)
+    description: NCCL rank count for HGX models (2 on H100, 2, 4, or 8 on B200 and B300)
     default: ''
   vendor-id:
     description: PCI vendor ID as four hex digits for the pci model

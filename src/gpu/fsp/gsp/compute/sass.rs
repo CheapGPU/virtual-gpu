@@ -734,23 +734,19 @@ impl Lane {
                 input,
                 extended,
                 uniform: both_uniform,
+                greater_or_equal,
             } => {
                 let right = uniform[usize::from(right)];
-                if both_uniform {
-                    let left = uniform[usize::from(left)];
-                    uniform_predicates[destination] = if extended {
-                        left < right || (left == right && uniform_predicates[input])
-                    } else {
-                        left < right
-                    };
+                let (left, output) = if both_uniform {
+                    (uniform[usize::from(left)], &mut *uniform_predicates)
                 } else {
-                    let left = registers[usize::from(left)];
-                    predicates[destination] = if extended {
-                        left > right || (left == right && predicates[input])
-                    } else {
-                        left >= right
-                    };
-                }
+                    (registers[usize::from(left)], &mut *predicates)
+                };
+                output[destination] = match left.cmp(&right) {
+                    std::cmp::Ordering::Less => !greater_or_equal,
+                    std::cmp::Ordering::Equal if extended => output[input],
+                    std::cmp::Ordering::Equal | std::cmp::Ordering::Greater => greater_or_equal,
+                };
             }
             Instruction::CompareWideUnsigned { left, right } => {
                 predicates[0] = pair(registers, left)? >= pair(uniform, right)?;
@@ -797,9 +793,11 @@ impl Lane {
                 low,
                 high,
                 shift,
+                high_result,
             } => {
                 let value = u64::from(uniform[usize::from(low)])
                     | (u64::from(uniform[usize::from(high)]) << 32);
+                let shift = if high_result { shift + 32 } else { shift };
                 uniform[usize::from(dst)] = (value >> shift) as u32;
             }
             Instruction::UniformAnd { dst, src, mask } => {
@@ -885,6 +883,7 @@ impl Lane {
                 third,
                 truth,
                 predicate,
+                predicate_input,
             } => {
                 let a = registers[usize::from(left)];
                 let b = if immediate {
@@ -903,7 +902,7 @@ impl Lane {
                     }
                 }
                 registers[usize::from(dst)] = result;
-                predicates[predicate] = result != 0;
+                predicates[predicate] = result != 0 || predicate_value(predicates, predicate_input);
             }
             Instruction::PredicateLogic {
                 input,
@@ -991,9 +990,19 @@ impl Lane {
             Instruction::ShiftRightImmediate(dst, src, shift) => {
                 registers[usize::from(dst)] = registers[usize::from(src)] >> shift
             }
-            Instruction::AddUniformRegisters(dst, left, right) => {
-                uniform[usize::from(dst)] =
-                    uniform[usize::from(left)].wrapping_add(uniform[usize::from(right)]);
+            Instruction::AddUniformRegisters {
+                dst,
+                left,
+                right,
+                negate_left,
+            } => {
+                let left = uniform[usize::from(left)];
+                let left = if negate_left {
+                    left.wrapping_neg()
+                } else {
+                    left
+                };
+                uniform[usize::from(dst)] = left.wrapping_add(uniform[usize::from(right)]);
             }
             Instruction::AddImmediate(dst, src, value) => {
                 registers[usize::from(dst)] = registers[usize::from(src)].wrapping_add(value);
@@ -1022,7 +1031,7 @@ impl Lane {
                     shifted as u32
                 };
                 let result = u64::from(value)
-                    + u64::from(registers[usize::from(base)])
+                    + u64::from(base.value(registers))
                     + u64::from(predicate_value(predicates, carry_in));
                 registers[usize::from(dst)] = result as u32;
                 predicates[carry_out] = result >> 32 != 0;
