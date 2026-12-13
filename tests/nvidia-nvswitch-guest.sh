@@ -2,14 +2,10 @@
 set -eu
 
 export DEBIAN_FRONTEND=noninteractive
-kernel=$(uname -r)
-version=580.196.07
+. /root/nvidia-packages-guest.sh
 
 apt-get update -q
-apt-get install -qy --no-install-recommends "linux-modules-nvidia-580-open-$kernel"
-test "$(modinfo -F version nvidia)" = "$version"
-
-modprobe nvidia
+install_nvidia_driver open
 
 switch=
 for device in /sys/bus/pci/devices/*; do

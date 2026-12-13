@@ -2,10 +2,8 @@
 set -eu
 
 export LC_ALL=C DEBIAN_FRONTEND=noninteractive
+. /root/nvidia-packages-guest.sh
 model=$1
-version=580.196.07
-kernel=$(uname -r)
-package_version="$version-0ubuntu0.26.04.1"
 
 apt-get update -q
 case "$model" in
@@ -14,13 +12,9 @@ case "$model" in
         sh /root/install-nvlsm-guest.sh
         ;;
 esac
-apt-get install -qy --no-install-recommends \
-    "linux-modules-nvidia-580-server-open-$kernel" \
-    "nvidia-utils-580-server=$package_version" \
-    "libnvidia-nscq-580=$package_version"
-
-test "$(modinfo -F version nvidia)" = "$version"
-modprobe nvidia
+install_nvidia_driver server-open \
+    "nvidia-utils-$nvidia_driver_branch-server=$nvidia_package_version" \
+    "libnvidia-nscq-$nvidia_driver_branch=$nvidia_package_version"
 
 case "$model" in
     hgx-h100)
@@ -59,7 +53,7 @@ trap 'rc=$?; if [ "$rc" -ne 0 ]; then report_failure; fi' EXIT
 
 # The package starts Fabric Manager against the prepared driver and fabric devices.
 printf '%s\n' FABRIC_MANAGER_INSTALL_START
-apt-get install -qy --no-install-recommends "nvidia-fabricmanager-580=$package_version"
+apt-get install -qy --no-install-recommends "$nvidia_fabricmanager_package"
 # The first inventory call initializes all eight GSPs. Give it the
 # remaining fabric acceptance window, including on slower runners.
 deadline=$(($(date +%s) + 180))
