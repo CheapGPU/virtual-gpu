@@ -12,8 +12,9 @@ The `driver` test boots one Ubuntu 26.04 VM and installs the stock NVIDIA
 580.196.07 driver. It checks `nvidia-smi -L` for GPU models and opens
 `/dev/nvidia-nvswitch0` for LS10. The [HGX H100](docs/nvswitch.md#hgx-h100)
 and [HGX B200 and B300](docs/nvswitch.md#hgx-b200-and-b300) tests run NVIDIA
-Fabric Manager with eight GPUs in one VM. The `hgx-b200` test also checks a CUDA
-kernel's peer reads and asynchronous copies through the NVLink copy engine.
+Fabric Manager with eight GPUs in one VM. The `hgx-b200` and `hgx-b300` tests also
+check CUDA peer reads, asynchronous NVLink copies, and stock NCCL AllReduce
+between two GPUs in the same guest.
 The [CX7 Bridge test](docs/cx7-bridge.md) uses the stock Linux `mlx5`
 drivers to expose an InfiniBand management port. It checks that the NVIDIA
 Fabric Manager startup precheck recognizes it and that NVLSM discovers and
@@ -63,8 +64,8 @@ Set `model` to choose the device and test.
 | `ls10` | Third-generation NVSwitch | Driver initialization |
 | `cx7-bridge` | ConnectX-7 Bridge | NVLSM discovery and routing |
 | `hgx-h100` | Eight H100 GPUs and four NVSwitches | Fabric Manager registration |
-| `hgx-b200` | Eight B200 GPUs and two NVSwitches | Fabric Manager and NVLSM registration |
-| `hgx-b300` | Eight B300 GPUs and two NVSwitches | Fabric Manager and NVLSM registration |
+| `hgx-b200` | Eight B200 GPUs and two NVSwitches | Fabric Manager and NVLSM registration, CUDA peer access, and two-GPU NCCL AllReduce |
+| `hgx-b300` | Eight B300 GPUs and two NVSwitches | Fabric Manager and NVLSM registration, CUDA peer access, and two-GPU NCCL AllReduce |
 
 ```yaml
 - uses: CheapGPU/virtual-gpu@main

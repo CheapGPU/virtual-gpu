@@ -170,7 +170,8 @@ def copy_peer_memory(call, source_context, destination_context):
             print(f"CUDA_PEER_COPY_VERIFIED_BYTES={length}")
 
 
-def check_peer_access(call, ptx, shared_ptx):
+def check_peer_access(call, ptx, shared_ptx, model):
+    marker = model.replace("-", "_").upper()
     source, destination = c.c_int(), c.c_int()
     call("cuDeviceGet", c.byref(source), 0)
     call("cuDeviceGet", c.byref(destination), 1)
@@ -198,15 +199,16 @@ def check_peer_access(call, ptx, shared_ptx):
         resources.callback(call, "cuCtxDisablePeerAccess", source_context)
         resources.callback(call, "cuCtxSetCurrent", local_context)
         vector_add(call, shared_ptx, shared=True)
-        print("HGX_B200_CUDA_SHARED_MEMORY_READY")
+        print(f"{marker}_CUDA_SHARED_MEMORY_READY")
         vector_add(call, ptx, source_context, local_context)
         copy_peer_memory(call, source_context, local_context)
-    print("HGX_B200_CUDA_PEER_READY")
+    print(f"{marker}_CUDA_PEER_READY")
 
 
 def main(model):
-    peer_test = model == "hgx-b200"
-    board, capability = CUDA_MODELS["gb100" if peer_test else model]
+    peer_devices = {"hgx-b200": "gb100", "hgx-b300": "gb102"}
+    peer_test = model in peer_devices
+    board, capability = CUDA_MODELS[peer_devices.get(model, model)]
     arch = "%d%d" % capability
     ptx = vector_add_ptx(arch)
     driver = c.CDLL("libcuda.so.1")
@@ -225,7 +227,7 @@ def main(model):
     if count.value != expected_count:
         raise RuntimeError(f"Expected {expected_count} CUDA devices, got {count.value}")
     if peer_test:
-        check_peer_access(call, ptx, vector_add_ptx(arch, shared=True))
+        check_peer_access(call, ptx, vector_add_ptx(arch, shared=True), model)
         return
     device = c.c_int()
     call("cuDeviceGet", c.byref(device), 0)

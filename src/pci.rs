@@ -165,7 +165,7 @@ const fn nvidia_bars(framebuffer_bytes: u64) -> [Bar; 3] {
 }
 
 const NVIDIA_BARS: [Bar; 3] = nvidia_bars(NVIDIA_FRAMEBUFFER_SIZE);
-const NVIDIA_B200_BARS: [Bar; 3] = nvidia_bars(Model::Gb100.framebuffer_bytes());
+const NVIDIA_B200_B300_BARS: [Bar; 3] = nvidia_bars(Model::Gb100.framebuffer_bytes());
 
 pub(crate) fn nvidia_bar_sizes(model: Model) -> [u64; 3] {
     nvidia_bars(model.framebuffer_bytes()).map(|bar| bar.len)
@@ -180,7 +180,7 @@ impl Profile {
                 flags: 0,
                 file_backed: true,
             }],
-            Self::Nvidia(Model::Gb100) => &NVIDIA_B200_BARS,
+            Self::Nvidia(Model::Gb100 | Model::Gb110) => &NVIDIA_B200_B300_BARS,
             Self::Nvidia(_) => &NVIDIA_BARS,
             Self::Cx7 => &[Bar {
                 index: 0,

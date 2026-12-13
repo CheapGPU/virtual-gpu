@@ -314,7 +314,7 @@ pub(super) struct State {
 
 impl State {
     fn has_nvlink_copy_engine(&self) -> bool {
-        self.model == Model::Gb100 && self.fabric_endpoint.is_some()
+        matches!(self.model, Model::Gb100 | Model::Gb110) && self.fabric_endpoint.is_some()
     }
 
     pub(super) fn active_peer_ids(&self) -> u32 {
