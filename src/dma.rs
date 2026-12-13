@@ -7,6 +7,7 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::{Arc, Weak};
 
 use rustix::fs::{fcntl_getfl, OFlags};
+use rustix::io::Errno;
 use vfio_user::{DmaMapFlags, DmaUnmapFlags};
 
 #[derive(Clone)]
@@ -51,10 +52,7 @@ impl DmaMappings {
             .next_back()
             .is_some_and(|(_, mapping)| mapping.last >= address)
         {
-            return Err(io::Error::new(
-                ErrorKind::AlreadyExists,
-                "Overlapping DMA mappings",
-            ));
+            return Err(Errno::EXIST.into());
         }
 
         let access = flags & (DmaMapFlags::READ | DmaMapFlags::WRITE);
@@ -340,7 +338,7 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_mappings_cannot_supply_bytes_or_replace_a_registration() {
+    fn unavailable_mappings_cannot_supply_bytes() {
         let file = File::from(memfd_create("guest-memory", MemfdFlags::CLOEXEC).unwrap());
         file.set_len(4096).unwrap();
         let mut dma = DmaMappings::default();
@@ -349,13 +347,29 @@ mod tests {
         let error = dma.read_exact(0x2000, &mut [0; 4]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::PermissionDenied);
 
+        dma.map(DmaMapFlags::READ, 0, 0x3000, 4096, None).unwrap();
+        let error = dma.read_exact(0x3000, &mut [0; 4]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn overlapping_dma_registration_returns_eexist_and_preserves_original_bytes() {
+        let file = File::from(memfd_create("guest-memory", MemfdFlags::CLOEXEC).unwrap());
+        file.set_len(4096).unwrap();
+        file.write_all_at(b"data", 0).unwrap();
+        let mut dma = DmaMappings::default();
+        dma.map(DmaMapFlags::READ, 0, 0x2000, 4096, Some(file))
+            .unwrap();
+
         let error = dma
             .map(DmaMapFlags::READ, 0, 0x1000, 8192, None)
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::AlreadyExists);
-        dma.map(DmaMapFlags::READ, 0, 0x3000, 4096, None).unwrap();
-        let error = dma.read_exact(0x3000, &mut [0; 4]).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert_eq!(error.raw_os_error(), Some(Errno::EXIST.raw_os_error()));
+
+        let mut bytes = [0; 4];
+        dma.read_exact(0x2000, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"data");
     }
 
     #[test]
