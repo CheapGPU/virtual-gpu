@@ -273,7 +273,7 @@ def main():
     parser.add_argument("--model", choices=(*DRIVER_MODELS, "pci"), default="gb202")
     parser.add_argument(
         "--nccl-ranks", type=int, choices=(2, 4, 8),
-        help="NCCL ranks for an HGX guest (default: 2, H100 supports 2)",
+        help="NCCL ranks for an HGX guest (default: 2)",
     )
     parser.add_argument("--vendor", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--device", type=lambda x: pci_hex(x, 4))
@@ -284,11 +284,8 @@ def main():
         parser.error("the driver profile requires a stock-driver device model")
     if not driver and args.model not in ("gb202", "pci"):
         parser.error(f"the {args.model} model supports the driver profile")
-    if args.nccl_ranks is not None:
-        if args.model not in HGX_MODELS:
-            parser.error("--nccl-ranks requires an HGX model")
-        if args.model == "hgx-h100" and args.nccl_ranks != 2:
-            parser.error("hgx-h100 supports two NCCL ranks")
+    if args.nccl_ranks is not None and args.model not in HGX_MODELS:
+        parser.error("--nccl-ranks requires an HGX model")
     if args.model != "pci" and any((args.vendor, args.device, args.class_code)):
         parser.error(f"the {args.model} model supplies its own PCI identity")
     identity = (["10de", "2b85", "030000"] if args.model == "gb202" else

@@ -25,6 +25,10 @@ jobs:
         model: [gb202, gb100, gb102, gh100, ls10, hgx-h100, hgx-b200, hgx-b300, cx7-bridge]
         nccl_ranks: ['']
         include:
+          - model: hgx-h100
+            nccl_ranks: '4'
+          - model: hgx-h100
+            nccl_ranks: '8'
           - model: hgx-b200
             nccl_ranks: '4'
           - model: hgx-b200

@@ -46,10 +46,12 @@ The CUDA test uses two registered GPUs. It verifies a kernel that exchanges
 data through block shared memory, reads a peer allocation over NVLink, and
 compares both asynchronous peer copies against the expected bytes.
 
-The guest also runs NCCL 2.32.7 AllReduce on two GPUs. Each rank checks all
-128 integer sums, and the runner requires modeled NVLink writes from
-both GPUs. Each H100 has a 1 GiB virtual framebuffer for the stock driver's
-allocations and the NCCL peer buffers.
+The guest runs NCCL 2.32.7 AllReduce on two GPUs by default. Set
+`nccl-ranks` in the GitHub Action or `--nccl-ranks` in the smoke test to use
+four or eight ranks. Each rank checks all 128 integer sums, and the runner
+requires modeled NVLink writes from every participating GPU. Each H100 has
+a 2 GiB virtual framebuffer for the stock driver's allocations and the NCCL
+peer buffers.
 
 ## HGX B200 and B300
 
