@@ -12,6 +12,7 @@ import shlex
 import subprocess
 import tempfile
 import time
+from collections import Counter
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -25,6 +26,7 @@ HGX_MODELS = {
     "hgx-b300": (10, "8192M"),
 }
 DRIVER_MODELS = ("gb202", "gb100", "gb102", "gh100", "ls10", *HGX_MODELS, "cx7-bridge")
+NCCL_MODELS = ("hgx-b200", "hgx-b300")
 
 
 def pci_hex(value, digits):
@@ -102,13 +104,21 @@ def prepare_disks(work, image, script, arguments, extra_files=(), seed_files=())
     )
 
 
-def run(work, image, gpu_binary, identity, model, driver):
+def run(work, image, gpu_binary, identity, model, driver, nccl_ranks):
     hgx = HGX_MODELS.get(model)
-    peer_test = model in ("hgx-b200", "hgx-b300")
+    peer_test = model in NCCL_MODELS
+    # Hosted four- and eight-rank runs reached the 10-minute deadline during
+    # communicator initialization. Allow ten more minutes for NCCL and leave
+    # the existing time for VM setup and shutdown (#56).
+    extended_nccl = peer_test and nccl_ranks > 2
     if hgx is not None:
         extra_files = ("nvidia-cuda-guest.py", "nvidia-nccl-guest.py") if peer_test else ()
         seed_files = (fetch_nccl_package(work),) if peer_test else ()
-        prepare_disks(work, image, "nvidia-fabric-guest.sh", [model], extra_files, seed_files)
+        nccl_seconds = 1200 if extended_nccl else 600
+        prepare_disks(
+            work, image, "nvidia-fabric-guest.sh",
+            [model, str(nccl_ranks), str(nccl_seconds)], extra_files, seed_files,
+        )
     elif model == "cx7-bridge":
         prepare_disks(work, image, "cx7-bridge-guest.sh", [])
     elif model == "ls10":
@@ -176,6 +186,8 @@ def run(work, image, gpu_binary, identity, model, driver):
         # The 76 MB firmware download took over seven minutes on a hosted
         # runner. Allow time to download all 145 MB and initialize the driver.
         timeout_seconds = 20 * 60 if driver else 12 * 60
+        if extended_nccl:
+            timeout_seconds += 10 * 60
         try:
             with subprocess.Popen(["tee", console], stdin=subprocess.PIPE) as serial:
                 try:
@@ -207,16 +219,23 @@ def run(work, image, gpu_binary, identity, model, driver):
             ranks = re.findall(
                 r"\bNCCL_ALLREDUCE_RANK_(\d+)_ELEMENTS=(\d+)$", transcript, re.MULTILINE,
             )
-            if ranks != [("0", "128"), ("1", "128")]:
-                raise RuntimeError(f"Expected both NCCL ranks to verify 128 results, got {ranks}")
-            peer_writes = re.findall(
-                r"\bNVLINK_WRITE_BYTES=(\d+)$", device_transcript, re.MULTILINE,
-            )
-            peer_bytes = sum(map(int, peer_writes))
-            if peer_bytes < 2 * 128 * 4:
-                raise RuntimeError(f"NCCL AllReduce recorded only {peer_bytes} NVLink write bytes")
+            if ranks != [(str(rank), "128") for rank in range(nccl_ranks)]:
+                raise RuntimeError(
+                    f"Expected {nccl_ranks} NCCL ranks to verify 128 results, got {ranks}"
+                )
+            peer_bytes = Counter()
+            for gpu, count in re.findall(
+                r"\bNVLINK_WRITE_GPU=(\d+) NVLINK_WRITE_BYTES=(\d+)$",
+                device_transcript, re.MULTILINE,
+            ):
+                peer_bytes[int(gpu)] += int(count)
+            if set(peer_bytes) != set(range(nccl_ranks)) or not all(peer_bytes.values()):
+                raise RuntimeError(f"Expected NVLink writes from every NCCL GPU, got {dict(peer_bytes)}")
+            total_bytes = sum(peer_bytes.values())
+            if total_bytes < nccl_ranks * 128 * 4:
+                raise RuntimeError(f"NCCL AllReduce recorded only {total_bytes} NVLink write bytes")
             board = model.replace("-", " ").upper()
-            print(f"{board} NCCL AllReduce recorded {peer_bytes} NVLink write bytes")
+            print(f"{board} {nccl_ranks}-rank NCCL AllReduce recorded {total_bytes} NVLink write bytes")
 
 
 def main():
@@ -226,6 +245,10 @@ def main():
                         help="path to the virtual-gpu executable")
     parser.add_argument("--profile", choices=("driver", "vfio-passthrough"), default="driver")
     parser.add_argument("--model", choices=(*DRIVER_MODELS, "pci"), default="gb202")
+    parser.add_argument(
+        "--nccl-ranks", type=int, choices=(2, 4, 8),
+        help="NCCL ranks for an HGX B200 or B300 guest (default: 2)",
+    )
     parser.add_argument("--vendor", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--device", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--class-code", type=lambda x: pci_hex(x, 6))
@@ -235,6 +258,8 @@ def main():
         parser.error("the driver profile requires a stock-driver device model")
     if not driver and args.model not in ("gb202", "pci"):
         parser.error(f"the {args.model} model supports the driver profile")
+    if args.nccl_ranks is not None and args.model not in NCCL_MODELS:
+        parser.error("--nccl-ranks requires hgx-b200 or hgx-b300")
     if args.model != "pci" and any((args.vendor, args.device, args.class_code)):
         parser.error(f"the {args.model} model supplies its own PCI identity")
     identity = (["10de", "2b85", "030000"] if args.model == "gb202" else
@@ -243,7 +268,7 @@ def main():
     gpu_binary = args.gpu_binary.resolve(strict=True)
     scratch = ROOT / ".work"
     with tempfile.TemporaryDirectory(prefix="vm-", dir=scratch) as tmp:
-        run(pathlib.Path(tmp), image, gpu_binary, identity, args.model, driver)
+        run(pathlib.Path(tmp), image, gpu_binary, identity, args.model, driver, args.nccl_ranks or 2)
 
 
 if __name__ == "__main__":

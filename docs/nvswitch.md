@@ -74,10 +74,13 @@ Each test copies memory from GPU 0 into GPU 1 with `cuMemcpyPeerAsync` on a GPU 
 stream. It compares every byte of the destination, including a guard after
 the shorter transfer, and checks the device model's copy-engine trace.
 
-The guest runs NCCL 2.32.7 on GPU 0 and GPU 1. Both ranks read back 128 integer
-sums from `ncclAllReduce`, and the runner checks the modeled NVLink writes.
-Each GPU has a 1 GiB virtual framebuffer for the stock library's transport
-buffers and the driver's allocations.
+The guest runs NCCL 2.32.7 on two GPUs by default. Select four or eight ranks
+with the GitHub Action's `nccl-ranks` input or the smoke test's `--nccl-ranks`
+option. Each rank submits different inputs to `ncclAllReduce` and verifies
+all 128 returned integer sums. The runner also checks for modeled NVLink
+writes from every participating GPU. Each GPU has a 2 GiB virtual
+framebuffer for the stock library's transport buffers and the driver's
+allocations.
 
 For a custom QEMU setup, run `build/virtual-gpu` with `--hgx-b200` or
 `--hgx-b300` and an existing socket directory. Attach `card1.sock` through `card8.sock` as the
