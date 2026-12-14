@@ -213,6 +213,12 @@ impl Grid {
                     lane_memory.local_loads = Some((address, bytes));
                 }
             }
+            let inputs = DispatchInputs {
+                instruction: &decoded.instruction,
+                constants: &self.constants,
+                memory: &lane_memory,
+                block: self.block,
+            };
             let mut yielded = false;
             for _ in 0..count {
                 let lane_index = dispatch.lanes.trailing_zeros();
@@ -295,10 +301,8 @@ impl Grid {
                                 self.store_publication = Some(StorePublication::Validate);
                             }
                             lane.execute(
-                                &decoded,
-                                (self.block, thread as u32),
-                                &self.constants,
-                                &lane_memory,
+                                &inputs,
+                                thread as u32,
                                 &mut self.writes,
                                 &mut self.cta.shared,
                             )?;
@@ -702,6 +706,13 @@ impl StagedWrites {
     }
 }
 
+struct DispatchInputs<'a> {
+    instruction: &'a Instruction,
+    constants: &'a [u8],
+    memory: &'a Memory<'a>,
+    block: u32,
+}
+
 struct Lane {
     pc: usize,
     remaining: usize,
@@ -884,10 +895,8 @@ impl Lane {
 
     fn execute(
         &mut self,
-        decoded: &Decoded,
-        (block, thread): (u32, u32),
-        constant: &[u8],
-        memory: &Memory,
+        inputs: &DispatchInputs<'_>,
+        thread: u32,
         writes: &mut StagedWrites,
         shared: &mut [u8],
     ) -> io::Result<()> {
@@ -895,7 +904,7 @@ impl Lane {
         let uniform = &mut self.uniform;
         let predicates = &mut self.predicates;
         let uniform_predicates = &mut self.uniform_predicates;
-        match decoded.instruction {
+        match *inputs.instruction {
             Instruction::LoadConstant {
                 dst,
                 offset,
@@ -910,7 +919,7 @@ impl Lane {
                 }
                 for (register, bytes) in uniform[start..start + words]
                     .iter_mut()
-                    .zip(constant_bytes(constant, offset, width)?.chunks_exact(4))
+                    .zip(constant_bytes(inputs.constants, offset, width)?.chunks_exact(4))
                 {
                     *register = u32::from_le_bytes(bytes.try_into().unwrap());
                 }
@@ -923,7 +932,7 @@ impl Lane {
                 uniform: false,
             } => {
                 let offset = offset.wrapping_add(registers[usize::from(index)]);
-                let value = constant_value(constant, offset, width)?;
+                let value = constant_value(inputs.constants, offset, width)?;
                 if width == 8 {
                     set_pair(registers, dst, value)?;
                 } else {
@@ -931,12 +940,12 @@ impl Lane {
                 }
             }
             Instruction::ReadThreadX(dst) => registers[usize::from(dst)] = thread,
-            Instruction::ReadBlockX(dst) => registers[usize::from(dst)] = block,
+            Instruction::ReadBlockX(dst) => registers[usize::from(dst)] = inputs.block,
             Instruction::ReadLaneId(dst) => {
                 registers[usize::from(dst)] = thread % WARP_THREADS as u32;
             }
             Instruction::ReadUniformBlockId { dst, axis } => {
-                uniform[usize::from(dst)] = if axis == 0 { block } else { 0 };
+                uniform[usize::from(dst)] = if axis == 0 { inputs.block } else { 0 };
             }
             Instruction::Move(dst, src) => {
                 registers[usize::from(dst)] = registers[usize::from(src)]
@@ -1816,7 +1825,7 @@ impl Lane {
                         }
                         _ => {
                             let mut bytes = [0; 2];
-                            memory.read(address, &mut bytes)?;
+                            inputs.memory.read(address, &mut bytes)?;
                             u32::from(u16::from_le_bytes(bytes))
                         }
                     };
@@ -1832,7 +1841,7 @@ impl Lane {
                         .iter()
                         .any(|word| !matches!(word, Some((_, 3))))
                     {
-                        memory.read(address, &mut bytes[..width])?;
+                        inputs.memory.read(address, &mut bytes[..width])?;
                     }
                     for (index, destination) in
                         registers[start..start + words].iter_mut().enumerate()
@@ -1876,7 +1885,9 @@ impl Lane {
                 offset,
             } => {
                 let address = global_address(registers, uniform, address, descriptor, offset, 8)?;
-                memory.add_global_u64(address, pair(registers, src)?)?;
+                inputs
+                    .memory
+                    .add_global_u64(address, pair(registers, src)?)?;
             }
         }
         registers[usize::from(ZERO_REGISTER)] = 0;
@@ -1896,6 +1907,23 @@ mod tests {
     use super::*;
     use crate::dma::DmaMappings;
     use crate::gpu::{bar2::Bar2, bar2::VirtualDirectory, Model};
+
+    impl Lane {
+        fn execute_for_test(
+            &mut self,
+            decoded: &Decoded,
+            memory: &Memory,
+            writes: &mut StagedWrites,
+        ) -> io::Result<()> {
+            let inputs = DispatchInputs {
+                instruction: &decoded.instruction,
+                constants: &[],
+                memory,
+                block: 0,
+            };
+            self.execute(&inputs, 0, writes, &mut [])
+        }
+    }
 
     #[test]
     fn nccl_setup_compares_uniform_words() {
@@ -1929,7 +1957,7 @@ mod tests {
             lane.uniform[5] = word;
             lane.predicates[0] = !expected;
             lane.uniform_predicates[0] = !expected;
-            lane.execute(&instruction, (0, 0), &[], &memory, &mut writes, &mut [])
+            lane.execute_for_test(&instruction, &memory, &mut writes)
                 .unwrap();
             assert_eq!(lane.uniform_predicates[0], expected);
             assert_eq!(lane.predicates[0], !expected);
@@ -1952,8 +1980,7 @@ mod tests {
         let low = Instruction::decode(0x0000_0004_ff0a_7290, 0x001f_e400_0ff1_e0ff).unwrap();
         lane.uniform[4] = u32::MAX;
         lane.uniform_predicates[0] = true;
-        lane.execute(&low, (0, 0), &[], &memory, &mut writes, &mut [])
-            .unwrap();
+        lane.execute_for_test(&low, &memory, &mut writes).unwrap();
         assert_eq!(lane.uniform[10], u32::MAX);
         assert!(!lane.uniform_predicates[0]);
 
@@ -1961,15 +1988,13 @@ mod tests {
         let high = Instruction::decode(0x0000_0001_0505_7890, 0x000f_e400_087f_e4ff).unwrap();
         lane.uniform[5] = u32::MAX - 1;
         lane.uniform_predicates[0] = true;
-        lane.execute(&high, (0, 0), &[], &memory, &mut writes, &mut [])
-            .unwrap();
+        lane.execute_for_test(&high, &memory, &mut writes).unwrap();
         assert_eq!(lane.uniform[5], 0);
 
         // USHF.R.S32.HI sign-extends UR11 with URZ in the other input slot.
         let shift = Instruction::decode(0x0000_001f_ff09_7899, 0x002f_c800_0801_140b).unwrap();
         lane.uniform[11] = i32::MIN as u32;
-        lane.execute(&shift, (0, 0), &[], &memory, &mut writes, &mut [])
-            .unwrap();
+        lane.execute_for_test(&shift, &memory, &mut writes).unwrap();
         assert_eq!(lane.uniform[9], u32::MAX);
     }
 
@@ -1989,15 +2014,8 @@ mod tests {
             lane.uniform[4] = 0x1000_0001;
             lane.uniform[5] = 0x10;
 
-            lane.execute(
-                &instruction,
-                (0, 0),
-                &[],
-                &memory,
-                &mut StagedWrites::default(),
-                &mut [],
-            )
-            .unwrap();
+            lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+                .unwrap();
 
             assert_eq!(&lane.uniform[4..6], &[0x10, 1]);
         }
@@ -2024,16 +2042,14 @@ mod tests {
         // ST.E.U16 desc[UR4][R2.64], R0 and LD.E.U16 R6, desc[UR4][R2.64].
         let store = Instruction::decode(0x0000_0000_0200_7985, 0x0c10_1504).unwrap();
         let load = Instruction::decode(0x0000_0004_0206_7980, 0x0c10_1500).unwrap();
-        lane.execute(&store, (0, 0), &[], &memory, &mut writes, &mut [])
-            .unwrap();
-        lane.execute(&load, (0, 0), &[], &memory, &mut writes, &mut [])
-            .unwrap();
+        lane.execute_for_test(&store, &memory, &mut writes).unwrap();
+        lane.execute_for_test(&load, &memory, &mut writes).unwrap();
         assert_eq!(lane.registers[6], 0xabcd);
 
         // A full-word load merges the staged upper half with the original lower half.
         let word_load = Instruction::decode(0x0000_0004_0206_7980, 0x0c10_1900).unwrap();
         set_pair(&mut lane.registers, 2, address).unwrap();
-        lane.execute(&word_load, (0, 0), &[], &memory, &mut writes, &mut [])
+        lane.execute_for_test(&word_load, &memory, &mut writes)
             .unwrap();
         assert_eq!(lane.registers[6], 0xabcd_2211);
         let mut bytes = [0; 4];
@@ -2122,15 +2138,8 @@ mod tests {
         // FFMA with R14 * R12 + R11 produces exactly halfway between two floats.
         for (mode, expected) in [(0x400b, 1.0), (0x800b, 1.0 + f32::EPSILON), (0xc00b, 1.0)] {
             let instruction = Instruction::decode(0x0000_000c_0e03_7223, mode).unwrap();
-            lane.execute(
-                &instruction,
-                (0, 0),
-                &[],
-                &memory,
-                &mut StagedWrites::default(),
-                &mut [],
-            )
-            .unwrap();
+            lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+                .unwrap();
             assert_eq!(lane.registers[3], expected.to_bits());
         }
     }
@@ -2154,10 +2163,8 @@ mod tests {
             set_pair(&mut lane.registers, 4, minuend).unwrap();
             set_pair(&mut lane.registers, 6, subtrahend).unwrap();
 
-            lane.execute(&low, (0, 0), &[], &memory, &mut writes, &mut [])
-                .unwrap();
-            lane.execute(&high, (0, 0), &[], &memory, &mut writes, &mut [])
-                .unwrap();
+            lane.execute_for_test(&low, &memory, &mut writes).unwrap();
+            lane.execute_for_test(&high, &memory, &mut writes).unwrap();
 
             assert_eq!(pair(&lane.registers, 4).unwrap(), minuend - subtrahend);
         }
@@ -2370,15 +2377,8 @@ mod tests {
             let mut lane = Lane::default();
             lane.uniform[4] = 0x0080_0001;
 
-            lane.execute(
-                &instruction,
-                (0, 0),
-                &[],
-                &memory,
-                &mut StagedWrites::default(),
-                &mut [],
-            )
-            .unwrap();
+            lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+                .unwrap();
 
             assert_eq!(&lane.uniform[4..6], &[0x200, 1]);
         }
@@ -2413,7 +2413,7 @@ mod tests {
             set_pair(&mut lane.uniform, 4, block_start).unwrap();
             set_pair(&mut lane.registers, 6, output_length).unwrap();
             for instruction in [hopper_low, hopper_high] {
-                lane.execute(&instruction, (0, 0), &[], &memory, &mut writes, &mut [])
+                lane.execute_for_test(&instruction, &memory, &mut writes)
                     .unwrap();
             }
             assert_eq!(lane.registers[5], remaining as u32);
@@ -2422,7 +2422,7 @@ mod tests {
             for instructions in [&[uniform_low, uniform_high][..], &[uniform_wide][..]] {
                 set_pair(&mut lane.uniform, 6, output_length).unwrap();
                 for &instruction in instructions {
-                    lane.execute(&instruction, (0, 0), &[], &memory, &mut writes, &mut [])
+                    lane.execute_for_test(&instruction, &memory, &mut writes)
                         .unwrap();
                 }
                 assert_eq!(pair(&lane.uniform, 6).unwrap(), remaining);
@@ -2460,7 +2460,7 @@ mod tests {
                 if reset {
                     lane.uniform_predicates[0] = !expected;
                 }
-                lane.execute(&instruction, (0, 0), &[], &memory, &mut writes, &mut [])
+                lane.execute_for_test(&instruction, &memory, &mut writes)
                     .unwrap();
                 assert_eq!(lane.uniform_predicates[0], expected, "value {value:#x}");
             }
@@ -2524,15 +2524,8 @@ mod tests {
                 };
                 lane.predicates[0] = !condition;
                 lane.uniform_predicates[0] = condition;
-                lane.execute(
-                    &branch,
-                    (0, 0),
-                    &[],
-                    &memory,
-                    &mut StagedWrites::default(),
-                    &mut [],
-                )
-                .unwrap();
+                lane.execute_for_test(&branch, &memory, &mut StagedWrites::default())
+                    .unwrap();
                 assert_eq!(lane.pc, if condition != inverted { 0x14 } else { 0xa });
             }
         }
@@ -2615,15 +2608,8 @@ mod tests {
             let mut lane = Lane::default();
             lane.registers[src] = u32::MAX;
             lane.registers[9] = 3;
-            lane.execute(
-                &instruction,
-                (0, 0),
-                &[],
-                &memory,
-                &mut StagedWrites::default(),
-                &mut [],
-            )
-            .unwrap();
+            lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+                .unwrap();
             assert_eq!(lane.registers[dst], expected);
         }
     }
@@ -2650,15 +2636,8 @@ mod tests {
             lane.predicates[0] = !expected;
             set_pair(&mut lane.registers, 2, left).unwrap();
             set_pair(&mut lane.uniform, 6, right).unwrap();
-            lane.execute(
-                &instruction,
-                (0, 0),
-                &[],
-                &memory,
-                &mut StagedWrites::default(),
-                &mut [],
-            )
-            .unwrap();
+            lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+                .unwrap();
             assert_eq!(lane.predicates[0], expected);
         }
     }
