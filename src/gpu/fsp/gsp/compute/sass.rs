@@ -31,6 +31,7 @@ const WORDS_PER_PAGE: usize = STAGING_PAGE_BYTES / size_of::<u32>();
 // dirty words share a value per page, while mixed pages use at most 64 MiB.
 const MAX_STAGED_PAGES: usize = (256 * 1024 * 1024) / STAGING_PAGE_BYTES;
 const MAX_MIXED_PAGES: usize = (64 * 1024 * 1024) / STAGING_PAGE_BYTES;
+const MAX_GLOBAL_LOAD_BYTES: usize = 16;
 const ZERO_REGISTER: u8 = 255;
 const UNIFORM_ZERO_REGISTER: usize = 63;
 const TRUE_PREDICATE: usize = 7;
@@ -89,6 +90,7 @@ impl Grid {
     }
 
     pub(super) fn step(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
+        let mut local_bytes = [0; WARP_THREADS * MAX_GLOBAL_LOAD_BYTES];
         while self.block < self.blocks && *budget != 0 {
             if self.dispatch.is_none()
                 || self.dispatch.is_some_and(|(_, decoded)| {
@@ -178,6 +180,13 @@ impl Grid {
             let count = count.min(*budget).min(self.remaining);
             *budget -= count;
             self.remaining -= count;
+            let mut lane_memory = *memory;
+            if let Some((address, length)) = self.local_load_range(dispatch, decoded, count) {
+                let bytes = &mut local_bytes[..length];
+                if memory.read_local_loads(address, bytes)? {
+                    lane_memory.local_loads = Some((address, bytes));
+                }
+            }
             let mut yielded = false;
             for _ in 0..count {
                 let lane = dispatch.lanes.trailing_zeros();
@@ -230,7 +239,7 @@ impl Grid {
                                 decoded,
                                 (self.block, thread as u32),
                                 &self.constants,
-                                memory,
+                                &lane_memory,
                                 &mut self.writes,
                                 &mut self.cta.shared,
                             )? {
@@ -257,6 +266,70 @@ impl Grid {
             }
         }
         Ok(self.block == self.blocks)
+    }
+
+    fn local_load_range(
+        &self,
+        dispatch: Dispatch,
+        decoded: Decoded,
+        count: usize,
+    ) -> Option<(u64, usize)> {
+        let Instruction::LoadGlobal {
+            dst,
+            address,
+            descriptor,
+            offset,
+            width,
+        } = decoded.instruction
+        else {
+            return None;
+        };
+        if count < 2 || !valid_load_destination(dst, width) {
+            return None;
+        }
+
+        // Limit the read to enabled lanes in this slice of this instruction.
+        let mut lanes = dispatch.lanes;
+        let mut start = None;
+        let mut length = 0;
+        for _ in 0..count {
+            let lane =
+                &self.cta.lanes[dispatch.warp * WARP_THREADS + lanes.trailing_zeros() as usize];
+            lanes &= lanes - 1;
+            if lane.remaining == 0 {
+                return None;
+            }
+            if !lane.enabled(decoded) {
+                continue;
+            }
+            let next = global_address(
+                &lane.registers,
+                &lane.uniform,
+                address,
+                descriptor,
+                offset,
+                width,
+            )
+            .ok()?;
+            let first = *start.get_or_insert(next);
+            if first.checked_add(length as u64)? != next {
+                return None;
+            }
+            length += width;
+        }
+
+        let start = start?;
+        let last = start.checked_add(length as u64 - 4)?;
+        let (page, first_word) = StagedWrites::split(start);
+        let (last_page, last_word) = StagedWrites::split(last);
+        // Staged words are forwarded without accessing their backing memory.
+        if length == width
+            || page != last_page
+            || self.writes.overlaps(page, first_word..=last_word)
+        {
+            return None;
+        }
+        Some((start, length))
     }
 
     fn instruction(&mut self, memory: &Memory, dispatch: Dispatch) -> io::Result<Decoded> {
@@ -384,6 +457,12 @@ impl StagedWrites {
         let (base, index) = Self::split(address);
         let page = self.pages.get(&base)?;
         page.is_dirty(index).then(|| page.word(index))
+    }
+
+    fn overlaps(&self, page: u64, mut words: std::ops::RangeInclusive<usize>) -> bool {
+        self.pages
+            .get(&page)
+            .is_some_and(|writes| words.any(|word| writes.is_dirty(word)))
     }
 
     fn stage(&mut self, address: u64, value: u32) -> io::Result<()> {
@@ -565,6 +644,12 @@ fn global_address(
         return Err(invalid("Unaligned global address"));
     }
     Ok(address)
+}
+
+fn valid_load_destination(dst: u8, width: usize) -> bool {
+    let words = width / 4;
+    let start = usize::from(dst);
+    start.is_multiple_of(words) && start + words <= 256
 }
 
 fn shared_range(
@@ -1355,10 +1440,10 @@ impl Lane {
                     global_address(registers, uniform, address, descriptor, offset, width)?;
                 let words = width / 4;
                 let start = usize::from(dst);
-                if !start.is_multiple_of(words) || start + words > registers.len() {
+                if !valid_load_destination(dst, width) {
                     return Err(invalid("Invalid global load destination registers"));
                 }
-                let mut bytes = [0; 16];
+                let mut bytes = [0; MAX_GLOBAL_LOAD_BYTES];
                 let staged = std::array::from_fn::<_, 4, _>(|index| {
                     (index < words)
                         .then(|| writes.read(address + (index * 4) as u64))
@@ -1447,6 +1532,79 @@ mod tests {
 
             assert_eq!(pair(&lane.registers, 4).unwrap(), minuend - subtrahend);
         }
+    }
+
+    fn pending_load(addresses: &[u64]) -> Grid {
+        let mut grid = Grid::new(0, Vec::new(), 1, addresses.len() as u32, 0).unwrap();
+        for (lane, &address) in grid.cta.lanes.iter_mut().zip(addresses) {
+            set_pair(&mut lane.registers, 6, address).unwrap();
+            lane.predicates[0] = true;
+        }
+        let dispatch = grid.cta.dispatch().unwrap();
+        let load = Decoded {
+            instruction: Instruction::LoadGlobal {
+                dst: 4,
+                address: 6,
+                descriptor: 0,
+                offset: 0,
+                width: 4,
+            },
+            predicate: 0,
+            inverted: false,
+        };
+        grid.dispatch = Some((dispatch, load));
+        grid
+    }
+
+    #[test]
+    fn warp_load_observes_predication_and_resumes_at_the_next_lane() {
+        let model = Model::Gh100;
+        let framebuffer = File::from(memfd_create("gpu-warp-load", MemfdFlags::CLOEXEC).unwrap());
+        framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        let backing = 0x20_0000u64;
+        bar.write_framebuffer(0x1000, &(backing | 1).to_le_bytes())
+            .unwrap();
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        memory.write(0x3000, &[1, 0, 0, 0, 2, 0, 0, 0]).unwrap();
+
+        let mut grid = pending_load(&[0x3000, u64::MAX, 0x3004, 0x20_0000, 0x20_0004]);
+        grid.cta.lanes[1].predicates[0] = false;
+        assert!(!grid.step(&memory, &mut 3).unwrap());
+        assert_eq!(grid.cta.lanes[0].registers[4], 1);
+        assert_eq!(grid.cta.lanes[1].registers[4], 0);
+        assert_eq!(grid.cta.lanes[2].registers[4], 2);
+        assert_eq!(grid.cta.lanes[3].pc, 0);
+
+        // The unmapped loads are satisfied by the shader's own pending writes.
+        grid.writes.stage(0x20_0000, 3).unwrap();
+        grid.writes.stage(0x20_0004, 4).unwrap();
+        assert!(!grid.step(&memory, &mut 2).unwrap());
+        assert_eq!(grid.cta.lanes[3].registers[4], 3);
+        assert_eq!(grid.cta.lanes[4].registers[4], 4);
+    }
+
+    #[test]
+    fn warp_load_uses_each_mapping_when_adjacent_words_cross_a_page() {
+        let model = Model::Gh100;
+        let framebuffer = File::from(memfd_create("gpu-warp-page", MemfdFlags::CLOEXEC).unwrap());
+        framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        for (slot, entry) in [(0x1008, 0x2002u64), (0x2000, 0x3001), (0x2008, 0x5001)] {
+            bar.write_framebuffer(slot, &entry.to_le_bytes()).unwrap();
+        }
+        bar.write_framebuffer(0x3ffc, &42u32.to_le_bytes()).unwrap();
+        bar.write_framebuffer(0x5000, &43u32.to_le_bytes()).unwrap();
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+
+        let mut grid = pending_load(&[0xffc, 0x1000]);
+        assert!(!grid.step(&memory, &mut 2).unwrap());
+        assert_eq!(grid.cta.lanes[0].registers[4], 42);
+        assert_eq!(grid.cta.lanes[1].registers[4], 43);
     }
 
     #[test]
