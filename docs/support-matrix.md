@@ -21,7 +21,8 @@ The `vfio-passthrough` profile uses Linux VFIO and libvirt in an outer VM to
 assign a device to an inner VM. Both models check PCI identity and IRQ
 assignment in the inner guest, release and reattachment, and rejection of a
 shared IOMMU group. On changes that run GPU acceptance, CI tests GB202 on
-pull requests, `main` merge-queue candidates, and pushes to `main`. To run the
+pull requests and in the `main` merge queue. The CI run for the merge-group
+commit contains its acceptance results and coverage reports. To run the
 configurable PCI fixture in CI, dispatch the [CI workflow](../.github/workflows/ci.yml)
 with `vfio_passthrough` enabled.
 

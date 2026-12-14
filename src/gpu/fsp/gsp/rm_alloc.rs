@@ -2450,6 +2450,8 @@ fn allocate_event(
 
 #[cfg(test)]
 mod tests {
+    mod uvm_graphics_context;
+
     use super::*;
     use crate::gpu::fsp::gsp::{rm_control, PAGE};
     use crate::pci::PciIdentity;

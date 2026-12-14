@@ -2119,6 +2119,8 @@ fn encode_pci_bar_info(params: &mut [u8], bar_offsets: [u64; 3], model: Model) {
 
 #[cfg(test)]
 mod tests {
+    mod fault_buffers;
+
     use std::fs::File;
 
     use rustix::fs::{memfd_create, MemfdFlags};
