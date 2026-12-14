@@ -109,7 +109,7 @@ pub(super) enum Instruction {
     UniformMultiplyAdd {
         dst: u8,
         left: u8,
-        right: u8,
+        right: ScalarOperand,
         addend: u8,
         wide: bool,
     },
@@ -596,23 +596,27 @@ impl Instruction {
                     offset: (operand as i32) >> 8,
                 }
             }
-            0x72a5 | 0x72a4
+            0x72a4 | 0x72a5 | 0x78a5
                 if dst < 64
                     && src < 64
-                    && operand < 64
-                    && mode & !0x3f
-                        == if opcode == 0x72a5 {
-                            0x0f8e_0000
-                        } else {
-                            0x0f8e_0200
-                        } =>
+                    && (opcode == 0x78a5 || operand < 64)
+                    && (matches!(
+                        (opcode, mode & !0x3f),
+                        (0x72a4, 0x0f8e_0200) | (0x72a5 | 0x78a5, 0x0f8e_0000)
+                    ) || (opcode == 0x78a5 && mode == 0x0f8e_00ff)) =>
             {
+                // The URZ addend is encoded as 0x3f on Hopper and 0xff in the
+                // Blackwell immediate form. Both use uniform register slot 63.
                 Self::UniformMultiplyAdd {
                     dst,
                     left: src,
-                    right: operand as u8,
+                    right: if opcode == 0x78a5 {
+                        ScalarOperand::Immediate(operand)
+                    } else {
+                        ScalarOperand::Register(operand as u8)
+                    },
                     addend: (mode & 0x3f) as u8,
-                    wide: opcode == 0x72a5,
+                    wide: opcode != 0x72a4,
                 }
             }
             0x7c25 if operand < 64 && mode & !0xff == 0x0f8e_0000 => Self::MultiplyWideByUniform {

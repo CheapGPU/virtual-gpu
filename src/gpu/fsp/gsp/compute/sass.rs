@@ -525,10 +525,13 @@ fn constant_value(constant: &[u8], offset: u32, width: usize) -> io::Result<u64>
 }
 
 fn pair(registers: &[u32], index: u8) -> io::Result<u64> {
-    if index == ZERO_REGISTER && registers.len() == 256 {
+    let index = usize::from(index);
+    // RZ and URZ supply zero for both words of a wide source operand.
+    if (registers.len() == 256 && index == usize::from(ZERO_REGISTER))
+        || (registers.len() == 64 && index == UNIFORM_ZERO_REGISTER)
+    {
         return Ok(0);
     }
-    let index = usize::from(index);
     if index % 2 != 0 || index + 1 >= registers.len() {
         return Err(invalid("Invalid source register pair"));
     }
@@ -802,8 +805,7 @@ impl Lane {
                 addend,
                 wide,
             } => {
-                let value =
-                    u64::from(uniform[usize::from(left)]) * u64::from(uniform[usize::from(right)]);
+                let value = u64::from(uniform[usize::from(left)]) * u64::from(right.value(uniform));
                 if wide {
                     let value = value.wrapping_add(pair(uniform, addend)?);
                     set_pair(uniform, dst, value)?;
@@ -1446,6 +1448,40 @@ mod tests {
                 .unwrap();
 
             assert_eq!(pair(&lane.registers, 4).unwrap(), minuend - subtrahend);
+        }
+    }
+
+    #[test]
+    fn wide_uniform_multiply_immediate_writes_both_result_words() {
+        let framebuffer =
+            File::from(memfd_create("gpu-uniform-multiply", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, Model::Gh100);
+        let dma = DmaMappings::default();
+        let memory = Memory::new(
+            &bar,
+            VirtualDirectory::new(0x1000, false, 21),
+            &dma,
+            Model::Gh100,
+        )
+        .unwrap();
+
+        // UIMAD.WIDE.U32 UR4, UR4, 0x200, URZ from the Hopper and Blackwell CUB kernels.
+        for high in [0x001f_cc00_0f8e_003f, 0x001f_c800_0f8e_00ff] {
+            let instruction = Instruction::decode(0x0000_0200_0404_78a5, high).unwrap();
+            let mut lane = Lane::default();
+            lane.uniform[4] = 0x0080_0001;
+
+            lane.execute(
+                instruction,
+                (0, 0),
+                &[],
+                &memory,
+                &mut StagedWrites::default(),
+                &mut [],
+            )
+            .unwrap();
+
+            assert_eq!(&lane.uniform[4..6], &[0x200, 1]);
         }
     }
 
