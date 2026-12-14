@@ -27,6 +27,8 @@ STANDALONE_GPU_MODELS = (
     "gb202", "gb100", "gb102", "gh100", "h100-pcie", "h200-sxm", "gr100",
     "rtx-pro-6000-server", "rtx-pro-6000-workstation",
 )
+# The compatibility matrix covers these four stock-driver models.
+CUDA_COMPATIBILITY_MODELS = ("gb202", "gb100", "gb102", "gh100")
 DRIVER_MODELS = (*STANDALONE_GPU_MODELS, "ls10", *HGX_MODELS, "cx7-bridge")
 UPSTREAM_CUDA_TEST_MODELS = {
     "deviceQuery": STANDALONE_GPU_MODELS,
@@ -106,7 +108,8 @@ def prepare_disks(work, image, script, arguments, extra_files=(), seed_files=())
     prepare_seed(work, script, arguments, extra_files, seed_files)
 
 
-def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_cuda_tests=()):
+def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_cuda_tests=(),
+        cuda_compatibility_suite=None):
     hgx = HGX_MODELS.get(model)
     nested_cuda = not driver and model == "gb202"
     nvidia_packages = ("nvidia-packages-guest.sh",)
@@ -119,6 +122,12 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         seed_files = tuple(test.name for test in upstream_cuda_tests)
         driver_and_cuda += ("upstream-cuda-guest.sh",)
         upstream_arguments = list(seed_files)
+    if cuda_compatibility_suite:
+        suite = "cuda-compatibility.tar.gz"
+        shutil.copy2(cuda_compatibility_suite, work / suite)
+        seed_files += (suite,)
+        driver_and_cuda += ("cuda-compatibility-guest.py",)
+        upstream_arguments.append(suite)
     # Hosted four- and eight-rank runs reached the 10-minute deadline during
     # communicator initialization. Allow ten more minutes for NCCL and leave
     # the existing time for VM setup and shutdown (#56).
@@ -234,6 +243,10 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         timeout_seconds = 20 * 60 if driver or nested_cuda else 12 * 60
         if extended_nccl:
             timeout_seconds += 10 * 60
+        if cuda_compatibility_suite:
+            # Each separate upstream probe has its own timeout. Leave time for all
+            # probes to report even when a preceding one timed out.
+            timeout_seconds += 17 * 60
         try:
             with subprocess.Popen(["tee", console], stdin=subprocess.PIPE) as serial:
                 try:
@@ -306,6 +319,8 @@ def report_failure(console, args, error):
         f"{prefix}_NCCL_ALLREDUCE_READY": "NCCL cleanup complete, awaiting process exit",
         "NCCL_PROCESS_EXITED": "NCCL process exited",
         "UPSTREAM_CUDA_TEST_START": "Upstream CUDA test",
+        "CUDA_COMPAT_START": "CUDA compatibility case",
+        "CUDA_COMPAT_COMPLETE": "CUDA compatibility cases completed",
         "VFIO_TEST_CARD_GUEST_FOUND": "VFIO guest found the PCI device",
         "VFIO_TEST_CARD_RELEASED": "VFIO device released",
         "VFIO_TEST_CARD_SHARED_GROUP_REJECTED": "Shared VFIO group rejected",
@@ -336,7 +351,7 @@ def report_failure(console, args, error):
             elif re.fullmatch(r"nvidia-smi -L exit status: \d{1,3}", line):
                 stage = "NVIDIA driver inventory"
             else:
-                marker = re.split(r"[ =]", line, maxsplit=1)[0]
+                marker = re.split(r"[ \t=]", line, maxsplit=1)[0]
                 stage = stages.get(marker, stage)
 
     details = [
@@ -362,7 +377,10 @@ def report_failure(console, args, error):
         details.append("- Host acceptance checks failed after the guest exited")
 
     # Export fixed stage labels and validated options and exit codes.
-    report = "\n".join(details)
+    publish_summary("\n".join(details))
+
+
+def publish_summary(report):
     print(report, file=sys.stderr)
     if path := os.getenv("GITHUB_STEP_SUMMARY"):
         try:
@@ -370,6 +388,36 @@ def report_failure(console, args, error):
                 summary.write(report + "\n")
         except OSError:
             print("Could not append the Actions summary.", file=sys.stderr)
+
+
+def report_cuda_compatibility(console, model):
+    try:
+        transcript = console.read_text(errors="replace")
+    except OSError:
+        transcript = ""
+    cases = list(dict.fromkeys(re.findall(
+        r"CUDA_COMPAT_RESULT\t(driver|runtime|cub|ptx)\t([A-Za-z0-9_ -]+)"
+        r"\t(pass|fail|skip|timeout|error)\t([0-9]+\.[0-9]+)$",
+        transcript, re.MULTILINE,
+    )))
+    completed = re.findall(
+        r"CUDA_COMPAT_COMPLETE\tpass=(\d+)\tfail=(\d+)\tskip=(\d+)\ttimeout=(\d+)\terror=(\d+)$",
+        transcript, re.MULTILINE,
+    )
+    counts = Counter(status for _, _, status, _ in cases)
+    statuses = ("pass", "fail", "skip", "timeout", "error")
+    complete = (bool(cases) and bool(completed)
+                and tuple(str(counts[key]) for key in statuses) == completed[-1]
+                and len({(family, name) for family, name, _, _ in cases}) == len(cases))
+    details = [f"### CUDA compatibility ({model})", "",
+               "Completed all cases." if complete else "The guest did not complete the suite.",
+               ", ".join(f"{counts[key]} {key}" for key in statuses)]
+    if cases:
+        details += ["", "| Family | Case | Result | Seconds |", "| --- | --- | --- | ---: |"]
+        details += [f"| {family} | `{name}` | {status} | {seconds} |"
+                    for family, name, status, seconds in cases]
+    publish_summary("\n".join(details))
+    return complete and counts["pass"] == len(cases)
 
 
 def main():
@@ -388,6 +436,8 @@ def main():
     )
     parser.add_argument("--upstream-cuda-test", type=pathlib.Path, action="append", default=[],
                         help="path to a built deviceQuery, vectorAdd, or all_reduce_perf (repeatable)")
+    parser.add_argument("--cuda-compatibility-suite", type=pathlib.Path,
+                        help="path to a built CUDA compatibility archive")
     parser.add_argument("--vendor", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--device", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--class-code", type=lambda x: pci_hex(x, 6))
@@ -411,6 +461,9 @@ def main():
         if not driver or args.model not in models:
             parser.error(f"{test.name} requires the driver profile with "
                          f"one of: {', '.join(models)}")
+    if args.cuda_compatibility_suite and (not driver or args.model not in CUDA_COMPATIBILITY_MODELS):
+        models = ", ".join(CUDA_COMPATIBILITY_MODELS)
+        parser.error(f"--cuda-compatibility-suite requires the driver profile with one of: {models}")
     if args.validate_only:
         return
     if args.image is None or args.gpu_binary is None:
@@ -418,6 +471,8 @@ def main():
     for test in upstream_cuda_tests:
         if not test.is_file() or not os.access(test, os.X_OK):
             parser.error(f"--upstream-cuda-test is not an executable file: {test}")
+    if args.cuda_compatibility_suite and not args.cuda_compatibility_suite.is_file():
+        parser.error(f"--cuda-compatibility-suite is not a file: {args.cuda_compatibility_suite}")
     identity = (["10de", "2b85", "030000"] if args.model == "gb202" else
                 [args.vendor or "10de", args.device or "1ff2", args.class_code or "030200"])
     image = args.image.resolve(strict=True)
@@ -427,10 +482,14 @@ def main():
         work = pathlib.Path(tmp)
         try:
             run(work, image, gpu_binary, identity, args.model, driver, args.nccl_ranks or 2,
-                upstream_cuda_tests)
+                upstream_cuda_tests, args.cuda_compatibility_suite)
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             report_failure(work / "guest.log", args, error)
+            if args.cuda_compatibility_suite:
+                report_cuda_compatibility(work / "guest.log", args.model)
             raise
+        if args.cuda_compatibility_suite and not report_cuda_compatibility(work / "guest.log", args.model):
+            raise RuntimeError("guest VM did not report a passing CUDA compatibility suite")
 
 
 if __name__ == "__main__":

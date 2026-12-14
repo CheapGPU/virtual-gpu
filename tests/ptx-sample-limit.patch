@@ -1,0 +1,32 @@
+--- a/src/test.rs
++++ b/src/test.rs
+@@ -656,0 +657,9 @@
++
++fn sample_count(full_count: usize) -> usize {
++    let Ok(value) = std::env::var("PTX_TEST_MAX_INPUTS") else {
++        return full_count;
++    };
++    let limit: usize = value.parse().expect("PTX_TEST_MAX_INPUTS must be an integer");
++    assert!(limit >= GROUP_SIZE && limit.is_power_of_two());
++    full_count.min(limit)
++}
+@@ -701 +710 @@
+-    let total_elements = 2.pow(32);
++    let total_elements = sample_count(2.pow(32));
+@@ -825 +834,4 @@
+-    let total_elements = Test::MAX_VALUE as usize + 1;
++    let full_count = Test::MAX_VALUE as usize + 1;
++    let total_elements = sample_count(full_count);
++    let stratum_size = full_count / total_elements;
++    let mut rng = XorShiftRng::seed_from_u64(SEED);
+@@ -857 +869,9 @@
+-            let input = t.generate((elment_start + i) as u32);
++            let index = elment_start + i;
++            let sample = if index == 0 || stratum_size == 1 {
++                index
++            } else if index == total_elements - 1 {
++                full_count - 1
++            } else {
++                index * stratum_size + rng.gen_range(0..stratum_size)
++            };
++            let input = t.generate(sample as u32);

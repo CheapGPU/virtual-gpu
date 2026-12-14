@@ -13,24 +13,17 @@ mkdir -p "$output" "$root/.work"
 work=$(mktemp -d "$root/.work/upstream-build.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 
-download() {
-    curl --fail --silent --show-error --location --retry 3 --output "$3" "$1"
-    printf '%s  %s\n' "$2" "$3" | sha256sum --check
-}
-
-cuda=/usr/local/cuda-13.5
-cuda_lib="$cuda/targets/x86_64-linux/lib"
-if [ ! -x "$cuda/bin/nvcc" ]; then
-    printf '%s\n' 'Install CUDA 13.5 with scripts/install-upstream-cuda-toolchain.sh before building the samples.' >&2
-    exit 1
-fi
+. "$root/scripts/cuda-toolkit.sh"
+require_cuda_toolkit
+cuda="$cuda_toolkit"
 
 if [ "$model" = gr100 ]; then
     # R620 can run native Rubin device code.
     set -- -gencode arch=compute_107,code=sm_107
 else
     # Native device code keeps these samples compatible with the stock R580 driver.
-    set -- -gencode arch=compute_90,code=sm_90 -gencode arch=compute_120,code=sm_120
+    set -- -gencode arch=compute_90,code=sm_90 -gencode arch=compute_100,code=sm_100 \
+        -gencode arch=compute_103,code=sm_103 -gencode arch=compute_120,code=sm_120
 fi
 
 samples="$work/cuda-samples"

@@ -26,9 +26,10 @@ model from the same commit as the test and runs the same script.
 ## Run NVIDIA's upstream CUDA tests
 
 Pull request CI runs `deviceQuery` and `vectorAdd` on the GH100 and GB202
-boards in the support matrix and on Rubin GR100. It also runs the two-rank
-`all_reduce_perf` check on HGX H100, B200, and B300. Look for the `Upstream CUDA`
-checks on your pull request. Documentation-only changes skip these checks.
+boards in the support matrix, on B200 and B300, and on Rubin GR100. It also
+runs the two-rank `all_reduce_perf` check on HGX H100, B200, and B300. Look for
+the `Upstream CUDA` checks on your pull request. Documentation-only changes
+skip these checks.
 
 For a local run, use `--upstream-cuda-test` with a built NVIDIA test executable.
 Repeat the option to run multiple tests in one guest after the regular
@@ -37,7 +38,8 @@ stock-driver checks. The harness fails if any check fails.
 CI builds both sample sets with NVIDIA CUDA Toolkit 13.5.1 on Ubuntu 26.04
 amd64. It links the CUDA Runtime statically and uses native GPU code so the
 R580 guests can run the CUDA 13.5 binaries. The [CUDA Samples v13.0][cuda-samples] build targets
-`sm_90` for GH100, `sm_120` for GB202, and `sm_107` for Rubin GR100. [NCCL Tests
+`sm_90` for GH100, `sm_100` for B200, `sm_103` for B300, `sm_120` for GB202,
+and `sm_107` for Rubin GR100. [NCCL Tests
 v2.22.0][nccl-tests] targets `sm_90`, `sm_100`, and `sm_103` and links NCCL dynamically so
 the guest uses its pinned NCCL 2.32.7 package.
 
@@ -70,6 +72,45 @@ bandwidth are informational.
 
 [cuda-samples]: https://github.com/NVIDIA/cuda-samples/tree/3f1c50965017932fc81e6d94a3fc9e04c105b312
 [nccl-tests]: https://github.com/NVIDIA/nccl-tests/tree/826b3e67e00e479cba37196806a5e310bf1adb20
+
+## Run the CUDA compatibility suite
+
+The pull request `CUDA compatibility` jobs run the same cases on H100, B200,
+B300, and RTX 5090 with the stock NVIDIA driver and QEMU. The GitHub Actions
+summary lists pass, fail, skip, timeout, or execution error for every completed
+case. The compatibility job and the local command fail if any case fails to
+pass or the guest cannot complete the suite.
+
+| Suite | What the selected upstream cases exercise |
+| --- | --- |
+| [NVIDIA CUDA Python 13.0.3][cuda-python] | Driver and Runtime APIs for memory, arrays, module loading, streams, memory-pool attributes, and CUDA graph operations |
+| [NVIDIA CCCL 3.0.1][cccl] | CUB warp and block scans, including aggregate results |
+| [ZLUDA ptx_tests][ptx-tests] | Carry, bit operations, conversion, and floating-point kernel results compared with the CPU reference |
+
+The PTX suite uses up to 1,024 deterministic inputs per case. Its input limit
+keeps the QEMU run bounded and leaves upstream PTX and result checks intact.
+CUDA Python and CUB run their upstream test assertions unchanged. These cases
+cover selected contracts and instruction families. The full upstream suites
+cover additional models, APIs, algorithms, and inputs.
+
+Build the bundle on Ubuntu 26.04 amd64 with the same CUDA 13.5.1 packages as the
+sample build, plus CMake, Ninja, `m4`, `patch`, `python3-pip`, and Rustup.
+The bundle keeps CUDA Runtime 13.0.3 for the pinned CUDA Python tests. CUB
+uses native GPU code, and the PTX tests use the guest's driver JIT. Run the
+archive on a host that meets the [QEMU requirements](../README.md#run-locally).
+
+```sh
+sudo sh scripts/install-upstream-cuda-toolchain.sh
+sudo apt-get install cmake ninja-build m4 patch python3-pip
+rustup toolchain install nightly-2026-02-17 --profile minimal
+scripts/build-cuda-compatibility-tests.sh build/cuda-compatibility.tar.gz
+scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gh100 \
+  --cuda-compatibility-suite build/cuda-compatibility.tar.gz
+```
+
+[cuda-python]: https://github.com/NVIDIA/cuda-python/tree/v13.0.3/cuda_bindings/tests
+[cccl]: https://github.com/NVIDIA/cccl/tree/v3.0.1/cub/test
+[ptx-tests]: https://github.com/vosen/ptx_tests/tree/76d4dcef6a2e40fb3ab173c2ceda5f0098218f8b
 
 ## Run NCCL AllReduce on HGX
 

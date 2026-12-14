@@ -1150,6 +1150,8 @@ fn read_rpc(
 
 #[cfg(test)]
 mod tests {
+    mod uvm_directory;
+
     use std::fs::File;
     use std::os::unix::fs::FileExt;
 

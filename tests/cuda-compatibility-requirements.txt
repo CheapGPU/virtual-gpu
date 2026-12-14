@@ -1,0 +1,9 @@
+# Binary wheels installed in the compatibility QEMU guest from PyPI.
+cuda-bindings==13.0.3
+cuda-pathfinder==1.9.1
+iniconfig==2.3.1
+numpy==2.3.5
+packaging==26.4
+pluggy==1.7.0
+pygments==2.21.0
+pytest==8.4.2
