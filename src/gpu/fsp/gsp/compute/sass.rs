@@ -232,6 +232,7 @@ impl Grid {
                 if lane.enabled(decoded) {
                     match decoded.instruction {
                         Instruction::Yield => yielded = true,
+                        Instruction::Exit => self.cta.exit(dispatch.warp, bit)?,
                         Instruction::BlockBarrier { id, count } => {
                             let count = count.map(|register| lane.registers[usize::from(register)]);
                             self.cta.synchronize_block(dispatch.warp, bit, id, count)?;
@@ -293,16 +294,14 @@ impl Grid {
                                 // another warp instruction, including a peer poll.
                                 self.store_publication = Some(StorePublication::Validate);
                             }
-                            if lane.execute(
+                            lane.execute(
                                 &decoded,
                                 (self.block, thread as u32),
                                 &self.constants,
                                 &lane_memory,
                                 &mut self.writes,
                                 &mut self.cta.shared,
-                            )? {
-                                self.cta.exit(dispatch.warp, bit)?;
-                            }
+                            )?;
                         }
                     }
                 }
@@ -891,7 +890,7 @@ impl Lane {
         memory: &Memory,
         writes: &mut StagedWrites,
         shared: &mut [u8],
-    ) -> io::Result<bool> {
+    ) -> io::Result<()> {
         let registers = &mut self.registers;
         let uniform = &mut self.uniform;
         let predicates = &mut self.predicates;
@@ -1768,6 +1767,7 @@ impl Lane {
             }
             Instruction::BeginReconvergence { .. } | Instruction::Nop => {}
             Instruction::Yield
+            | Instruction::Exit
             | Instruction::BlockBarrier { .. }
             | Instruction::Reconverge(_)
             | Instruction::SynchronizeWarp
@@ -1776,7 +1776,7 @@ impl Lane {
             | Instruction::EndCollective
             | Instruction::BranchIfDivergent { .. }
             | Instruction::MoveToUniform(..) => {
-                unreachable!("block and warp synchronization is handled before scalar execution")
+                unreachable!("instruction is handled by warp dispatch")
             }
             Instruction::JumpImmediate(address) => self.pc = instruction_index(address)?,
             Instruction::JumpRegister(source) => {
@@ -1878,13 +1878,12 @@ impl Lane {
                 let address = global_address(registers, uniform, address, descriptor, offset, 8)?;
                 memory.add_global_u64(address, pair(registers, src)?)?;
             }
-            Instruction::Exit => return Ok(true),
         }
         registers[usize::from(ZERO_REGISTER)] = 0;
         uniform[UNIFORM_ZERO_REGISTER] = 0;
         predicates[TRUE_PREDICATE] = true;
         uniform_predicates[TRUE_PREDICATE] = true;
-        Ok(false)
+        Ok(())
     }
 }
 
@@ -2162,6 +2161,47 @@ mod tests {
 
             assert_eq!(pair(&lane.registers, 4).unwrap(), minuend - subtrahend);
         }
+    }
+
+    #[test]
+    fn predicated_exit_leaves_other_lanes_running_and_propagates_their_errors() {
+        let model = Model::Gh100;
+        let framebuffer =
+            File::from(memfd_create("gpu-predicated-exit", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let mut grid = Grid::new(0, Vec::new(), 1, 2, 0).unwrap();
+        grid.cta.lanes[0].predicates[0] = true;
+        for (cached, (instruction, predicate)) in grid.entry_instructions.iter_mut().zip([
+            (Instruction::Exit, 0),
+            (Instruction::MoveImmediate(4, 17), TRUE_PREDICATE),
+            (
+                Instruction::LoadConstant {
+                    dst: 4,
+                    index: ZERO_REGISTER,
+                    offset: 0,
+                    width: 4,
+                    uniform: false,
+                },
+                TRUE_PREDICATE,
+            ),
+        ]) {
+            *cached = Some(CachedInstruction::Decoded(Decoded {
+                instruction,
+                predicate,
+                inverted: false,
+            }));
+        }
+
+        assert!(!grid.step(&memory, &mut 1).unwrap());
+        assert!(!grid.step(&memory, &mut 2).unwrap());
+        assert_eq!(grid.cta.lanes[0].registers[4], 0);
+        assert_eq!(grid.cta.lanes[1].registers[4], 17);
+        let error = grid.step(&memory, &mut 1).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "constant load exceeds its buffer");
     }
 
     fn pending_load(addresses: &[u64], width: usize) -> Grid {
