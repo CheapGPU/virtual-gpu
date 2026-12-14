@@ -2095,6 +2095,8 @@ impl Lane {
 
 #[cfg(test)]
 mod tests {
+    mod shared_memory;
+
     use std::fs::File;
 
     use rustix::fs::{memfd_create, MemfdFlags};
