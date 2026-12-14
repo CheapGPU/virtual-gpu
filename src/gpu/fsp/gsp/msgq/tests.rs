@@ -14,6 +14,8 @@ use crate::gpu::fsp::gsp::{
     STATUS_QUEUE_HEAD, STATUS_QUEUE_TAIL,
 };
 
+mod resource_lifecycle;
+
 const BASE: u64 = 0x1_0040_0000;
 const RMARGS: usize = PAGE;
 const PAGE_TABLE: usize = 2 * PAGE;
@@ -129,20 +131,35 @@ impl RubinGuest {
         reply
     }
 
-    fn allocate(&mut self, parent: u32, handle: u32, class: u32, param_size: u32) {
+    fn submit_rpc(&mut self, function: u32, body: &[u8], trailing_params: &[u8]) -> Packet {
+        let sequence = self.gsp.read(COMMAND_QUEUE_TAIL).unwrap();
+        let mut record = rpc_record(function, sequence, body);
+        let end = FRAME_HEADER + RPC_HEADER_SIZE + body.len();
+        record[end..end + trailing_params.len()].copy_from_slice(trailing_params);
+        let reply = self.submit_with_reply(&record);
+        assert_eq!(reply.kind, RM_RPC);
+        assert_eq!(word(&reply.payload, 12), function);
+        assert_eq!(word(&reply.payload, RPC_SEQUENCE - RPC_OFFSET), sequence);
+        reply
+    }
+
+    fn allocate(&mut self, parent: u32, handle: u32, class: u32, params: &[u8]) -> u32 {
         let mut body = [0; 32];
         put_word(&mut body, 0, CLIENT);
         put_word(&mut body, 4, parent);
         put_word(&mut body, 8, handle);
         put_word(&mut body, 12, class);
-        put_word(&mut body, 20, param_size);
-        // Allocation parameters are zeroed and follow the declared RPC in page padding.
-        let sequence = self.gsp.read(COMMAND_QUEUE_TAIL).unwrap();
-        let reply = self.submit_with_reply(&rpc_record(GSP_RM_ALLOC, sequence, &body));
-        assert_eq!(reply.kind, RM_RPC);
-        assert_eq!(word(&reply.payload, 12), GSP_RM_ALLOC);
-        assert_eq!(word(&reply.payload, 16), NV_OK);
-        assert_eq!(word(&reply.payload, RPC_HEADER_SIZE + 16), NV_OK);
+        put_word(&mut body, 20, params.len() as u32);
+        // Allocation parameters follow the declared RPC in page padding.
+        let reply = self.submit_rpc(GSP_RM_ALLOC, &body, params);
+        let status = word(&reply.payload, 16);
+        assert_eq!(word(&reply.payload, RPC_HEADER_SIZE + 16), status);
+        status
+    }
+
+    fn allocate_device(&mut self) {
+        assert_eq!(self.allocate(0, 0, 0, &[0; 120]), NV_OK); // NV01_ROOT.
+        assert_eq!(self.allocate(CLIENT, DEVICE, 0x80, &[0; 56]), NV_OK); // NV01_DEVICE_0.
     }
 }
 
@@ -232,9 +249,8 @@ fn gr100_suspend_consumes_the_command_and_stops_servicing_the_ring() {
 #[test]
 fn gr100_reassembles_a_late_rm_continuation_and_replies_once_across_ring_wrap() {
     let mut guest = RubinGuest::boot();
-    guest.allocate(0, 0, 0, 120); // NV01_ROOT.
-    guest.allocate(CLIENT, DEVICE, 0x80, 56); // NV01_DEVICE_0.
-    guest.allocate(DEVICE, SUBDEVICE, 0x2080, 4); // NV20_SUBDEVICE_0.
+    guest.allocate_device();
+    assert_eq!(guest.allocate(DEVICE, SUBDEVICE, 0x2080, &[0; 4]), NV_OK); // NV20_SUBDEVICE_0.
     let start = guest.gsp.read(COMMAND_QUEUE_TAIL).unwrap();
     let status_start = guest.gsp.read(STATUS_QUEUE_HEAD).unwrap();
 
