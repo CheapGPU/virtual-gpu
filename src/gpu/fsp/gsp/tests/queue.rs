@@ -7,6 +7,7 @@ pub(super) struct GuestQueue {
     dma: DmaMappings,
     gsp: Gsp,
     sequence: u32,
+    status_slot: u32,
 }
 
 impl GuestQueue {
@@ -16,6 +17,7 @@ impl GuestQueue {
             dma,
             gsp,
             sequence: 2,
+            status_slot: 1, // The guest has consumed INIT_DONE in slot 0.
         }
     }
 
@@ -29,9 +31,6 @@ impl GuestQueue {
         let command_pages = [5, 4, 6];
         let command_slot = self.sequence as usize % command_pages.len();
         let next_command = ((command_slot + 1) % command_pages.len()) as u32;
-        // The first status slot holds INIT_DONE. Consume the previous record before each request.
-        let status_slot = (self.sequence - 1) % 2;
-
         let mut request = rpc(function, self.sequence);
         let body_offset = RPC_OFFSET + RPC_HEADER_SIZE;
         let end = body_offset + payload.len();
@@ -55,6 +54,17 @@ impl GuestQueue {
                 (COMMAND + TX_WRITE_INDEX) as u64,
             )
             .unwrap();
+        let reply = self.receive_status();
+        assert_eq!(word(&reply, RPC_SEQUENCE), self.sequence);
+        assert_eq!(word(&reply, RPC_OFFSET + 12), function);
+        assert_eq!(word(&reply, RPC_RESULT), NV_OK);
+        self.sequence += 1;
+        reply
+    }
+
+    pub(super) fn receive_status(&mut self) -> [u8; PAGE] {
+        // Tell GSP the guest consumed the previous record before polling for the next one.
+        let status_slot = self.status_slot;
         self.file
             .write_all_at(
                 &status_slot.to_le_bytes(),
@@ -63,21 +73,54 @@ impl GuestQueue {
             .unwrap();
         self.gsp.service_commands(&self.dma).unwrap();
 
+        let next_slot = (status_slot + 1) % 2;
+        assert_eq!(self.status_write_index(), next_slot);
+        let reply = self.read_status_slot(status_slot);
+        self.status_slot = next_slot;
+        reply
+    }
+
+    pub(super) fn assert_status_backpressure(&mut self, unread: &[u8; PAGE]) {
+        let write_slot = self.status_slot;
+        let unread_slot = (write_slot + 1) % 2;
+        assert_eq!(self.status_write_index(), write_slot);
+        assert_eq!(&self.read_status_slot(unread_slot), unread);
+
+        // Poll GSP without advancing the guest's status consumer.
+        let error = self.gsp.service_commands(&self.dma).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+        assert_eq!(self.status_write_index(), write_slot);
+        assert_eq!(&self.read_status_slot(unread_slot), unread);
+    }
+
+    fn status_write_index(&self) -> u32 {
+        let mut write_index = [0; 4];
+        self.file
+            .read_exact_at(&mut write_index, (STATUS + TX_WRITE_INDEX) as u64)
+            .unwrap();
+        u32::from_le_bytes(write_index)
+    }
+
+    fn read_status_slot(&self, slot: u32) -> [u8; PAGE] {
         let mut reply = [0; PAGE];
         self.file
-            .read_exact_at(
-                &mut reply,
-                (STATUS + (1 + status_slot as usize) * PAGE) as u64,
-            )
+            .read_exact_at(&mut reply, (STATUS + (1 + slot as usize) * PAGE) as u64)
             .unwrap();
-        assert_eq!(word(&reply, RPC_SEQUENCE), self.sequence);
-        assert_eq!(word(&reply, RPC_OFFSET + 12), function);
-        assert_eq!(word(&reply, RPC_RESULT), NV_OK);
-        self.sequence += 1;
         reply
     }
 
     pub(super) fn control(&mut self, client: u32, object: u32, command: u32, params: &[u8]) -> u32 {
+        let reply = self.control_reply(client, object, command, params);
+        word(&reply, RPC_OFFSET + RPC_HEADER_SIZE + 12)
+    }
+
+    pub(super) fn control_reply(
+        &mut self,
+        client: u32,
+        object: u32,
+        command: u32,
+        params: &[u8],
+    ) -> [u8; PAGE] {
         let mut body = vec![0; rm_control::HEADER_SIZE + params.len()];
         put_word(&mut body, 0, client);
         put_word(&mut body, 4, object);
@@ -87,6 +130,6 @@ impl GuestQueue {
         let reply = self.submit(GSP_RM_CONTROL, &body, &[]);
         let header = &reply[RPC_OFFSET + RPC_HEADER_SIZE..];
         assert_eq!(word(header, 8), command);
-        word(header, 12)
+        reply
     }
 }

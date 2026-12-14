@@ -1150,6 +1150,7 @@ fn read_rpc(
 
 #[cfg(test)]
 mod tests {
+    mod nvle_lids;
     mod nvlink_peers;
     mod queue;
     mod uvm_directory;
