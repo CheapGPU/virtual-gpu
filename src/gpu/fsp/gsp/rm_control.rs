@@ -358,6 +358,7 @@ const COMPRESSED_REGISTER_MAP: &[u8] = include_bytes!("gb202-register-access-map
 #[derive(Clone)]
 pub(super) struct State {
     model: Model,
+    r620: bool,
     pub(super) fabric_endpoint: Option<GpuEndpoint>,
     pub(super) probe_to_start: Option<u8>,
     pub(super) probe_count: u64,
@@ -410,9 +411,15 @@ impl State {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn new(model: Model) -> Self {
+        Self::with_wire_layout(model, model == Model::Gr100)
+    }
+
+    pub(super) fn with_wire_layout(model: Model, r620: bool) -> Self {
         Self {
             model,
+            r620,
             fabric_endpoint: None,
             probe_to_start: None,
             probe_count: 0,
@@ -654,10 +661,10 @@ pub(super) fn reply(
         ));
     };
     let command = word(header, COMMAND);
-    let graphics_query = graphics_static_query(command, state.model);
+    let graphics_query = graphics_static_query(command, state.model, state.r620);
     let nvlink_size = nvlink::size(command);
     let params_size = match command {
-        BINAPI_GET_LICENSABLE_FEATURES if state.model == Model::Gr100 => 1376,
+        BINAPI_GET_LICENSABLE_FEATURES if state.r620 => 1376,
         BINAPI_GET_LICENSABLE_FEATURES if state.model.has_compute_channels() => {
             BINAPI_LICENSABLE_FEATURES_SIZE
         }
@@ -677,15 +684,15 @@ pub(super) fn reply(
             GPU_LEGACY_FEATURE_QUERY_SIZE
         }
         GSP_GET_FEATURES if state.model.has_compute_channels() => GSP_FEATURES_SIZE,
-        GPU_GET_INFO_V2 if state.model == Model::Gr100 => R620_GPU_INFO_V2_SIZE,
+        GPU_GET_INFO_V2 if state.r620 => R620_GPU_INFO_V2_SIZE,
         GPU_GET_INFO_V2 if state.model.has_compute_channels() => GPU_INFO_V2_SIZE,
-        BIOS_GET_INFO_V2 if state.model == Model::Gr100 => BIOS_INFO_V2_SIZE,
+        BIOS_GET_INFO_V2 if state.r620 => BIOS_INFO_V2_SIZE,
         CE_GET_PHYSICAL_CAPS => 8,
         CE_GET_ALL_PHYSICAL_CAPS if state.model.has_compute_channels() => CE_ALL_CAPS_SIZE,
         GRMGR_GET_GR_FS_INFO if state.model.has_compute_channels() => GR_FS_INFO_SIZE,
-        GRMGR_GET_SKYLINE_INFO if state.model == Model::Gr100 => GRMGR_SKYLINE_INFO_SIZE,
+        GRMGR_GET_SKYLINE_INFO if state.r620 => GRMGR_SKYLINE_INFO_SIZE,
         FB_GET_INFO_V2 if state.model.has_compute_channels() => FB_INFO_V2_SIZE,
-        GPU_QUERY_ECC_STATUS if state.model == Model::Gr100 => 1824,
+        GPU_QUERY_ECC_STATUS if state.r620 => 1824,
         GPU_QUERY_ECC_STATUS if state.model.has_compute_channels() => GPU_ECC_STATUS_SIZE,
         CLK_DOMAIN_MASK | CLK_DOMAIN_SELECT if state.model.has_compute_channels() => 8,
         CLK_DOMAIN_DATA if state.model.has_compute_channels() => CLK_DOMAIN_DATA_SIZE,
@@ -695,17 +702,17 @@ pub(super) fn reply(
         GET_CHIP_INFO => CHIP_INFO_SIZE,
         GET_OEM_BOARD_INFO => 136,
         // R620 expands the compressed map to 16 KiB and adds 4 KiB of profiling ranges.
-        GET_USER_REGISTER_ACCESS_MAP if state.model == Model::Gr100 => 20_492,
+        GET_USER_REGISTER_ACCESS_MAP if state.r620 => 20_492,
         GET_USER_REGISTER_ACCESS_MAP => REGISTER_MAP_PARAMS_SIZE,
         GET_CONSTRUCTED_FALCON_INFO => FALCON_INFO_SIZE,
         GET_DEVICE_INFO_TABLE => DEVICE_INFO_TABLE_SIZE,
-        FIFO_GET_DEVICE_INFO_TABLE if state.model == Model::Gr100 => 3468,
+        FIFO_GET_DEVICE_INFO_TABLE if state.r620 => 3468,
         FIFO_GET_DEVICE_INFO_TABLE => FIFO_DEVICE_INFO_SIZE,
         FIFO_GET_NUM_CHANNELS => FIFO_NUM_CHANNELS_PARAMS_SIZE,
-        INTR_GET_KERNEL_TABLE if state.model == Model::Gr100 => 2128,
+        INTR_GET_KERNEL_TABLE if state.r620 => 2128,
         INTR_GET_KERNEL_TABLE => KERNEL_INTERRUPT_TABLE_SIZE,
-        nvlink::GET_DEVICE_INFO if state.model == Model::Gr100 => 2136,
-        UVM_GET_ACCESS_COUNTER_BUFFER_ENABLED if state.model == Model::Gr100 => 1,
+        nvlink::GET_DEVICE_INFO if state.r620 => 2136,
+        UVM_GET_ACCESS_COUNTER_BUFFER_ENABLED if state.r620 => 1,
         UVM_REGISTER_ACCESS_COUNTER_BUFFER => UVM_REGISTER_ACCESS_COUNTER_BUFFER_SIZE,
         UVM_UNREGISTER_ACCESS_COUNTER_BUFFER => size_of::<u32>(),
         MEMSYS_GET_STATIC_CONFIG => MEMSYS_STATIC_CONFIG_SIZE,
@@ -715,7 +722,7 @@ pub(super) fn reply(
             BUS_PCIE_GPU_ATOMICS_SIZE
         }
         BUS_GET_C2C_INFO if state.model.has_compute_channels() => BUS_C2C_INFO_SIZE,
-        GET_PCIE_P2P_CAPS if state.model == Model::Gr100 => 5,
+        GET_PCIE_P2P_CAPS if state.r620 => 5,
         GET_PCIE_P2P_CAPS => 3,
         FLA_BIND_INSTANCE_BLOCK | NVLINK_FABRIC_ADDRESS => 16,
         START_FABRIC_PROBE => 2,
@@ -727,13 +734,13 @@ pub(super) fn reply(
         CONF_COMPUTE_GET_STATIC_INFO => CONF_COMPUTE_STATIC_INFO_SIZE,
         BIF_GET_STATIC_INFO => BIF_STATIC_INFO_SIZE,
         CE_GET_FAULT_METHOD_BUFFER_SIZE => CE_FAULT_METHOD_BUFFER_PARAMS_SIZE,
-        CE_GET_LCE_SHIM_INFO if state.model == Model::Gr100 => 12,
+        CE_GET_LCE_SHIM_INFO if state.r620 => 12,
         CE_GET_PCE_MASK => 8,
         CE_UPDATE_CLASS_DB => 4,
-        CE_UPDATE_PCE_LCE_MAPPINGS if state.model == Model::Gr100 => 156 + R620_CE_MAPPING_EXTRA,
+        CE_UPDATE_PCE_LCE_MAPPINGS if state.r620 => 156 + R620_CE_MAPPING_EXTRA,
         CE_UPDATE_PCE_LCE_MAPPINGS => 156,
         CE_GET_HUB_PCE_MASK => 136,
-        CE_GET_PCE_CONFIG if state.model == Model::Gr100 => 32,
+        CE_GET_PCE_CONFIG if state.r620 => 32,
         CE_GET_PCE_CONFIG => 28,
         CE_IS_DECOMP_LCE_ENABLED => 8,
         INIT_USER_SHARED_DATA => USER_SHARED_DATA_PARAMS_SIZE,
@@ -1235,7 +1242,9 @@ pub(super) fn reply(
             CE_GET_PCE_CONFIG if !matches!(word(request_params, 0), 1..=9) => {
                 NV_ERR_INVALID_ARGUMENT
             }
-            CE_UPDATE_PCE_LCE_MAPPINGS => ce_mapping_status(request_params, state.model),
+            CE_UPDATE_PCE_LCE_MAPPINGS => {
+                ce_mapping_status(request_params, state.model, state.r620)
+            }
             FIFO_GET_NUM_CHANNELS
                 if !matches!(
                     word(request_params, 0),
@@ -1387,7 +1396,7 @@ pub(super) fn reply(
                     put_word(params, offset, word(request_params, offset));
                 }
             }
-            BINAPI_GET_LICENSABLE_FEATURES if state.model == Model::Gr100 => {
+            BINAPI_GET_LICENSABLE_FEATURES if state.r620 => {
                 // R620's output record is zero when no vGPU features are licensed.
             }
             BINAPI_GET_LICENSABLE_FEATURES => {
@@ -1481,7 +1490,7 @@ pub(super) fn reply(
             GET_USER_REGISTER_ACCESS_MAP => encode_register_map(params),
             GET_DEVICE_INFO_TABLE => encode_device_info(params, state.model),
             FIFO_GET_DEVICE_INFO_TABLE => {
-                encode_fifo_device_info(params, word(request_params, 0), state.model);
+                encode_fifo_device_info(params, word(request_params, 0), state.model, state.r620);
             }
             FIFO_GET_NUM_CHANNELS => {
                 let runlist_id = word(request_params, 0);
@@ -1582,7 +1591,7 @@ pub(super) fn reply(
                     put_word(params, 16, SCRUB_PCE_MASK);
                     put_word(params, 20, SCRUB_LCE_MASK);
                     put_word(params, 24, SCRUB_PCE_MASK.count_ones());
-                    if state.model == Model::Gr100 {
+                    if state.r620 {
                         put_word(params, 28, 1); // NV2080_CTRL_CE_SHIM_PREFERENCE_SAME_SHIM.
                     }
                 }
@@ -1692,7 +1701,7 @@ pub(super) fn reply(
             }
             GR_GET_FLOORSWEEPING_MASKS if state.model.has_compute_channels() => {
                 // Only GPC zero and its TPC zero are enabled on the compute model.
-                let tpc_counts = if state.model == Model::Gr100 {
+                let tpc_counts = if state.r620 {
                     GR_TPC_MASKS + R620_GR_STATIC_MAX_GPCS * size_of::<u32>()
                 } else {
                     GR_TPC_COUNTS
@@ -1717,7 +1726,7 @@ pub(super) fn reply(
             GR_GET_GLOBAL_SM_ORDER if state.model.has_compute_channels() => {
                 // Expose one complete TPC on GPC zero. Stock CUDA derives
                 // its usable TPC count by grouping the two local SMs.
-                let (record_size, count_offset) = if state.model == Model::Gr100 {
+                let (record_size, count_offset) = if state.r620 {
                     (20, 512 * 20)
                 } else {
                     (GR_STATIC_SM_RECORD_SIZE, GR_STATIC_SM_COUNT_OFFSET)
@@ -1730,7 +1739,7 @@ pub(super) fn reply(
             }
             GR_GET_INFO => {
                 // The primary graphics record identifies each information slot.
-                let entries = if state.model == Model::Gr100 {
+                let entries = if state.r620 {
                     R620_GR_STATIC_INFO_ENTRIES
                 } else {
                     58
@@ -1792,20 +1801,18 @@ pub(super) fn reply(
     Some((rpc.reply(&body, NV_OK, status_sequence), status))
 }
 
-fn graphics_static_query(command: u32, model: Model) -> Option<(usize, u32)> {
+fn graphics_static_query(command: u32, model: Model, r620: bool) -> Option<(usize, u32)> {
     // NVIDIA 580.196.07 NV2080_CTRL_INTERNAL_STATIC_KGR_* parameter sizes.
     // CPU-RM accepts NV_ERR_NOT_SUPPORTED for the optional properties.
     let query = match command {
         0x2080_0a1f => (184, NV_OK), // caps
-        GR_GET_INFO if model == Model::Gr100 => (4032, NV_OK),
+        GR_GET_INFO if r620 => (4032, NV_OK),
         GR_GET_INFO => (3712, NV_OK),
-        GR_GET_FLOORSWEEPING_MASKS if model == Model::Gr100 => (11392, NV_OK),
+        GR_GET_FLOORSWEEPING_MASKS if r620 => (11392, NV_OK),
         GR_GET_FLOORSWEEPING_MASKS => (3008, NV_OK),
-        GR_GET_GLOBAL_SM_ORDER if model == Model::Gr100 => {
-            (super::msgq::GR_GLOBAL_SM_ORDER_BYTES, NV_OK)
-        }
+        GR_GET_GLOBAL_SM_ORDER if r620 => (super::msgq::GR_GLOBAL_SM_ORDER_BYTES, NV_OK),
         GR_GET_GLOBAL_SM_ORDER => (34592, NV_OK),
-        0x2080_0a30 if model == Model::Gr100 => (2048, NV_ERR_NOT_SUPPORTED),
+        0x2080_0a30 if r620 => (2048, NV_ERR_NOT_SUPPORTED),
         0x2080_0a30 => (512, NV_ERR_NOT_SUPPORTED), // PPC masks
         0x2080_0a2c => (320, NV_OK),                // ZCULL info
         0x2080_0a2e => (96, NV_OK),                 // ROP info
@@ -1878,12 +1885,8 @@ fn gpu_info_status(params: &[u8]) -> u32 {
     NV_OK
 }
 
-fn ce_mapping_status(params: &[u8], model: Model) -> u32 {
-    let extra = if model == Model::Gr100 {
-        R620_CE_MAPPING_EXTRA
-    } else {
-        0
-    };
+fn ce_mapping_status(params: &[u8], model: Model, r620: bool) -> u32 {
+    let extra = if r620 { R620_CE_MAPPING_EXTRA } else { 0 };
     if word(params, CE_MAPPING_SHIM + extra) != 0 {
         return NV_ERR_INVALID_ARGUMENT;
     }
@@ -1983,7 +1986,7 @@ fn fifo_device_info_status(base_index: u32) -> u32 {
     NV_OK
 }
 
-fn encode_fifo_device_info(params: &mut [u8], base_index: u32, model: Model) {
+fn encode_fifo_device_info(params: &mut [u8], base_index: u32, model: Model, r620: bool) {
     put_word(params, 0, base_index);
     if base_index != 0 {
         return;
@@ -2028,7 +2031,7 @@ fn encode_fifo_device_info(params: &mut [u8], base_index: u32, model: Model) {
     ];
     put_word(params, 4, if paired { 4 } else { 3 });
     // R620 adds two engineData words ahead of the PBDMA fields.
-    let added_engine_bytes = if model == Model::Gr100 { 8 } else { 0 };
+    let added_engine_bytes = if r620 { 8 } else { 0 };
     let entries = params[12..].chunks_exact_mut(FIFO_DEVICE_ENTRY_SIZE + added_engine_bytes);
     for (entry, (descriptor, engine_type, engine_index, runlist, name)) in
         entries.zip(engines.into_iter().flatten())

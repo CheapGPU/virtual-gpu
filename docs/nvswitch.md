@@ -30,7 +30,7 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model hgx-h100
 ```
 
 The test uses a single Ubuntu 26.04 VM with 6 GiB of RAM and four vCPUs.
-It installs NVIDIA driver and Fabric Manager 580.196.07 from the Ubuntu
+It installs NVIDIA driver and Fabric Manager 620.70.06 from the Ubuntu
 Azure archive. It requires four PCI devices bound to `nvidia-nvswitch`,
 an active Fabric Manager service, and eight H100 GPUs reporting
 `Completed` and `Success` in the `nvidia-smi` Fabric state and status fields.
@@ -66,7 +66,7 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model hgx-b300
 ```
 
 The test uses one Ubuntu 26.04 VM with 8 GiB of RAM and four vCPUs. The
-packaged Fabric Manager 580.196.07 service runs with NVLSM 2025.12.211 and
+packaged Fabric Manager 620.70.06 service runs with NVLSM 2025.12.211 and
 its Fabric Manager plugin. The test requires eight distinct GPUs of the
 selected type reporting fabric state `Completed` and status `Success` in
 `nvidia-smi`. Set `model` to `hgx-b200` or `hgx-b300` in the GitHub Action.

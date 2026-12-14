@@ -1329,6 +1329,7 @@ pub(super) fn reply(
     clients: &HashMap<u32, RootClient>,
     dma: &DmaMappings,
     model: Model,
+    r620: bool,
     status_sequence: u32,
 ) -> Option<(Vec<u8>, u32, Option<RootClient>)> {
     let Some((header, parameters)) = rpc.payload().split_at_checked(HEADER_SIZE) else {
@@ -1364,19 +1365,17 @@ pub(super) fn reply(
         NV20_SUBDEVICE_0 => SUBDEVICE_PARAMS_SIZE,
         NV40_I2C | NV04_DISPLAY_COMMON => 0,
         GT200_DEBUGGER if model.has_compute_channels() => DEBUGGER_PARAMS_SIZE,
-        NV_EVENT_BUFFER if model == Model::Gr100 => EVENT_BUFFER_PARAMS_SIZE,
+        NV_EVENT_BUFFER if r620 => EVENT_BUFFER_PARAMS_SIZE,
         NV01_EVENT_KERNEL_CALLBACK_EX => EVENT_PARAMS_SIZE,
         NV01_EVENT_OS_EVENT if model.has_compute_channels() => EVENT_PARAMS_SIZE,
         FERMI_VASPACE_A => VASPACE_PARAMS_SIZE,
         copy_channel::GP100_UVM_SW => 0,
         UVM_CHANNEL_RETAINER => UVM_CHANNEL_RETAINER_PARAMS_SIZE,
-        FERMI_CONTEXT_SHARE_A if model == Model::Gr100 => 16,
+        FERMI_CONTEXT_SHARE_A if r620 => 16,
         FERMI_CONTEXT_SHARE_A if model.has_compute_channels() => CONTEXT_SHARE_PARAMS_SIZE,
-        KEPLER_CHANNEL_GROUP_A if model == Model::Gr100 => 32,
+        KEPLER_CHANNEL_GROUP_A if r620 => 32,
         KEPLER_CHANNEL_GROUP_A if model.has_compute_channels() => CHANNEL_GROUP_PARAMS_SIZE,
-        _ if is_channel_class || class == VOLTA_CHANNEL_GPFIFO_A => {
-            copy_channel::params_size(model)
-        }
+        _ if is_channel_class || class == VOLTA_CHANNEL_GPFIFO_A => copy_channel::params_size(r620),
         class if class == copy_object_class => copy_channel::COPY_OBJECT_PARAMS_SIZE,
         _ => {
             let sequence = word(&rpc.data, RPC_SEQUENCE);
@@ -1437,6 +1436,7 @@ pub(super) fn reply(
                 retain_uvm_channel(header, root_client, queue_parameters, clients)
             }
             _ if is_channel_class || class == VOLTA_CHANNEL_GPFIFO_A => {
+                let queue_parameters = &queue_parameters[..parameter_size];
                 if model.has_compute_channels()
                     && is_channel_class
                     && root_client
@@ -1449,7 +1449,7 @@ pub(super) fn reply(
                     allocate_group_channel(header, root_client, queue_parameters, dma, model)
                 } else if model.has_compute_channels()
                     && is_channel_class
-                    && copy_channel::engine_type(queue_parameters, model) == GRAPHICS_ENGINE_TYPE
+                    && copy_channel::engine_type(queue_parameters) == GRAPHICS_ENGINE_TYPE
                 {
                     allocate_initialization_channel(
                         header,
@@ -1710,7 +1710,7 @@ fn allocate_copy_channel(
         .filter(|device| device.handle == word(header, PARENT))
         .ok_or(NV_ERR_INVALID_OBJECT_PARENT)?;
     if word(header, CLASS) != model.copy_channel_class()
-        || copy_channel::engine_type(params, model) != copy_channel::ENGINE_TYPE
+        || copy_channel::engine_type(params) != copy_channel::ENGINE_TYPE
     {
         return Err(NV_ERR_INVALID_CLASS);
     }
@@ -2065,7 +2065,7 @@ fn allocate_group_channel(
         return Err(super::NV_ERR_NOT_SUPPORTED);
     }
     let subcontext = word(parameters, 24);
-    let engine = copy_channel::engine_type(parameters, model);
+    let engine = copy_channel::engine_type(parameters);
     let (runlist, address_space) = match group.engine {
         GRAPHICS_ENGINE_TYPE if matches!(engine, 0 | GRAPHICS_ENGINE_TYPE) => {
             let context = group
@@ -2467,6 +2467,7 @@ mod tests {
             &HashMap::new(),
             &DmaMappings::default(),
             Model::Gb202,
+            false,
             sequence,
         )
     }

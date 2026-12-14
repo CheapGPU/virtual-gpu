@@ -14,11 +14,7 @@ export DEBIAN_FRONTEND=noninteractive
 . /root/nvidia-packages-guest.sh
 
 apt-get update -q
-if [ "$1" = gr100 ]; then
-    install_nvidia_rubin_driver
-else
-    install_nvidia_driver open "nvidia-utils-$nvidia_driver_branch=$nvidia_package_version"
-fi
+install_nvidia_driver "nvidia-utils-$nvidia_driver_branch-server=$nvidia_package_version"
 
 result=0
 devices=$(timeout 90 nvidia-smi -L) || result=$?

@@ -2,7 +2,7 @@
 
 use super::FmcImage;
 
-// Debug and production FMC digests and SEC1 keys from NVIDIA 620.70.10 GR100 bindata.
+// Debug and production FMC digests and SEC1 keys from NVIDIA 620.70.06 GR100 bindata.
 pub(super) const IMAGES: [FmcImage<97>; 2] = [
     FmcImage {
         digest: [

@@ -15,7 +15,7 @@ use super::{
 #[cfg(test)]
 mod tests;
 
-// MSGQ 2.0 and unencrypted MCTP/NVDM framing from NVIDIA 620.70.10.
+// MSGQ 2.0 and unencrypted MCTP/NVDM framing from NVIDIA 620.70.06.
 const VERSION: u32 = 2;
 const MCTP_MAGIC: u32 = 0x4d43_5450;
 const MCTP_TRANSPORT: u32 = 0xc000_0001;
@@ -230,12 +230,16 @@ fn key32(bytes: &mut Vec<u8>, key: u16, index: u16, value: u32) {
     bytes.extend_from_slice(&key.to_le_bytes());
 }
 
-fn key_string(bytes: &mut Vec<u8>, key: u16, value: &str) {
-    let key = ((value.len() + 1) as u64) << 32 | 3 << 28 | u64::from(key);
+fn key_bytes(bytes: &mut Vec<u8>, key: u16, value: &[u8]) {
+    let key = (value.len() as u64) << 32 | 3 << 28 | u64::from(key);
     bytes.extend_from_slice(&key.to_le_bytes());
-    bytes.extend_from_slice(value.as_bytes());
-    bytes.push(0);
+    bytes.extend_from_slice(value);
     bytes.resize(bytes.len().next_multiple_of(8), 0);
+}
+
+fn key_string(bytes: &mut Vec<u8>, key: u16, value: &str) {
+    let value = std::ffi::CString::new(value).expect("GPU names contain no NUL bytes");
+    key_bytes(bytes, key, value.as_bytes_with_nul());
 }
 
 pub(super) fn system_info(body: &[u8]) -> io::Result<StaticInfo> {
@@ -287,8 +291,10 @@ pub(super) fn static_config(info: &StaticInfo, model: Model) -> Vec<u8> {
     let (name, short) = model.names();
     key_string(&mut body, 0x2000, name);
     key_string(&mut body, 0x2001, short);
-    // GR100 derives its UUID from a PCI-function-specific device identity.
-    key64(&mut body, 0x0020, 0, double_word(&info.gid(model), 0));
+    let gid = info.gid(model);
+    // NVGMC_SC_GPU_GID_SHA1 supplies the UUID, and NVGMC_SC_PDI identifies the PCI function.
+    key_bytes(&mut body, 0x2002, &gid);
+    key64(&mut body, 0x0020, 0, double_word(&gid, 0));
     key32(&mut body, 0x0ff0, 0, INTERNAL_CLIENT);
     key32(&mut body, 0x0ff1, 0, INTERNAL_DEVICE);
     key32(&mut body, 0x0ff2, 0, INTERNAL_SUBDEVICE);

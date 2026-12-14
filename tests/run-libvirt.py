@@ -155,9 +155,6 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
 
     # HGX boots eight separate GSP instances in the guest.
     memory = hgx[1] if hgx else "2048M"
-    if model == "gr100":
-        # R620 builds the open module with DKMS against the pinned guest kernel.
-        memory = "4096M"
     if nested_cuda:
         # Leave RAM for the supplier kernel and libvirt while VFIO pins the inner VM's RAM.
         memory = "3072M"

@@ -50,16 +50,16 @@ const ADDRESS_SPACE_SYSTEM: u32 = 1;
 const ADDRESS_SPACE_FB: u32 = 2;
 
 // R620 adds hHandleVASpace and alignment padding before the u64 userdOffset array.
-fn channel_descriptor_shift(model: Model) -> usize {
-    usize::from(model == Model::Gr100) * 8
+fn channel_descriptor_shift(params: &[u8]) -> usize {
+    params.len() - PARAMS_SIZE
 }
 
-pub(super) fn params_size(model: Model) -> usize {
-    PARAMS_SIZE + channel_descriptor_shift(model)
+pub(super) fn params_size(r620: bool) -> usize {
+    PARAMS_SIZE + usize::from(r620) * 8
 }
 
-pub(super) fn engine_type(params: &[u8], model: Model) -> u32 {
-    word(params, 128 + channel_descriptor_shift(model))
+pub(super) fn engine_type(params: &[u8]) -> u32 {
+    word(params, 128 + channel_descriptor_shift(params))
 }
 
 pub(super) fn channel_count(model: Model, runlist: u32) -> u32 {
@@ -102,7 +102,7 @@ impl GpfifoChannel {
         dma: &DmaMappings,
         model: Model,
     ) -> Result<Self, u32> {
-        if engine_type(params, model) != ENGINE_TYPE || word(params, 28) != 0 {
+        if engine_type(params) != ENGINE_TYPE || word(params, 28) != 0 {
             return Err(NV_ERR_NOT_SUPPORTED);
         }
         let mut channel = Self::parse(handle, params, dma, model, RUNLIST_ID)?;
@@ -117,7 +117,7 @@ impl GpfifoChannel {
         model: Model,
         runlist: u32,
     ) -> Result<Self, u32> {
-        let descriptor = 248 + channel_descriptor_shift(model);
+        let descriptor = 248 + channel_descriptor_shift(params);
         let notifier = double_word(params, descriptor);
         if word(params, descriptor + 16) != ADDRESS_SPACE_SYSTEM
             || double_word(params, descriptor + 8) < 2 * NOTIFIER_SIZE
@@ -141,7 +141,7 @@ impl GpfifoChannel {
     ) -> Result<Self, u32> {
         // The stock graphics initialization channel deliberately has no
         // command ring address, subcontext, or error notifier descriptor.
-        let shift = channel_descriptor_shift(model);
+        let shift = channel_descriptor_shift(params);
         if double_word(params, 8) != 0
             || word(params, 24) != 0
             || params[248 + shift..272 + shift]
@@ -186,7 +186,7 @@ impl GpfifoChannel {
         {
             return Err(NV_ERR_INVALID_ARGUMENT);
         }
-        let shift = channel_descriptor_shift(model);
+        let shift = channel_descriptor_shift(params);
         let instance = framebuffer_descriptor(params, 144 + shift, PAGE as u64, model)?;
         let userd = framebuffer_descriptor(params, 168 + shift, USERD_SIZE, model)?;
         if !instance.is_multiple_of(PAGE as u64) || !userd.is_multiple_of(USERD_SIZE) {

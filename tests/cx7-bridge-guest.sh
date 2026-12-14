@@ -80,7 +80,7 @@ test -n "$cap_mask"
 test "$((cap_mask & 1024))" -eq 0
 precheck=$(timeout --kill-after=5 70 sh "$scratch/fabricmanager-start.sh" --mode precheck)
 printf '%s\n' "$precheck"
-printf '%s\n' "$precheck" | grep -Fq 'Polling for at least one Infiniband device'
+printf '%s\n' "$precheck" | grep -Fq "CX Bridge device $ib_device(${pci##*/}) is usable for NVLink subnet management."
 printf '%s\n' 'CX7_BRIDGE_MANAGEMENT_READY'
 
 sh /root/install-nvlsm-guest.sh
