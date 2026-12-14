@@ -22,6 +22,12 @@ pub(super) enum Instruction {
         width: usize,
         uniform: bool,
     },
+    MoveImmediateWords {
+        dst: u8,
+        values: [u32; 4],
+        count: u8,
+        uniform: bool,
+    },
     ReadThreadX(u8),
     ReadBlockX(u8),
     ReadLaneId(u8),

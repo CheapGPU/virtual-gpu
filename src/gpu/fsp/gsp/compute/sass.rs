@@ -426,12 +426,14 @@ impl Grid {
                 inverted,
             });
         }
-        let instruction = Instruction::decode(low, high).inspect_err(|error| {
-            log::debug!(
-                "Shader instruction at offset {:#x} was rejected: {error}",
-                (pc as i128 - self.entry as i128) * i128::from(INSTRUCTION_BYTES)
-            );
-        })?;
+        let instruction = Instruction::decode(low, high)
+            .inspect_err(|error| {
+                log::debug!(
+                    "Shader instruction at offset {:#x} was rejected: {error}",
+                    (pc as i128 - self.entry as i128) * i128::from(INSTRUCTION_BYTES)
+                );
+            })?
+            .resolve_constant_load(&self.constants);
         match entry_index {
             Some(offset) => {
                 self.entry_instructions[offset] = Some(CachedInstruction::Decoded(instruction))
@@ -671,6 +673,47 @@ fn constant_value(constant: &[u8], offset: u32, width: usize) -> io::Result<u64>
     Ok(u64::from_le_bytes(value))
 }
 
+impl Decoded {
+    fn resolve_constant_load(mut self, constants: &[u8]) -> Self {
+        let Instruction::LoadConstant {
+            dst,
+            offset,
+            index: ZERO_REGISTER,
+            width,
+            uniform,
+        } = self.instruction
+        else {
+            return self;
+        };
+        let count = width / size_of::<u32>();
+        let start = usize::from(dst);
+        let registers = if uniform { 64 } else { 256 };
+        // The constant buffer is fixed for the grid. Leave invalid operands
+        // on the checked instruction so only an executing lane rejects them.
+        if !start.is_multiple_of(count) || start + count > registers {
+            return self;
+        }
+        let Ok(bytes) = constant_bytes(constants, offset, width) else {
+            return self;
+        };
+        let mut values = [0; 4];
+        for (value, bytes) in values.iter_mut().zip(bytes.chunks_exact(size_of::<u32>())) {
+            *value = u32::from_le_bytes(bytes.try_into().unwrap());
+        }
+        self.instruction = match (count, uniform) {
+            (1, true) => Instruction::MoveUniformImmediate(dst, values[0]),
+            (1, false) => Instruction::MoveImmediate(dst, values[0]),
+            _ => Instruction::MoveImmediateWords {
+                dst,
+                values,
+                count: count as u8,
+                uniform,
+            },
+        };
+        self
+    }
+}
+
 fn pair(registers: &[u32], index: u8) -> io::Result<u64> {
     let index = usize::from(index);
     // RZ and URZ supply zero for both words of a wide source operand.
@@ -822,6 +865,21 @@ impl Lane {
                 } else {
                     registers[usize::from(dst)] = value as u32;
                 }
+            }
+            Instruction::MoveImmediateWords {
+                dst,
+                values,
+                count,
+                uniform: to_uniform,
+            } => {
+                let destination = if to_uniform {
+                    uniform.as_mut_slice()
+                } else {
+                    registers.as_mut_slice()
+                };
+                let start = usize::from(dst);
+                let count = usize::from(count);
+                destination[start..start + count].copy_from_slice(&values[..count]);
             }
             Instruction::ReadThreadX(dst) => registers[usize::from(dst)] = thread,
             Instruction::ReadBlockX(dst) => registers[usize::from(dst)] = block,
@@ -1919,6 +1977,60 @@ mod tests {
         };
         grid.dispatch = Some((dispatch, load));
         grid
+    }
+
+    #[test]
+    fn fixed_constant_loads_keep_predication_and_indexed_loads_keep_their_offsets() {
+        let model = Model::Gh100;
+        let framebuffer =
+            File::from(memfd_create("gpu-fixed-constant", MemfdFlags::CLOEXEC).unwrap());
+        framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+            .unwrap();
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let program = 0x3000;
+        for (pc, (low, high)) in [
+            (0x0000_0000_ff02_0b82u64, 0x0000_0a00u64), // @P0 LDC.64 R2, c[0][RZ]
+            (0x0000_0000_ff04_77ac, 0x0800_0c00),       // ULDC.128 UR4, c[0][0]
+            (0x0000_0000_0608_7b82, 0x0000_0800),       // LDC R8, c[0][R6]
+            (0x0000_0000_0000_794d, 0x0380_0000),       // EXIT
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let address = program + pc as u64 * INSTRUCTION_BYTES;
+            memory.write(address, &low.to_le_bytes()).unwrap();
+            memory.write(address + 8, &high.to_le_bytes()).unwrap();
+        }
+        let constants = [11u32, 22, 33, 44]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let mut grid = Grid::new(program, constants, 1, 2, 0).unwrap();
+        grid.cta.lanes[0].predicates[0] = true;
+        grid.cta.lanes[1].registers[6] = 4;
+        assert!(!grid.step(&memory, &mut 1).unwrap());
+        assert!(grid.step(&memory, &mut 7).unwrap());
+        let [enabled, disabled] = grid.cta.lanes.as_slice() else {
+            unreachable!();
+        };
+        assert_eq!(&enabled.registers[2..4], &[11, 22]);
+        assert_eq!(&disabled.registers[2..4], &[0, 0]);
+        assert_eq!(&enabled.uniform[4..8], &[11, 22, 33, 44]);
+        assert_eq!(&disabled.uniform[4..8], &[11, 22, 33, 44]);
+        assert_eq!(enabled.registers[8], 11);
+        assert_eq!(disabled.registers[8], 22);
+
+        let mut truncated = Grid::new(program, vec![0; 4], 1, 2, 0).unwrap();
+        truncated.cta.lanes[1].predicates[0] = true;
+        assert!(!truncated.step(&memory, &mut 1).unwrap());
+        assert_eq!(
+            truncated.step(&memory, &mut 1).unwrap_err().to_string(),
+            "constant load exceeds its buffer"
+        );
     }
 
     #[test]
