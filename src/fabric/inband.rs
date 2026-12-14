@@ -3,8 +3,9 @@
 use std::fs::File;
 use std::io::{self, Write};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use super::{GpuEndpoint, SwitchEndpoint};
+use super::{GpuEndpoint, Hgx, SwitchEndpoint};
 
 const PACKET_BYTES: usize = 256; // nvlink_inband_drv_header.h transfer size.
 const PROBE_REQ_SIZE: usize = 105;
@@ -12,11 +13,21 @@ const PROBE_HEADER_SIZE: usize = 28;
 pub(super) const PROBE_RESPONSE_SIZE: usize = 102;
 const MAGIC: u16 = 0xadbc;
 const PROBE_RESPONSE: u16 = 1;
+// NVIDIA's GPU_FABRIC_PROBE_DEFAULT_DELAY in gpu_fabric_probe.h.
+pub(super) const PROBE_RETRY_DELAY: Duration = Duration::from_secs(5);
+
+struct OutstandingProbe {
+    id: u64,
+    switch: u8,
+    port: u8,
+    packet: Vec<u8>,
+    retry_at: Instant,
+}
 
 #[derive(Default)]
 pub(super) struct GpuInband {
     generation: u64,
-    outstanding: Option<(u64, u8, u8)>,
+    outstanding: Option<OutstandingProbe>,
     response: Option<Vec<u8>>,
     nvle_lids: Option<(u32, u16)>,
     framebuffer: Option<Arc<File>>,
@@ -164,7 +175,6 @@ impl GpuEndpoint {
             .unwrap();
         let request_id = self.sid() | (probe.generation << 16);
         probe.generation = probe.generation.wrapping_add(1);
-        probe.outstanding = Some((request_id, switch, port));
         probe.response = None;
         probe.nvle_lids = None;
         probe.peer_window = None;
@@ -184,8 +194,15 @@ impl GpuEndpoint {
         let mut state = self.board.inband_switches[usize::from(switch)]
             .lock()
             .unwrap();
-        state.requests.insert(port, wire);
+        state.requests.insert(port, wire.clone());
         state.pending |= 1 << port;
+        probe.outstanding = Some(OutstandingProbe {
+            id: request_id,
+            switch,
+            port,
+            packet: wire,
+            retry_at: Instant::now() + PROBE_RETRY_DELAY,
+        });
         if let Err(error) = state.interrupt() {
             log::warn!("Could not signal switch {}: {error}", switch + 1);
         }
@@ -205,7 +222,7 @@ impl GpuEndpoint {
         probe.nvle_lids = None;
         probe.peer_window = None;
         probe.active_peer_ids = 0;
-        if let Some((_, switch, port)) = probe.outstanding.take() {
+        if let Some(OutstandingProbe { switch, port, .. }) = probe.outstanding.take() {
             let mut state = self.board.inband_switches[usize::from(switch)]
                 .lock()
                 .unwrap();
@@ -221,21 +238,41 @@ impl GpuEndpoint {
         let probe = self.board.inband_gpus[usize::from(self.module)]
             .lock()
             .unwrap();
-        let (_, switch, port) = probe.outstanding?;
-        self.board.inband_switches[usize::from(switch)]
+        let OutstandingProbe { switch, port, .. } = probe.outstanding.as_ref()?;
+        self.board.inband_switches[usize::from(*switch)]
             .lock()
             .unwrap()
             .requests
-            .get(&port)
+            .get(port)
             .cloned()
     }
 
     pub(crate) fn take_probe_response(&self) -> Option<Vec<u8>> {
-        self.board.inband_gpus[usize::from(self.module)]
+        let mut gpu = self.board.inband_gpus[usize::from(self.module)]
             .lock()
-            .unwrap()
-            .response
-            .take()
+            .unwrap();
+        // QM3 retransmits through its management queue. LS10 receives the probe
+        // via an NVLink MINION interrupt, even if the first delivery was early.
+        if matches!(self.board.layout, Hgx::H100) {
+            if let Some(probe) = gpu.outstanding.as_mut() {
+                let now = Instant::now();
+                if now >= probe.retry_at {
+                    let mut state = self.board.inband_switches[usize::from(probe.switch)]
+                        .lock()
+                        .unwrap();
+                    let port_mask = 1 << probe.port;
+                    if state.pending & port_mask == 0 {
+                        state.requests.insert(probe.port, probe.packet.clone());
+                        state.pending |= port_mask;
+                        probe.retry_at = now + PROBE_RETRY_DELAY;
+                    }
+                    if let Err(error) = state.interrupt() {
+                        log::warn!("Could not signal switch {}: {error}", probe.switch + 1);
+                    }
+                }
+            }
+        }
+        gpu.response.take()
     }
 
     pub(crate) fn nvle_lids(&self) -> Option<(u32, u16)> {
@@ -255,7 +292,10 @@ impl GpuEndpoint {
         let mut probe = self.board.inband_gpus[usize::from(self.module)]
             .lock()
             .unwrap();
-        let Some((id, switch, port)) = probe.outstanding else {
+        let Some(&OutstandingProbe {
+            id, switch, port, ..
+        }) = probe.outstanding.as_ref()
+        else {
             return false;
         };
         if id != request_id {
@@ -375,7 +415,9 @@ impl SwitchEndpoint {
         }
         let request_id = u64::from_le_bytes(wire[2..10].try_into().unwrap());
         let mut probe = self.board.inband_gpus[module].lock().unwrap();
-        if probe.outstanding != Some((request_id, self.position, port)) {
+        if !probe.outstanding.as_ref().is_some_and(|pending| {
+            (pending.id, pending.switch, pending.port) == (request_id, self.position, port)
+        }) {
             return false;
         }
         let status = u32::from_le_bytes(wire[10..14].try_into().unwrap());
@@ -386,6 +428,14 @@ impl SwitchEndpoint {
             status
         );
         probe.outstanding = None;
+        let mut state = self.board.inband_switches[usize::from(self.position)]
+            .lock()
+            .unwrap();
+        state.requests.remove(&port);
+        state.pending &= !(1 << port);
+        if state.pending == 0 {
+            state.delivered = false;
+        }
         if status == 0 && probe.framebuffer.is_some() {
             probe.peer_window = PeerWindow::from_probe_response(
                 &wire[PROBE_HEADER_SIZE..],
@@ -413,14 +463,27 @@ mod tests {
         gpu.enable_links(GPU_LINK_MASK);
         switch.set_ready(true);
         assert!(gpu.start_probe(0x100, [1; 16], 0));
-        let mut response = switch.receive_probe(36).unwrap()[..PROBE_HEADER_SIZE].to_vec();
+        let request = switch.receive_probe(36).unwrap();
+        let mut response = request[..PROBE_HEADER_SIZE].to_vec();
         response[14..16].copy_from_slice(&PROBE_RESPONSE.to_le_bytes());
         response[16..20].fill(0);
         switch.acknowledge_inband(36);
+        assert!(gpu.take_probe_response().is_none());
+        assert!(switch.receive_probe(36).is_none());
+        board.inband_gpus[0]
+            .lock()
+            .unwrap()
+            .outstanding
+            .as_mut()
+            .unwrap()
+            .retry_at = Instant::now();
+        assert!(gpu.take_probe_response().is_none());
+        assert_eq!(switch.receive_probe(36), Some(request));
         assert!(!switch.reply_to_probe(37, response.clone()));
         assert!(switch.reply_to_probe(36, response.clone()));
         assert!(!switch.reply_to_probe(36, response.clone()));
         assert_eq!(gpu.take_probe_response(), Some(response.clone()));
+        assert_eq!(switch.pending_inband_ports(), 0);
         assert!(gpu.start_probe(0x100, [1; 16], 0));
         assert!(!switch.reply_to_probe(36, response));
         gpu.stop_probe();

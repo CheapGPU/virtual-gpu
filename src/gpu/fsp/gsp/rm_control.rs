@@ -94,6 +94,8 @@ const R620_GPU_INFO_V2_SIZE: usize = 4 + 0x49 * 8;
 // CPU-RM sets bit 31 when a value needs to come from GSP-RM.
 const GPU_INFO_FORWARD_TO_PHYSICAL: u32 = 1 << 31;
 const GET_CHIP_INFO: u32 = 0x2080_0a36;
+// R620 reassigns the former chip-info control to NV2080_CTRL_CMD_INTERNAL_GPU_SYNC_FABRIC_PROBE_INFO.
+const SYNC_FABRIC_PROBE_INFO: u32 = 0x2080_0a36;
 const BINAPI_GET_LICENSABLE_FEATURES: u32 = 0x2081_0108;
 const BINAPI_LICENSABLE_FEATURES_SIZE: usize = 992;
 const BINAPI_FEATURE_COUNT: usize = 0x84;
@@ -701,6 +703,7 @@ pub(super) fn reply(
         PERF_CLOCK_INFO if state.model.has_compute_channels() => PERF_CLOCK_INFO_SIZE,
         PERF_CLOCK_CAPABILITIES if state.model.has_compute_channels() => 4,
         CLK_LEGACY_REQUEST if state.model == Model::Gh100 => 4,
+        SYNC_FABRIC_PROBE_INFO if state.r620 => 24,
         GET_CHIP_INFO => CHIP_INFO_SIZE,
         GET_OEM_BOARD_INFO => 136,
         // R620 expands the compressed map to 16 KiB and adds 4 KiB of profiling ranges.
@@ -1225,6 +1228,19 @@ pub(super) fn reply(
                 NV_OK
             }
             NVLINK_ENABLE_COMPUTE_PEER => NV_ERR_NOT_SUPPORTED,
+            SYNC_FABRIC_PROBE_INFO if state.r620 => {
+                if request_params[0] > 2 {
+                    NV_ERR_INVALID_ARGUMENT
+                } else if state.fabric_endpoint.is_none()
+                    || double_word(request_params, 8) != 0
+                    || double_word(request_params, 16) != 0
+                {
+                    // The model runs the configured topology at full bandwidth.
+                    NV_ERR_NOT_SUPPORTED
+                } else {
+                    NV_OK
+                }
+            }
             START_FABRIC_PROBE if state.fabric_endpoint.is_none() => NV_ERR_NOT_SUPPORTED,
             START_FABRIC_PROBE
                 if request_params[0] > 4
@@ -1511,6 +1527,7 @@ pub(super) fn reply(
             BUS_GET_C2C_INFO => {
                 // The test attaches the GPU over PCIe, with no C2C links.
             }
+            SYNC_FABRIC_PROBE_INFO if state.r620 => params.copy_from_slice(request_params),
             GET_CHIP_INFO => encode_chip_info(params, pci, state.model),
             GET_USER_REGISTER_ACCESS_MAP => encode_register_map(params),
             GET_DEVICE_INFO_TABLE => encode_device_info(params, state.model),
