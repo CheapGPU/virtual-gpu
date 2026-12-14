@@ -388,6 +388,9 @@ pub(super) enum Instruction {
     Yield,
     Nop,
     Exit,
+    MoveImmediatePair(u8, [u32; 2]),
+    MoveUniformImmediatePair(u8, [u32; 2]),
+    MoveUniformImmediateQuad(u8, [u32; 4]),
 }
 
 #[derive(Clone, Copy)]
