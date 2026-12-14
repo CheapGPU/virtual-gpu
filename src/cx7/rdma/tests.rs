@@ -42,6 +42,12 @@ fn ring_command(page: u64) -> [u8; 0x118] {
     input
 }
 
+fn object_command(id: u32) -> [u8; 16] {
+    let mut input = [0; 16];
+    input[8..12].copy_from_slice(&id.to_be_bytes());
+    input
+}
+
 enum ManagementQp {
     SubnetManagement = 7,
     GeneralServices = 8,
@@ -57,6 +63,7 @@ struct ManagementQueue {
     eq: u8,
     cq: u32,
     qp: u32,
+    pd: u32,
     lkey: u32,
 }
 
@@ -122,8 +129,7 @@ impl ManagementQueue {
         set_bits(qp_context, 0x500, 64, GUEST_BASE + QP_DOORBELL_RECORD);
         assert_eq!(rdma.create_qp(&create_qp, &mut reply, &events, &dma), 0);
         let qp = word(&reply, 8);
-        let mut modify_qp = [0; 16];
-        modify_qp[8..12].copy_from_slice(&qp.to_be_bytes());
+        let modify_qp = object_command(qp);
         // RESET -> INIT -> RTR -> RTS, as for the driver's management QP.
         for opcode in [0x502, 0x503, 0x504] {
             assert_eq!(rdma.modify_qp(opcode, &modify_qp), 0);
@@ -139,6 +145,7 @@ impl ManagementQueue {
             eq,
             cq,
             qp,
+            pd,
             lkey,
         }
     }
@@ -308,6 +315,51 @@ fn management_receive_publishes_a_cqe_and_notifies_the_armed_cq() {
     assert_eq!(event[63], 0);
     interrupt.read_exact(&mut signal).unwrap();
     assert_eq!(u64::from_ne_bytes(signal), 1);
+}
+
+#[test]
+fn management_queue_releases_cq_and_pd_only_after_their_dependents() {
+    let mut guest = ManagementQueue::new(ManagementQp::GeneralServices);
+    let cq = object_command(guest.cq);
+    let qp = object_command(guest.qp);
+    let pd = object_command(guest.pd);
+    let mkey = object_command(guest.lkey >> 8); // Exclude the low-byte key tag.
+
+    assert_eq!(guest.rdma.destroy_cq(&cq), STATUS_BAD_PARAM, "CQ in use");
+    assert_eq!(guest.rdma.deallocate_pd(&pd), STATUS_BAD_PARAM, "PD in use");
+
+    // The rejected commands must leave the queue and its DMA key usable.
+    guest.post_receives(2);
+    let source_lid = 0x1234;
+    let packet = [0x5a; MAD_SIZE];
+    assert!(guest.deliver(source_lid, &packet));
+    assert_eq!(
+        &guest.read::<RECEIVE_SIZE>(RECEIVE_BUFFERS)[GRH_SIZE..],
+        &packet
+    );
+    guest.assert_receive_cqe(0, (source_lid, 1), 0, 0);
+    guest
+        .memory
+        .write_all_at(&1u32.to_be_bytes(), CQ_DOORBELL_RECORD)
+        .unwrap();
+
+    assert_eq!(guest.rdma.destroy_qp(&qp), 0);
+    assert!(!guest.deliver(source_lid, &packet));
+    assert_eq!(
+        guest.read::<RECEIVE_SIZE>(RECEIVE_BUFFERS + BUFFER_STRIDE),
+        [0; RECEIVE_SIZE]
+    );
+    assert_eq!(guest.rdma.destroy_cq(&cq), 0);
+    assert!(!guest.rdma.eq_in_use(guest.eq));
+
+    assert_eq!(
+        guest.rdma.deallocate_pd(&pd),
+        STATUS_BAD_PARAM,
+        "the memory key still references the PD"
+    );
+    assert_eq!(guest.rdma.destroy_mkey(&mkey), 0);
+    assert_eq!(guest.rdma.deallocate_pd(&pd), 0);
+    assert_eq!(guest.rdma.deallocate_pd(&pd), STATUS_BAD_PARAM);
 }
 
 #[test]
