@@ -54,8 +54,9 @@ and B300 tests.
 The `vfio-passthrough` profile uses Linux VFIO and libvirt in an outer VM to
 assign a device to an inner VM. Both models check PCI identity and IRQ
 assignment in the inner guest, release and reattachment, and rejection of a
-shared IOMMU group. CI runs the GB202 case on pushes and pull requests. Run
-the configurable PCI fixture via the workflow's `vfio_passthrough` input.
+shared IOMMU group. CI runs the GB202 case on pushes to `main`, pull requests,
+and `main` merge-queue candidates. Run the configurable PCI fixture via the
+workflow's `vfio_passthrough` input.
 
 | Model | Virtual hardware | Inner-guest checks |
 | --- | --- | --- |
