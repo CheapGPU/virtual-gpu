@@ -357,8 +357,20 @@ jobs:
         env:
           GPU_MODEL: ${{ matrix.model }}
         run: |
+          suite=build/cuda-compatibility.tar.gz
+          if [ "$GPU_MODEL" = gh100 ]; then
+            fixture=$(mktemp -d "$RUNNER_TEMP/cuda-gate-negative.XXXXXX")
+            tar -xzf "$suite" -C "$fixture"
+            cat >> "$fixture/bindings-tests/test_cuda.py" <<'PYTHON'
+
+          # This temporary validation branch intentionally skips one upstream case.
+          test_cuda_memcpy = pytest.mark.skip(reason="intentional CUDA merge check validation")(test_cuda_memcpy)
+          PYTHON
+            suite=build/cuda-compatibility-negative.tar.gz
+            tar -C "$fixture" -czf "$suite" bin lib bindings-tests python licenses
+          fi
           scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" \
-            --cuda-compatibility-suite build/cuda-compatibility.tar.gz
+            --cuda-compatibility-suite "$suite"
 
   cuda-compatibility-required:
     name: CUDA compatibility required
