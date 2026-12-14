@@ -4,7 +4,7 @@ use std::io;
 
 use rustc_apfloat::Round;
 
-use super::{invalid, TRUE_PREDICATE, UNIFORM_ZERO_REGISTER, ZERO_REGISTER};
+use super::{invalid, TRUE_PREDICATE, ZERO_REGISTER};
 
 #[derive(Clone, Copy)]
 pub(super) struct Decoded {
@@ -111,7 +111,7 @@ pub(super) enum Instruction {
     UniformMultiplyAdd {
         dst: u8,
         left: u8,
-        right: u8,
+        right: ScalarOperand,
         addend: u8,
         wide: bool,
     },
@@ -651,26 +651,27 @@ impl Instruction {
                     offset: (operand as i32) >> 8,
                 }
             }
-            0x72a5 | 0x72a4
+            0x72a4 | 0x72a5 | 0x78a5
                 if dst < 64
                     && src < 64
-                    && operand < 64
-                    && match opcode {
-                        0x72a5 => mode & !0x3f == 0x0f8e_0000 || mode == 0x0f8e_00ff,
-                        _ => mode & !0x3f == 0x0f8e_0200,
-                    } =>
+                    && (opcode == 0x78a5 || operand < 64)
+                    && (matches!(
+                        (opcode, mode & !0x3f),
+                        (0x72a4, 0x0f8e_0200) | (0x72a5 | 0x78a5, 0x0f8e_0000)
+                    ) || (opcode != 0x72a4 && mode == 0x0f8e_00ff)) =>
             {
+                // The wide forms can encode URZ as 0x3f or 0xff.
+                // Both encodings use uniform register slot 63.
                 Self::UniformMultiplyAdd {
                     dst,
                     left: src,
-                    right: operand as u8,
-                    // Blackwell can encode URZ as 0xff for this wide operand.
-                    addend: if mode as u8 == ZERO_REGISTER {
-                        UNIFORM_ZERO_REGISTER as u8
+                    right: if opcode == 0x78a5 {
+                        ScalarOperand::Immediate(operand)
                     } else {
-                        mode as u8
+                        ScalarOperand::Register(operand as u8)
                     },
-                    wide: opcode == 0x72a5,
+                    addend: (mode & 0x3f) as u8,
+                    wide: opcode != 0x72a4,
                 }
             }
             0x7c25 if operand < 64 && mode & !0xff == 0x0f8e_0000 => Self::MultiplyWideByUniform {
