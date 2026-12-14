@@ -89,6 +89,9 @@ while remaining=$((deadline - $(date +%s))) && [ "$remaining" -gt 0 ]; do
         printf '%s\n' NCCL_PACKAGE_INSTALL_READY
         timeout --verbose --kill-after=5 "$3" python3 -u /root/nvidia-nccl-guest.py "$model" "$2"
         printf '%s\n' NCCL_PROCESS_EXITED
+        if [ "$#" -eq 4 ]; then
+            sh /root/upstream-cuda-guest.sh "$4" "$2"
+        fi
         exit 0
     fi
     sleep 2

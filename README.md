@@ -83,11 +83,46 @@ RTX 5090 driver and CUDA test, or `--profile vfio-passthrough --model pci` for t
 configurable PCI fixture.
 Use `--vendor`, `--device`, and `--class-code` with that fixture.
 
+### Run NVIDIA's upstream CUDA tests
+
+Use `--upstream-cuda-test` with a built NVIDIA test executable. The harness
+runs it after the regular stock-driver checks in the same guest and reports
+failures from either test. These cases are opt-in while we qualify upstream
+runtime and kernel coverage.
+
+- Build `deviceQuery` and `vectorAdd` from [CUDA Samples v13.0][cuda-samples]
+  with CUDA Toolkit 13.0.3 in a supported build environment such as Ubuntu
+  24.04. Link the CUDA Runtime statically and include the selected GPU's
+  `sm_90`, `sm_100`, `sm_103`, or `sm_120` target when building `vectorAdd`.
+- Build `all_reduce_perf` from [NCCL Tests v2.22.0][nccl-tests] with the same
+  Toolkit and the NCCL 2.32.7 headers. Link the CUDA Runtime statically and
+  NCCL dynamically so the executable uses the guest's pinned NCCL package.
+
+Pass the executable's absolute path with its original basename.
+
+```sh
+scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gh100 \
+  --upstream-cuda-test /path/to/deviceQuery
+scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gh100 \
+  --upstream-cuda-test /path/to/vectorAdd
+scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model hgx-h100 --nccl-ranks 2 \
+  --upstream-cuda-test /path/to/all_reduce_perf
+```
+
+The harness uses each executable's exit status for its result. It also checks
+that `deviceQuery` reports one CUDA device with the expected model and compute
+capability. `all_reduce_perf` runs its correctness check on a 512-byte INT32
+sum at the selected rank count. Timing and bandwidth are informational.
+
+[cuda-samples]: https://github.com/NVIDIA/cuda-samples/tree/3f1c50965017932fc81e6d94a3fc9e04c105b312
+[nccl-tests]: https://github.com/NVIDIA/nccl-tests/tree/826b3e67e00e479cba37196806a5e310bf1adb20
+
 ## Use in GitHub Actions
 
 Use a runner with Rust, the host dependencies above, and read/write access
 to `/dev/kvm`. See the [CI workflow](.github/workflows/ci.yml) for an Ubuntu
-26.04 example. The action builds the model from the same commit as the test.
+26.04 example. The action builds the model from the same commit as the test
+and invokes the same `scripts/smoke-test.sh` entry point as local runs.
 
 ```yaml
 - uses: CheapGPU/virtual-gpu@main

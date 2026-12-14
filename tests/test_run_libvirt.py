@@ -119,5 +119,24 @@ class TestFailureSummary(unittest.TestCase):
         self.assertIn("Host process timed out after 1800 seconds", report)
 
 
+class TestUpstreamCudaInputs(unittest.TestCase):
+    def test_upstream_test_requires_its_stock_driver_model(self):
+        for name, profile, model, status in (
+            ("deviceQuery", "driver", "gh100", 0),
+            ("vectorAdd", "driver", "gb202", 0),
+            ("all_reduce_perf", "driver", "hgx-h100", 0),
+            ("all_reduce_perf", "driver", "gb202", 2),
+            ("deviceQuery", "vfio-passthrough", "gb202", 2),
+            ("device-query", "driver", "gh100", 2),
+        ):
+            with self.subTest(name=name, profile=profile, model=model):
+                result = subprocess.run(
+                    [sys.executable, str(ROOT / "tests/run-libvirt.py"), "--validate-only",
+                     "--upstream-cuda-test", name, "--profile", profile, "--model", model],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, status, result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

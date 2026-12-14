@@ -2,10 +2,10 @@
 set -eu
 
 case "$1" in
-  gb202) expected='NVIDIA GeForce RTX 5090' ;;
-  gb100) expected='NVIDIA B200' ;;
-  gb102) expected='NVIDIA B300 SXM6 AC' ;;
-  gh100) expected='NVIDIA H100 80GB HBM3' ;;
+  gb202) expected='NVIDIA GeForce RTX 5090'; capability=12.0 ;;
+  gb100) expected='NVIDIA B200'; capability=10.0 ;;
+  gb102) expected='NVIDIA B300 SXM6 AC'; capability=10.3 ;;
+  gh100) expected='NVIDIA H100 80GB HBM3'; capability=9.0 ;;
   *) printf 'Unknown NVIDIA model: %s\n' "$1" >&2; exit 2 ;;
 esac
 
@@ -38,3 +38,7 @@ case "$1" in
         fi
         ;;
 esac
+
+if [ "$#" -eq 2 ]; then
+    sh /root/upstream-cuda-guest.sh "$2" "$expected" "$capability"
+fi
