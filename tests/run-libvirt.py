@@ -68,8 +68,10 @@ def prepare_seed(work, script, arguments, extra_files=(), seed_files=(), *,
             for file in (script, *extra_files)
         ],
         "runcmd": [
-            f'{command}; rc=$?; echo "{result_marker}=$rc" > /dev/ttyS0; poweroff',
+            f'{command}; rc=$?; echo "{result_marker}=$rc" > /dev/ttyS0',
         ],
+        # Let cloud-init deliver its final-stage socket reply before shutting down (#5).
+        "power_state": {"mode": "poweroff"},
         "output": {"all": "| tee -a /var/log/cloud-init-output.log /dev/ttyS0"},
     }
     (work / "user-data").write_text("#cloud-config\n" + json.dumps(config))
