@@ -185,8 +185,8 @@ impl Bar2 {
         Ok(VirtualDirectory {
             address: Self::directory(self.root()?, PAGE)?,
             shift: 47,
-            // R620 maps the Hopper and Rubin usermode doorbells through BAR2.
-            register_mappings: matches!(self.model, Model::Gh100 | Model::Gr100),
+            // R620 maps the GB202, Hopper and Rubin usermode doorbells through BAR2.
+            register_mappings: matches!(self.model, Model::Gb202 | Model::Gh100 | Model::Gr100),
         })
     }
 
@@ -694,32 +694,34 @@ mod tests {
     }
 
     #[test]
-    fn rubin_bar2_routes_the_mapped_user_doorbell() {
-        let framebuffer = File::from(memfd_create("rubin-bar2-test", MemfdFlags::CLOEXEC).unwrap());
-        framebuffer
-            .set_len(Model::Gr100.framebuffer_bytes())
-            .unwrap();
-        let aperture = Bar2::new(framebuffer, Model::Gr100);
-        let dma = DmaMappings::default();
-        aperture.write_root(0x1002).unwrap();
-        for (address, entry) in [
-            (0x1000, 0x2002u64),
-            (0x2000, 0x3002),
-            (0x3000, 0x4002),
-            (0x4008, 0x5002),
-            (0x5000, 0x30000 | (MESSAGE_KIND << 8) | 5),
-        ] {
-            aperture
-                .write_framebuffer(address, &entry.to_le_bytes())
-                .unwrap();
-        }
+    fn bar2_routes_the_mapped_user_doorbell() {
+        for model in [Model::Gb202, Model::Gh100, Model::Gr100] {
+            let framebuffer =
+                File::from(memfd_create("bar2-doorbell", MemfdFlags::CLOEXEC).unwrap());
+            framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+            let aperture = Bar2::new(framebuffer, model);
+            let dma = DmaMappings::default();
+            aperture.write_root(0x1002).unwrap();
+            for (address, entry) in [
+                (0x1000, 0x2002u64),
+                (0x2000, 0x3002),
+                (0x3000, 0x4002),
+                (0x4008, 0x5002),
+                (0x5000, 0x30000 | (MESSAGE_KIND << 8) | 5),
+            ] {
+                aperture
+                    .write_framebuffer(address, &entry.to_le_bytes())
+                    .unwrap();
+            }
 
-        let token = 0x4001_0003u32;
-        assert_eq!(
-            aperture.write(0x90, &token.to_le_bytes(), &dma).unwrap(),
-            Some(token),
-        );
-        assert!(aperture.write(0x94, &token.to_le_bytes(), &dma).is_err());
+            let token = 0x4001_0003u32;
+            assert_eq!(
+                aperture.write(0x90, &token.to_le_bytes(), &dma).unwrap(),
+                Some(token),
+                "{model:?}",
+            );
+            assert!(aperture.write(0x94, &token.to_le_bytes(), &dma).is_err());
+        }
     }
 
     #[test]
