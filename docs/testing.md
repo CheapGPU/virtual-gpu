@@ -70,8 +70,8 @@ bandwidth are informational.
 ## Run the CUDA compatibility suite
 
 The pull request `CUDA compatibility` jobs run the same cases on H100, B200,
-B300, and RTX 5090 with the stock NVIDIA driver and QEMU. The GitHub Actions
-summary lists pass, fail, skip, timeout, or execution error for every completed
+B300, RTX 5090, and Rubin GR100 with the stock NVIDIA driver and QEMU.
+The GitHub Actions summary lists pass, fail, skip, timeout, or execution error for every completed
 case. The compatibility job and the local command fail if any case fails to
 pass or the guest cannot complete the suite.
 
@@ -87,7 +87,7 @@ CUDA Python and CUB run their upstream test assertions unchanged. These cases
 cover selected contracts and instruction families. The full upstream suites
 cover additional models, APIs, algorithms, and inputs.
 
-Build the bundle on Ubuntu 24.04 amd64 with GCC, CMake, Ninja, `m4`, `patch`,
+Build the bundle on Ubuntu 24.04 amd64 with GCC, CMake, Ninja, `make`, `m4`, `patch`,
 `python3-pip`, and Rustup. Run the archive on a host that meets the
 [QEMU requirements](../README.md#run-locally).
 
@@ -96,6 +96,15 @@ rustup toolchain install nightly-2026-02-17 --profile minimal
 scripts/build-cuda-compatibility-tests.sh build/cuda-compatibility.tar.gz
 scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gh100 \
   --cuda-compatibility-suite build/cuda-compatibility.tar.gz
+```
+
+For GR100, build the same suite with CUDA Toolkit 13.5.1 and native
+`sm_107` CUB binaries.
+
+```sh
+scripts/build-cuda-compatibility-tests.sh build/cuda-compatibility-gr100.tar.gz gr100
+scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gr100 \
+  --cuda-compatibility-suite build/cuda-compatibility-gr100.tar.gz
 ```
 
 [cuda-python]: https://github.com/NVIDIA/cuda-python/tree/v13.0.3/cuda_bindings/tests

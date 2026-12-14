@@ -3,7 +3,13 @@ set -eu
 
 root=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
 . "$root/scripts/cuda-toolkit.sh"
-output=${1:?usage: $0 OUTPUT_ARCHIVE}
+output=${1:?usage: $0 OUTPUT_ARCHIVE [standard|gr100]}
+target=${2:-standard}
+case "$target" in
+    standard) architectures='90-real;100-real;103-real;120-real' ;;
+    gr100) architectures='107-real' ;;
+    *) printf 'Unsupported CUDA compatibility target: %s\n' "$target" >&2; exit 2 ;;
+esac
 mkdir -p "$(dirname "$output")" "$root/.work"
 output=$(realpath "$output")
 work=$(mktemp -d "$root/.work/cuda-compat-build.XXXXXX")
@@ -29,7 +35,7 @@ source_archive vosen/ptx_tests 76d4dcef6a2e40fb3ab173c2ceda5f0098218f8b \
     3963e1525e06f66158cb2d32ff690e7c6f60e181c7ece0cab0dd7ca7ac2ff1d9 ptx-tests
 
 cuda="$work/cuda"
-extract_cuda_toolkit "$cuda" "$work" nvrtc
+extract_cuda_toolkit "$cuda" "$work" "$target" nvrtc
 # nvcc and CMake expect lib64 in a full Toolkit installation.
 ln -s lib "$cuda/lib64"
 cp -a "$cuda/lib/"libcudart.so* "$suite/lib/"
@@ -42,10 +48,10 @@ for test in test_cuda.py test_cudart.py; do
     cp "$work/cuda-python/cuda_bindings/tests/$test" "$suite/bindings-tests/"
 done
 
-# CUDA 13.0.3 and GCC on Ubuntu 24.04 build the unmodified NVIDIA CUB tests.
+# Build the unmodified NVIDIA CUB tests with native code for the target models.
 cmake -S "$work/cccl" -B "$work/cub-build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_CUDA_COMPILER="$cuda/bin/nvcc" -DCUDAToolkit_ROOT="$cuda" \
-    '-DCMAKE_CUDA_ARCHITECTURES=90-real;100-real;103-real;120-real' -DCCCL_ENABLE_CUB=ON \
+    "-DCMAKE_CUDA_ARCHITECTURES=$architectures" -DCCCL_ENABLE_CUB=ON \
     -DCCCL_ENABLE_TESTING=ON -DCCCL_ENABLE_LIBCUDACXX=OFF -DCCCL_ENABLE_THRUST=OFF \
     -DCCCL_ENABLE_EXAMPLES=OFF -DCUB_ENABLE_DIALECT_CPP17=ON -DCUB_ENABLE_DIALECT_CPP20=OFF \
     -DCUB_ENABLE_HEADER_TESTING=OFF -DCUB_ENABLE_EXAMPLES=OFF \
