@@ -22,6 +22,13 @@ pub(super) enum Instruction {
     },
     ReadThreadX(u8),
     ReadBlockX(u8),
+    ReadLaneId(u8),
+    ShuffleUp {
+        dst: u8,
+        src: u8,
+        distance: u32,
+        predicate: usize,
+    },
     ReadUniformBlockId {
         dst: u8,
         axis: u8,
@@ -170,6 +177,7 @@ pub(super) enum Instruction {
         carry: usize,
         complement: bool,
     },
+    BranchUniform(isize, u8),
     Branch(isize, u8),
     JumpImmediate(u64),
     JumpRegister(u8),
@@ -382,6 +390,16 @@ impl Instruction {
             }
             0x7919 if mode == 0x2100 && src == 0 && operand == 0 => Self::ReadThreadX(dst),
             0x7919 if mode == 0x2500 && src == 0 && operand == 0 => Self::ReadBlockX(dst),
+            0x7919 if mode == 0 && src == 0 && operand == 0 => Self::ReadLaneId(dst),
+            0x7989 if operand & !(31 << 21) == 0x0400_0000 && mode & !0x000e_0000 == 0xff => {
+                // SHFL.UP with an immediate distance and RZ for the clamp and segment mask.
+                Self::ShuffleUp {
+                    dst,
+                    src,
+                    distance: (operand >> 21) & 31,
+                    predicate: ((mode >> 17) & 7) as usize,
+                }
+            }
             0x79c3
                 if (0x2500..=0x2700).contains(&mode)
                     && mode & 0xff == 0
@@ -750,6 +768,16 @@ impl Instruction {
                     carry: ((mode >> 23) & 7) as usize,
                     complement: mode & 0x800 != 0,
                 }
+            }
+            0x7547
+                if mode & !0x0003_ffff == 0x0b80_0000
+                    && operand & 3 == 1
+                    && dst & 3 == 0
+                    && src < 16
+                    && predicate == TRUE_PREDICATE
+                    && !inverted =>
+            {
+                Self::BranchUniform(branch_offset(dst, operand, mode), src)
             }
             0x7947 if mode & !0x0783_ffff == 0 && operand & 3 == 0 && low & 0xff03_0000 == 0 => {
                 Self::Branch(branch_offset(dst, operand, mode), ((mode >> 23) & 15) as u8)
