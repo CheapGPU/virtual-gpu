@@ -17,7 +17,7 @@ const PAGE: u64 = 4096;
 // GSP's root page sits in a reserved framebuffer region aligned to large pages.
 pub(crate) const RESERVED_SIZE: u64 = 2 * 1024 * 1024;
 #[cfg(test)]
-pub(crate) const DIRECTORY_BASE: u64 = Model::Gb202.usable_framebuffer_bytes();
+pub(crate) const DIRECTORY_BASE: u64 = Model::RTX_5090.usable_framebuffer_bytes();
 pub(crate) const DIRECTORY_SHIFT: u64 = 56;
 // BAR1 and BAR2 use separate roots inside GSP's reserved framebuffer.
 #[cfg(test)]
@@ -655,7 +655,7 @@ mod tests {
     fn bar1_routes_only_the_mapped_register_and_preserves_framebuffer_contents() {
         let framebuffer = File::from(memfd_create("bar1-test", MemfdFlags::CLOEXEC).unwrap());
         framebuffer.set_len(NVIDIA_FRAMEBUFFER_SIZE).unwrap();
-        let bar2 = Bar2::new(framebuffer, Model::Gb202);
+        let bar2 = Bar2::new(framebuffer, Model::RTX_5090);
         let dma = DmaMappings::default();
         for (address, entry) in [
             (BAR1_DIRECTORY_BASE, 0x1002u64),
@@ -700,10 +700,10 @@ mod tests {
     #[test]
     fn bar2_routes_the_mapped_user_doorbell() {
         for model in [
-            Model::Gb202,
+            Model::RTX_5090,
             Model::Gb100,
             Model::Gb110,
-            Model::Gh100,
+            Model::H100_SXM,
             Model::Gr100,
         ] {
             let framebuffer =

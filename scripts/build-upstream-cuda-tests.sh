@@ -13,12 +13,14 @@ work=$(mktemp -d "$root/.work/upstream-build.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 
 . "$root/scripts/cuda-toolkit.sh"
-cuda="$work/cuda"
-extract_cuda_toolkit "$cuda" "$work" "${model:-standard}"
+require_cuda_toolkit
+cuda="$cuda_toolkit"
 
 if [ "$model" = gr100 ]; then
+    # R620 can run native Rubin device code.
     set -- -gencode arch=compute_107,code=sm_107
 else
+    # Native device code keeps these samples compatible with the stock R580 driver.
     set -- -gencode arch=compute_90,code=sm_90 -gencode arch=compute_100,code=sm_100 \
         -gencode arch=compute_103,code=sm_103 -gencode arch=compute_120,code=sm_120
 fi
@@ -30,14 +32,14 @@ download https://codeload.github.com/NVIDIA/cuda-samples/tar.gz/3f1c50965017932f
     8a9bdf5c583b6dff0dd63237fe88df4fd2aae2ce9b43e9bd3c8276d9ab21d6b2 "$work/cuda-samples.tgz"
 tar -xf "$work/cuda-samples.tgz" --strip-components=1 -C "$samples"
 
-"$cuda/bin/nvcc" --cudart static -L "$cuda/lib" -I "$samples/Common" \
+"$cuda/bin/nvcc" --cudart static -L "$cuda_lib" -I "$samples/Common" \
     "$samples/Samples/1_Utilities/deviceQuery/deviceQuery.cpp" -o "$work/deviceQuery"
-"$cuda/bin/nvcc" --cudart static -L "$cuda/lib" -I "$samples/Common" "$@" \
+"$cuda/bin/nvcc" --cudart static -L "$cuda_lib" -I "$samples/Common" "$@" \
     "$samples/Samples/0_Introduction/vectorAdd/vectorAdd.cu" -o "$work/vectorAdd"
 
 install -m 755 "$work/deviceQuery" "$work/vectorAdd" "$output"
 install -m 644 "$samples/LICENSE" "$output/cuda-samples.LICENSE"
-install -m 644 "$cuda/LICENSE" "$output/cuda-toolkit.LICENSE"
+install -m 644 /usr/share/doc/cuda-cudart-dev-13-5/copyright "$output/cuda-toolkit.LICENSE"
 if [ "$model" = gr100 ]; then
     exit 0
 fi
@@ -59,8 +61,8 @@ dpkg-deb -x "$work/$nccl_dev_deb" "$work/nccl"
 
 # Compile the NCCL Tests kernels natively for HGX H100, B200, and B300.
 nccl_gencode='-gencode=arch=compute_90,code=sm_90 -gencode=arch=compute_100,code=sm_100 -gencode=arch=compute_103,code=sm_103'
-LIBRARY_PATH="$cuda/lib:$work/nccl/usr/lib/x86_64-linux-gnu" \
-    make -C "$nccl_tests/src" -j"$(nproc)" CUDA_HOME="$cuda" CUDA_LIB="$cuda/lib" \
+LIBRARY_PATH="$cuda_lib:$work/nccl/usr/lib/x86_64-linux-gnu" \
+    make -C "$nccl_tests/src" -j"$(nproc)" CUDA_HOME="$cuda" CUDA_LIB="$cuda_lib" \
     NCCL_HOME="$work/nccl/usr" CUDARTLIB=cudart_static \
     NVCC_GENCODE="$nccl_gencode" \
     BUILDDIR="$work/nccl-build" "$work/nccl-build/all_reduce_perf"

@@ -109,8 +109,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (socket, profile, identity) = match args.as_slice() {
         [flag, socket] if flag == "--gb202" => (
             socket,
-            Profile::Nvidia(Model::Gb202),
-            Model::Gb202.identity(),
+            Profile::Nvidia(Model::RTX_5090),
+            Model::RTX_5090.identity(),
+        ),
+        [flag, socket] if flag == "--rtx-pro-6000-server" => (
+            socket,
+            Profile::Nvidia(Model::RTX_PRO_6000_SERVER),
+            Model::RTX_PRO_6000_SERVER.identity(),
+        ),
+        [flag, socket] if flag == "--rtx-pro-6000-workstation" => (
+            socket,
+            Profile::Nvidia(Model::RTX_PRO_6000_WORKSTATION),
+            Model::RTX_PRO_6000_WORKSTATION.identity(),
         ),
         [flag, socket] if flag == "--gr100" => (
             socket,
@@ -119,8 +129,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         ),
         [flag, socket] if flag == "--gh100" => (
             socket,
-            Profile::Nvidia(Model::Gh100),
-            Model::Gh100.identity(),
+            Profile::Nvidia(Model::H100_SXM),
+            Model::H100_SXM.identity(),
+        ),
+        [flag, socket] if flag == "--h100-pcie" => (
+            socket,
+            Profile::Nvidia(Model::H100_PCIE),
+            Model::H100_PCIE.identity(),
+        ),
+        [flag, socket] if flag == "--h200-sxm" => (
+            socket,
+            Profile::Nvidia(Model::H200_SXM),
+            Model::H200_SXM.identity(),
         ),
         [flag, socket] if flag == "--gb100" => (
             socket,
@@ -159,7 +179,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Usage: virtual-gpu SOCKET VENDOR_ID DEVICE_ID CLASS_CODE\n       virtual-gpu --gb202|--gb100|--gb102|--gh100|--gr100|--ls10|--cx7-bridge SOCKET\n       virtual-gpu --hgx-h100|--hgx-b200|--hgx-b300 SOCKET_DIRECTORY",
+                "Usage: virtual-gpu SOCKET VENDOR_ID DEVICE_ID CLASS_CODE\n       virtual-gpu --gb202|--gb100|--gb102|--gh100|--h100-pcie|--h200-sxm|--gr100|--rtx-pro-6000-server|--rtx-pro-6000-workstation|--ls10|--cx7-bridge SOCKET\n       virtual-gpu --hgx-h100|--hgx-b200|--hgx-b300 SOCKET_DIRECTORY",
             )
             .into());
         }

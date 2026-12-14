@@ -26,30 +26,35 @@ test and runs the same script.
 
 ## Run NVIDIA's upstream CUDA tests
 
-Pull request and merge-queue CI run `deviceQuery` and `vectorAdd` on H100, B200, B300,
-RTX 5090, and Rubin GR100. It also runs the two-rank `all_reduce_perf`
-check on HGX H100, B200, and B300. Each driver branch runs the same applicable cases.
-Look for the `Upstream CUDA` checks on
-your pull request. Documentation-only changes skip these checks.
+Pull request and merge-queue CI run `deviceQuery` and `vectorAdd` on the GH100
+and GB202 boards in the support matrix, on B200 and B300, and on Rubin GR100.
+CI also runs the two-rank `all_reduce_perf` check on HGX H100, B200, and B300.
+Each driver branch runs all applicable cases. Look for the `Upstream CUDA`
+checks on your pull request. Documentation-only changes skip these checks.
 
 For a local run, use `--upstream-cuda-test` with a built NVIDIA test executable.
 Repeat the option to run multiple tests in one guest after the regular
 stock-driver checks. The harness fails if any check fails.
 
-- Build `deviceQuery` and `vectorAdd` from [CUDA Samples v13.0][cuda-samples]
-  with CUDA Toolkit 13.0.3 in a supported build environment such as Ubuntu
-  24.04. Link the CUDA Runtime statically and include the selected GPU's
-  `sm_90`, `sm_100`, `sm_103`, or `sm_120` target when building `vectorAdd`.
-  For Rubin GR100, use CUDA Toolkit 13.5.1 and target `sm_107`.
-- Build `all_reduce_perf` from [NCCL Tests v2.22.0][nccl-tests] with the same
-  Toolkit and the NCCL 2.32.7 headers. Include `sm_90` for H100, `sm_100` for
-  B200, and `sm_103` for B300. Link the CUDA Runtime statically and NCCL
-  dynamically so the executable uses the guest's pinned NCCL package.
+CI builds both sample sets with NVIDIA CUDA Toolkit 13.5.1 on Ubuntu 26.04
+amd64. It links the CUDA Runtime statically and uses native GPU code so the
+R580 guests can run the CUDA 13.5 binaries. The [CUDA Samples v13.0][cuda-samples] build targets
+`sm_90` for GH100, `sm_100` for B200, `sm_103` for B300, `sm_120` for GB202,
+and `sm_107` for Rubin GR100. [NCCL Tests
+v2.22.0][nccl-tests] targets `sm_90`, `sm_100`, and `sm_103` and links NCCL dynamically so
+the guest uses its pinned NCCL 2.32.7 package.
 
-On an Ubuntu 24.04 amd64 host, run
-`scripts/build-upstream-cuda-tests.sh build/upstream-cuda` to build the same
-executables as CI. See the [GR100 test commands](gr100.md) for the Rubin
-executables. Pass each executable's absolute path with its original basename.
+To reproduce the CI build on an Ubuntu 26.04 amd64 build machine, install the
+NVIDIA toolchain packages and run the sample build scripts.
+
+```sh
+sudo sh scripts/install-upstream-cuda-toolchain.sh
+scripts/build-upstream-cuda-tests.sh build/upstream-cuda
+scripts/build-upstream-cuda-tests.sh build/upstream-cuda/gr100 gr100
+```
+
+Pass each executable's absolute path with its original basename when running
+the guest tests. See the [GR100 test commands](gr100.md) for Rubin.
 
 ```sh
 scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gh100 \
@@ -93,11 +98,17 @@ CUDA Python and CUB run their upstream test assertions unchanged. These cases
 cover selected contracts and instruction families. The full upstream suites
 cover additional models, APIs, algorithms, and inputs.
 
-Build the bundle on Ubuntu 24.04 amd64 with GCC, CMake, Ninja, `make`, `m4`, `patch`,
-`python3-pip`, and Rustup. Run the archive on a host that meets the
-[QEMU requirements](../README.md#run-locally).
+Build the bundles on Ubuntu 26.04 amd64 with the same CUDA 13.5.1 packages as
+the sample build, plus NVRTC 13.5.1, CMake, Ninja, `m4`, `patch`, `python3-pip`,
+and Rustup. The standard bundle keeps CUDA Runtime 13.0.3 for the pinned CUDA
+Python tests on R580. The Rubin bundle uses CUDA Runtime 13.5.1. CUB uses
+native GPU code, and the PTX tests use the guest's driver JIT. Run the archive
+on a host that meets the [QEMU requirements](../README.md#run-locally).
 
 ```sh
+sudo sh scripts/install-upstream-cuda-toolchain.sh
+sudo apt-get install cmake ninja-build m4 patch python3-pip \
+  cuda-nvrtc-13-5=13.5.79-1 cuda-nvrtc-dev-13-5=13.5.79-1
 rustup toolchain install nightly-2026-02-17 --profile minimal
 scripts/build-cuda-compatibility-tests.sh build/cuda-compatibility.tar.gz
 scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gh100 \

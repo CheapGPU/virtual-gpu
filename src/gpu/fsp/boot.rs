@@ -120,7 +120,7 @@ pub(super) struct BootInputs {
 impl BootInputs {
     pub(super) fn read(model: Model, payload: &[u32], dma: &DmaMappings) -> io::Result<Self> {
         match model {
-            Model::Gb202 => {
+            Model::Gb202(_) => {
                 CotRequest::decode(payload, 2)?.read_inputs(dma, &GB202_FMC_IMAGES, verify_p384)
             }
             Model::Gb100 | Model::Gb110 => {
@@ -129,7 +129,7 @@ impl BootInputs {
             Model::Gr100 => {
                 CotRequest::decode(payload, 2)?.read_inputs(dma, &gr100::IMAGES, verify_p384)
             }
-            Model::Gh100 => {
+            Model::Gh100(_) => {
                 CotRequest::decode(payload, 1)?.read_inputs(dma, &gh100::IMAGES, verify_rsa_pss)
             }
         }

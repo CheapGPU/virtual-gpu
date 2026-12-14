@@ -83,7 +83,11 @@ for coverage at a version tag.
 | Model | Virtual hardware | Driver check | CUDA checks |
 | --- | --- | --- | --- |
 | `gb202` | [GeForce RTX 5090](docs/gb202.md) | `nvidia-smi -L` | `sm_120` vector addition and device-to-device copies |
+| `rtx-pro-6000-server` | [RTX PRO 6000 Blackwell Server Edition](docs/gb202.md) | `nvidia-smi -L` | `sm_120` vector addition and device-to-device copies |
+| `rtx-pro-6000-workstation` | [RTX PRO 6000 Blackwell Workstation Edition](docs/gb202.md) | `nvidia-smi -L` | `sm_120` vector addition and device-to-device copies |
 | `gh100` | [H100 80GB HBM3](docs/gh100.md) | `nvidia-smi -L` | `sm_90` vector addition and device-to-device copies |
+| `h100-pcie` | [H100 PCIe 80 GB](docs/gh100.md) | `nvidia-smi -L` | `sm_90` vector addition and device-to-device copies |
+| `h200-sxm` | [H200 SXM 141 GB](docs/gh100.md) | `nvidia-smi -L` | `sm_90` vector addition and device-to-device copies |
 | `gb100` | [B200](docs/gb100.md) | `nvidia-smi -L` | `sm_100` vector addition and device-to-device copies |
 | `gb102` | [B300 SXM6 AC](docs/gb100.md) | `nvidia-smi -L` | `sm_103` vector addition and device-to-device copies |
 | `gr100` | [Rubin GR100 (one Vera Rubin NVL72 GPU)](docs/gr100.md) | `nvidia-smi -L` | `sm_107` vector addition and device-to-device copies |
