@@ -8,6 +8,7 @@ import os
 import pathlib
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,7 +23,13 @@ HGX_MODELS = {
     "hgx-b200": (10, "8192M"),
     "hgx-b300": (10, "8192M"),
 }
-DRIVER_MODELS = ("gb202", "gb100", "gb102", "gh100", "ls10", *HGX_MODELS, "cx7-bridge")
+STANDALONE_GPU_MODELS = ("gb202", "gb100", "gb102", "gh100")
+DRIVER_MODELS = (*STANDALONE_GPU_MODELS, "ls10", *HGX_MODELS, "cx7-bridge")
+UPSTREAM_CUDA_TEST_MODELS = {
+    "deviceQuery": STANDALONE_GPU_MODELS,
+    "vectorAdd": STANDALONE_GPU_MODELS,
+    "all_reduce_perf": HGX_MODELS,
+}
 
 
 def pci_hex(value, digits):
@@ -94,11 +101,19 @@ def prepare_disks(work, image, script, arguments, extra_files=(), seed_files=())
     prepare_seed(work, script, arguments, extra_files, seed_files)
 
 
-def run(work, image, gpu_binary, identity, model, driver, nccl_ranks):
+def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_cuda_test=None):
     hgx = HGX_MODELS.get(model)
     nested_cuda = not driver and model == "gb202"
     nvidia_packages = ("nvidia-packages-guest.sh",)
     driver_and_cuda = (*nvidia_packages, "nvidia-cuda-guest.py")
+    upstream_arguments = []
+    seed_files = ()
+    if upstream_cuda_test is not None:
+        name = upstream_cuda_test.name
+        shutil.copy2(upstream_cuda_test, work / name)
+        seed_files = (name,)
+        driver_and_cuda += ("upstream-cuda-guest.sh",)
+        upstream_arguments = [name]
     # Hosted four- and eight-rank runs reached the 10-minute deadline during
     # communicator initialization. Allow ten more minutes for NCCL and leave
     # the existing time for VM setup and shutdown (#56).
@@ -108,7 +123,8 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks):
         nccl_seconds = 1200 if extended_nccl else 600
         prepare_disks(
             work, image, "nvidia-fabric-guest.sh",
-            [model, str(nccl_ranks), str(nccl_seconds)], extra_files,
+            [model, str(nccl_ranks), str(nccl_seconds), *upstream_arguments], extra_files,
+            seed_files,
         )
     elif model == "cx7-bridge":
         prepare_disks(work, image, "cx7-bridge-guest.sh", [],
@@ -116,9 +132,9 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks):
     elif model == "ls10":
         prepare_disks(work, image, "nvidia-nvswitch-guest.sh", [], nvidia_packages)
     elif driver:
-        prepare_disks(work, image, "nvidia-driver-guest.sh", [model], driver_and_cuda)
+        prepare_disks(work, image, "nvidia-driver-guest.sh", [model, *upstream_arguments],
+                      driver_and_cuda, seed_files)
     else:
-        seed_files = ()
         if nested_cuda:
             prepare_seed(work, "nvidia-driver-guest.sh", [model], driver_and_cuda,
                          name="inner-seed.iso", result_marker="GPU_NESTED_CUDA_RESULT")
@@ -281,6 +297,7 @@ def report_failure(console, args, error):
         "NCCL_PHASE_CLEANUP_SECONDS": "NCCL cleanup complete, awaiting process exit",
         f"{prefix}_NCCL_ALLREDUCE_READY": "NCCL cleanup complete, awaiting process exit",
         "NCCL_PROCESS_EXITED": "NCCL process exited",
+        "UPSTREAM_CUDA_TEST_START": "Upstream CUDA test",
         "VFIO_TEST_CARD_GUEST_FOUND": "VFIO guest found the PCI device",
         "VFIO_TEST_CARD_RELEASED": "VFIO device released",
         "VFIO_TEST_CARD_SHARED_GROUP_REJECTED": "Shared VFIO group rejected",
@@ -322,6 +339,8 @@ def report_failure(console, args, error):
     ]
     if args.model in HGX_MODELS:
         details.append(f"- NCCL ranks {args.nccl_ranks or 2}")
+    if args.upstream_cuda_test is not None:
+        details.append(f"- Upstream CUDA test `{args.upstream_cuda_test.name}`")
     exit_code = exit_codes.get("GPU_VFIO_TEST_RESULT", "unavailable")
     details.append(f"- Guest exit code `{exit_code}`")
     if "GPU_NESTED_CUDA_RESULT" in exit_codes:
@@ -358,6 +377,8 @@ def main():
         "--nccl-ranks", type=int, choices=(2, 4, 8),
         help="NCCL ranks for an HGX guest (default: 2)",
     )
+    parser.add_argument("--upstream-cuda-test", type=pathlib.Path,
+                        help="path to a built deviceQuery, vectorAdd, or all_reduce_perf")
     parser.add_argument("--vendor", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--device", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--class-code", type=lambda x: pci_hex(x, 6))
@@ -371,10 +392,22 @@ def main():
         parser.error("--nccl-ranks requires an HGX model")
     if args.model != "pci" and any((args.vendor, args.device, args.class_code)):
         parser.error(f"the {args.model} model supplies its own PCI identity")
+    upstream_cuda_test = args.upstream_cuda_test
+    if upstream_cuda_test is not None:
+        models = UPSTREAM_CUDA_TEST_MODELS.get(upstream_cuda_test.name)
+        if models is None:
+            parser.error("--upstream-cuda-test requires deviceQuery, vectorAdd, or all_reduce_perf")
+        if not driver or args.model not in models:
+            parser.error(f"{upstream_cuda_test.name} requires the driver profile with "
+                         f"one of: {', '.join(models)}")
     if args.validate_only:
         return
     if args.image is None or args.gpu_binary is None:
         parser.error("image and --gpu-binary are required to run the test")
+    if upstream_cuda_test is not None and (
+        not upstream_cuda_test.is_file() or not os.access(upstream_cuda_test, os.X_OK)
+    ):
+        parser.error(f"--upstream-cuda-test is not an executable file: {upstream_cuda_test}")
     identity = (["10de", "2b85", "030000"] if args.model == "gb202" else
                 [args.vendor or "10de", args.device or "1ff2", args.class_code or "030200"])
     image = args.image.resolve(strict=True)
@@ -383,7 +416,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="vm-", dir=scratch) as tmp:
         work = pathlib.Path(tmp)
         try:
-            run(work, image, gpu_binary, identity, args.model, driver, args.nccl_ranks or 2)
+            run(work, image, gpu_binary, identity, args.model, driver, args.nccl_ranks or 2,
+                upstream_cuda_test)
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             report_failure(work / "guest.log", args, error)
             raise
