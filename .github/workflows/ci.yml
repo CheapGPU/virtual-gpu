@@ -123,7 +123,7 @@ jobs:
       # Collect the driver result for every model.
       fail-fast: false
       matrix:
-        model: [gb202, gb100, gb102, gh100, ls10, hgx-h100, hgx-b200, hgx-b300, cx7-bridge]
+        model: [gb202, gb100, gb102, gh100, gr100, ls10, hgx-h100, hgx-b200, hgx-b300, cx7-bridge]
         nccl_ranks: ['']
         include:
           - model: gb202
@@ -250,14 +250,16 @@ jobs:
     name: Build upstream CUDA tests
     needs: rust-quality
     if: github.event_name == 'pull_request' && needs.rust-quality.outputs.docs-only != 'true'
-    # CUDA Toolkit 13.0.3 supports Ubuntu 24.04 and its GCC/glibc toolchain.
+    # Both pinned CUDA toolkits support Ubuntu 24.04 and its GCC/glibc toolchain.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Build the NVIDIA test executables
-        run: scripts/build-upstream-cuda-tests.sh build/upstream-cuda
+        run: |
+          scripts/build-upstream-cuda-tests.sh build/upstream-cuda
+          scripts/build-upstream-cuda-tests.sh build/upstream-cuda/gr100 gr100
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
           name: upstream-cuda-tests
@@ -271,7 +273,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model: [gh100, gb202, hgx-h100]
+        model: [gh100, gb202, gr100, hgx-h100]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -292,6 +294,10 @@ jobs:
           # Artifact extraction resets executable permissions.
           chmod +x "$bin/deviceQuery" "$bin/vectorAdd" "$bin/all_reduce_perf"
           case "$GPU_MODEL" in
+            gr100)
+              chmod +x "$bin/gr100/deviceQuery" "$bin/gr100/vectorAdd"
+              set -- --upstream-cuda-test "$bin/gr100/deviceQuery" --upstream-cuda-test "$bin/gr100/vectorAdd"
+              ;;
             gh100|gb202)
               set -- --upstream-cuda-test "$bin/deviceQuery" --upstream-cuda-test "$bin/vectorAdd"
               ;;

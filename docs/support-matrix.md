@@ -6,8 +6,10 @@ at a version tag.
 
 ## Stock driver
 
-The `driver` profile boots one Ubuntu 26.04 VM. The NVIDIA GPU and NVSwitch
-tests use the stock 580.196.07 driver. The CX7 Bridge test uses Linux `mlx5`.
+The `driver` profile boots one Ubuntu 26.04 VM. Rubin GR100 uses NVIDIA
+620.70.10 from the signed CUDA package repository. The other NVIDIA GPU and
+NVSwitch tests use the stock 580.196.07 driver. The CX7 Bridge test uses Linux
+`mlx5`.
 
 ### Standalone GPUs
 
@@ -17,6 +19,7 @@ tests use the stock 580.196.07 driver. The CX7 Bridge test uses Linux `mlx5`.
 | `gh100` | [H100 80GB HBM3](gh100.md) | `nvidia-smi -L` | `sm_90` vector addition and device-to-device copies |
 | `gb100` | [B200](gb100.md) | `nvidia-smi -L` | `sm_100` vector addition and device-to-device copies |
 | `gb102` | [B300 SXM6 AC](gb100.md) | `nvidia-smi -L` | `sm_103` vector addition and device-to-device copies |
+| `gr100` | [Rubin GR100 (one Vera Rubin NVL72 GPU)](gr100.md) | `nvidia-smi -L` | `sm_107` vector addition and device-to-device copies |
 
 ### HGX systems
 

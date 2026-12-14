@@ -112,6 +112,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Profile::Nvidia(Model::Gb202),
             Model::Gb202.identity(),
         ),
+        [flag, socket] if flag == "--gr100" => (
+            socket,
+            Profile::Nvidia(Model::Gr100),
+            Model::Gr100.identity(),
+        ),
         [flag, socket] if flag == "--gh100" => (
             socket,
             Profile::Nvidia(Model::Gh100),
@@ -154,7 +159,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Usage: virtual-gpu SOCKET VENDOR_ID DEVICE_ID CLASS_CODE\n       virtual-gpu --gb202|--gb100|--gb102|--gh100|--ls10|--cx7-bridge SOCKET\n       virtual-gpu --hgx-h100|--hgx-b200|--hgx-b300 SOCKET_DIRECTORY",
+                "Usage: virtual-gpu SOCKET VENDOR_ID DEVICE_ID CLASS_CODE\n       virtual-gpu --gb202|--gb100|--gb102|--gh100|--gr100|--ls10|--cx7-bridge SOCKET\n       virtual-gpu --hgx-h100|--hgx-b200|--hgx-b300 SOCKET_DIRECTORY",
             )
             .into());
         }

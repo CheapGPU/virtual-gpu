@@ -35,7 +35,7 @@ different model, set `--model` locally or the `model` input in GitHub Actions.
 
 | Test profile | Virtual hardware | Model values |
 | --- | --- | --- |
-| `driver` | RTX 5090, H100, B200, B300 | `gb202`, `gh100`, `gb100`, `gb102` |
+| `driver` | RTX 5090, H100, B200, B300, Rubin GR100 | `gb202`, `gh100`, `gb100`, `gb102`, `gr100` |
 | `driver` | HGX H100, HGX B200, HGX B300 | `hgx-h100`, `hgx-b200`, `hgx-b300` |
 | `driver` | Third-generation NVSwitch, ConnectX-7 Bridge | `ls10`, `cx7-bridge` |
 | `vfio-passthrough` | RTX 5090, configurable PCI fixture | `gb202`, `pci` |

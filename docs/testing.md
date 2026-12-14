@@ -6,12 +6,13 @@ with `--model` locally or the `model` input in GitHub Actions.
 
 Run `make test` for the Rust unit tests. The smoke test verifies the Ubuntu
 guest image against its pinned checksum, and the VM installs packages from the
-Ubuntu Azure HTTPS archive. The GitHub Action builds the model from the same
-commit as the test and runs the same smoke-test script.
+Ubuntu Azure HTTPS archive. The GR100 test also fetches pinned NVIDIA driver
+packages. The GitHub Action builds the model from the same commit as the
+test and runs the same smoke-test script.
 
 ## Run NVIDIA's upstream CUDA tests
 
-Pull request CI runs `deviceQuery` and `vectorAdd` on H100 and RTX 5090.
+Pull request CI runs `deviceQuery` and `vectorAdd` on H100, RTX 5090, and Rubin GR100.
 It also runs the two-rank `all_reduce_perf` check on HGX H100. Look for the
 `Upstream CUDA` checks on your pull request. Documentation-only changes skip
 these checks.
@@ -24,13 +25,15 @@ stock-driver checks. The harness fails if any check fails.
   with CUDA Toolkit 13.0.3 in a supported build environment such as Ubuntu
   24.04. Link the CUDA Runtime statically and include the selected GPU's
   `sm_90`, `sm_100`, `sm_103`, or `sm_120` target when building `vectorAdd`.
+  For Rubin GR100, use CUDA Toolkit 13.5.1 and target `sm_107`.
 - Build `all_reduce_perf` from [NCCL Tests v2.22.0][nccl-tests] with the same
   Toolkit and the NCCL 2.32.7 headers. Link the CUDA Runtime statically and
   NCCL dynamically so the executable uses the guest's pinned NCCL package.
 
 On an Ubuntu 24.04 amd64 host, run
 `scripts/build-upstream-cuda-tests.sh build/upstream-cuda` to build the same
-executables as CI. Pass each executable's absolute path with its original basename.
+executables as CI. See the [GR100 test commands](gr100.md) for the Rubin
+executables. Pass each executable's absolute path with its original basename.
 
 ```sh
 scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gh100 \

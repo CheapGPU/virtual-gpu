@@ -15,6 +15,7 @@ use super::BOOT_LOG_TARGET;
 
 mod gb100;
 mod gh100;
+mod gr100;
 
 // Packed NVDM_PAYLOAD_COT from NVIDIA 580.196.07's kern_fsp_cot_payload.h.
 const COT_SIZE: usize = 860;
@@ -84,21 +85,33 @@ struct CotRequest<const K: usize, const S: usize> {
 
 pub(super) struct BootInputs {
     pub fmc: Vec<u8>,
-    pub gsp_arguments: [u8; GSP_ARGUMENTS_SIZE],
+    pub gsp_arguments: Vec<u8>,
 }
 
 impl BootInputs {
     pub(super) fn read(model: Model, payload: &[u32], dma: &DmaMappings) -> io::Result<Self> {
         match model {
-            Model::Gb202 => {
-                CotRequest::decode(payload, 2)?.read_inputs(dma, &GB202_FMC_IMAGES, verify_p384)
+            Model::Gb202 => CotRequest::decode(payload, 2)?.read_inputs(
+                dma,
+                &GB202_FMC_IMAGES,
+                verify_p384,
+                GSP_ARGUMENTS_SIZE,
+            ),
+            Model::Gb100 | Model::Gb110 => CotRequest::decode(payload, 2)?.read_inputs(
+                dma,
+                &gb100::IMAGES,
+                verify_p384,
+                GSP_ARGUMENTS_SIZE,
+            ),
+            Model::Gr100 => {
+                CotRequest::decode(payload, 2)?.read_inputs(dma, &gr100::IMAGES, verify_p384, 256)
             }
-            Model::Gb100 | Model::Gb110 => {
-                CotRequest::decode(payload, 2)?.read_inputs(dma, &gb100::IMAGES, verify_p384)
-            }
-            Model::Gh100 => {
-                CotRequest::decode(payload, 1)?.read_inputs(dma, &gh100::IMAGES, verify_rsa_pss)
-            }
+            Model::Gh100 => CotRequest::decode(payload, 1)?.read_inputs(
+                dma,
+                &gh100::IMAGES,
+                verify_rsa_pss,
+                GSP_ARGUMENTS_SIZE,
+            ),
         }
     }
 }
@@ -151,6 +164,7 @@ impl<const K: usize, const S: usize> CotRequest<K, S> {
         dma: &DmaMappings,
         images: &[FmcImage<K>],
         verify: impl FnOnce(&[u8; K], &[u8; S], &[u8; 48]) -> io::Result<()>,
+        gsp_arguments_size: usize,
     ) -> io::Result<BootInputs> {
         let image = images
             .iter()
@@ -179,7 +193,7 @@ impl<const K: usize, const S: usize> CotRequest<K, S> {
         }
         verify(&image.public_key, &self.fmc_signature, &digest)?;
 
-        let mut gsp_arguments = [0; GSP_ARGUMENTS_SIZE];
+        let mut gsp_arguments = vec![0; gsp_arguments_size];
         dma.read_exact(self.gsp_address, &mut gsp_arguments)
             .map_err(|error| {
                 log::debug!(target: BOOT_LOG_TARGET, "FSP GSP boot arguments DMA read failed ({:?})", error.kind());
@@ -280,7 +294,9 @@ mod tests {
         let mut dma = DmaMappings::default();
         map(&mut dma, FMC_ADDRESS, FMC);
         map(&mut dma, GSP_ADDRESS, &GSP_ARGS);
-        let inputs = request.read_inputs(&dma, &[image], verify_p384).unwrap();
+        let inputs = request
+            .read_inputs(&dma, &[image], verify_p384, GSP_ARGUMENTS_SIZE)
+            .unwrap();
         assert_eq!(inputs.fmc, FMC);
         assert_eq!(inputs.gsp_arguments, GSP_ARGS);
     }
@@ -289,7 +305,12 @@ mod tests {
     fn rejects_unknown_digest_before_reading_guest_memory() {
         let (request, _) = request();
         let error = request
-            .read_inputs(&DmaMappings::default(), &GB202_FMC_IMAGES, verify_p384)
+            .read_inputs(
+                &DmaMappings::default(),
+                &GB202_FMC_IMAGES,
+                verify_p384,
+                GSP_ARGUMENTS_SIZE,
+            )
             .err()
             .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
@@ -301,7 +322,7 @@ mod tests {
         let images = [image];
         let mut dma = DmaMappings::default();
         let error = request
-            .read_inputs(&dma, &images, verify_p384)
+            .read_inputs(&dma, &images, verify_p384, GSP_ARGUMENTS_SIZE)
             .err()
             .unwrap();
         assert!(error.to_string().starts_with("FMC DMA read failed"));
@@ -309,7 +330,7 @@ mod tests {
         map(&mut dma, FMC_ADDRESS, FMC);
         map(&mut dma, GSP_ADDRESS, &GSP_ARGS[..GSP_ARGUMENTS_SIZE - 1]);
         let error = request
-            .read_inputs(&dma, &images, verify_p384)
+            .read_inputs(&dma, &images, verify_p384, GSP_ARGUMENTS_SIZE)
             .err()
             .unwrap();
         assert!(error
@@ -323,7 +344,7 @@ mod tests {
         let mut dma = DmaMappings::default();
         map(&mut dma, FMC_ADDRESS, &[0; FMC.len()]);
         let error = request
-            .read_inputs(&dma, &[image], verify_p384)
+            .read_inputs(&dma, &[image], verify_p384, GSP_ARGUMENTS_SIZE)
             .err()
             .unwrap();
         assert_eq!(error.to_string(), "FMC image SHA-384 mismatch");
@@ -337,7 +358,7 @@ mod tests {
         map(&mut dma, FMC_ADDRESS, FMC);
         map(&mut dma, GSP_ADDRESS, &GSP_ARGS);
         let error = request
-            .read_inputs(&dma, &[image], verify_p384)
+            .read_inputs(&dma, &[image], verify_p384, GSP_ARGUMENTS_SIZE)
             .err()
             .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
@@ -355,7 +376,7 @@ mod tests {
         map(&mut dma, FMC_ADDRESS, FMC);
         map(&mut dma, GSP_ADDRESS, &GSP_ARGS);
         let error = request
-            .read_inputs(&dma, &[image], verify_p384)
+            .read_inputs(&dma, &[image], verify_p384, GSP_ARGUMENTS_SIZE)
             .err()
             .unwrap();
         assert_eq!(error.to_string(), "FMC signature verification failed");
