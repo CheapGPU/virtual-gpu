@@ -329,7 +329,9 @@ jobs:
       - name: Install the CUDA compatibility build dependencies
         run: |
           sudo sh scripts/install-upstream-cuda-toolchain.sh
-          sudo apt-get install -qy --no-install-recommends cmake ninja-build m4 patch python3-pip
+          # The CUB test targets link CUDA::nvrtc.
+          sudo apt-get install -qy --no-install-recommends cmake ninja-build m4 patch python3-pip \
+            cuda-nvrtc-13-5=13.5.79-1 cuda-nvrtc-dev-13-5=13.5.79-1
       - name: Install the ptx_tests Rust toolchain
         run: rustup toolchain install nightly-2026-02-17 --profile minimal
       - name: Build the compatibility bundle

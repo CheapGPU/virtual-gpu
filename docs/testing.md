@@ -94,14 +94,16 @@ cover selected contracts and instruction families. The full upstream suites
 cover additional models, APIs, algorithms, and inputs.
 
 Build the bundle on Ubuntu 26.04 amd64 with the same CUDA 13.5.1 packages as the
-sample build, plus CMake, Ninja, `m4`, `patch`, `python3-pip`, and Rustup.
+sample build, plus NVRTC 13.5.1, CMake, Ninja, `m4`, `patch`, `python3-pip`, and
+Rustup.
 The bundle keeps CUDA Runtime 13.0.3 for the pinned CUDA Python tests. CUB
 uses native GPU code, and the PTX tests use the guest's driver JIT. Run the
 archive on a host that meets the [QEMU requirements](../README.md#run-locally).
 
 ```sh
 sudo sh scripts/install-upstream-cuda-toolchain.sh
-sudo apt-get install cmake ninja-build m4 patch python3-pip
+sudo apt-get install cmake ninja-build m4 patch python3-pip \
+  cuda-nvrtc-13-5=13.5.79-1 cuda-nvrtc-dev-13-5=13.5.79-1
 rustup toolchain install nightly-2026-02-17 --profile minimal
 scripts/build-cuda-compatibility-tests.sh build/cuda-compatibility.tar.gz
 scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gh100 \
