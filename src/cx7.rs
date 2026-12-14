@@ -16,6 +16,8 @@ mod command;
 mod event;
 mod port;
 mod rdma;
+#[cfg(test)]
+mod tests;
 
 pub(crate) const MSI_X_VECTORS: usize = 4;
 pub(crate) const MSI_X_TABLE: u64 = 0x8000;
