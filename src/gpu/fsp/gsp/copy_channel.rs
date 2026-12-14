@@ -72,7 +72,7 @@ pub(super) fn channel_count(model: Model, runlist: u32) -> u32 {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct GpfifoChannel {
     pub(super) handle: u32,
     pub(super) generation: u64,
@@ -210,7 +210,7 @@ impl GpfifoChannel {
         })
     }
 
-    pub(super) fn token(self) -> u32 {
+    pub(super) fn token(&self) -> u32 {
         // GB100 and GB110 use the GB100 kernel HAL token format.
         // GB202 and GR100 set the runlist-doorbell enable bit.
         let esched = u32::from(matches!(self.model, Model::Gb202 | Model::Gr100)) << 30;
@@ -341,7 +341,7 @@ impl GpfifoChannel {
                     self.id,
                     self.get
                 );
-                self.copy = push.state;
+                std::mem::swap(&mut self.copy, &mut push.state);
                 self.get = next;
                 *work = None;
             }
@@ -361,7 +361,7 @@ impl GpfifoChannel {
         let low = word(&entry, 0);
         let high = word(&entry, 4);
         let bytes = ((high >> 10) as usize & GP_ENTRY_LENGTH_MASK) * size_of::<u32>();
-        let mut state = self.copy;
+        let mut state = self.copy.clone();
         if bytes == 0 {
             // clc96f.h defines NOP and SET_PB_SEGMENT_EXTENDED_BASE control entries.
             match high {
@@ -446,7 +446,7 @@ impl Semaphore {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct CopyState {
     subchannels: [u16; 8],
     source: u64,
@@ -840,7 +840,7 @@ struct TexturePool {
 }
 
 // The channel retains the compute initialization state sent by libcuda.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ComputeState {
     shared_memory_window: u64,
     pcas_qmd: u64,
@@ -1633,10 +1633,11 @@ mod tests {
     }
 
     #[test]
-    fn pcas_decrement_completes_a_qmd_after_its_last_dependency() {
+    fn pcas_decrement_completes_the_selected_qmd_in_a_large_pending_queue() {
         let backing = 0x20_0000;
-        let qmd_address = 0x3000;
-        let semaphore = 0x8000;
+        let first_qmd = 0x3000;
+        let qmd_address = first_qmd + 63 * 0x200;
+        let semaphore = 0xc000;
         let model = Model::Gb110;
         let file = File::from(memfd_create("pcas-decrement", MemfdFlags::CLOEXEC).unwrap());
         file.set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE).unwrap();
@@ -1652,12 +1653,16 @@ mod tests {
         qmd[72] = 0x41;
         put_word(&mut qmd, 80, semaphore);
         put_word(&mut qmd, 88, 42);
-        bar.write_framebuffer(backing + qmd_address, &qmd).unwrap();
 
         let mut queue = ComputeQueue::default();
-        assert!(Execution::scheduled(qmd_address)
-            .step(&bar, directory, &dma, model, &mut queue, &mut 32)
-            .unwrap());
+        for address in (first_qmd..=qmd_address).step_by(0x200) {
+            bar.write_framebuffer(backing + address, &qmd).unwrap();
+            assert!(Execution::scheduled(address)
+                .step(&bar, directory, &dma, model, &mut queue, &mut 32)
+                .unwrap());
+        }
+        bar.write_framebuffer(backing + qmd_address, &[0; QMD_BYTES])
+            .unwrap();
 
         let mut compute = ComputeState::default();
         let mut commands = Vec::new();

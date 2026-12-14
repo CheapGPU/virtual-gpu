@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 
+use std::collections::HashMap;
 use std::io;
+use std::sync::Arc;
 
 use crate::dma::DmaMappings;
 use crate::gpu::bar2::{Bar2, VirtualDirectory};
@@ -17,7 +19,11 @@ const GRID_CTA: u64 = 2;
 const GRID_GPC_CGA: u64 = 3;
 const MAX_CTA_THREADS: u32 = 1024;
 const MAX_DEPENDENT_GRIDS: usize = 32;
+// Eight-rank R620 NCCL initialization retains more than 32 independent
+// QMDs on one channel. This queue has a separate bound from chain depth.
+const MAX_PENDING_GRIDS: usize = 128;
 
+#[derive(Debug, PartialEq, Eq)]
 struct QmdLayout {
     version: u8,
     version_bits: usize,
@@ -147,6 +153,7 @@ impl<'a> Memory<'a> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct Qmd {
     data: [u8; QMD_BYTES],
     layout: &'static QmdLayout,
@@ -252,15 +259,15 @@ impl Qmd {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct WaitingGrid {
-    address: u64,
     remaining: u16,
+    qmd: Arc<Qmd>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct ComputeQueue {
-    waiting: [Option<WaitingGrid>; MAX_DEPENDENT_GRIDS],
+    waiting: HashMap<u64, WaitingGrid>,
 }
 
 enum Task {
@@ -359,16 +366,14 @@ impl Execution {
                 }
                 Task::Submit(address, qmd) => self.schedule(&memory, queue, address, *qmd)?,
                 Task::Decrement(address) => {
-                    let slot = queue
+                    let waiting = queue
                         .waiting
-                        .iter_mut()
-                        .find(|slot| slot.is_some_and(|waiting| waiting.address == address))
+                        .get_mut(&address)
                         .ok_or_else(|| invalid("QMD dependency was not scheduled"))?;
-                    let waiting = slot.as_mut().unwrap();
                     waiting.remaining -= 1;
                     if waiting.remaining == 0 {
-                        *slot = None;
-                        self.begin(&memory, queue, Qmd::read(&memory, address)?)?;
+                        let waiting = queue.waiting.remove(&address).unwrap();
+                        self.begin(&memory, queue, &waiting.qmd)?;
                     }
                 }
             }
@@ -385,35 +390,27 @@ impl Execution {
     ) -> io::Result<()> {
         let pending = qmd.bits(qmd.layout.grid_control, 16) as u16;
         if qmd.grid_type() == GRID_NULL && pending != 0 {
-            let slot = queue
-                .waiting
-                .iter_mut()
-                .find(|slot| slot.is_some_and(|waiting| waiting.address == address));
-            if let Some(slot) = slot {
-                *slot = Some(WaitingGrid {
-                    address,
-                    remaining: pending,
-                });
-            } else {
-                let slot = queue
-                    .waiting
-                    .iter_mut()
-                    .find(|slot| slot.is_none())
-                    .ok_or_else(|| invalid("Too many pending grids"))?;
-                *slot = Some(WaitingGrid {
-                    address,
-                    remaining: pending,
-                });
+            if queue.waiting.len() >= MAX_PENDING_GRIDS && !queue.waiting.contains_key(&address) {
+                return Err(invalid("Too many pending grids"));
             }
+            // Scheduling captures the descriptor. The driver can reuse its
+            // storage while this grid is still waiting on its dependencies.
+            queue.waiting.insert(
+                address,
+                WaitingGrid {
+                    remaining: pending,
+                    qmd: Arc::new(qmd),
+                },
+            );
             return Ok(());
         }
         if pending != 0 {
             return Err(invalid("Unsupported compute grid dependencies"));
         }
-        self.begin(memory, queue, qmd)
+        self.begin(memory, queue, &qmd)
     }
 
-    fn begin(&mut self, memory: &Memory, queue: &ComputeQueue, qmd: Qmd) -> io::Result<()> {
+    fn begin(&mut self, memory: &Memory, queue: &ComputeQueue, qmd: &Qmd) -> io::Result<()> {
         // Bound the total work, including cycles in dependent QMDs.
         if self.remaining == 0 || qmd.bits(qmd.layout.wait_on_latch, 1) != 0 {
             return Err(invalid("Unsupported QMD dependency chain"));
@@ -434,13 +431,7 @@ impl Execution {
             if !matches!(action, 1 | 4) || address == 0 {
                 return Err(invalid("Unsupported QMD dependent action"));
             }
-            if action == 4
-                && !queue
-                    .waiting
-                    .iter()
-                    .flatten()
-                    .any(|waiting| waiting.address == address)
-            {
+            if action == 4 && !queue.waiting.contains_key(&address) {
                 return Err(invalid("QMD dependency was not scheduled"));
             }
             *slot = Some((action, address));

@@ -164,7 +164,7 @@ enum UvmReference {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct DeviceChannel {
     fifo: GpfifoChannel,
     address_space: u32,
@@ -316,6 +316,7 @@ impl Device {
             || self.uvm_references.contains_key(&handle)
             || self
                 .initialization_channel
+                .as_ref()
                 .is_some_and(|channel| channel.owns(handle))
             || self.channel_groups.contains_key(&handle)
             || self.channel_groups.values().any(|group| {
@@ -347,6 +348,7 @@ impl Device {
                 .is_some_and(|subdevice| subdevice.owns(handle))
             || self
                 .copy_channel
+                .as_ref()
                 .is_some_and(|channel| channel.handle == handle || channel.object == Some(handle))
     }
 }
@@ -493,6 +495,7 @@ impl RootClient {
         }
         if device
             .initialization_channel
+            .as_ref()
             .is_some_and(|channel| channel.fifo.handle == handle)
         {
             device.initialization_channel = None;
@@ -501,6 +504,7 @@ impl RootClient {
         if device.private_vaspaces.contains_key(&handle) {
             if device
                 .initialization_channel
+                .as_ref()
                 .is_some_and(|channel| channel.address_space == handle)
                 || device.channel_groups.values().any(|group| {
                     group.address_space == handle
@@ -1229,11 +1233,12 @@ fn retain_uvm_channel(
         .ok_or(NV_ERR_INVALID_CLIENT)?;
     let parent = word(header, PARENT);
     let group = referenced_group(device, parent, client, source)?;
-    let channel = group
+    let channel = &group
         .channels
         .get(&word(parameters, 4))
         .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?
         .fifo;
+    let (channel_handle, generation) = (channel.handle, channel.generation);
     device
         .uvm_references
         .try_reserve(1)
@@ -1243,8 +1248,8 @@ fn retain_uvm_channel(
         UvmReference::Channel {
             parent,
             client,
-            channel: channel.handle,
-            generation: channel.generation,
+            channel: channel_handle,
+            generation,
         },
     );
     Ok(root)
@@ -1657,6 +1662,7 @@ fn allocate_virtual_memory(
             .is_some_and(|subdevice| subdevice.owns(handle))
         || device
             .copy_channel
+            .as_ref()
             .is_some_and(|channel| channel.handle == handle || channel.object == Some(handle))
     {
         return Err(NV_ERR_INVALID_OBJECT_NEW);
@@ -1786,6 +1792,7 @@ fn allocate_initialization_channel(
             .is_some_and(|subdevice| subdevice.owns(handle))
         || device
             .copy_channel
+            .as_ref()
             .is_some_and(|channel| channel.handle == handle || channel.object == Some(handle))
     {
         return Err(NV_ERR_INVALID_OBJECT_NEW);
@@ -1844,6 +1851,7 @@ fn allocate_graphics_object(
             .is_some_and(|subdevice| subdevice.owns(handle))
         || device
             .copy_channel
+            .as_ref()
             .is_some_and(|channel| channel.handle == handle || channel.object == Some(handle))
     {
         return Err(NV_ERR_INVALID_OBJECT_NEW);
@@ -1909,6 +1917,7 @@ fn allocate_copy_object(
         || device.owns_context_resource(handle)
         || device
             .copy_channel
+            .as_ref()
             .is_some_and(|channel| channel.handle == handle || channel.object == Some(handle))
         || device
             .subdevice
@@ -2017,6 +2026,7 @@ fn allocate_channel_group(
             .is_some_and(|subdevice| subdevice.owns(handle))
         || device
             .copy_channel
+            .as_ref()
             .is_some_and(|channel| channel.handle == handle || channel.object == Some(handle))
     {
         return Err(NV_ERR_INVALID_OBJECT_NEW);
@@ -2073,6 +2083,7 @@ fn allocate_group_channel(
             .is_some_and(|subdevice| subdevice.owns(handle))
         || device
             .copy_channel
+            .as_ref()
             .is_some_and(|fifo| fifo.handle == handle || fifo.object == Some(handle))
     {
         return Err(NV_ERR_INVALID_OBJECT_NEW);
@@ -2163,6 +2174,7 @@ fn allocate_context_share(
             .is_some_and(|subdevice| subdevice.owns(handle))
         || device
             .copy_channel
+            .as_ref()
             .is_some_and(|channel| channel.handle == handle || channel.object == Some(handle))
     {
         return Err(NV_ERR_INVALID_OBJECT_NEW);
@@ -2220,6 +2232,7 @@ fn allocate_private_vaspace(
             .is_some_and(|subdevice| subdevice.owns(handle))
         || device
             .copy_channel
+            .as_ref()
             .is_some_and(|channel| channel.handle == handle || channel.object == Some(handle))
     {
         return Err(NV_ERR_INVALID_OBJECT_NEW);
