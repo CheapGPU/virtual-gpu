@@ -145,10 +145,12 @@ impl Grid {
                         };
                         decoded.instruction = Instruction::MoveUniformImmediate(dst, value);
                     }
-                    if let Instruction::ShuffleUp { src, .. } = decoded.instruction {
+                    if let Instruction::Shuffle { src, .. } = decoded.instruction {
                         // Snapshot inputs once, including across service slices, so an in-place
                         // shuffle can never read a register it has already written.
                         let start = dispatch.warp * WARP_THREADS;
+                        let count = (self.cta.lanes.len() - start).min(WARP_THREADS);
+                        self.shuffle_sources[count..].fill(0);
                         for (value, lane) in self
                             .shuffle_sources
                             .iter_mut()
@@ -241,22 +243,30 @@ impl Grid {
                             self.cta
                                 .wait_for_warp(dispatch.warp, bit, dispatch.pc + 1)?;
                         }
-                        Instruction::ShuffleUp {
+                        Instruction::Shuffle {
                             dst,
-                            distance,
+                            lane: selector,
                             clamp,
                             predicate,
+                            mode,
                             ..
                         } => {
                             let lane_mask = WARP_THREADS as u32 - 1;
-                            let distance = distance.value(&lane.registers) & lane_mask;
-                            let control = lane.registers[usize::from(clamp)];
+                            let selector = selector.value(&lane.registers) & lane_mask;
+                            let control = clamp.value(&lane.registers);
                             let segment_mask = (control >> 8) & lane_mask;
-                            let lower_bound = (lane_index & segment_mask)
-                                | (control & (lane_mask ^ segment_mask));
-                            let source = lane_index
-                                .checked_sub(distance)
-                                .filter(|&source| source >= lower_bound);
+                            let segment_base = lane_index & segment_mask;
+                            let lane_bits = lane_mask ^ segment_mask;
+                            let bound = segment_base | (control & lane_bits);
+                            let source = match mode {
+                                instruction::ShuffleMode::Up => lane_index
+                                    .checked_sub(selector)
+                                    .filter(|&source| source >= bound),
+                                instruction::ShuffleMode::Index => {
+                                    let source = segment_base | (selector & lane_bits);
+                                    (source <= bound).then_some(source)
+                                }
+                            };
                             if dst != ZERO_REGISTER {
                                 lane.registers[usize::from(dst)] =
                                     self.shuffle_sources[source.unwrap_or(lane_index) as usize];
@@ -942,6 +952,7 @@ impl Lane {
                 right,
                 destination,
                 uniform: both_uniform,
+                greater_or_equal,
             } => {
                 let right = match right {
                     ScalarOperand::Immediate(value) => u64::from(value),
@@ -952,7 +963,11 @@ impl Lane {
                 } else {
                     (pair(registers, left)?, &mut *predicates)
                 };
-                output[destination] = left >= right;
+                output[destination] = if greater_or_equal {
+                    left >= right
+                } else {
+                    left < right
+                };
             }
             Instruction::UniformMultiplyAdd {
                 dst,
@@ -1269,19 +1284,27 @@ impl Lane {
                     right.value(registers)
                 };
             }
-            Instruction::SignedMinMax(dst, left, right, selector, uniform_right) => {
-                let left = registers[usize::from(left)] as i32;
-                let right = if uniform_right {
-                    uniform[usize::from(right)]
+            Instruction::IntegerMinMax {
+                dst,
+                left,
+                right,
+                selector,
+                uniform_right,
+                signed,
+            } => {
+                let left = registers[usize::from(left)];
+                let right = right.value(if uniform_right { uniform } else { registers });
+                let left_is_less = if signed {
+                    (left as i32) < (right as i32)
                 } else {
-                    registers[usize::from(right)]
-                } as i32;
-                let value = if predicate_value(predicates, selector) {
-                    left.min(right)
-                } else {
-                    left.max(right)
+                    left < right
                 };
-                registers[usize::from(dst)] = value as u32;
+                let select_minimum = predicate_value(predicates, selector);
+                registers[usize::from(dst)] = if left_is_less == select_minimum {
+                    left
+                } else {
+                    right
+                };
             }
             Instruction::PredicatesToRegister(dst, src, mask) => {
                 let bits = predicates
@@ -1489,7 +1512,7 @@ impl Lane {
             | Instruction::BlockBarrier { .. }
             | Instruction::Reconverge(_)
             | Instruction::SynchronizeWarp
-            | Instruction::ShuffleUp { .. }
+            | Instruction::Shuffle { .. }
             | Instruction::BeginCollective { .. }
             | Instruction::EndCollective
             | Instruction::BranchIfDivergent { .. }
@@ -1918,6 +1941,114 @@ mod tests {
                 assert_eq!(lane.registers[6], lane_id as u32);
                 assert_eq!(lane.registers[destination], 100 + source as u32);
                 assert_eq!(lane.predicates[0], valid);
+            }
+        }
+    }
+
+    #[test]
+    fn cub_immediate_min_max_respects_signedness() {
+        let model = Model::Gb100;
+        let framebuffer = File::from(memfd_create("gpu-cub-min-max", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+
+        // VIMNMX.S32 R7, R7, 3, !PT and VIMNMX.U32 R5, R0, 3, !PT.
+        for (low, high, src, dst, expected) in [
+            (0x0000_0003_0707_7848, 0x000f_ca00_07fe_0100, 7, 7, 3),
+            (0x0000_0003_0005_7848, 0x000f_ca00_07fe_0000, 0, 5, u32::MAX),
+        ] {
+            let instruction = Instruction::decode(low, high).unwrap();
+            let mut lane = Lane::default();
+            lane.registers[src] = u32::MAX;
+            lane.execute(
+                instruction,
+                (0, 0),
+                &[],
+                &memory,
+                &mut StagedWrites::default(),
+                &mut [],
+            )
+            .unwrap();
+            assert_eq!(lane.registers[dst], expected);
+        }
+    }
+
+    #[test]
+    fn cub_unsigned_pair_less_uses_the_high_word_and_excludes_equality() {
+        let model = Model::Gb202;
+        let framebuffer =
+            File::from(memfd_create("gpu-cub-pair-less", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        // ISETP.LT.U64.AND P0, PT, R2, UR6, PT.
+        let instruction =
+            Instruction::decode(0x0000_0006_0200_7c0c, 0x001f_c600_0bf1_1070).unwrap();
+        for (left, right, expected) in [
+            (0xffff_ffff, 1 << 32, true),
+            (1 << 32, 1 << 32, false),
+            ((1 << 32) + 1, 1 << 32, false),
+            (1 << 63, 0, false),
+        ] {
+            let mut lane = Lane::default();
+            lane.predicates[0] = !expected;
+            set_pair(&mut lane.registers, 2, left).unwrap();
+            set_pair(&mut lane.uniform, 6, right).unwrap();
+            lane.execute(
+                instruction,
+                (0, 0),
+                &[],
+                &memory,
+                &mut StagedWrites::default(),
+                &mut [],
+            )
+            .unwrap();
+            assert_eq!(lane.predicates[0], expected);
+        }
+    }
+
+    #[test]
+    fn cub_index_shuffle_reads_the_requested_lane_in_its_segment() {
+        let model = Model::Gh100;
+        let framebuffer =
+            File::from(memfd_create("gpu-cub-shuffle-index", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+
+        // Native full-warp broadcast, in-place segment broadcasts, and an index past the clamp.
+        let threads = 2 * WARP_THREADS;
+        for (low, high, destination, index) in [
+            (0x03e0_1f00_080d_7f89, 0x000e_2200_000e_0000, 13, 0),
+            (0x00f8_0700_0808_7f89, 0x000e_2200_0000_0000, 8, 1),
+            (0x03e0_0f00_0808_7f89, 0x000e_2200_0000_0000, 8, 2),
+        ] {
+            let mut grid = Grid::new(0, Vec::new(), 1, threads as u32, 0).unwrap();
+            grid.entry_instructions[0] = Some(CachedInstruction::Encoded { low, high });
+            grid.entry_instructions[1] = Some(CachedInstruction::Encoded {
+                low: 0x794d,
+                high: 0x0380_0000,
+            });
+            for (thread, lane) in grid.cta.lanes.iter_mut().enumerate() {
+                lane.registers[8] = 100 + thread as u32;
+                lane.predicates[0] = index == 2;
+            }
+            for _ in 0..(threads * 2).div_ceil(5) {
+                grid.step(&memory, &mut 5).unwrap();
+            }
+            assert_eq!(grid.block, 1);
+            for (thread, lane) in grid.cta.lanes.iter().enumerate() {
+                let source = match index {
+                    0 => thread / WARP_THREADS * WARP_THREADS + 31,
+                    1 => thread / 8 * 8 + 7,
+                    _ => thread,
+                };
+                assert_eq!(lane.registers[destination], 100 + source as u32);
+                assert_eq!(lane.predicates[0], index == 1);
             }
         }
     }

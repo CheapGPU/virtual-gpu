@@ -12,6 +12,12 @@ pub(super) struct Decoded {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum ShuffleMode {
+    Up,
+    Index,
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum Instruction {
     LoadConstant {
         dst: u8,
@@ -23,12 +29,13 @@ pub(super) enum Instruction {
     ReadThreadX(u8),
     ReadBlockX(u8),
     ReadLaneId(u8),
-    ShuffleUp {
+    Shuffle {
         dst: u8,
         src: u8,
-        distance: ScalarOperand,
-        clamp: u8,
+        lane: ScalarOperand,
+        clamp: ScalarOperand,
         predicate: usize,
+        mode: ShuffleMode,
     },
     ReadUniformBlockId {
         dst: u8,
@@ -99,6 +106,7 @@ pub(super) enum Instruction {
         right: ScalarOperand,
         destination: usize,
         uniform: bool,
+        greater_or_equal: bool,
     },
     LoadGlobal {
         dst: u8,
@@ -298,7 +306,14 @@ pub(super) enum Instruction {
         condition: u8,
     },
     PredicatesToRegister(u8, u8, u8),
-    SignedMinMax(u8, u8, u8, u8, bool),
+    IntegerMinMax {
+        dst: u8,
+        left: u8,
+        right: ScalarOperand,
+        selector: u8,
+        uniform_right: bool,
+        signed: bool,
+    },
     Absolute(u8, u8),
     FloatAdd(u8, u8, u8),
     IntToFloatUp {
@@ -399,18 +414,27 @@ impl Instruction {
                     && operand & !(if opcode == 0x7989 { 31 << 21 } else { 0xff })
                         == 0x0400_0000 =>
             {
-                Self::ShuffleUp {
+                Self::Shuffle {
                     dst,
                     src,
-                    distance: if opcode == 0x7989 {
+                    lane: if opcode == 0x7989 {
                         ScalarOperand::Immediate((operand >> 21) & 31)
                     } else {
                         ScalarOperand::Register(operand as u8)
                     },
-                    clamp: mode as u8,
+                    clamp: ScalarOperand::Register(mode as u8),
                     predicate: ((mode >> 17) & 7) as usize,
+                    mode: ShuffleMode::Up,
                 }
             }
+            0x7f89 if mode & !0x000e_0000 == 0 && operand & !0x03ff_ff00 == 0 => Self::Shuffle {
+                dst,
+                src,
+                lane: ScalarOperand::Immediate((operand >> 21) & 31),
+                clamp: ScalarOperand::Immediate((operand >> 8) & 0x1fff),
+                predicate: ((mode >> 17) & 7) as usize,
+                mode: ShuffleMode::Index,
+            },
             0x79c3
                 if (0x2500..=0x2700).contains(&mode)
                     && mode & 0xff == 0
@@ -617,14 +641,20 @@ impl Instruction {
                     right: ScalarOperand::Immediate(operand),
                     destination: ((mode >> 17) & 7) as usize,
                     uniform: true,
+                    greater_or_equal: true,
                 }
             }
-            0x7c0c if mode == 0x0bf1_6070 && dst == 0 && operand < 64 => {
+            0x7c0c
+                if matches!(mode & !0x000e_0000, 0x0bf1_1070 | 0x0bf1_6070)
+                    && dst == 0
+                    && operand < 64 =>
+            {
                 Self::CompareWideUnsigned {
                     left: src,
                     right: ScalarOperand::Register(operand as u8),
-                    destination: 0,
+                    destination: ((mode >> 17) & 7) as usize,
                     uniform: false,
+                    greater_or_equal: mode & 0x4000 != 0,
                 }
             }
             0x7981 | 0x7980 if (operand as u8) < 64 => {
@@ -1120,22 +1150,25 @@ impl Instruction {
                     condition: ((mode >> 23) & 15) as u8,
                 }
             }
-            0x7248 | 0x7c48
-                if mode & !0x0780_0000
-                    == (if opcode == 0x7c48 {
-                        0x087e_0100
-                    } else {
-                        0x007e_0100
-                    })
-                    && operand < (if opcode == 0x7c48 { 64 } else { 256 }) =>
+            0x7248 | 0x7848 | 0x7c48
+                if match opcode {
+                    0x7248 => mode & !0x0780_0000 == 0x007e_0100 && operand < 256,
+                    0x7848 => matches!(mode & !0x0780_0000, 0x007e_0000 | 0x007e_0100),
+                    _ => mode & !0x0780_0000 == 0x087e_0100 && operand < 64,
+                } =>
             {
-                Self::SignedMinMax(
+                Self::IntegerMinMax {
                     dst,
-                    src,
-                    operand as u8,
-                    ((mode >> 23) & 15) as u8,
-                    opcode == 0x7c48,
-                )
+                    left: src,
+                    right: if opcode == 0x7848 {
+                        ScalarOperand::Immediate(operand)
+                    } else {
+                        ScalarOperand::Register(operand as u8)
+                    },
+                    selector: ((mode >> 23) & 15) as u8,
+                    uniform_right: opcode == 0x7c48,
+                    signed: mode & 0x100 != 0,
+                }
             }
             0x7803 if mode == 0 && operand < 256 => {
                 Self::PredicatesToRegister(dst, src, operand as u8)
