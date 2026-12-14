@@ -560,6 +560,7 @@ impl GpuNode {
 mod tests {
     use super::*;
 
+    mod port_drain;
     mod registration_probe;
 
     fn request(path: &[u8], attribute: u16, modifier: u32) -> [u8; MAD_SIZE] {
