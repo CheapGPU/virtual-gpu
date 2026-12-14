@@ -133,9 +133,9 @@ impl<'a> Memory<'a> {
             .write_virtual(self.directory, address, bytes, self.dma)
     }
 
-    fn add_video_u64(&self, address: u64, value: u64) -> io::Result<()> {
+    fn add_global_u64(&self, address: u64, value: u64) -> io::Result<()> {
         self.bar
-            .add_virtual_video_u64(self.directory, address, value, self.dma)
+            .add_virtual_u64(self.directory, address, value, self.dma)
     }
 }
 

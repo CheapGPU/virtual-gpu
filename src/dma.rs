@@ -200,6 +200,14 @@ impl DmaMappings {
         file.write_all_at(data, offset)
     }
 
+    pub(crate) fn add_u64(&self, address: u64, value: u64) -> io::Result<()> {
+        let (file, offset) = self.backing(address, 8, DmaMapFlags::READ | DmaMapFlags::WRITE)?;
+        let mut bytes = [0; 8];
+        file.read_exact_at(&mut bytes, offset)?;
+        let updated = u64::from_le_bytes(bytes).wrapping_add(value);
+        file.write_all_at(&updated.to_le_bytes(), offset)
+    }
+
     fn backing(
         &self,
         address: u64,
