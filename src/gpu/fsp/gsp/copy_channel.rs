@@ -14,6 +14,9 @@ use super::{
 };
 
 mod mme;
+mod rectangle;
+
+use rectangle::{BlockLinearRegisters, Rectangle, Surface};
 
 pub(super) const PARAMS_SIZE: usize = 368;
 pub(super) const COPY_OBJECT_PARAMS_SIZE: usize = 8;
@@ -410,7 +413,12 @@ struct CopyState {
     subchannels: [u16; 8],
     source: u64,
     destination: u64,
-    length: usize,
+    source_pitch: u32,
+    destination_pitch: u32,
+    source_block: BlockLinearRegisters,
+    destination_block: BlockLinearRegisters,
+    line_length: u32,
+    line_count: u32,
     copy_semaphore: Semaphore,
     host_semaphore: Semaphore,
     remap_value: u32,
@@ -496,6 +504,7 @@ impl CopyState {
                 CopyCommand::Transfer { length, .. } | CopyCommand::Fill { length, .. } => {
                     *length as u64
                 }
+                CopyCommand::Rectangle(copy) => copy.byte_count(),
                 CopyCommand::InlineWrite { expected, .. } => *expected as u64,
                 CopyCommand::InlineQmd { .. } => QMD_BYTES as u64,
                 CopyCommand::Acquire(_)
@@ -552,10 +561,28 @@ impl CopyState {
                 0x404 => self.source = set_low(self.source, value),
                 0x408 if value < (1 << 25) => self.destination = set_high(self.destination, value),
                 0x40c => self.destination = set_low(self.destination, value),
-                0x418 => self.length = value as usize,
-                0x41c if value == 1 => {}
+                0x410 => self.source_pitch = value,
+                0x414 => self.destination_pitch = value,
+                0x418 => self.line_length = value,
+                0x41c => self.line_count = value,
                 0x700 => self.remap_value = value,
                 0x708 if value == 0x0003_0004 => self.remap_components = value,
+                0x70c => self.destination_block.block_size = value,
+                0x710 => self.destination_block.width = value,
+                0x714 => self.destination_block.height = value,
+                0x718 => self.destination_block.depth = value,
+                0x71c => self.destination_block.layer = value,
+                0x720 => self.destination_block.set_origin(value),
+                0x728 => self.source_block.block_size = value,
+                0x72c => self.source_block.width = value,
+                0x730 => self.source_block.height = value,
+                0x734 => self.source_block.depth = value,
+                0x738 => self.source_block.layer = value,
+                0x73c => self.source_block.set_origin(value),
+                0x744 => self.source_block.x = value,
+                0x748 => self.source_block.y = value,
+                0x74c => self.destination_block.x = value,
+                0x750 => self.destination_block.y = value,
                 0x300 => self.launch(value, commands)?,
                 _ => return Err(invalid("Unsupported DMA copy method")),
             },
@@ -571,8 +598,11 @@ impl CopyState {
     }
 
     fn launch(&self, flags: u32, commands: &mut Vec<CopyCommand>) -> io::Result<()> {
-        // clc9b5.h defines linear copies and one- or four-word releases.
-        const PITCH: u32 = 3 << 7;
+        // clc8b5.h and clc9b5.h define memory layouts and semaphore releases.
+        const SOURCE_PITCH: u32 = 1 << 7;
+        const DESTINATION_PITCH: u32 = 1 << 8;
+        const LINEAR: u32 = SOURCE_PITCH | DESTINATION_PITCH;
+        const MULTI_LINE: u32 = 1 << 9;
         const TRANSFER: u32 = 3;
         const SEMAPHORE_TYPE: u32 = 3 << 3;
         const RELEASE_WORD: u32 = 1 << 3;
@@ -581,25 +611,26 @@ impl CopyState {
         const DISABLE_PLC: u32 = 1 << 26;
         const REMAP: u32 = 1 << 10;
         let release = flags & SEMAPHORE_TYPE;
-        if flags & !(TRANSFER | PITCH | SEMAPHORE_TYPE | FLUSH | DISABLE_PLC | REMAP) != 0
+        if flags & !(TRANSFER | LINEAR | MULTI_LINE | SEMAPHORE_TYPE | FLUSH | DISABLE_PLC | REMAP)
+            != 0
             || !matches!(release, 0 | RELEASE_WORD | RELEASE_TIMESTAMP)
         {
             return Err(invalid("Unsupported DMA copy launch flags"));
         }
         match flags & TRANSFER {
             0 if release != 0 => {}
-            1 | 2 if flags & PITCH == PITCH && self.length != 0 => {
+            1 | 2 if flags & (LINEAR | MULTI_LINE) == LINEAR && self.line_length != 0 => {
+                let length = self.line_length as usize;
                 if flags & REMAP == 0 {
                     commands.push(CopyCommand::Transfer {
                         source: self.source,
                         destination: self.destination,
-                        length: self.length,
+                        length,
                     });
                 } else if self.remap_components == 0x0003_0004 && self.destination.is_multiple_of(4)
                 {
                     // LINE_LENGTH_IN counts components in CONST_A remap mode.
-                    let length = self
-                        .length
+                    let length = length
                         .checked_mul(4)
                         .ok_or_else(|| invalid("DMA fill is too large"))?;
                     commands.push(CopyCommand::Fill {
@@ -610,6 +641,37 @@ impl CopyState {
                 } else {
                     return Err(invalid("Unsupported DMA remap mode"));
                 }
+            }
+            1 | 2 if flags & REMAP == 0 => {
+                let width = self.line_length;
+                let rows = if flags & MULTI_LINE == 0 {
+                    1
+                } else {
+                    self.line_count
+                };
+                let source = if flags & SOURCE_PITCH == 0 {
+                    self.source_block.surface(self.source, width, rows)?
+                } else {
+                    Surface::Pitched {
+                        base: self.source,
+                        pitch: self.source_pitch,
+                    }
+                };
+                let destination = if flags & DESTINATION_PITCH == 0 {
+                    self.destination_block
+                        .surface(self.destination, width, rows)?
+                } else {
+                    Surface::Pitched {
+                        base: self.destination,
+                        pitch: self.destination_pitch,
+                    }
+                };
+                commands.push(CopyCommand::Rectangle(Box::new(Rectangle::new(
+                    source,
+                    destination,
+                    width,
+                    rows,
+                )?)));
             }
             _ => return Err(invalid("Unsupported DMA copy launch")),
         }
@@ -849,6 +911,7 @@ fn set_high(address: u64, value: u32) -> u64 {
 enum CopyCommand {
     Acquire(Semaphore),
     ScheduleQmd(u64),
+    Rectangle(Box<Rectangle>),
     Transfer {
         source: u64,
         destination: u64,
@@ -888,6 +951,7 @@ impl CopyCommand {
             Self::Acquire(semaphore) => {
                 bar2.check_virtual_read(directory, semaphore.address, 4, dma)
             }
+            Self::Rectangle(ref copy) => copy.validate(bar2, directory, dma),
             Self::Transfer {
                 source,
                 destination,
@@ -946,6 +1010,7 @@ impl CopyCommand {
                 return Execution::inline(bar2, directory, dma, destination, &bytes, model)
                     .map(Some);
             }
+            Self::Rectangle(copy) => copy.execute(bar2, directory, dma),
             Self::Transfer {
                 source,
                 destination,
@@ -1382,6 +1447,152 @@ mod tests {
         assert_eq!(entries[12..14], GRAPHICS_ENGINE.to_le_bytes());
         assert_eq!(entries[14..16], u16::MAX.to_le_bytes());
         assert_eq!(entries[16..], [0; 16]);
+    }
+
+    #[test]
+    fn copies_pitched_rows_across_array_tiles_without_overwriting_padding() {
+        let backing = 0x0020_0000;
+        let root = 0x1000;
+        let source = 0x4000;
+        let array = 0x5000;
+        let destination = 0x6000;
+        let directory = VirtualDirectory::new(root, false, 21);
+        let dma = DmaMappings::default();
+        let source_rows: Vec<u8> = (1..=56).collect();
+        let cases: &[(Model, _, &[(usize, usize)])] = &[
+            (
+                Model::Gh100,
+                0,
+                &[
+                    (1020, 4),
+                    (1712, 16),
+                    (1776, 8),
+                    (2892, 4),
+                    (3584, 16),
+                    (3648, 8),
+                ],
+            ),
+            (
+                Model::Gb202,
+                1,
+                &[
+                    (1020, 4),
+                    (1592, 8),
+                    (1656, 8),
+                    (1720, 8),
+                    (3012, 4),
+                    (3584, 8),
+                    (3648, 8),
+                    (3712, 8),
+                ],
+            ),
+            (
+                Model::Gb202,
+                2,
+                &[
+                    (1020, 4),
+                    (1648, 16),
+                    (1776, 8),
+                    (2956, 4),
+                    (3584, 16),
+                    (3712, 8),
+                ],
+            ),
+        ];
+        for &(model, kind, array_spans) in cases {
+            let file = File::from(memfd_create("array-copy", MemfdFlags::CLOEXEC).unwrap());
+            file.set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE).unwrap();
+            let bar2 = Bar2::new(file, model);
+            bar2.write_framebuffer(root, &(backing | 1u64).to_le_bytes())
+                .unwrap();
+            let class = model.copy_object_class();
+            let mut state = CopyState::default();
+            let mut submit = |methods: &[(u32, u32)]| -> io::Result<()> {
+                let mut packets = Vec::new();
+                for &(method, value) in methods {
+                    let header = 0x2001_8000 | (method / 4);
+                    packets.extend_from_slice(&header.to_le_bytes());
+                    packets.extend_from_slice(&value.to_le_bytes());
+                }
+                let commands = state.decode(&packets, Some(class), None)?;
+                for command in &commands {
+                    command.validate(&bar2, directory, &dma)?;
+                }
+                for command in commands {
+                    command.execute(&bar2, directory, &dma, model)?;
+                }
+                Ok(())
+            };
+            bar2.write_virtual(directory, u64::from(source), &source_rows[..28], &dma)
+                .unwrap();
+            bar2.write_virtual(directory, u64::from(source) + 32, &source_rows[28..], &dma)
+                .unwrap();
+            let padding = 0xa5;
+            bar2.write_virtual(directory, u64::from(array), &[padding; PAGE], &dma)
+                .unwrap();
+            bar2.write_virtual(directory, u64::from(destination), &[padding; 72], &dma)
+                .unwrap();
+
+            // Two rows straddle the x=64 and y=8 GOB boundaries on layer 1.
+            let block_size = (kind << 16) | 0x1100;
+            let origin = (7 << 16) | 60;
+            let to_array = [
+                (0x000, class),
+                (0x404, source),
+                (0x40c, array),
+                (0x410, 32),
+                (0x418, 28),
+                (0x41c, 2),
+                (0x70c, block_size),
+                (0x710, 96),
+                (0x714, 9),
+                (0x718, 2),
+                (0x71c, 1),
+                (0x720, origin),
+                (0x300, 0x282),
+            ];
+            submit(&to_array).unwrap();
+            let mut actual = [0; PAGE];
+            bar2.read_virtual(directory, u64::from(array), &mut actual, &dma)
+                .unwrap();
+            let mut expected = [padding; PAGE];
+            let mut bytes = source_rows.as_slice();
+            // Check raw framebuffer bytes against known sector offsets so a
+            // matching error in both directions cannot pass the test.
+            for &(offset, length) in array_spans {
+                expected[offset..offset + length].copy_from_slice(&bytes[..length]);
+                bytes = &bytes[length..];
+            }
+            assert!(bytes.is_empty());
+            assert!(
+                actual == expected,
+                "wrong array layout for {model:?} kind {kind}"
+            );
+
+            submit(&[
+                (0x404, array),
+                (0x40c, destination),
+                (0x414, 36),
+                (0x728, block_size),
+                (0x72c, 96),
+                (0x730, 9),
+                (0x734, 2),
+                (0x738, 1),
+                (0x73c, origin),
+                (0x300, 0x302),
+            ])
+            .unwrap();
+            let mut result = [0; 72];
+            bar2.read_virtual(directory, u64::from(destination), &mut result, &dma)
+                .unwrap();
+            assert_eq!(result[..28], source_rows[..28]);
+            assert_eq!(result[36..64], source_rows[28..]);
+            assert_eq!(result[28..36], [padding; 8]);
+            assert_eq!(result[64..72], [padding; 8]);
+
+            // Reject a rectangle extending past the declared array height.
+            assert!(submit(&[(0x41c, 3), (0x300, 0x302)]).is_err());
+        }
     }
 
     #[test]

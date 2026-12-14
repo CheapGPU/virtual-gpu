@@ -294,6 +294,21 @@ impl Bar2 {
         self.read_accesses(accesses, buffer, dma)
     }
 
+    pub(crate) fn read_virtual_framebuffer(
+        &self,
+        directory: VirtualDirectory,
+        offset: u64,
+        buffer: &mut [u8],
+        dma: &DmaMappings,
+    ) -> io::Result<bool> {
+        let accesses = self.accesses(directory, offset, buffer.len(), false, dma)?;
+        if !matches!(accesses.as_slice(), [(Address::Video(_), _)]) {
+            return Ok(false);
+        }
+        self.read_accesses(accesses, buffer, dma)?;
+        Ok(true)
+    }
+
     pub(crate) fn copy_virtual(
         &self,
         directory: VirtualDirectory,

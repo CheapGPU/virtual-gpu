@@ -84,12 +84,14 @@ const QMD_5_0: QmdLayout = QmdLayout {
     constant_address: 1344,
 };
 
+#[derive(Clone, Copy)]
 struct Memory<'a> {
     bar: &'a Bar2,
     directory: VirtualDirectory,
     dma: &'a DmaMappings,
     sass_version: u8,
     layout: &'static QmdLayout,
+    local_loads: Option<(u64, &'a [u8])>,
 }
 
 impl<'a> Memory<'a> {
@@ -115,12 +117,29 @@ impl<'a> Memory<'a> {
             dma,
             sass_version,
             layout,
+            local_loads: None,
         })
     }
 
     fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
+        if let Some((start, loaded)) = self.local_loads {
+            if let Some(source) = address
+                .checked_sub(start)
+                .and_then(|offset| usize::try_from(offset).ok())
+                .and_then(|offset| loaded.get(offset..))
+                .and_then(|remaining| remaining.get(..bytes.len()))
+            {
+                bytes.copy_from_slice(source);
+                return Ok(());
+            }
+        }
         self.bar
             .read_virtual(self.directory, address, bytes, self.dma)
+    }
+
+    fn read_local_loads(&self, address: u64, bytes: &mut [u8]) -> io::Result<bool> {
+        self.bar
+            .read_virtual_framebuffer(self.directory, address, bytes, self.dma)
     }
 
     fn check_write(&self, address: u64, length: usize) -> io::Result<()> {
