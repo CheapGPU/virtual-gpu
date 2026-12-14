@@ -1150,6 +1150,8 @@ fn read_rpc(
 
 #[cfg(test)]
 mod tests {
+    mod nvlink_peers;
+    mod queue;
     mod uvm_directory;
 
     use std::fs::File;
