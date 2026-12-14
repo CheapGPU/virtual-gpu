@@ -62,6 +62,7 @@ pub(super) struct Grid {
     block: u32,
     cta: Cta,
     dispatch: Option<(Dispatch, Decoded)>,
+    shuffle_sources: [u32; WARP_THREADS],
     store_publication: Option<StorePublication>,
     remaining: usize,
     writes: StagedWrites,
@@ -89,6 +90,7 @@ impl Grid {
             block: 0,
             cta: Cta::new(threads, shared, entry),
             dispatch: None,
+            shuffle_sources: [0; WARP_THREADS],
             store_publication: None,
             remaining: MAX_INSTRUCTIONS_PER_GRID,
             writes: StagedWrites::default(),
@@ -149,10 +151,23 @@ impl Grid {
                         };
                         decoded.instruction = Instruction::MoveUniformImmediate(dst, value);
                     }
+                    if let Instruction::ShuffleUp { src, .. } = decoded.instruction {
+                        // Snapshot inputs once, including across service slices, so an in-place
+                        // shuffle can never read a register it has already written.
+                        let start = dispatch.warp * WARP_THREADS;
+                        for (value, lane) in self
+                            .shuffle_sources
+                            .iter_mut()
+                            .zip(&self.cta.lanes[start..])
+                        {
+                            *value = lane.registers[usize::from(src)];
+                        }
+                    }
                     self.cta.open_reconvergence(dispatch, decoded)?;
                     if matches!(
                         decoded.instruction,
-                        Instruction::Branch(..)
+                        Instruction::BranchUniform(..)
+                            | Instruction::Branch(..)
                             | Instruction::JumpImmediate(_)
                             | Instruction::JumpRegister(_)
                             | Instruction::ReturnRelative(..)
@@ -196,10 +211,10 @@ impl Grid {
             }
             let mut yielded = false;
             for _ in 0..count {
-                let lane = dispatch.lanes.trailing_zeros();
-                let bit = 1 << lane;
+                let lane_index = dispatch.lanes.trailing_zeros();
+                let bit = 1 << lane_index;
                 dispatch.lanes ^= bit;
-                let thread = dispatch.warp * WARP_THREADS + lane as usize;
+                let thread = dispatch.warp * WARP_THREADS + lane_index as usize;
                 let lane = &mut self.cta.lanes[thread];
                 if lane.remaining == 0 {
                     let offset =
@@ -232,6 +247,30 @@ impl Grid {
                         Instruction::SynchronizeWarp => {
                             self.cta
                                 .wait_for_warp(dispatch.warp, bit, dispatch.pc + 1)?;
+                        }
+                        Instruction::ShuffleUp {
+                            dst,
+                            distance,
+                            clamp,
+                            predicate,
+                            ..
+                        } => {
+                            let lane_mask = WARP_THREADS as u32 - 1;
+                            let distance = distance.value(&lane.registers) & lane_mask;
+                            let control = lane.registers[usize::from(clamp)];
+                            let segment_mask = (control >> 8) & lane_mask;
+                            let lower_bound = (lane_index & segment_mask)
+                                | (control & (lane_mask ^ segment_mask));
+                            let source = lane_index
+                                .checked_sub(distance)
+                                .filter(|&source| source >= lower_bound);
+                            if dst != ZERO_REGISTER {
+                                lane.registers[usize::from(dst)] =
+                                    self.shuffle_sources[source.unwrap_or(lane_index) as usize];
+                            }
+                            if predicate != TRUE_PREDICATE {
+                                lane.predicates[predicate] = source.is_some();
+                            }
                         }
                         _ => {
                             if matches!(
@@ -705,6 +744,11 @@ fn instruction_index(address: u64) -> io::Result<usize> {
         .map_err(|_| invalid("Shader branch exceeds the execution address space"))
 }
 
+fn branch_target(pc: usize, delta: isize) -> io::Result<usize> {
+    pc.checked_add_signed(delta)
+        .ok_or_else(|| invalid("shader branch target underflows"))
+}
+
 fn predicate_value(predicates: &[bool; 8], encoded: u8) -> bool {
     predicates[usize::from(encoded & 7)] ^ (encoded & 8 != 0)
 }
@@ -781,6 +825,9 @@ impl Lane {
             }
             Instruction::ReadThreadX(dst) => registers[usize::from(dst)] = thread,
             Instruction::ReadBlockX(dst) => registers[usize::from(dst)] = block,
+            Instruction::ReadLaneId(dst) => {
+                registers[usize::from(dst)] = thread % WARP_THREADS as u32;
+            }
             Instruction::ReadUniformBlockId { dst, axis } => {
                 uniform[usize::from(dst)] = if axis == 0 { block } else { 0 };
             }
@@ -1576,11 +1623,17 @@ impl Lane {
                     target.copy_from_slice(&register.to_le_bytes()[..target.len()]);
                 }
             }
+            Instruction::BranchUniform(delta, condition) => {
+                if predicate_value(uniform_predicates, condition) {
+                    self.pc = branch_target(self.pc, delta)?;
+                }
+            }
             Instruction::BeginReconvergence { .. } | Instruction::Nop => {}
             Instruction::Yield
             | Instruction::BlockBarrier { .. }
             | Instruction::Reconverge(_)
             | Instruction::SynchronizeWarp
+            | Instruction::ShuffleUp { .. }
             | Instruction::BeginCollective { .. }
             | Instruction::EndCollective
             | Instruction::BranchIfDivergent { .. }
@@ -1601,10 +1654,7 @@ impl Lane {
             }
             Instruction::Branch(delta, condition) => {
                 if predicate_value(predicates, condition) {
-                    self.pc = self
-                        .pc
-                        .checked_add_signed(delta)
-                        .ok_or_else(|| invalid("shader branch target underflows"))?;
+                    self.pc = branch_target(self.pc, delta)?;
                 }
             }
             Instruction::LoadGlobal {
@@ -2069,6 +2119,94 @@ mod tests {
                 assert!(matches!(active.unwrap().instruction, Instruction::Exit));
             } else {
                 assert_eq!(active.err().unwrap().kind(), ErrorKind::InvalidData);
+            }
+        }
+    }
+
+    #[test]
+    fn cub_uniform_branch_uses_the_uniform_predicate() {
+        let model = Model::Gb202;
+        let framebuffer =
+            File::from(memfd_create("gpu-uniform-branch", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        for (encoding, inverted) in [
+            (0x0000_0001_0028_7547, false),
+            (0x0000_0001_0828_7547, true),
+        ] {
+            let branch = Instruction::decode(encoding, 0x004f_ea00_0b80_0000).unwrap();
+            for condition in [false, true] {
+                // The stock kernel's branch at 0x90 either falls through to
+                // 0xa0 or jumps to 0x140. P0 is deliberately different from UP0.
+                let mut lane = Lane {
+                    pc: 0xa,
+                    ..Lane::default()
+                };
+                lane.predicates[0] = !condition;
+                lane.uniform_predicates[0] = condition;
+                lane.execute(
+                    branch,
+                    (0, 0),
+                    &[],
+                    &memory,
+                    &mut StagedWrites::default(),
+                    &mut [],
+                )
+                .unwrap();
+                assert_eq!(lane.pc, if condition != inverted { 0x14 } else { 0xa });
+            }
+        }
+    }
+
+    #[test]
+    fn cub_shuffle_uses_original_registers_across_slices_and_stays_in_its_warp() {
+        let model = Model::Gh100;
+        let framebuffer = File::from(memfd_create("gpu-cub-shuffle", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+
+        let threads = WARP_THREADS + 3;
+        for (low, high, destination, register_form) in [
+            (0x0420_0000_0400_7989, 0x0004_ec00_0000_00ff, 0, false),
+            (0x0420_0000_0404_7989, 0x0004_ec00_0000_00ff, 4, false),
+            (0x0400_000d_0e0c_7389, 0x0000_6400_0000_0010, 12, true),
+        ] {
+            let instructions = [
+                (0x0000_0000_0006_7919, 0x000e_6200_0000_0000), // S2R R6, SR_LANEID
+                (low, high),           // SHFL.UP with immediate or register operands
+                (0x794d, 0x0380_0000), // EXIT
+            ];
+            let mut grid = Grid::new(0, Vec::new(), 1, threads as u32, 0).unwrap();
+            for (slot, (low, high)) in grid.entry_instructions.iter_mut().zip(instructions) {
+                *slot = Some(CachedInstruction::Encoded { low, high });
+            }
+            for (thread, lane) in grid.cta.lanes.iter_mut().enumerate() {
+                lane.registers[4] = 100 + thread as u32;
+                lane.registers[14] = 100 + thread as u32;
+                lane.registers[13] = 2;
+                lane.registers[16] = (24 << 8) | 2; // Four eight-lane segments, starting at lane two.
+            }
+
+            // A five-lane service slice must not consume already shuffled inputs.
+            for _ in 0..(threads * instructions.len()).div_ceil(5) {
+                grid.step(&memory, &mut 5).unwrap();
+            }
+            assert_eq!(grid.block, 1);
+            for (thread, lane) in grid.cta.lanes.iter().enumerate() {
+                let lane_id = thread % WARP_THREADS;
+                let (valid, distance) = if register_form {
+                    (lane_id % 8 >= 4, 2)
+                } else {
+                    (lane_id != 0, 1)
+                };
+                let source = if valid { thread - distance } else { thread };
+                assert_eq!(lane.registers[6], lane_id as u32);
+                assert_eq!(lane.registers[destination], 100 + source as u32);
+                assert_eq!(lane.predicates[0], valid);
             }
         }
     }
