@@ -5,8 +5,10 @@ run on each model. This page describes the guest environment and CI coverage.
 
 ## Stock driver
 
-The `driver` profile boots one Ubuntu 26.04 VM. The NVIDIA GPU and NVSwitch
-tests use the stock 580.196.07 driver. The CX7 Bridge test uses Linux `mlx5`.
+The `driver` profile boots one Ubuntu 26.04 VM. Rubin GR100 uses NVIDIA
+620.70.10 from the signed CUDA package repository. The other NVIDIA GPU and
+NVSwitch tests use the stock 580.196.07 driver. The CX7 Bridge test uses Linux
+`mlx5`.
 
 See the
 [`v0.7.0` support matrix](https://github.com/CheapGPU/virtual-gpu/blob/v0.7.0/README.md#support-matrix)

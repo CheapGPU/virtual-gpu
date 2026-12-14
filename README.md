@@ -82,6 +82,7 @@ for coverage at a version tag.
 | `gh100` | [H100 80GB HBM3](docs/gh100.md) | `nvidia-smi -L` | `sm_90` vector addition and device-to-device copies |
 | `gb100` | [B200](docs/gb100.md) | `nvidia-smi -L` | `sm_100` vector addition and device-to-device copies |
 | `gb102` | [B300 SXM6 AC](docs/gb100.md) | `nvidia-smi -L` | `sm_103` vector addition and device-to-device copies |
+| `gr100` | [Rubin GR100 (one Vera Rubin NVL72 GPU)](docs/gr100.md) | `nvidia-smi -L` | `sm_107` vector addition and device-to-device copies |
 
 ### HGX systems
 
