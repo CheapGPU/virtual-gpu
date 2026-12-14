@@ -769,7 +769,12 @@ impl Instruction {
                     high_result: mode & 0x10000 != 0,
                 }
             }
-            0x7899 if dst < 64 && src == 63 && operand < 32 && mode & !0x3f == 0x0801_1400 => {
+            0x7899
+                if dst < 64
+                    && matches!(src, 63 | ZERO_REGISTER)
+                    && operand < 32
+                    && mode & !0x3f == 0x0801_1400 =>
+            {
                 Self::UniformShiftRightSigned(dst, (mode & 0x3f) as u8, operand)
             }
             0x7892 if dst < 64 && src < 64 && matches!(mode, 0x0f8e_c03f | 0x0f8e_c0ff) => {
@@ -994,7 +999,7 @@ impl Instruction {
                 }
             }
             0x728c | 0x788c
-                if (matches!(mode & !0x000e_0200, 0x0bf0_5070)
+                if (mode & !0x000e_0200 == 0x0bf0_5070
                     || (opcode == 0x788c && mode & !0x000e_0000 == 0x0bf0_6270))
                     && dst == 0
                     && (src < 64 || src == ZERO_REGISTER)
