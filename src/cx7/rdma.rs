@@ -10,6 +10,8 @@ use super::command::{
 };
 use super::event::Events;
 
+#[cfg(test)]
+mod tests;
 mod transport;
 
 // These firmware objects own the management queues that mlx5_ib creates when
