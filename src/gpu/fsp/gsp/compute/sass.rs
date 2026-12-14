@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, ErrorKind};
 use std::ops::Bound::{Excluded, Unbounded};
+use std::ops::Range;
 
 use rustc_apfloat::{
     ieee::{Half, Single},
@@ -33,6 +34,7 @@ const EXTERNAL_CACHE_INSTRUCTIONS: usize = 4096;
 const STAGING_PAGE_BYTES: usize = 4096;
 const WORDS_PER_PAGE: usize = STAGING_PAGE_BYTES / size_of::<u32>();
 const HALFWORDS_PER_PAGE: usize = STAGING_PAGE_BYTES / size_of::<u16>();
+const DIRTY_MASK_BITS: usize = u64::BITS as usize;
 // The largest observed stock initialization grid fills 256 MiB. Uniform
 // dirty words share a value per page, while mixed pages use at most 64 MiB.
 const MAX_STAGED_PAGES: usize = (256 * 1024 * 1024) / STAGING_PAGE_BYTES;
@@ -487,7 +489,7 @@ enum DirtyWords {
 
 struct DirtyPage {
     words: DirtyWords,
-    dirty: [u64; HALFWORDS_PER_PAGE / 64],
+    dirty: [u64; HALFWORDS_PER_PAGE / DIRTY_MASK_BITS],
 }
 
 impl DirtyPage {
@@ -498,19 +500,51 @@ impl DirtyPage {
         }
     }
 
-    fn is_dirty_half(&self, index: usize) -> bool {
-        self.dirty[index / 64] & (1 << (index % 64)) != 0
-    }
-
     fn valid_halves(&self, word: usize) -> u8 {
         let half = word * 2;
-        ((self.dirty[half / 64] >> (half % 64)) & 3) as u8
+        ((self.dirty[half / DIRTY_MASK_BITS] >> (half % DIRTY_MASK_BITS)) & 3) as u8
     }
 
-    fn first_dirty_half(&self) -> Option<usize> {
-        self.dirty.iter().enumerate().find_map(|(index, mask)| {
-            (*mask != 0).then(|| index * 64 + mask.trailing_zeros() as usize)
-        })
+    fn dirty_run(&self, cursor: usize, limit: usize) -> Option<Range<usize>> {
+        debug_assert!(limit != 0);
+        let mut index = cursor / DIRTY_MASK_BITS;
+        let mut mask = *self.dirty.get(index)? & (u64::MAX << (cursor % DIRTY_MASK_BITS));
+        while mask == 0 {
+            index += 1;
+            mask = *self.dirty.get(index)?;
+        }
+        let bit = mask.trailing_zeros() as usize;
+        let start = index * DIRTY_MASK_BITS + bit;
+        let mut length = (mask >> bit).trailing_ones() as usize;
+
+        if bit + length == DIRTY_MASK_BITS {
+            for &mask in &self.dirty[index + 1..] {
+                if length >= limit {
+                    break;
+                }
+                let ones = mask.trailing_ones() as usize;
+                length += ones;
+                if ones < DIRTY_MASK_BITS {
+                    break;
+                }
+            }
+        }
+        Some(start..start + length.min(limit))
+    }
+
+    fn clear_dirty_run(&mut self, run: Range<usize>) {
+        let first = run.start / DIRTY_MASK_BITS;
+        let last_bit = run.end - 1;
+        let last = last_bit / DIRTY_MASK_BITS;
+        let first_mask = u64::MAX << (run.start % DIRTY_MASK_BITS);
+        let last_mask = u64::MAX >> (DIRTY_MASK_BITS - 1 - last_bit % DIRTY_MASK_BITS);
+        if first == last {
+            self.dirty[first] &= !(first_mask & last_mask);
+        } else {
+            self.dirty[first] &= !first_mask;
+            self.dirty[first + 1..last].fill(0);
+            self.dirty[last] &= !last_mask;
+        }
     }
 }
 
@@ -570,7 +604,7 @@ impl StagedWrites {
                         let slot = self.pages.len();
                         self.pages.push(Some(Box::new(DirtyPage {
                             words: DirtyWords::Uniform(values[0]),
-                            dirty: [0; HALFWORDS_PER_PAGE / 64],
+                            dirty: [0; HALFWORDS_PER_PAGE / DIRTY_MASK_BITS],
                         })));
                         entry.insert(slot);
                         slot
@@ -594,7 +628,7 @@ impl StagedWrites {
             words[index..index + values.len()].copy_from_slice(values);
         }
         let half = index * 2;
-        page.dirty[half / 64] |= valid << (half % 64);
+        page.dirty[half / DIRTY_MASK_BITS] |= valid << (half % DIRTY_MASK_BITS);
         Ok(())
     }
 
@@ -620,18 +654,13 @@ impl StagedWrites {
                 }
             };
             let page = self.pages[slot].as_deref().unwrap();
-            let Some(start) = (cursor..HALFWORDS_PER_PAGE).find(|&index| page.is_dirty_half(index))
-            else {
+            let Some(run) = page.dirty_run(cursor, budget.saturating_mul(2)) else {
                 self.checked_through = Some((base, HALFWORDS_PER_PAGE));
                 continue;
             };
-            let halves = (start..HALFWORDS_PER_PAGE)
-                .take(budget.saturating_mul(2))
-                .take_while(|&index| page.is_dirty_half(index))
-                .count();
-            memory.check_write(base + (start * 2) as u64, halves * 2)?;
-            self.checked_through = Some((base, start + halves));
-            *budget -= halves.div_ceil(2);
+            memory.check_write(base + (run.start * 2) as u64, run.len() * 2)?;
+            self.checked_through = Some((base, run.end));
+            *budget -= run.len().div_ceil(2);
         }
         Ok(false)
     }
@@ -646,25 +675,21 @@ impl StagedWrites {
             let base = *entry.key();
             let slot = *entry.get();
             let page = self.pages[slot].as_deref_mut().unwrap();
-            let first = page.first_dirty_half().unwrap();
-            let halves = (first..HALFWORDS_PER_PAGE)
-                .take(budget.saturating_mul(2))
-                .take_while(|&index| page.is_dirty_half(index))
-                .count();
-            let end = first + halves;
-            for (target, index) in bytes.chunks_exact_mut(4).zip(first / 2..end.div_ceil(2)) {
+            let run = page.dirty_run(0, budget.saturating_mul(2)).unwrap();
+            for (target, index) in bytes
+                .chunks_exact_mut(4)
+                .zip(run.start / 2..run.end.div_ceil(2))
+            {
                 target.copy_from_slice(&page.word(index).to_le_bytes());
             }
-            let leading = (first % 2) * 2;
+            let leading = (run.start % 2) * 2;
             memory.write(
-                base + (first * 2) as u64,
-                &bytes[leading..leading + halves * 2],
+                base + (run.start * 2) as u64,
+                &bytes[leading..leading + run.len() * 2],
             )?;
-            for index in first..end {
-                page.dirty[index / 64] &= !(1 << (index % 64));
-            }
-            *budget -= halves.div_ceil(2);
-            if page.first_dirty_half().is_none() {
+            *budget -= run.len().div_ceil(2);
+            page.clear_dirty_run(run);
+            if page.dirty.iter().all(|&mask| mask == 0) {
                 entry.remove();
                 self.pages[slot] = None;
             }
@@ -2027,6 +2052,59 @@ mod tests {
         assert!(writes.publish(&memory, &mut 1).unwrap());
         memory.read(address, &mut bytes).unwrap();
         assert_eq!(bytes, [0x11, 0x22, 0xcd, 0xab]);
+    }
+
+    #[test]
+    fn staged_halfwords_cross_bitmap_words_and_pages_in_budget_order() {
+        let model = Model::Gh100;
+        let framebuffer = File::from(memfd_create("gpu-dirty-runs", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+            .unwrap();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let address = 0x3000;
+        let initial = [0x5a; STAGING_PAGE_BYTES + 2];
+        memory.write(address, &initial).unwrap();
+
+        let start = DIRTY_MASK_BITS - 1;
+        let length = 2 * DIRTY_MASK_BITS + 3;
+        let mut writes = StagedWrites::default();
+        let mut expected = initial;
+        for index in (start..start + length).chain([
+            start + length + 1,
+            HALFWORDS_PER_PAGE - 1,
+            HALFWORDS_PER_PAGE,
+        ]) {
+            let value = 0xab00 ^ index as u16;
+            let offset = index * 2;
+            writes.stage_half(address + offset as u64, value).unwrap();
+            expected[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        }
+
+        assert!(!writes.validate(&memory, &mut 1).unwrap());
+        let mut validation_budget = WORDS_PER_PAGE;
+        assert!(writes.validate(&memory, &mut validation_budget).unwrap());
+        let mut actual = [0; STAGING_PAGE_BYTES + 2];
+        memory.read(address, &mut actual).unwrap();
+        assert_eq!(actual, initial);
+
+        assert!(!writes.publish(&memory, &mut 1).unwrap());
+        let mut partial = initial;
+        partial[start * 2..start * 2 + 4].copy_from_slice(&expected[start * 2..start * 2 + 4]);
+        memory.read(address, &mut actual).unwrap();
+        assert_eq!(actual, partial);
+
+        let mut first_page_budget = (length - 2).div_ceil(2) + 2;
+        assert!(!writes.publish(&memory, &mut first_page_budget).unwrap());
+        memory.read(address, &mut actual).unwrap();
+        assert_eq!(actual[..STAGING_PAGE_BYTES], expected[..STAGING_PAGE_BYTES]);
+        assert_eq!(actual[STAGING_PAGE_BYTES..], initial[STAGING_PAGE_BYTES..]);
+
+        assert!(writes.publish(&memory, &mut 1).unwrap());
+        memory.read(address, &mut actual).unwrap();
+        assert_eq!(actual, expected);
     }
 
     #[test]
