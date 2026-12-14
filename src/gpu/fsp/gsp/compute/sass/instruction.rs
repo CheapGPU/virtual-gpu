@@ -87,7 +87,7 @@ pub(super) enum Instruction {
     },
     CompareUnsigned {
         left: u8,
-        right: u8,
+        right: ScalarOperand,
         destination: usize,
         input: usize,
         extended: bool,
@@ -96,7 +96,9 @@ pub(super) enum Instruction {
     },
     CompareWideUnsigned {
         left: u8,
-        right: u8,
+        right: ScalarOperand,
+        destination: usize,
+        uniform: bool,
     },
     LoadGlobal {
         dst: u8,
@@ -570,7 +572,7 @@ impl Instruction {
             {
                 Self::CompareUnsigned {
                     left: src,
-                    right: operand as u8,
+                    right: ScalarOperand::Register(operand as u8),
                     destination: ((mode >> 17) & 7) as usize,
                     input: ((mode >> 4) & 7) as usize,
                     extended: mode & 0x100 != 0,
@@ -583,12 +585,14 @@ impl Instruction {
                     mode & !0x000e_0070,
                     0x0bf0_1000 | 0x0bf0_1100 | 0x0bf0_6000 | 0x0bf0_6100
                 ) && dst == 0
-                    && operand < 64
+                    && (operand < 64 || operand == u32::from(ZERO_REGISTER))
                     && (src < 64 || src == ZERO_REGISTER) =>
             {
+                // Blackwell also uses 0xff for URZ in this register form.
+                let register_mask = super::UNIFORM_ZERO_REGISTER as u8;
                 Self::CompareUnsigned {
-                    left: if src == ZERO_REGISTER { 63 } else { src },
-                    right: operand as u8,
+                    left: src & register_mask,
+                    right: ScalarOperand::Register((operand as u8) & register_mask),
                     destination: ((mode >> 17) & 7) as usize,
                     input: ((mode >> 4) & 7) as usize,
                     extended: mode & 0x100 != 0,
@@ -596,10 +600,31 @@ impl Instruction {
                     greater_or_equal: mode & 0x4000 != 0,
                 }
             }
+            0x788c if mode & !0x000e_0000 == 0x0bf0_6070 && dst == 0 && src < 64 => {
+                Self::CompareUnsigned {
+                    left: src,
+                    right: ScalarOperand::Immediate(operand),
+                    destination: ((mode >> 17) & 7) as usize,
+                    input: TRUE_PREDICATE,
+                    extended: false,
+                    uniform: true,
+                    greater_or_equal: true,
+                }
+            }
+            0x788c if mode & !0x000e_0000 == 0x0bf1_6070 && dst == 0 && src < 64 => {
+                Self::CompareWideUnsigned {
+                    left: src,
+                    right: ScalarOperand::Immediate(operand),
+                    destination: ((mode >> 17) & 7) as usize,
+                    uniform: true,
+                }
+            }
             0x7c0c if mode == 0x0bf1_6070 && dst == 0 && operand < 64 => {
                 Self::CompareWideUnsigned {
                     left: src,
-                    right: operand as u8,
+                    right: ScalarOperand::Register(operand as u8),
+                    destination: 0,
+                    uniform: false,
                 }
             }
             0x7981 | 0x7980 if (operand as u8) < 64 => {
