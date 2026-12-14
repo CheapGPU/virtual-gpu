@@ -143,7 +143,7 @@ impl SharedContext {
                 Some(owner),
                 &fifo,
                 &dma,
-                Model::Gb202,
+                Model::RTX_5090,
             )
             .unwrap();
         }
@@ -201,7 +201,8 @@ impl SharedContext {
             entry[30..32].copy_from_slice(&[1, 1]); // The UVM client supplies virtual addresses later.
         }
         assert_eq!(
-            self.owner.promote_graphics_context(&params, Model::Gb202),
+            self.owner
+                .promote_graphics_context(&params, Model::RTX_5090),
             Ok(())
         );
     }

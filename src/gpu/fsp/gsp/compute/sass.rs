@@ -269,6 +269,9 @@ impl Grid {
                             self.cta
                                 .synchronize_warp(dispatch.warp, bit, id, dispatch.pc + 1)?;
                         }
+                        Instruction::BreakReconvergence(id) => {
+                            self.cta.break_reconvergence(dispatch.warp, bit, id)?;
+                        }
                         Instruction::BeginCollective { mask, end } => {
                             let mask = lane.registers[usize::from(mask)];
                             self.cta.begin_collective(dispatch.warp, bit, mask, end)?;
@@ -1970,6 +1973,7 @@ impl Lane {
             | Instruction::Exit
             | Instruction::BlockBarrier { .. }
             | Instruction::Reconverge(_)
+            | Instruction::BreakReconvergence(_)
             | Instruction::SynchronizeWarp
             | Instruction::Shuffle { .. }
             | Instruction::BeginCollective { .. }
@@ -2191,7 +2195,7 @@ mod tests {
 
     #[test]
     fn wide_uniform_multiply_uses_zero_register_as_addend() {
-        let model = Model::Gh100;
+        let model = Model::H100_SXM;
         let framebuffer =
             File::from(memfd_create("gpu-uniform-multiply", MemfdFlags::CLOEXEC).unwrap());
         let bar = Bar2::new(framebuffer, model);
@@ -2214,7 +2218,7 @@ mod tests {
 
     #[test]
     fn halfword_global_store_is_forwarded_and_publishes_only_its_bytes() {
-        let model = Model::Gh100;
+        let model = Model::H100_SXM;
         let framebuffer = File::from(memfd_create("gpu-halfword", MemfdFlags::CLOEXEC).unwrap());
         let bar = Bar2::new(framebuffer, model);
         let dma = DmaMappings::default();
@@ -2262,7 +2266,7 @@ mod tests {
 
     #[test]
     fn staged_halfwords_cross_bitmap_words_and_pages_in_budget_order() {
-        let model = Model::Gh100;
+        let model = Model::H100_SXM;
         let framebuffer = File::from(memfd_create("gpu-dirty-runs", MemfdFlags::CLOEXEC).unwrap());
         let bar = Bar2::new(framebuffer, model);
         let dma = DmaMappings::default();
@@ -2315,7 +2319,7 @@ mod tests {
 
     #[test]
     fn fused_multiply_add_respects_directed_rounding() {
-        let model = Model::Gh100;
+        let model = Model::H100_SXM;
         let framebuffer = File::from(memfd_create("gpu-fma", MemfdFlags::CLOEXEC).unwrap());
         let bar = Bar2::new(framebuffer, model);
         let dma = DmaMappings::default();
@@ -2336,8 +2340,27 @@ mod tests {
     }
 
     #[test]
+    fn blackwell_iadd_immediate_wraps_without_changing_the_source() {
+        let model = Model::RTX_5090;
+        let framebuffer =
+            File::from(memfd_create("gpu-immediate-add", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        // IADD R8, R2, 0x100 from the native sm_120 CUB initialization kernel.
+        let add = Instruction::decode(0x0000_0100_0208_7835, 0x040f_e200_078e_0000).unwrap();
+        let mut lane = Lane::default();
+        lane.registers[2] = 0xffff_ff80;
+        lane.execute_for_test(&add, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[8], 0x80);
+        assert_eq!(lane.registers[2], 0xffff_ff80);
+    }
+
+    #[test]
     fn extended_add_propagates_the_carry_in_multiword_subtraction() {
-        let model = Model::Gh100;
+        let model = Model::H100_SXM;
         let framebuffer = File::from(memfd_create("gpu-integer-add", MemfdFlags::CLOEXEC).unwrap());
         let bar = Bar2::new(framebuffer, model);
         let dma = DmaMappings::default();
@@ -2363,7 +2386,7 @@ mod tests {
 
     #[test]
     fn predicated_exit_leaves_other_lanes_running_and_propagates_their_errors() {
-        let model = Model::Gh100;
+        let model = Model::H100_SXM;
         let framebuffer =
             File::from(memfd_create("gpu-predicated-exit", MemfdFlags::CLOEXEC).unwrap());
         let bar = Bar2::new(framebuffer, model);
@@ -2404,7 +2427,7 @@ mod tests {
 
     #[test]
     fn warp_stores_preserve_predication_order_and_staging_boundaries() {
-        let model = Model::Gh100;
+        let model = Model::H100_SXM;
         let framebuffer = File::from(memfd_create("gpu-warp-store", MemfdFlags::CLOEXEC).unwrap());
         let bar = Bar2::new(framebuffer, model);
         let dma = DmaMappings::default();
@@ -2490,7 +2513,7 @@ mod tests {
 
     #[test]
     fn fixed_constant_loads_keep_predication_and_indexed_loads_keep_their_offsets() {
-        let model = Model::Gh100;
+        let model = Model::H100_SXM;
         let framebuffer =
             File::from(memfd_create("gpu-fixed-constant", MemfdFlags::CLOEXEC).unwrap());
         framebuffer.set_len(model.framebuffer_bytes()).unwrap();
@@ -2544,7 +2567,7 @@ mod tests {
 
     #[test]
     fn warp_load_observes_predication_and_resumes_at_the_next_lane() {
-        let model = Model::Gh100;
+        let model = Model::H100_SXM;
         let framebuffer = File::from(memfd_create("gpu-warp-load", MemfdFlags::CLOEXEC).unwrap());
         framebuffer.set_len(model.framebuffer_bytes()).unwrap();
         let bar = Bar2::new(framebuffer, model);
@@ -2573,7 +2596,7 @@ mod tests {
 
     #[test]
     fn coalesced_loads_write_halfwords_and_wide_values_without_changing_rz() {
-        let model = Model::Gh100;
+        let model = Model::H100_SXM;
         let framebuffer =
             File::from(memfd_create("gpu-warp-load-widths", MemfdFlags::CLOEXEC).unwrap());
         framebuffer.set_len(model.framebuffer_bytes()).unwrap();
@@ -2612,7 +2635,7 @@ mod tests {
 
     #[test]
     fn warp_load_uses_each_mapping_when_adjacent_words_cross_a_page() {
-        let model = Model::Gh100;
+        let model = Model::H100_SXM;
         let framebuffer = File::from(memfd_create("gpu-warp-page", MemfdFlags::CLOEXEC).unwrap());
         framebuffer.set_len(model.framebuffer_bytes()).unwrap();
         let bar = Bar2::new(framebuffer, model);
@@ -2655,13 +2678,13 @@ mod tests {
     fn wide_uniform_multiply_immediate_writes_both_result_words() {
         let framebuffer =
             File::from(memfd_create("gpu-uniform-multiply", MemfdFlags::CLOEXEC).unwrap());
-        let bar = Bar2::new(framebuffer, Model::Gh100);
+        let bar = Bar2::new(framebuffer, Model::H100_SXM);
         let dma = DmaMappings::default();
         let memory = Memory::new(
             &bar,
             VirtualDirectory::new(0x1000, false, 21),
             &dma,
-            Model::Gh100,
+            Model::H100_SXM,
         )
         .unwrap();
 
@@ -2680,7 +2703,7 @@ mod tests {
 
     #[test]
     fn cub_setup_subtracts_the_block_start_from_the_output_length() {
-        let model = Model::Gh100;
+        let model = Model::H100_SXM;
         let framebuffer = File::from(memfd_create("gpu-cub-setup", MemfdFlags::CLOEXEC).unwrap());
         let bar = Bar2::new(framebuffer, model);
         let dma = DmaMappings::default();
@@ -2726,7 +2749,7 @@ mod tests {
 
     #[test]
     fn cub_setup_compares_unsigned_words_and_pairs_with_the_tile_size() {
-        let model = Model::Gb202;
+        let model = Model::RTX_5090;
         let framebuffer = File::from(memfd_create("gpu-cub-compare", MemfdFlags::CLOEXEC).unwrap());
         let bar = Bar2::new(framebuffer, model);
         let dma = DmaMappings::default();
@@ -2797,7 +2820,7 @@ mod tests {
 
     #[test]
     fn cub_uniform_branch_uses_the_uniform_predicate() {
-        let model = Model::Gb202;
+        let model = Model::RTX_5090;
         let framebuffer =
             File::from(memfd_create("gpu-uniform-branch", MemfdFlags::CLOEXEC).unwrap());
         let bar = Bar2::new(framebuffer, model);
@@ -2827,7 +2850,7 @@ mod tests {
 
     #[test]
     fn cub_shuffle_uses_original_registers_across_slices_and_stays_in_its_warp() {
-        let model = Model::Gh100;
+        let model = Model::H100_SXM;
         let framebuffer = File::from(memfd_create("gpu-cub-shuffle", MemfdFlags::CLOEXEC).unwrap());
         let bar = Bar2::new(framebuffer, model);
         let dma = DmaMappings::default();
@@ -2910,7 +2933,7 @@ mod tests {
 
     #[test]
     fn cub_unsigned_pair_less_uses_the_high_word_and_excludes_equality() {
-        let model = Model::Gb202;
+        let model = Model::RTX_5090;
         let framebuffer =
             File::from(memfd_create("gpu-cub-pair-less", MemfdFlags::CLOEXEC).unwrap());
         let bar = Bar2::new(framebuffer, model);
@@ -2938,7 +2961,7 @@ mod tests {
 
     #[test]
     fn cub_index_shuffle_reads_the_requested_lane_in_its_segment() {
-        let model = Model::Gh100;
+        let model = Model::H100_SXM;
         let framebuffer =
             File::from(memfd_create("gpu-cub-shuffle-index", MemfdFlags::CLOEXEC).unwrap());
         let bar = Bar2::new(framebuffer, model);

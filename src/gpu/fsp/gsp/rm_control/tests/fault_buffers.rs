@@ -67,7 +67,7 @@ fn control(dma: &DmaMappings, state: &mut State, command: u32, params: &[u8]) ->
 #[test]
 fn replayable_fault_buffer_allows_the_same_page_until_unregistered() {
     let dma = fault_buffer_mapping();
-    let mut state = State::new(Model::Gb202);
+    let mut state = State::new(Model::RTX_5090);
     let register = |state: &mut State, page: u64| {
         let mut params = [0; GMMU_REGISTER_FAULT_BUFFER_SIZE];
         put_word(&mut params, 8, PAGE as u32);
@@ -97,7 +97,7 @@ fn replayable_fault_buffer_allows_the_same_page_until_unregistered() {
 #[test]
 fn unregistering_one_shadow_fault_buffer_preserves_the_other_slot() {
     let dma = fault_buffer_mapping();
-    let mut state = State::new(Model::Gb202);
+    let mut state = State::new(Model::RTX_5090);
     let register = |state: &mut State, slot: u32, (queue, page): (u64, u64)| {
         let mut params = vec![0; GMMU_REGISTER_SHADOW_FAULT_BUFFER_SIZE];
         params[..8].copy_from_slice(&queue.to_le_bytes());

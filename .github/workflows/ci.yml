@@ -122,7 +122,11 @@ jobs:
       # Collect the driver result for every model.
       fail-fast: false
       matrix:
-        model: [gb202, gb100, gb102, gh100, gr100, ls10, hgx-h100, hgx-b200, hgx-b300, cx7-bridge]
+        model: [
+          gb202, gb100, gb102, gh100, h100-pcie, h200-sxm, gr100,
+          rtx-pro-6000-server, rtx-pro-6000-workstation,
+          ls10, hgx-h100, hgx-b200, hgx-b300, cx7-bridge
+        ]
         nccl_ranks: ['']
         include:
           - model: gb202
@@ -249,12 +253,13 @@ jobs:
     name: Build upstream CUDA tests
     needs: rust-quality
     if: github.event_name == 'pull_request' && needs.rust-quality.outputs.docs-only != 'true'
-    # Both pinned CUDA toolkits support Ubuntu 24.04 and its GCC/glibc toolchain.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install the NVIDIA CUDA toolchain
+        run: sudo sh scripts/install-upstream-cuda-toolchain.sh
       - name: Build the NVIDIA test executables
         run: |
           scripts/build-upstream-cuda-tests.sh build/upstream-cuda
@@ -272,7 +277,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model: [gh100, gb100, gb102, gb202, gr100, hgx-h100, hgx-b200, hgx-b300]
+        model: [
+          gh100, h100-pcie, h200-sxm, gb100, gb102, gb202,
+          rtx-pro-6000-server, rtx-pro-6000-workstation, gr100,
+          hgx-h100, hgx-b200, hgx-b300
+        ]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -297,7 +306,7 @@ jobs:
               chmod +x "$bin/gr100/deviceQuery" "$bin/gr100/vectorAdd"
               set -- --upstream-cuda-test "$bin/gr100/deviceQuery" --upstream-cuda-test "$bin/gr100/vectorAdd"
               ;;
-            gh100|gb100|gb102|gb202)
+            gh100|h100-pcie|h200-sxm|gb100|gb102|gb202|rtx-pro-6000-server|rtx-pro-6000-workstation)
               set -- --upstream-cuda-test "$bin/deviceQuery" --upstream-cuda-test "$bin/vectorAdd"
               ;;
             hgx-h100|hgx-b200|hgx-b300)
@@ -311,8 +320,7 @@ jobs:
     name: Build CUDA compatibility suite (${{ matrix.target }})
     needs: rust-quality
     if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.rust-quality.outputs.docs-only != 'true'
-    # Use the same supported nvcc host toolchain as the upstream CUDA samples.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
       matrix:
@@ -321,6 +329,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install the CUDA compatibility build dependencies
+        run: |
+          sudo sh scripts/install-upstream-cuda-toolchain.sh
+          # The CUB test targets link CUDA::nvrtc.
+          sudo apt-get install -qy --no-install-recommends cmake ninja-build m4 patch python3-pip \
+            cuda-nvrtc-13-5=13.5.79-1 cuda-nvrtc-dev-13-5=13.5.79-1
       - name: Install the ptx_tests Rust toolchain
         run: rustup toolchain install nightly-2026-02-17 --profile minimal
       - name: Build the compatibility bundle

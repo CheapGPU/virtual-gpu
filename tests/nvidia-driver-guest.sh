@@ -3,9 +3,13 @@ set -eu
 
 case "$1" in
   gb202) expected='NVIDIA GeForce RTX 5090'; capability=12.0 ;;
+  rtx-pro-6000-server) expected='NVIDIA RTX PRO 6000 Blackwell Server Edition'; capability=12.0 ;;
+  rtx-pro-6000-workstation) expected='NVIDIA RTX PRO 6000 Blackwell Workstation Edition'; capability=12.0 ;;
   gb100) expected='NVIDIA B200'; capability=10.0 ;;
   gb102) expected='NVIDIA B300 SXM6 AC'; capability=10.3 ;;
   gh100) expected='NVIDIA H100 80GB HBM3'; capability=9.0 ;;
+  h100-pcie) expected='NVIDIA H100 PCIe'; capability=9.0 ;;
+  h200-sxm) expected='NVIDIA H200'; capability=9.0 ;;
   gr100) expected='NVIDIA VR NVL72'; capability=10.7 ;;
   *) printf 'Unknown NVIDIA model: %s\n' "$1" >&2; exit 2 ;;
 esac
@@ -43,16 +47,12 @@ if [ "$result" -ne 0 ] || ! lists_expected_device "$1"; then
     exit 1
 fi
 
-case "$1" in
-    gb202|gb100|gb102|gh100|gr100)
-        result=0
-        timeout --kill-after=5 90 python3 -u /root/nvidia-cuda-guest.py "$1" || result=$?
-        if [ "$result" -ne 0 ]; then
-            dmesg --color=never | tail -70
-            exit "$result"
-        fi
-        ;;
-esac
+result=0
+timeout --kill-after=5 90 python3 -u /root/nvidia-cuda-guest.py "$1" || result=$?
+if [ "$result" -ne 0 ]; then
+    dmesg --color=never | tail -70
+    exit "$result"
+fi
 
 if [ "$1" = gr100 ]; then
     kernel_log=$(dmesg --color=never)

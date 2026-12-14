@@ -380,7 +380,7 @@ impl State {
     pub(super) fn has_uvm(&self) -> bool {
         matches!(
             self.model,
-            Model::Gh100 | Model::Gb100 | Model::Gb110 | Model::Gb202 | Model::Gr100
+            Model::Gh100(_) | Model::Gb100 | Model::Gb110 | Model::Gb202(_) | Model::Gr100
         ) && self.fabric_endpoint.is_none()
     }
 
@@ -390,7 +390,7 @@ impl State {
 
     fn standalone_copy_capabilities(&self) -> u8 {
         let mut capabilities = 0;
-        if self.model == Model::Gb202 || self.has_uvm() {
+        if self.model.is_gb202() || self.has_uvm() {
             // CE4 transfers between framebuffer and guest system memory.
             capabilities |= CE_CAP_SYSMEM | CE_CAP_SYSMEM_READ | CE_CAP_SYSMEM_WRITE;
         }
@@ -693,7 +693,7 @@ pub(super) fn reply(
         CLK_DOMAIN_DATA if state.model.has_compute_channels() => CLK_DOMAIN_DATA_SIZE,
         PERF_CLOCK_INFO if state.model.has_compute_channels() => PERF_CLOCK_INFO_SIZE,
         PERF_CLOCK_CAPABILITIES if state.model.has_compute_channels() => 4,
-        CLK_LEGACY_REQUEST if state.model == Model::Gh100 => 4,
+        CLK_LEGACY_REQUEST if state.model.is_gh100() => 4,
         GET_CHIP_INFO => CHIP_INFO_SIZE,
         GET_OEM_BOARD_INFO => 136,
         // R620 expands the compressed map to 16 KiB and adds 4 KiB of profiling ranges.
@@ -1564,10 +1564,10 @@ pub(super) fn reply(
             }
             CE_UPDATE_CLASS_DB => {
                 let engine_mask = match state.model {
-                    Model::Gb100 | Model::Gb110 | Model::Gb202 | Model::Gr100 => {
+                    Model::Gb100 | Model::Gb110 | Model::Gb202(_) | Model::Gr100 => {
                         BLACKWELL_COPY_ENGINE_MASK
                     }
-                    Model::Gh100 => (1 << 10) - 1,
+                    Model::Gh100(_) => (1 << 10) - 1,
                 };
                 let enabled = if state.model.has_compute_channels() {
                     SCRUB_LCE_MASK | GRAPHICS_COPY_ENGINE_MASK
@@ -1578,11 +1578,11 @@ pub(super) fn reply(
             }
             CE_GET_HUB_PCE_MASK => {
                 match state.model {
-                    Model::Gb100 | Model::Gb110 | Model::Gb202 | Model::Gr100 => {
+                    Model::Gb100 | Model::Gb110 | Model::Gb202(_) | Model::Gr100 => {
                         put_word(params, 0, SCRUB_PCE_MASK);
                         put_word(params, 128, SCRUB_PCE_MASK);
                     }
-                    Model::Gh100 => {
+                    Model::Gh100(_) => {
                         // Hopper's default async mapping assigns the first
                         // NVLink hub (index 2) to CE4 without a linked peer.
                         put_word(params, 2 * size_of::<u32>(), SCRUB_PCE_MASK);
@@ -1908,10 +1908,10 @@ fn ce_mapping_status(params: &[u8], model: Model) -> u32 {
         return NV_ERR_INVALID_ARGUMENT;
     }
     let expose_mask = match model {
-        Model::Gb100 | Model::Gb110 | Model::Gb202 | Model::Gr100 => SCRUB_LCE_MASK,
+        Model::Gb100 | Model::Gb110 | Model::Gb202(_) | Model::Gr100 => SCRUB_LCE_MASK,
         // Hopper's topology calculation includes the four GR-related LCEs.
         // The class database still only enables the simulated async CE4.
-        Model::Gh100 => (1 << (COPY_ENGINE_INSTANCE + 1)) - 1,
+        Model::Gh100(_) => (1 << (COPY_ENGINE_INSTANCE + 1)) - 1,
     };
     match params[CE_MAPPING_FLAGS + extra] {
         0 => NV_OK,
@@ -2156,7 +2156,7 @@ mod tests {
             [0; 3],
             &DmaMappings::default(),
             &mut None,
-            &mut State::new(Model::Gb202),
+            &mut State::new(Model::RTX_5090),
             sequence,
         )
     }
@@ -2189,7 +2189,7 @@ mod tests {
         put_word(&mut request.data, 128, 16405);
         put_word(&mut request.data, 132, 16384);
 
-        let mut state = State::new(Model::Gb202);
+        let mut state = State::new(Model::RTX_5090);
         put_word(&mut request.data, 136, 1);
         let send = |request: &Rpc, state: &mut State| {
             reply(
@@ -2300,7 +2300,7 @@ mod tests {
                 [0; 3],
                 &dma,
                 &mut None,
-                &mut State::new(Model::Gb202),
+                &mut State::new(Model::RTX_5090),
                 19,
             )
             .unwrap();

@@ -36,7 +36,7 @@ fn nvlink_peer_reads_require_setup_and_stop_after_mapping_removal() {
     const TARGET_BASE: u64 = 1 << 39;
     const TARGET_BYTE: u8 = 0x5a;
 
-    let model = Model::Gh100;
+    let model = Model::H100_SXM;
     let board = Arc::new(HgxFabric::new(Hgx::H100));
     let source = board.gpu(0);
     let target = board.gpu(1);

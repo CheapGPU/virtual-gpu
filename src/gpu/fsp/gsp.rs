@@ -524,7 +524,7 @@ impl Gsp {
             }
         }
         match offset {
-            GB202_CE_GRCE_MASK if self.model == Model::Gb202 => {
+            GB202_CE_GRCE_MASK if self.model.is_gb202() => {
                 Some(rm_control::GRAPHICS_COPY_ENGINE_MASK)
             }
             FALCON_OS => Some(self.os_version),
@@ -1177,13 +1177,13 @@ mod tests {
         pci_identity: PciIdentity,
     ) -> io::Result<Gsp> {
         let framebuffer = File::from(memfd_create("test-framebuffer", MemfdFlags::CLOEXEC)?);
-        framebuffer.set_len(Model::Gb202.framebuffer_bytes())?;
+        framebuffer.set_len(Model::RTX_5090.framebuffer_bytes())?;
         Gsp::boot(
             args,
             dma,
-            Model::Gb202,
+            Model::RTX_5090,
             pci_identity,
-            Bar2::new(framebuffer, Model::Gb202),
+            Bar2::new(framebuffer, Model::RTX_5090),
         )
     }
 
@@ -1712,7 +1712,7 @@ mod tests {
             Some(file.try_clone().unwrap()),
         )
         .unwrap();
-        let mut queues = Queues::read(&args, &dma, Model::Gb202).unwrap();
+        let mut queues = Queues::read(&args, &dma, Model::RTX_5090).unwrap();
         queues
             .pages
             .extend([BASE + offset, BASE + offset + PAGE as u64]);
@@ -1733,7 +1733,7 @@ mod tests {
             GUEST_BAR_OFFSETS,
             &dma,
             &mut None,
-            &mut rm_control::State::new(Model::Gb202),
+            &mut rm_control::State::new(Model::RTX_5090),
             7,
         )
         .unwrap();
