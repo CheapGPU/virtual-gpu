@@ -90,6 +90,10 @@ pub(super) struct BootInputs {
 impl BootInputs {
     pub(super) fn read(model: Model, payload: &[u32], dma: &DmaMappings) -> io::Result<Self> {
         match model {
+            Model::Ga100 => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "GA100 uses the Falcon boot interface",
+            )),
             Model::Gb202 => {
                 CotRequest::decode(payload, 2)?.read_inputs(dma, &GB202_FMC_IMAGES, verify_p384)
             }

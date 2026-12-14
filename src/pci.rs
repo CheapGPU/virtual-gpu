@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
+use std::path::Path;
 
 use rustix::fs::{fallocate, memfd_create, FallocateFlags, MemfdFlags};
 use vfio_bindings::bindings::vfio::{
@@ -26,6 +27,9 @@ use crate::gpu::Model;
 use crate::nvswitch::Ls10;
 
 const CONFIG_SIZE: usize = 256;
+// NV_PROM_DATA in NVIDIA's dev_ext_devices.h and the GA100 driver's ROM reader.
+const VBIOS_START: u64 = 0x0030_0000;
+const VBIOS_WINDOW: u64 = 1 << 20;
 const MEMORY_64: u32 = 0x04;
 const PREFETCHABLE_MEMORY_64: u32 = 0x0c;
 pub(crate) const NVIDIA_BAR0_SIZE: u64 = 16 * 1024 * 1024;
@@ -35,7 +39,7 @@ const BAR0_WINDOW_BASE_REGISTER: u64 = 0x10fd40;
 const BAR0_WINDOW_BASE_MASK: u32 = (1 << 23) - 1;
 const PRAMIN_START: u64 = 0x700000;
 const PRAMIN_SIZE: u64 = 2 * 1024 * 1024;
-// NVIDIA 580.196.07's GB202 and GH100 dev_ram.h end NV_PRAMIN at 0x007fffff.
+// NVIDIA 580.196.07's GB202, GH100, and Turing boot HAL dev_ram.h end NV_PRAMIN at 0x007fffff.
 const PRAMIN_1_MIB_SIZE: u64 = 1024 * 1024;
 const PRAMIN_BASE_GRANULARITY: u64 = 1 << 16;
 pub(crate) const PCI_REVISION_ID: u8 = 0;
@@ -222,7 +226,10 @@ impl PciConfig {
         };
         let device_vendor = identity.device_vendor_id().to_le_bytes();
         config.bytes[..4].copy_from_slice(&device_vendor);
-        config.bytes[8] = PCI_REVISION_ID;
+        config.bytes[8] = match profile {
+            Profile::Nvidia(Model::Ga100) => 0xa1,
+            _ => PCI_REVISION_ID,
+        };
         config.bytes[0x09..0x0c].copy_from_slice(&identity.class.to_le_bytes()[..3]);
         config.bytes[0x2c..0x30].copy_from_slice(&device_vendor);
         if let Profile::Nvidia(model) = profile {
@@ -331,6 +338,7 @@ pub struct Device {
     config: PciConfig,
     bars: [Option<File>; 6],
     bar0_window_base: u32,
+    vbios: Option<Vec<u8>>,
     fsp: Option<Mailbox>,
     ls10: Option<Ls10>,
     cx7: Option<Cx7>,
@@ -346,6 +354,7 @@ impl Device {
             config: PciConfig::new(identity, profile),
             bars: Default::default(),
             bar0_window_base: 0,
+            vbios: None,
             fsp: None,
             ls10: matches!(profile, Profile::Ls10).then(Ls10::new),
             cx7: matches!(profile, Profile::Cx7).then(Cx7::default),
@@ -363,6 +372,22 @@ impl Device {
             device.fsp = Some(Mailbox::new(model, identity, framebuffer.try_clone()?));
         }
         device.reset()?;
+        Ok(device)
+    }
+
+    pub(crate) fn new_ga100(path: &Path) -> io::Result<Self> {
+        let mut rom = Vec::new();
+        File::open(path)?
+            .take(VBIOS_WINDOW + 1)
+            .read_to_end(&mut rom)?;
+        if rom.len() < 2 || rom.len() as u64 > VBIOS_WINDOW {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid GA100 VBIOS ROM size",
+            ));
+        }
+        let mut device = Self::new(Profile::Nvidia(Model::Ga100), Model::Ga100.identity())?;
+        device.vbios = Some(rom);
         Ok(device)
     }
 
@@ -480,7 +505,7 @@ impl Device {
 
     fn pramin_framebuffer_offset(&self, offset: u64, len: usize) -> io::Result<Option<u64>> {
         let size = match self.profile {
-            Profile::Nvidia(Model::Gb202 | Model::Gh100) => PRAMIN_1_MIB_SIZE,
+            Profile::Nvidia(Model::Gb202 | Model::Gh100 | Model::Ga100) => PRAMIN_1_MIB_SIZE,
             _ => PRAMIN_SIZE,
         };
         if !(PRAMIN_START..PRAMIN_START + size).contains(&offset) {
@@ -530,6 +555,17 @@ impl ServerBackend for Device {
         if let Some(ls10) = &mut self.ls10 {
             ls10.read(offset, data);
             return Ok(());
+        }
+        if region == 0 && (VBIOS_START..VBIOS_START + VBIOS_WINDOW).contains(&offset) {
+            if let Some(rom) = &self.vbios {
+                let start = checked_offset(VBIOS_WINDOW, offset - VBIOS_START, data.len())?;
+                let available = rom.len().saturating_sub(start).min(data.len());
+                data.fill(0xff);
+                if available != 0 {
+                    data[..available].copy_from_slice(&rom[start..start + available]);
+                }
+                return Ok(());
+            }
         }
         if let Some(fsp) = self.fsp.as_ref().filter(|_| {
             region == 1
@@ -750,6 +786,33 @@ impl ServerBackend for Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ga100_exposes_its_pci_identity_and_read_only_vbios() {
+        let mut rom = File::from(memfd_create("test-vbios", MemfdFlags::CLOEXEC).unwrap());
+        rom.write_all(&[0x55, 0xaa, 0x13]).unwrap();
+        let path = format!("/proc/self/fd/{}", rom.as_raw_fd());
+        let mut device = Device::new_ga100(Path::new(&path)).unwrap();
+
+        let mut bytes = [0; 4];
+        device
+            .region_read(VFIO_PCI_CONFIG_REGION_INDEX, 0, &mut bytes)
+            .unwrap();
+        assert_eq!(bytes, [0xde, 0x10, 0xf1, 0x20]);
+        device
+            .region_read(VFIO_PCI_CONFIG_REGION_INDEX, 0x2c, &mut bytes)
+            .unwrap();
+        assert_eq!(bytes, [0xde, 0x10, 0x5f, 0x14]);
+        device.region_read(0, VBIOS_START, &mut bytes).unwrap();
+        assert_eq!(bytes, [0x55, 0xaa, 0x13, 0xff]);
+        device.region_write(0, VBIOS_START, &[0; 4]).unwrap();
+        device.reset().unwrap();
+        device.region_read(0, VBIOS_START, &mut bytes).unwrap();
+        assert_eq!(bytes, [0x55, 0xaa, 0x13, 0xff]);
+        assert!(device
+            .region_read(0, VBIOS_START + VBIOS_WINDOW - 3, &mut bytes)
+            .is_err());
+    }
 
     #[test]
     fn gb202_signals_the_armed_software_vector_and_clears_it_on_acknowledgement() {

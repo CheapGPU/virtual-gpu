@@ -106,6 +106,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     // Only the endpoint's owner may connect to the device server.
     rustix::process::umask(rustix::fs::Mode::RWXG | rustix::fs::Mode::RWXO);
+    if let [flag, socket, vbios] = args.as_slice() {
+        if flag == "--ga100" {
+            let device = Device::new_ga100(Path::new(vbios))?;
+            return serve_device(Path::new(socket), device);
+        }
+    }
     let (socket, profile, identity) = match args.as_slice() {
         [flag, socket] if flag == "--gb202" => (
             socket,
@@ -154,14 +160,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Usage: virtual-gpu SOCKET VENDOR_ID DEVICE_ID CLASS_CODE\n       virtual-gpu --gb202|--gb100|--gb102|--gh100|--ls10|--cx7-bridge SOCKET\n       virtual-gpu --hgx-h100|--hgx-b200|--hgx-b300 SOCKET_DIRECTORY",
+                "Usage: virtual-gpu SOCKET VENDOR_ID DEVICE_ID CLASS_CODE\n       virtual-gpu --gb202|--gb100|--gb102|--gh100|--ls10|--cx7-bridge SOCKET\n       virtual-gpu --ga100 SOCKET VBIOS_ROM\n       virtual-gpu --hgx-h100|--hgx-b200|--hgx-b300 SOCKET_DIRECTORY",
             )
             .into());
         }
     };
 
-    let device = Device::new(profile, identity)?;
-    let server = vfio_user::Server::new(Path::new(socket), true, device.irqs(), device.regions())?;
+    serve_device(Path::new(socket), Device::new(profile, identity)?)
+}
+
+fn serve_device(socket: &Path, device: Device) -> Result<(), Box<dyn std::error::Error>> {
+    let server = vfio_user::Server::new(socket, true, device.irqs(), device.regions())?;
     pci::serve(server, device)?;
     Ok(())
 }

@@ -134,10 +134,13 @@ impl Mailbox {
     }
 
     pub fn read(&mut self, offset: u64) -> Option<u32> {
+        if self.model == Model::Ga100 {
+            return None;
+        }
         Some(match offset {
             // The modeled mailbox is ready after reset. FMC authentication
             // and GSP startup are later device states.
-            offset if offset == self.model.fsp_boot_status_register() => 0xff,
+            offset if Some(offset) == self.model.fsp_boot_status_register() => 0xff,
             offset if self.is_fuse_register(offset) => 0,
             EMEM_CONTROL => self.control,
             EMEM_DATA => self.emem_word(AUTO_INCREMENT_READ).copied().unwrap_or(0),
@@ -150,6 +153,9 @@ impl Mailbox {
     }
 
     pub fn write(&mut self, offset: u64, value: u32, dma: &DmaMappings) -> bool {
+        if self.model == Model::Ga100 {
+            return false;
+        }
         match offset {
             offset if self.is_fuse_register(offset) => {}
             EMEM_CONTROL => {
@@ -300,7 +306,7 @@ mod tests {
     #[test]
     fn mailbox_reports_unsupported_capability_and_incomplete_boot() {
         let mut mailbox = mailbox();
-        let boot_status = Model::Gb202.fsp_boot_status_register();
+        let boot_status = Model::Gb202.fsp_boot_status_register().unwrap();
         mailbox.write(boot_status, 0, &DmaMappings::default());
         assert_eq!(mailbox.read(boot_status), Some(0xff));
         send_command(&mut mailbox, 0xe2000000, 0x16);

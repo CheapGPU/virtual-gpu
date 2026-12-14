@@ -1145,6 +1145,12 @@ pub(super) fn reply(
                 let engine_mask = match state.model {
                     Model::Gb100 | Model::Gb110 | Model::Gb202 => BLACKWELL_COPY_ENGINE_MASK,
                     Model::Gh100 => (1 << 10) - 1,
+                    Model::Ga100 => {
+                        return Some((
+                            rpc.reply(&[], NV_ERR_NOT_SUPPORTED, status_sequence),
+                            NV_ERR_NOT_SUPPORTED,
+                        ))
+                    }
                 };
                 let enabled = if state.model.has_compute_channels() {
                     SCRUB_LCE_MASK | GRAPHICS_COPY_ENGINE_MASK
@@ -1158,6 +1164,12 @@ pub(super) fn reply(
                     Model::Gb100 | Model::Gb110 | Model::Gb202 => {
                         put_word(params, 0, SCRUB_PCE_MASK);
                         put_word(params, 128, SCRUB_PCE_MASK);
+                    }
+                    Model::Ga100 => {
+                        return Some((
+                            rpc.reply(&[], NV_ERR_NOT_SUPPORTED, status_sequence),
+                            NV_ERR_NOT_SUPPORTED,
+                        ))
                     }
                     Model::Gh100 => {
                         // Hopper's default async mapping assigns the first
@@ -1450,6 +1462,7 @@ fn ce_mapping_status(params: &[u8], model: Model) -> u32 {
         // Hopper's topology calculation includes the four GR-related LCEs.
         // The class database still only enables the simulated async CE4.
         Model::Gh100 => (1 << (COPY_ENGINE_INSTANCE + 1)) - 1,
+        Model::Ga100 => return NV_ERR_NOT_SUPPORTED,
     };
     match params[CE_MAPPING_FLAGS] {
         0 => NV_OK,

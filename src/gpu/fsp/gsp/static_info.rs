@@ -58,6 +58,7 @@ impl StaticInfo {
             Model::Gb100 => b"virtual-gpu:gb100:",
             Model::Gb110 => b"virtual-gpu:gb102:",
             Model::Gh100 => b"virtual-gpu:gh100:",
+            Model::Ga100 => b"virtual-gpu:ga100:",
         };
         gid.update(gid_prefix);
         gid.update(self.pci_address.to_le_bytes());

@@ -8,6 +8,7 @@ pub enum Model {
     Gb100,
     Gb110,
     Gh100,
+    Ga100,
 }
 
 impl Model {
@@ -33,6 +34,7 @@ impl Model {
             Self::Gb100 => Some((10, 0)),
             Self::Gb110 => Some((10, 3)),
             Self::Gh100 => Some((9, 0)),
+            Self::Ga100 => Some((8, 0)),
             Self::Gb202 => Some((12, 0)),
         }
     }
@@ -41,6 +43,7 @@ impl Model {
         match self {
             Self::Gb100 | Self::Gb110 => Some(0xcdc0),
             Self::Gh100 => Some(0xcbc0),
+            Self::Ga100 => Some(0xc6c0),
             Self::Gb202 => Some(0xcec0),
         }
     }
@@ -58,6 +61,11 @@ impl Model {
                 device: 0x3182,
                 class: 0x030200,
             },
+            Self::Ga100 => PciIdentity {
+                vendor: 0x10de,
+                device: 0x20f1,
+                class: 0x030200,
+            },
             Self::Gh100 => PciIdentity {
                 vendor: 0x10de,
                 device: 0x2330,
@@ -72,6 +80,7 @@ impl Model {
             Self::Gb100 => 0x1999,
             Self::Gb110 => 0x20e6,
             Self::Gh100 => 0x16c0,
+            Self::Ga100 => 0x145f,
         }
     }
 
@@ -83,15 +92,17 @@ impl Model {
             // B300 uses GB110, implementation 3 in NVIDIA's g_hal_archimpl.h.
             Self::Gb110 => (0x1a30_00a1, 0x1a3a_1000),
             Self::Gh100 => (0x1800_00a1, 0x180a_1000),
+            Self::Ga100 => (0x1700_00a1, 0x170a_1000),
         };
         [(0, boot_0), (0xa00, boot_42)]
     }
 
-    pub(super) fn fsp_boot_status_register(self) -> u64 {
+    pub(super) fn fsp_boot_status_register(self) -> Option<u64> {
         // NV_THERM_I2CS_SCRATCH in each architecture's dev_therm.h.
         match self {
-            Self::Gb202 => 0xad00bc,
-            Self::Gb100 | Self::Gb110 | Self::Gh100 => 0x0200bc,
+            Self::Gb202 => Some(0xad00bc),
+            Self::Gb100 | Self::Gb110 | Self::Gh100 => Some(0x0200bc),
+            Self::Ga100 => None,
         }
     }
 
@@ -101,6 +112,7 @@ impl Model {
             Self::Gb100 => ("NVIDIA B200", "B200"),
             Self::Gb110 => ("NVIDIA B300 SXM6 AC", "B300 SXM6 AC"),
             Self::Gh100 => ("NVIDIA H100 80GB HBM3", "H100 80GB HBM3"),
+            Self::Ga100 => ("NVIDIA A100-PCIE-40GB", "A100-PCIE-40GB"),
         }
     }
 
@@ -109,6 +121,7 @@ impl Model {
         let first = match self {
             Self::Gb100 | Self::Gb110 | Self::Gb202 => 65,
             Self::Gh100 => 43,
+            Self::Ga100 => 15,
         };
         first + instance
     }
@@ -118,6 +131,7 @@ impl Model {
             Self::Gb202 => 0xca6f,
             Self::Gb100 | Self::Gb110 => 0xc96f,
             Self::Gh100 => 0xc86f,
+            Self::Ga100 => 0xc56f,
         }
     }
 
@@ -135,6 +149,7 @@ impl Model {
             Self::Gb202 => 0xcab5,
             Self::Gb100 | Self::Gb110 => 0xc9b5,
             Self::Gh100 => 0xc8b5,
+            Self::Ga100 => 0xc6b5,
         }
     }
 }

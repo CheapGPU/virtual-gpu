@@ -105,6 +105,7 @@ impl<'a> Memory<'a> {
             .compute_capability()
             .ok_or_else(|| invalid("Unsupported compute model"))?;
         let (layout, sass_version) = match model {
+            Model::Ga100 => return Err(invalid("Unsupported Ampere compute descriptor")),
             // Blackwell B's QMD SASS field uses an ISA identifier, and CUDA
             // 580 uses 0xa4 for this model's sm_120 code.
             Model::Gb202 => (&QMD_5_0, 0xa4),

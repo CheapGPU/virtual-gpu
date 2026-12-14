@@ -23,7 +23,7 @@ HGX_MODELS = {
     "hgx-b200": (10, "8192M"),
     "hgx-b300": (10, "8192M"),
 }
-STANDALONE_GPU_MODELS = ("gb202", "gb100", "gb102", "gh100")
+STANDALONE_GPU_MODELS = ("gb202", "gb100", "gb102", "gh100", "ga100")
 DRIVER_MODELS = (*STANDALONE_GPU_MODELS, "ls10", *HGX_MODELS, "cx7-bridge")
 UPSTREAM_CUDA_TEST_MODELS = {
     "deviceQuery": STANDALONE_GPU_MODELS,
@@ -103,7 +103,8 @@ def prepare_disks(work, image, script, arguments, extra_files=(), seed_files=())
     prepare_seed(work, script, arguments, extra_files, seed_files)
 
 
-def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_cuda_tests=()):
+def run(work, image, gpu_binary, identity, model, driver, nccl_ranks,
+        upstream_cuda_tests=(), ga100_vbios=None):
     hgx = HGX_MODELS.get(model)
     nested_cuda = not driver and model == "gb202"
     nvidia_packages = ("nvidia-packages-guest.sh",)
@@ -209,6 +210,8 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         for i, socket in enumerate(sockets, 1):
             if not hgx:
                 args = [socket, *identity] if model == "pci" else [f"--{model}", socket]
+                if model == "ga100":
+                    args.append(str(ga100_vbios))
                 start_device(stack, work, gpu_binary, [socket], args)
             bus = f"root{i}"
             qemu += ["-device", f"pcie-root-port,id={bus},chassis={i},slot={i}"]
@@ -382,6 +385,8 @@ def main():
     )
     parser.add_argument("--upstream-cuda-test", type=pathlib.Path, action="append", default=[],
                         help="path to a built deviceQuery, vectorAdd, or all_reduce_perf (repeatable)")
+    parser.add_argument("--ga100-vbios", type=pathlib.Path,
+                        help="A100 PCIe 40 GB VBIOS ROM for the ga100 model")
     parser.add_argument("--vendor", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--device", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--class-code", type=lambda x: pci_hex(x, 6))
@@ -395,6 +400,8 @@ def main():
         parser.error("--nccl-ranks requires an HGX model")
     if args.model != "pci" and any((args.vendor, args.device, args.class_code)):
         parser.error(f"the {args.model} model supplies its own PCI identity")
+    if (args.model == "ga100") != (args.ga100_vbios is not None):
+        parser.error("--ga100-vbios is required for the ga100 model and only supported with ga100")
     upstream_cuda_tests = args.upstream_cuda_test
     if len({test.name for test in upstream_cuda_tests}) != len(upstream_cuda_tests):
         parser.error("specify each upstream CUDA test at most once")
@@ -416,12 +423,13 @@ def main():
                 [args.vendor or "10de", args.device or "1ff2", args.class_code or "030200"])
     image = args.image.resolve(strict=True)
     gpu_binary = args.gpu_binary.resolve(strict=True)
+    ga100_vbios = args.ga100_vbios.resolve(strict=True) if args.ga100_vbios else None
     scratch = ROOT / ".work"
     with tempfile.TemporaryDirectory(prefix="vm-", dir=scratch) as tmp:
         work = pathlib.Path(tmp)
         try:
             run(work, image, gpu_binary, identity, args.model, driver, args.nccl_ranks or 2,
-                upstream_cuda_tests)
+                upstream_cuda_tests, ga100_vbios)
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             report_failure(work / "guest.log", args, error)
             raise
