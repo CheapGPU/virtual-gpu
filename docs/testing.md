@@ -25,10 +25,10 @@ model from the same commit as the test and runs the same script.
 
 ## Run NVIDIA's upstream CUDA tests
 
-Pull request CI runs `deviceQuery` and `vectorAdd` on H100, RTX 5090, and Rubin GR100.
-It also runs the two-rank `all_reduce_perf` check on HGX H100. Look for the
-`Upstream CUDA` checks on your pull request. Documentation-only changes skip
-these checks.
+Pull request CI runs `deviceQuery` and `vectorAdd` on H100, RTX 5090, and Rubin
+GR100. It also runs the two-rank `all_reduce_perf` check on HGX H100, B200, and
+B300. Look for the `Upstream CUDA` checks on your pull request. Documentation-only
+changes skip these checks.
 
 For a local run, use `--upstream-cuda-test` with a built NVIDIA test executable.
 Repeat the option to run multiple tests in one guest after the regular
@@ -40,8 +40,9 @@ stock-driver checks. The harness fails if any check fails.
   `sm_90`, `sm_100`, `sm_103`, or `sm_120` target when building `vectorAdd`.
   For Rubin GR100, use CUDA Toolkit 13.5.1 and target `sm_107`.
 - Build `all_reduce_perf` from [NCCL Tests v2.22.0][nccl-tests] with the same
-  Toolkit and the NCCL 2.32.7 headers. Link the CUDA Runtime statically and
-  NCCL dynamically so the executable uses the guest's pinned NCCL package.
+  Toolkit and the NCCL 2.32.7 headers. Include `sm_90` for H100, `sm_100` for
+  B200, and `sm_103` for B300. Link the CUDA Runtime statically and NCCL
+  dynamically so the executable uses the guest's pinned NCCL package.
 
 On an Ubuntu 24.04 amd64 host, run
 `scripts/build-upstream-cuda-tests.sh build/upstream-cuda` to build the same

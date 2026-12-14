@@ -1286,7 +1286,9 @@ impl Instruction {
             }
             0x7248 | 0x7848 | 0x7c48
                 if match opcode {
-                    0x7248 => mode & !0x0780_0000 == 0x007e_0100 && operand < 256,
+                    0x7248 => {
+                        matches!(mode & !0x0780_0000, 0x007e_0000 | 0x007e_0100) && operand < 256
+                    }
                     0x7848 => matches!(mode & !0x0780_0000, 0x007e_0000 | 0x007e_0100),
                     _ => mode & !0x0780_0000 == 0x087e_0100 && operand < 64,
                 } =>
