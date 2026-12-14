@@ -1187,12 +1187,17 @@ impl Lane {
                 target,
                 kind,
                 signed,
+                uniform: both_uniform,
                 source,
                 combine,
                 input,
                 extended,
             } => {
-                let left = registers[usize::from(left)];
+                let (left, predicates) = if both_uniform {
+                    (uniform[usize::from(left)], &mut *uniform_predicates)
+                } else {
+                    (registers[usize::from(left)], &mut *predicates)
+                };
                 let right = match source {
                     OperandSource::Immediate => right,
                     OperandSource::Register => registers[right as usize],
@@ -1761,6 +1766,82 @@ mod tests {
     use super::*;
     use crate::dma::DmaMappings;
     use crate::gpu::{bar2::Bar2, bar2::VirtualDirectory, Model};
+
+    #[test]
+    fn nccl_setup_compares_uniform_words() {
+        let model = Model::Gb100;
+        let framebuffer =
+            File::from(memfd_create("gpu-nccl-compare", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+
+        // NCCL Tests uses unsigned and signed register NE, immediate NE, and signed immediate GE.
+        let cases = [
+            (0x0000_00ff_0500_728c, 0x001f_d200_0bf0_5070, u32::MAX, true),
+            (0x0000_00ff_0500_728c, 0x001f_d200_0bf0_5070, 0, false),
+            (0x0000_00ff_0400_728c, 0x000f_d200_0bf0_5270, u32::MAX, true),
+            (0x0000_0001_0400_788c, 0x000f_e200_0bf0_5270, 1, false),
+            (
+                0x0000_0002_0500_788c,
+                0x002f_c400_0bf0_6270,
+                u32::MAX,
+                false,
+            ),
+            (0x0000_0002_0500_788c, 0x002f_c400_0bf0_6270, 2, true),
+        ];
+        let mut lane = Lane::default();
+        let mut writes = StagedWrites::default();
+        for (low, high, word, expected) in cases {
+            let instruction = Instruction::decode(low, high).unwrap();
+            lane.uniform[4] = word;
+            lane.uniform[5] = word;
+            lane.predicates[0] = !expected;
+            lane.uniform_predicates[0] = !expected;
+            lane.execute(instruction, (0, 0), &[], &memory, &mut writes, &mut [])
+                .unwrap();
+            assert_eq!(lane.uniform_predicates[0], expected);
+            assert_eq!(lane.predicates[0], !expected);
+        }
+    }
+
+    #[test]
+    fn nccl_setup_uses_the_blackwell_uniform_zero_encoding() {
+        let model = Model::Gb100;
+        let framebuffer =
+            File::from(memfd_create("gpu-nccl-arithmetic", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let mut lane = Lane::default();
+        let mut writes = StagedWrites::default();
+
+        // UIADD3 with URZ as its first and third operands clears the carry.
+        let low = Instruction::decode(0x0000_0004_ff0a_7290, 0x001f_e400_0ff1_e0ff).unwrap();
+        lane.uniform[4] = u32::MAX;
+        lane.uniform_predicates[0] = true;
+        lane.execute(low, (0, 0), &[], &memory, &mut writes, &mut [])
+            .unwrap();
+        assert_eq!(lane.uniform[10], u32::MAX);
+        assert!(!lane.uniform_predicates[0]);
+
+        // UIADD3.X uses a one-word immediate as well as the uniform carry.
+        let high = Instruction::decode(0x0000_0001_0505_7890, 0x000f_e400_087f_e4ff).unwrap();
+        lane.uniform[5] = u32::MAX - 1;
+        lane.uniform_predicates[0] = true;
+        lane.execute(high, (0, 0), &[], &memory, &mut writes, &mut [])
+            .unwrap();
+        assert_eq!(lane.uniform[5], 0);
+
+        // USHF.R.S32.HI sign-extends UR11 with URZ in the other input slot.
+        let shift = Instruction::decode(0x0000_001f_ff09_7899, 0x002f_c800_0801_140b).unwrap();
+        lane.uniform[11] = i32::MIN as u32;
+        lane.execute(shift, (0, 0), &[], &memory, &mut writes, &mut [])
+            .unwrap();
+        assert_eq!(lane.uniform[9], u32::MAX);
+    }
 
     #[test]
     fn wide_uniform_multiply_uses_zero_register_as_addend() {
