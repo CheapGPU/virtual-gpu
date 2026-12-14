@@ -14,6 +14,8 @@ use crate::fabric::management::{ManagementPort, MAD_SIZE};
 
 use super::*;
 
+mod gsi;
+
 const GUEST_BASE: u64 = 0x10000;
 const EQ_RING: u64 = 0;
 const CQ_RING: u64 = 0x1000;
@@ -156,14 +158,15 @@ impl ManagementQueue {
             .unwrap();
     }
 
-    fn post_smp_send(&self, packet: &[u8; MAD_SIZE]) {
+    fn post_management_send(&self, packet: &[u8; MAD_SIZE], (lid, qpn): (u16, u32)) {
         let mut wqe = [0; 96];
         // Four control/address segments followed by two data segments. This
         // WQE occupies two 64-byte blocks and requests a send completion.
         wqe[3] = SEND_OPCODE;
         wqe[4..8].copy_from_slice(&((self.qp << 8) | 6).to_be_bytes());
         wqe[11] = 8;
-        wqe[30..32].copy_from_slice(&0xffffu16.to_be_bytes()); // Directed-route LID.
+        wqe[24..28].copy_from_slice(&qpn.to_be_bytes());
+        wqe[30..32].copy_from_slice(&lid.to_be_bytes());
         let (first, second) = packet.split_at(37);
         for (segment, offset, data) in [
             (64, SEND_BUFFER, first),
@@ -254,6 +257,21 @@ impl ManagementQueue {
         assert_eq!(&cqe[60..62], &wqe.to_be_bytes());
         assert_eq!(cqe[63], 0x20 | owner); // Receive opcode and owner phase.
     }
+
+    fn assert_management_cqes(&self, source: (u16, u32)) -> [u8; 2 * CQE_SIZE] {
+        let completions = self.read::<{ 2 * CQE_SIZE }>(CQ_RING);
+        let (receive_slot, send_slot) = if completions[63] >> 4 == 2 {
+            (0, 1)
+        } else {
+            (1, 0)
+        };
+        self.assert_receive_cqe(receive_slot, source, 0, 0);
+        let send = self.read::<CQE_SIZE>(CQ_RING + send_slot * CQE_SIZE as u64);
+        assert_eq!(word(&send, 56), (u32::from(SEND_OPCODE) << 24) | self.qp);
+        assert_eq!(&send[60..62], &0u16.to_be_bytes());
+        assert_eq!(send[63], 0); // Successful send, owner phase zero.
+        completions
+    }
 }
 
 #[test]
@@ -329,7 +347,7 @@ fn smp_send_returns_switch_node_info_and_completes_once() {
     request[16..18].copy_from_slice(&0x0011u16.to_be_bytes());
     request[32..36].fill(0xff); // Permissive source and destination LIDs.
     request[129] = 1;
-    guest.post_smp_send(&request);
+    guest.post_management_send(&request, (0xffff, 0)); // Permissive LID and QP0.
     guest.ring_send_doorbell(&mut management);
 
     let received = guest.read::<RECEIVE_SIZE>(RECEIVE_BUFFERS);
@@ -341,17 +359,7 @@ fn smp_send_returns_switch_node_info_and_completes_once() {
     assert_eq!(dword(reply, 76), 0x0200_0000_0000_0100);
     assert_eq!(reply[193], 1); // Return path starts on switch port 1.
 
-    let completions = guest.read::<{ 2 * CQE_SIZE }>(CQ_RING);
-    let (receive_slot, send_slot) = if completions[63] >> 4 == 2 {
-        (0, 1)
-    } else {
-        (1, 0)
-    };
-    guest.assert_receive_cqe(receive_slot, (0, 0), 0, 0);
-    let send = guest.read::<CQE_SIZE>(CQ_RING + send_slot * CQE_SIZE as u64);
-    assert_eq!(word(&send, 56), (u32::from(SEND_OPCODE) << 24) | guest.qp);
-    assert_eq!(&send[60..62], &0u16.to_be_bytes());
-    assert_eq!(send[63], 0); // Successful send, owner phase zero.
+    let completions = guest.assert_management_cqes((0, 0));
 
     let mut signal = [0; 8];
     interrupt.read_exact(&mut signal).unwrap();
