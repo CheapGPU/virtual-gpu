@@ -12,6 +12,9 @@ use super::{
     NV_ERR_NOT_SUPPORTED, PAGE, RPC_HEADER_SIZE, RPC_OFFSET, RPC_SEQUENCE,
 };
 
+#[cfg(test)]
+mod tests;
+
 // MSGQ 2.0 and unencrypted MCTP/NVDM framing from NVIDIA 620.70.10.
 const VERSION: u32 = 2;
 const MCTP_MAGIC: u32 = 0x4d43_5450;
