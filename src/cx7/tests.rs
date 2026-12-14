@@ -9,6 +9,8 @@ use rustix::fs::{memfd_create, MemfdFlags};
 
 use super::*;
 
+mod vport;
+
 const QUEUE_ADDRESS: u64 = 0x0123_4000_0000;
 const LAST_SLOT: u64 = 31;
 const INPUT_MAILBOX: u64 = 0x1000;
@@ -66,12 +68,24 @@ impl CommandQueue {
     }
 
     fn submit(&mut self, opcode: u16, mode: u16, payload: &[u8], reply_len: u32) -> Vec<u8> {
+        self.submit_with_inline(opcode, mode, [0; 8], payload, reply_len)
+    }
+
+    fn submit_with_inline(
+        &mut self,
+        opcode: u16,
+        mode: u16,
+        inline_args: [u8; 8],
+        payload: &[u8],
+        reply_len: u32,
+    ) -> Vec<u8> {
         // mlx5 command descriptor for a 16-byte inline header and optional mailboxes.
         let mut descriptor = [0; 64];
         descriptor[0] = 7;
         descriptor[4..8].copy_from_slice(&((INLINE_BYTES + payload.len()) as u32).to_be_bytes());
         descriptor[16..18].copy_from_slice(&opcode.to_be_bytes());
         descriptor[22..24].copy_from_slice(&mode.to_be_bytes());
+        descriptor[24..32].copy_from_slice(&inline_args);
         descriptor[56..60].copy_from_slice(&reply_len.to_be_bytes());
         descriptor[63] = 1; // Transfer ownership to hardware.
         if !payload.is_empty() {
