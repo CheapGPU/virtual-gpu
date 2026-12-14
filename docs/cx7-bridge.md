@@ -37,6 +37,6 @@ port 1 and the switch LID routes to management port 0.
 
 The model handles `PortInfo`, `SwitchInfo`, `P_KeyTable`, and
 `LinearForwardingTable` reads and writes for this topology. The
-[HGX B200 profile](nvswitch.md#hgx-b200) exercises both CX7 functions,
+[HGX B200 profile](nvswitch.md#hgx-b200-and-b300) exercises both CX7 functions,
 eight GB100 GPUs, and the packaged Fabric Manager and NVLSM services.
 See the [NVIDIA Fabric Manager guide](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html#additional-steps-for-nvidia-hgx-b200-b300-systems).
