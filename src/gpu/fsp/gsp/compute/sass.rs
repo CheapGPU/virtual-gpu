@@ -465,8 +465,10 @@ impl StagedWrites {
             .is_some_and(|writes| words.any(|word| writes.is_dirty(word)))
     }
 
-    fn stage(&mut self, address: u64, value: u32) -> io::Result<()> {
+    fn stage(&mut self, address: u64, values: &[u32]) -> io::Result<()> {
         let (base, index) = Self::split(address);
+        // SASS stores supply one, two, or four naturally aligned words.
+        debug_assert!(matches!(values.len(), 1 | 2 | 4) && index.is_multiple_of(values.len()));
         let page_limit = self.pages.len() >= MAX_STAGED_PAGES;
         let page = match self.pages.entry(base) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -475,13 +477,13 @@ impl StagedWrites {
             }
             std::collections::btree_map::Entry::Vacant(entry) => {
                 entry.insert(Box::new(DirtyPage {
-                    words: DirtyWords::Uniform(value),
+                    words: DirtyWords::Uniform(values[0]),
                     dirty: [0; WORDS_PER_PAGE / 64],
                 }))
             }
         };
         if let DirtyWords::Uniform(previous) = page.words {
-            if previous != value {
+            if values.iter().any(|&value| value != previous) {
                 if self.mixed_pages >= MAX_MIXED_PAGES {
                     return Err(invalid("shader writes exceed the mixed staging limit"));
                 }
@@ -490,9 +492,9 @@ impl StagedWrites {
             }
         }
         if let DirtyWords::Mixed(words) = &mut page.words {
-            words[index] = value;
+            words[index..index + values.len()].copy_from_slice(values);
         }
-        page.dirty[index / 64] |= 1 << (index % 64);
+        page.dirty[index / 64] |= ((1 << values.len()) - 1) << (index % 64);
         Ok(())
     }
 
@@ -1473,9 +1475,7 @@ impl Lane {
                 if !start.is_multiple_of(words) || start + words > registers.len() {
                     return Err(invalid("Invalid global store source registers"));
                 }
-                for (index, value) in registers[start..start + words].iter().enumerate() {
-                    writes.stage(address + (index * 4) as u64, *value)?;
-                }
+                writes.stage(address, &registers[start..start + words])?;
             }
             Instruction::ReduceAdd64 {
                 src,
@@ -1579,8 +1579,7 @@ mod tests {
         assert_eq!(grid.cta.lanes[3].pc, 0);
 
         // The unmapped loads are satisfied by the shader's own pending writes.
-        grid.writes.stage(0x20_0000, 3).unwrap();
-        grid.writes.stage(0x20_0004, 4).unwrap();
+        grid.writes.stage(0x20_0000, &[3, 4]).unwrap();
         assert!(!grid.step(&memory, &mut 2).unwrap());
         assert_eq!(grid.cta.lanes[3].registers[4], 3);
         assert_eq!(grid.cta.lanes[4].registers[4], 4);
@@ -1605,6 +1604,20 @@ mod tests {
         assert!(!grid.step(&memory, &mut 2).unwrap());
         assert_eq!(grid.cta.lanes[0].registers[4], 42);
         assert_eq!(grid.cta.lanes[1].registers[4], 43);
+    }
+
+    #[test]
+    fn wide_store_forwards_its_words_at_the_end_of_a_page() {
+        let mut writes = StagedWrites::default();
+        writes.stage(0xffc, &[9]).unwrap();
+        writes.stage(0xff0, &[1, 2, 3, 4]).unwrap();
+
+        assert_eq!(writes.read(0xfec), None);
+        assert_eq!(writes.read(0xff0), Some(1));
+        assert_eq!(writes.read(0xff4), Some(2));
+        assert_eq!(writes.read(0xff8), Some(3));
+        assert_eq!(writes.read(0xffc), Some(4));
+        assert_eq!(writes.read(0x1000), None);
     }
 
     #[test]
