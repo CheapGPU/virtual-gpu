@@ -966,7 +966,10 @@ impl ComputeState {
             }
             0x02a4 => self.shared_memory_window = set_low(self.shared_memory_window, value),
             0x02b4 => self.pcas_qmd = u64::from(value) << 8,
-            0x02c0 if matches!(value, 2 | 0x0a) && self.pcas_qmd != 0 => {
+            // SEND_SIGNALING_PCAS2_B. The software scheduler reads the QMD
+            // from coherent memory, so invalidate, prefetch and copy need no
+            // separate cache operation before scheduling.
+            0x02c0 if matches!(value, 0x02 | 0x03 | 0x0a) && self.pcas_qmd != 0 => {
                 commands.push(CopyCommand::ScheduleQmd(self.pcas_qmd));
             }
             0x02e4 if value <= 0xff => {
@@ -1596,6 +1599,19 @@ mod tests {
     use vfio_user::DmaMapFlags;
 
     use super::*;
+
+    #[test]
+    fn invalidate_copy_schedule_submits_the_selected_qmd() {
+        let mut compute = ComputeState::default();
+        let mut commands = Vec::new();
+        assert!(compute.method(0x02c0, 0x03, &mut commands).is_err());
+        compute.method(0x02b4, 0x1234, &mut commands).unwrap();
+        compute.method(0x02c0, 0x03, &mut commands).unwrap();
+        assert!(matches!(
+            commands.as_slice(),
+            [CopyCommand::ScheduleQmd(0x123400)]
+        ));
+    }
 
     #[test]
     fn clears_only_the_requested_bytes_before_reporting_completion() {
