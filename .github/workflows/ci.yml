@@ -343,8 +343,6 @@ jobs:
       - name: Build virtual GPU
         run: scripts/build.sh
       - name: Run CUDA compatibility probes
-        # Report gaps while the emulator's baseline is being established.
-        continue-on-error: true
         env:
           GPU_MODEL: ${{ matrix.model }}
         run: |

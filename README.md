@@ -129,8 +129,8 @@ bandwidth are informational.
 The pull request `CUDA compatibility` jobs run the same cases on H100, B200,
 B300, and RTX 5090 with the stock NVIDIA driver and QEMU. The GitHub Actions
 summary lists pass, fail, skip, timeout, or execution error for every completed
-case. The compatibility jobs are advisory. The compatibility command returns
-nonzero if any case fails to pass or the guest cannot complete the suite.
+case. The compatibility job and the local command fail if any case fails to
+pass or the guest cannot complete the suite.
 
 | Suite | What the selected upstream cases exercise |
 | --- | --- |
