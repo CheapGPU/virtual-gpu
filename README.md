@@ -1,53 +1,118 @@
 # Virtual GPU
 
-Run GPU driver and management software tests in QEMU on a CPU-only Linux host.
-Virtual GPU implements PCI device models in userspace and connects them to QEMU
-through [vfio-user](https://www.qemu.org/docs/master/system/devices/vfio-user.html).
+Run GPU driver, CUDA, NCCL, and device management checks in GitHub Actions on a
+CPU-only Linux runner. Virtual GPU implements PCI device models in userspace
+and connects them to QEMU through [vfio-user](https://www.qemu.org/docs/master/system/devices/vfio-user.html).
 
-## Quick start
+## Use in GitHub Actions
 
-### Run locally
+Add the following workflow to `.github/workflows/virtual-gpu.yml` in your
+repository. It sets up QEMU and KVM on an Ubuntu 26.04 runner and runs the
+built-in RTX 5090 driver and CUDA checks on pull requests. Once the workflow
+is on your default branch, you can also [run it manually](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)
+from the **Actions** tab.
 
-Use an x86-64 Linux host with read and write access to `/dev/kvm`, Rust 1.87
-or newer, and QEMU with `vfio-user-pci`. On Ubuntu 26.04, install the host
-dependencies and run the default RTX 5090 smoke test.
+```yaml
+name: Virtual GPU
+on: [pull_request, workflow_dispatch]
 
-```sh
-sudo apt-get install build-essential cargo curl python3 qemu-system-x86 qemu-utils xorriso
-scripts/build.sh
-scripts/smoke-test.sh --gpu-binary build/virtual-gpu
+permissions:
+  contents: read
+
+jobs:
+  virtual-gpu:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Check out the runner setup
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: CheapGPU/virtual-gpu
+          ref: main
+          path: virtual-gpu
+          persist-credentials: false
+      - name: Set up QEMU and KVM
+        run: sh virtual-gpu/.github/setup-qemu-runner.sh
+      - name: Test RTX 5090
+        uses: CheapGPU/virtual-gpu@main
+        with:
+          model: gb202
 ```
 
-### Use in GitHub Actions
+On a runner that already has Rust 1.87 or newer, QEMU with `vfio-user-pci`, the
+[host packages](.github/setup-qemu-runner.sh), and read/write access to
+`/dev/kvm`, add just the Virtual GPU step. For reproducible runs, pin the
+setup checkout and the action to the same commit SHA.
 
-Add this step to a job on a runner that meets the [host requirements](#run-locally).
-For an Ubuntu 26.04 runner setup, see the [CI workflow](.github/workflows/ci.yml).
-Pin the action to a commit SHA for reproducible builds.
+### Test HGX with NCCL
+
+Set `model` to an HGX entry in the support matrix. Set `nccl-ranks` to `2`,
+`4`, or `8` to choose how many ranks run AllReduce. The default is two.
 
 ```yaml
 - uses: CheapGPU/virtual-gpu@main
+  with:
+    model: hgx-b200
+    nccl-ranks: '8'
 ```
 
-Both examples run the `driver` profile with `gb202` by default. To select a
-different model, set `--model` locally or the `model` input in GitHub Actions.
+### Test nested VFIO passthrough
+
+Use `profile: vfio-passthrough` to test Linux assigning a device from an outer
+VM to an inner VM. Choose `gb202` for the RTX 5090 driver and CUDA checks, or
+see the [configurable PCI example](docs/testing.md#test-a-configurable-pci-device-in-github-actions).
+
+```yaml
+- uses: CheapGPU/virtual-gpu@main
+  with:
+    profile: vfio-passthrough
+    model: gb202
+```
 
 ## Support matrix
 
-| Test profile | Virtual hardware | Model values |
-| --- | --- | --- |
-| `driver` | RTX 5090, H100, B200, B300 | `gb202`, `gh100`, `gb100`, `gb102` |
-| `driver` | HGX H100, HGX B200, HGX B300 | `hgx-h100`, `hgx-b200`, `hgx-b300` |
-| `driver` | Third-generation NVSwitch, ConnectX-7 Bridge | `ls10`, `cx7-bridge` |
-| `vfio-passthrough` | RTX 5090, configurable PCI fixture | `gb202`, `pci` |
+Use a value from the **Model** column for the action's `model` input. These
+tables cover `main`. See the [release notes](https://github.com/CheapGPU/virtual-gpu/releases)
+for coverage at a version tag.
 
-See the [full support matrix](docs/support-matrix.md) for driver, CUDA, NCCL,
-and nested VFIO coverage on `main`. See the
-[release notes](https://github.com/CheapGPU/virtual-gpu/releases) for coverage
-at a version tag.
+### Standalone GPUs
+
+| Model | Virtual hardware | Driver check | CUDA checks |
+| --- | --- | --- | --- |
+| `gb202` | [GeForce RTX 5090](docs/gb202.md) | `nvidia-smi -L` | `sm_120` vector addition and device-to-device copies |
+| `gh100` | [H100 80GB HBM3](docs/gh100.md) | `nvidia-smi -L` | `sm_90` vector addition and device-to-device copies |
+| `gb100` | [B200](docs/gb100.md) | `nvidia-smi -L` | `sm_100` vector addition and device-to-device copies |
+| `gb102` | [B300 SXM6 AC](docs/gb100.md) | `nvidia-smi -L` | `sm_103` vector addition and device-to-device copies |
+
+### HGX systems
+
+| Model | Virtual hardware | Fabric checks | CUDA checks | NCCL AllReduce |
+| --- | --- | --- | --- | --- |
+| `hgx-h100` | [8 H100 GPUs and 4 NVSwitches](docs/nvswitch.md#hgx-h100) | Fabric Manager registration | Shared memory, NVLink peer reads, and asynchronous peer copies | 2, 4, or 8 ranks |
+| `hgx-b200` | [8 B200 GPUs and 2 NVSwitches](docs/nvswitch.md#hgx-b200-and-b300) | Fabric Manager and NVLSM registration | Shared memory, NVLink peer reads, and asynchronous peer copies | 2, 4, or 8 ranks |
+| `hgx-b300` | [8 B300 GPUs and 2 NVSwitches](docs/nvswitch.md#hgx-b200-and-b300) | Fabric Manager and NVLSM registration | Shared memory, NVLink peer reads, and asynchronous peer copies | 2, 4, or 8 ranks |
+
+### NVSwitch and ConnectX-7 Bridge
+
+| Model | Virtual hardware | Checks |
+| --- | --- | --- |
+| `ls10` | [Third-generation NVSwitch](docs/nvswitch.md) | `nvidia-nvswitch` bind, device open, and unbind |
+| `cx7-bridge` | [ConnectX-7 Bridge](docs/cx7-bridge.md) | Fabric Manager precheck and NVLSM forwarding-table readback |
+
+### Nested VFIO
+
+Use these models with `profile: vfio-passthrough`.
+
+| Model | Virtual hardware | Inner-guest checks |
+| --- | --- | --- |
+| `gb202` | RTX 5090 with emulated VT-d | BAR sizes and flags, stock NVIDIA driver, CUDA vector addition, and device-to-device copies |
+| `pci` | Configurable PCI fixture | Selected vendor ID, device ID, and class code |
+
+See the [coverage notes](docs/support-matrix.md) for driver versions, shared
+VFIO checks, and how repository CI runs them.
 
 ## Guides
 
-- [Run upstream CUDA tests, HGX NCCL, and nested VFIO](docs/testing.md)
+- [Run locally and use upstream CUDA and NCCL tests](docs/testing.md)
 - [Connect a device to QEMU and choose a PCI identity](docs/qemu.md)
 
 ## License

@@ -1,13 +1,26 @@
 # Test Virtual GPU
 
-Follow the [quick start](../README.md#quick-start) to set up the host and run
-the default smoke test. Use a model from the [support matrix](support-matrix.md)
-with `--model` locally or the `model` input in GitHub Actions.
+Use the [GitHub Actions quick start](../README.md#use-in-github-actions) to
+run the built-in checks in CI.
 
-Run `make test` for the Rust unit tests. The smoke test verifies the Ubuntu
-guest image against its pinned checksum, and the VM installs packages from the
-Ubuntu Azure HTTPS archive. The GitHub Action builds the model from the same
-commit as the test and runs the same smoke-test script.
+## Run locally
+
+Use an x86-64 Linux host with read and write access to `/dev/kvm`, Rust 1.87
+or newer, and QEMU with `vfio-user-pci`. On Ubuntu 26.04, install the host
+dependencies and run the default RTX 5090 smoke test.
+
+```sh
+sudo apt-get install build-essential cargo curl python3 qemu-system-x86 qemu-utils xorriso
+scripts/build.sh
+scripts/smoke-test.sh --gpu-binary build/virtual-gpu
+```
+
+Set `--model` to a value from the [support matrix](../README.md#support-matrix)
+to select a different device. Run `make test` for the Rust unit tests.
+
+The smoke test verifies the Ubuntu guest image against its pinned checksum.
+The VM installs packages from the Ubuntu Azure HTTPS archive. The GitHub Action
+builds the model from the same commit as the test and runs the same script.
 
 ## Run NVIDIA's upstream CUDA tests
 
@@ -52,14 +65,11 @@ bandwidth are informational.
 
 ## Run NCCL AllReduce on HGX
 
-For HGX H100, B200, and B300, set `--nccl-ranks` locally or `nccl-ranks` in
-GitHub Actions to `2`, `4`, or `8`. The default is two ranks.
+For HGX H100, B200, and B300, set `--nccl-ranks` to `2`, `4`, or `8`.
+The default is two ranks.
 
-```yaml
-- uses: CheapGPU/virtual-gpu@main
-  with:
-    model: hgx-b200
-    nccl-ranks: '8'
+```sh
+scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model hgx-b200 --nccl-ranks 8
 ```
 
 ## Run nested VFIO passthrough
@@ -74,8 +84,10 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu --profile vfio-passthrough 
   --vendor 1002 --device 73bf --class-code 030000
 ```
 
-In GitHub Actions, set the same profile and model. Quote PCI IDs and class
-codes to preserve leading zeros.
+## Test a configurable PCI device in GitHub Actions
+
+Use the `pci` model with the `vfio-passthrough` profile to set a custom PCI
+identity. Quote PCI IDs and class codes to preserve leading zeros.
 
 ```yaml
 - uses: CheapGPU/virtual-gpu@main
@@ -87,5 +99,5 @@ codes to preserve leading zeros.
     class-code: '030000'
 ```
 
-See the [support matrix](support-matrix.md#nested-vfio-passthrough) for
-inner-guest checks and CI coverage.
+See the [coverage notes](support-matrix.md#nested-vfio-passthrough) for
+shared nested VFIO checks and CI coverage.
