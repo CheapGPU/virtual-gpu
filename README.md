@@ -109,10 +109,10 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model hgx-h100 --nccl-ran
   --upstream-cuda-test /path/to/all_reduce_perf
 ```
 
-`deviceQuery` must report the expected model and compute capability for one
-CUDA device. `vectorAdd` must verify its output vector. `all_reduce_perf`
-runs a 512-byte INT32 sum at the selected rank count and must report zero
-wrong values. Timing and bandwidth are informational.
+The harness uses each executable's exit status for its result. It also checks
+that `deviceQuery` reports one CUDA device with the expected model and compute
+capability. `all_reduce_perf` runs its correctness check on a 512-byte INT32
+sum at the selected rank count. Timing and bandwidth are informational.
 
 [cuda-samples]: https://github.com/NVIDIA/cuda-samples/tree/3f1c50965017932fc81e6d94a3fc9e04c105b312
 [nccl-tests]: https://github.com/NVIDIA/nccl-tests/tree/826b3e67e00e479cba37196806a5e310bf1adb20
@@ -121,7 +121,8 @@ wrong values. Timing and bandwidth are informational.
 
 Use a runner with Rust, the host dependencies above, and read/write access
 to `/dev/kvm`. See the [CI workflow](.github/workflows/ci.yml) for an Ubuntu
-26.04 example. The action builds the model from the same commit as the test.
+26.04 example. The action builds the model from the same commit as the test
+and invokes the same `scripts/smoke-test.sh` entry point as local runs.
 
 ```yaml
 - uses: CheapGPU/virtual-gpu@main
