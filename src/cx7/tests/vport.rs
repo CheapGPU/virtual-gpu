@@ -5,8 +5,12 @@ use crate::fabric::management::{DEFAULT_PKEY, MAD_SIZE};
 use super::*;
 
 const MAD_IFC: u16 = 0x50d;
+const ACCESS_REG: u16 = 0x805;
 const QUERY_HCA_VPORT_CONTEXT: u16 = 0x762;
 const QUERY_HCA_VPORT_PKEY: u16 = 0x765;
+const PMTU: u16 = 0x5003;
+const PTYS: u16 = 0x5004;
+const PVLC: u16 = 0x500f;
 const PORT_INFO: u16 = 0x0015;
 const PKEY_TABLE: u16 = 0x0016;
 const INVALID_SMP_FIELD: u8 = 0x1c;
@@ -92,4 +96,51 @@ fn invalid_pkey_block_and_index_leave_the_installed_keys_readable() {
         assert_eq!(reply[0], 0, "query P_Key index {index}");
         assert_eq!(reply[18..20], expected.to_be_bytes(), "P_Key index {index}");
     }
+}
+
+fn read_local_port_register<const SIZE: usize>(
+    queue: &mut CommandQueue,
+    register_id: u16,
+    mut request: [u8; SIZE],
+) -> [u8; SIZE] {
+    let mut inline_args = [0; 8];
+    inline_args[2..4].copy_from_slice(&register_id.to_be_bytes());
+    request[1] = 1; // Local port.
+    let reply = queue.submit_with_inline(
+        ACCESS_REG,
+        1, // Read.
+        inline_args,
+        &request,
+        (INLINE_BYTES + SIZE) as u32,
+    );
+    assert_eq!(reply[0], 0, "read register {register_id:#06x}");
+    let register = &reply[INLINE_BYTES..];
+    assert_eq!(register[1], 1, "local port in register {register_id:#06x}");
+    register.try_into().unwrap()
+}
+
+#[test]
+fn access_reg_reports_local_infiniband_link_parameters() {
+    let mut queue = initialized_hca();
+
+    let pmtu = read_local_port_register(&mut queue, PMTU, [0; 16]);
+    let mtu = 4096u16.to_be_bytes();
+    assert_eq!(pmtu[4..6], mtu, "maximum MTU");
+    assert_eq!(pmtu[8..10], mtu, "administrative MTU");
+    assert_eq!(pmtu[12..14], mtu, "operational MTU");
+
+    let mut ptys_request = [0; 64];
+    ptys_request[3] = 1; // InfiniBand protocol mask.
+    let ptys = read_local_port_register(&mut queue, PTYS, ptys_request);
+    assert_eq!(ptys[3] & 0x07, 1, "InfiniBand protocol mask");
+    assert_eq!(ptys[40..42], 2u16.to_be_bytes(), "operational width (4X)");
+    assert_eq!(
+        ptys[42..44],
+        128u16.to_be_bytes(),
+        "operational speed (NDR)"
+    );
+
+    let pvlc = read_local_port_register(&mut queue, PVLC, [0; 16]);
+    assert_eq!(pvlc[7] & 0x0f, 1, "number of supported data VLs");
+    assert_eq!(pvlc[15] & 0x0f, 1, "number of operational data VLs");
 }
