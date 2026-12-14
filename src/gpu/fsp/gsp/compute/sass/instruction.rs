@@ -523,16 +523,16 @@ impl Instruction {
             }
             0x7290 | 0x7890
                 if dst < 64
-                    && src < 64
+                    && (src < 64 || src == ZERO_REGISTER)
                     && (opcode == 0x7890 || operand < 64)
                     && (matches!(mode, 0x0ff1_e03f | 0x0fff_e03f | 0x087f_e43f)
-                        || (opcode == 0x7290
-                            && matches!(mode & !0x100, 0x0ff1_e0ff | 0x087f_e4ff))) =>
+                        || matches!(mode, 0x0ff1_e0ff | 0x087f_e4ff)
+                        || (opcode == 0x7290 && matches!(mode, 0x0ff1_e1ff | 0x087f_e5ff))) =>
             {
                 let extended = mode & 0x400 != 0;
                 Self::Add3 {
                     dst,
-                    left: src,
+                    left: src & UNIFORM_ZERO_REGISTER as u8,
                     right: if opcode == 0x7890 {
                         ScalarOperand::Immediate(operand)
                     } else {
@@ -993,22 +993,30 @@ impl Instruction {
                     extended: (mode & 0x100 != 0).then_some(((mode >> 4) & 15) as u8),
                 }
             }
-            0x728c
-                if mode & !0x000e_0000 == 0x0bf0_5070
+            0x728c | 0x788c
+                if (matches!(mode & !0x000e_0200, 0x0bf0_5070)
+                    || (opcode == 0x788c && mode & !0x000e_0000 == 0x0bf0_6270))
                     && dst == 0
                     && (src < 64 || src == ZERO_REGISTER)
-                    && (operand < 64 || operand == u32::from(ZERO_REGISTER)) =>
+                    && (opcode == 0x788c
+                        || operand < 64
+                        || operand == u32::from(ZERO_REGISTER)) =>
             {
                 // Blackwell can encode URZ as 0xff in either uniform operand.
                 let register_mask = UNIFORM_ZERO_REGISTER as u8;
+                let (right, source) = if opcode == 0x788c {
+                    (operand, OperandSource::Immediate)
+                } else {
+                    (operand & u32::from(register_mask), OperandSource::Uniform)
+                };
                 Self::Compare {
                     left: src & register_mask,
-                    right: operand & u32::from(register_mask),
+                    right,
                     target: ((mode >> 17) & 7) as usize,
                     kind: (mode >> 12) & 7,
-                    signed: false,
+                    signed: mode & 0x200 != 0,
                     uniform: true,
-                    source: OperandSource::Uniform,
+                    source,
                     combine: 0,
                     input: TRUE_PREDICATE as u8,
                     extended: None,
@@ -1046,12 +1054,12 @@ impl Instruction {
                 if matches!(mode & !0x100, 0x0fff_e03f | 0x0fff_e0ff)
                     && dst < 64
                     && src < 64
-                    && operand < 64 =>
+                    && (operand < 64 || operand == u32::from(ZERO_REGISTER)) =>
             {
                 Self::AddUniformRegisters {
                     dst,
                     left: src,
-                    right: operand as u8,
+                    right: operand as u8 & UNIFORM_ZERO_REGISTER as u8,
                     negate_left: mode & 0x100 != 0,
                 }
             }
