@@ -750,6 +750,8 @@ fn half(data: &[u8], offset: usize) -> u16 {
 mod tests {
     use super::*;
 
+    mod lid_ranges;
+
     #[test]
     fn invalid_lft_write_preserves_the_installed_routes() {
         let mut switch = ManagementSwitch::default();
