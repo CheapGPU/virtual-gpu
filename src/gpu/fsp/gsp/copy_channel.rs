@@ -331,7 +331,13 @@ impl GpfifoChannel {
             }
             if let Some(command) = push.commands.next() {
                 *budget -= 1;
-                push.compute = command.execute(bar2, directory, dma, self.model)?;
+                match &command {
+                    CopyCommand::ScheduleQmd(address) => push.scheduled_by_pcas.push(*address),
+                    CopyCommand::DecrementQmdDependency(_) => (),
+                    _ => push.scheduled_by_pcas.clear(),
+                }
+                push.compute =
+                    command.execute(bar2, directory, dma, self.model, &push.scheduled_by_pcas)?;
             } else {
                 let next = (self.get + 1) & (self.entries - 1);
                 bar2.write_framebuffer(self.userd + USERD_GP_GET, &next.to_le_bytes())?;
@@ -373,6 +379,7 @@ impl GpfifoChannel {
                 state,
                 commands: Vec::new().into_iter(),
                 compute: None,
+                scheduled_by_pcas: Vec::new(),
             });
         }
         // A subroutine entry also supplies a bounded fetch address and length.
@@ -404,6 +411,7 @@ impl GpfifoChannel {
             state,
             commands: commands.into_iter(),
             compute: None,
+            scheduled_by_pcas: Vec::new(),
         })
     }
 }
@@ -412,6 +420,8 @@ pub(super) struct PushWork {
     state: CopyState,
     commands: std::vec::IntoIter<CopyCommand>,
     compute: Option<Execution>,
+    // A group is confined to consecutive PCAS commands in this pushbuffer.
+    scheduled_by_pcas: Vec<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1168,12 +1178,13 @@ impl CopyCommand {
         directory: VirtualDirectory,
         dma: &DmaMappings,
         model: Model,
+        scheduled_by_pcas: &[u64],
     ) -> io::Result<Option<Execution>> {
         match self {
             Self::Acquire(_) => Ok(()),
             Self::ScheduleQmd(address) => return Ok(Some(Execution::scheduled(address))),
             Self::DecrementQmdDependency(address) => {
-                return Ok(Some(Execution::decrementing(address)));
+                return Ok(Some(Execution::decrementing(address, scheduled_by_pcas)));
             }
             Self::InlineQmd { destination, bytes } => {
                 return Execution::inline(bar2, directory, dma, destination, &bytes, model)
@@ -1674,7 +1685,7 @@ mod tests {
             let command = commands.pop().unwrap();
             command.validate(&bar, directory, &dma, model).unwrap();
             let mut execution = command
-                .execute(&bar, directory, &dma, model)
+                .execute(&bar, directory, &dma, model, &[])
                 .unwrap()
                 .unwrap();
             assert!(execution
@@ -1848,7 +1859,7 @@ mod tests {
                     command.validate(&bar2, directory, &dma, model)?;
                 }
                 for command in commands {
-                    command.execute(&bar2, directory, &dma, model)?;
+                    command.execute(&bar2, directory, &dma, model, &[])?;
                 }
                 Ok(())
             };
@@ -2117,7 +2128,7 @@ mod tests {
         for command in commands {
             command.validate(&bar2, directory, &dma, model).unwrap();
             command
-                .execute(&bar2, directory, &dma, Model::Gb110)
+                .execute(&bar2, directory, &dma, Model::Gb110, &[])
                 .unwrap();
         }
         let mut output = [0; 9];
