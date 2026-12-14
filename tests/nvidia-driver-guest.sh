@@ -39,6 +39,7 @@ case "$1" in
         ;;
 esac
 
-if [ "$#" -eq 2 ]; then
-    sh /root/upstream-cuda-guest.sh "$2" "$expected" "$capability"
-fi
+shift
+for test_name do
+    sh /root/upstream-cuda-guest.sh "$test_name" "$expected" "$capability"
+done
