@@ -3,8 +3,14 @@ set -eu
 
 root=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
 . "$root/scripts/cuda-toolkit.sh"
+output=${1:?usage: $0 OUTPUT_ARCHIVE [standard|gr100]}
+target=${2:-standard}
+case "$target" in
+    standard) architectures='90-real;100-real;103-real;120-real' ;;
+    gr100) architectures='107-real' ;;
+    *) printf 'Unsupported CUDA compatibility target: %s\n' "$target" >&2; exit 2 ;;
+esac
 require_cuda_toolkit
-output=${1:?usage: $0 OUTPUT_ARCHIVE}
 mkdir -p "$(dirname "$output")" "$root/.work"
 output=$(realpath "$output")
 work=$(mktemp -d "$root/.work/cuda-compat-build.XXXXXX")
@@ -29,13 +35,21 @@ source_archive NVIDIA/NVTX abc6aed8bc34fd04b6fb36246032ff9b49b92133 \
 source_archive vosen/ptx_tests 76d4dcef6a2e40fb3ab173c2ceda5f0098218f8b \
     3963e1525e06f66158cb2d32ff690e7c6f60e181c7ece0cab0dd7ca7ac2ff1d9 ptx-tests
 
-# Match the guest Runtime library to the pinned CUDA Python 13.0.3 tests.
-runtime="$work/cuda-runtime"
-mkdir "$runtime"
-download https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-13.0.96-archive.tar.xz \
-    25b8071951baba827be1580b841d363464f6ee6c39f48d33a81646f90cc95ed1 "$work/cuda-runtime.tar.xz"
-tar -xf "$work/cuda-runtime.tar.xz" --strip-components=1 -C "$runtime"
-cp -a "$runtime/lib/"libcudart.so* "$suite/lib/"
+case "$target" in
+    standard)
+        # Keep the Runtime matched to the pinned CUDA Python 13.0.3 tests on R580.
+        runtime="$work/cuda-runtime"
+        mkdir "$runtime"
+        download https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-13.0.96-archive.tar.xz \
+            25b8071951baba827be1580b841d363464f6ee6c39f48d33a81646f90cc95ed1 "$work/cuda-runtime.tar.xz"
+        tar -xf "$work/cuda-runtime.tar.xz" --strip-components=1 -C "$runtime"
+        cp -a "$runtime/lib/"libcudart.so* "$suite/lib/"
+        install -m 644 "$runtime/LICENSE" "$suite/licenses/cuda-runtime"
+        ;;
+    gr100)
+        cp -a "$cuda_lib/"libcudart.so* "$suite/lib/"
+        ;;
+esac
 
 # Select wheels for the Ubuntu 26.04 guest's CPython 3.14 ABI.
 python3 -m pip install --disable-pip-version-check --only-binary=:all: --no-deps \
@@ -45,10 +59,10 @@ for test in test_cuda.py test_cudart.py; do
     cp "$work/cuda-python/cuda_bindings/tests/$test" "$suite/bindings-tests/"
 done
 
-# Build native CUB kernels so the R580 guest can run the CUDA 13.5 build.
+# Build native CUB kernels for the stock-driver guests.
 cmake -S "$work/cccl" -B "$work/cub-build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_CUDA_COMPILER="$cuda_toolkit/bin/nvcc" -DCUDAToolkit_ROOT="$cuda_toolkit" \
-    '-DCMAKE_CUDA_ARCHITECTURES=90-real;100-real;103-real;120-real' -DCCCL_ENABLE_CUB=ON \
+    "-DCMAKE_CUDA_ARCHITECTURES=$architectures" -DCCCL_ENABLE_CUB=ON \
     -DCCCL_ENABLE_TESTING=ON -DCCCL_ENABLE_LIBCUDACXX=OFF -DCCCL_ENABLE_THRUST=OFF \
     -DCCCL_ENABLE_EXAMPLES=OFF -DCUB_ENABLE_DIALECT_CPP17=ON -DCUB_ENABLE_DIALECT_CPP20=OFF \
     -DCUB_ENABLE_HEADER_TESTING=OFF -DCUB_ENABLE_EXAMPLES=OFF \
@@ -74,7 +88,6 @@ install -m 644 "$work/cuda-python/LICENSE.md" "$suite/licenses/cuda-python"
 install -m 644 "$work/cccl/LICENSE" "$suite/licenses/cccl"
 install -m 644 "$work/catch2/LICENSE.txt" "$suite/licenses/catch2"
 install -m 644 "$work/nvtx/LICENSE.txt" "$suite/licenses/nvtx"
-install -m 644 "$runtime/LICENSE" "$suite/licenses/cuda-runtime"
 install -m 644 /usr/share/doc/cuda-cudart-dev-13-5/copyright "$suite/licenses/cuda-toolkit"
 install -m 644 "$work/ptx-tests/LICENSE-APACHE" "$work/ptx-tests/LICENSE-MIT" "$suite/licenses/"
 

@@ -27,8 +27,6 @@ STANDALONE_GPU_MODELS = (
     "gb202", "gb100", "gb102", "gh100", "h100-pcie", "h200-sxm", "gr100",
     "rtx-pro-6000-server", "rtx-pro-6000-workstation",
 )
-# The compatibility matrix covers these four stock-driver models.
-CUDA_COMPATIBILITY_MODELS = ("gb202", "gb100", "gb102", "gh100")
 DRIVER_MODELS = (*STANDALONE_GPU_MODELS, "ls10", *HGX_MODELS, "cx7-bridge")
 UPSTREAM_CUDA_TEST_MODELS = {
     "deviceQuery": STANDALONE_GPU_MODELS,
@@ -461,8 +459,8 @@ def main():
         if not driver or args.model not in models:
             parser.error(f"{test.name} requires the driver profile with "
                          f"one of: {', '.join(models)}")
-    if args.cuda_compatibility_suite and (not driver or args.model not in CUDA_COMPATIBILITY_MODELS):
-        models = ", ".join(CUDA_COMPATIBILITY_MODELS)
+    if args.cuda_compatibility_suite and (not driver or args.model not in STANDALONE_GPU_MODELS):
+        models = ", ".join(STANDALONE_GPU_MODELS)
         parser.error(f"--cuda-compatibility-suite requires the driver profile with one of: {models}")
     if args.validate_only:
         return

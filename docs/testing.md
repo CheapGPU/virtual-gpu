@@ -75,11 +75,14 @@ bandwidth are informational.
 
 ## Run the CUDA compatibility suite
 
-The pull request `CUDA compatibility` jobs run the same cases on H100, B200,
-B300, and RTX 5090 with the stock NVIDIA driver and QEMU. The GitHub Actions
-summary lists pass, fail, skip, timeout, or execution error for every completed
-case. The compatibility job and the local command fail if any case fails to
-pass or the guest cannot complete the suite.
+The `CUDA compatibility` jobs run the same cases on H100, B200, B300, RTX 5090,
+and Rubin GR100 with the stock NVIDIA driver and QEMU. They run on pull requests
+and their merge-queue candidates when the change affects more than documentation.
+The `CUDA compatibility required` check combines the bundle build and all five
+model results. Documentation-only changes pass the check without booting a guest.
+The GitHub Actions summary lists pass, fail, skip, timeout, or execution error
+for every completed case. Each model job and the local command fail if a case
+fails to pass or the guest cannot complete the suite.
 
 | Suite | What the selected upstream cases exercise |
 | --- | --- |
@@ -93,12 +96,12 @@ CUDA Python and CUB run their upstream test assertions unchanged. These cases
 cover selected contracts and instruction families. The full upstream suites
 cover additional models, APIs, algorithms, and inputs.
 
-Build the bundle on Ubuntu 26.04 amd64 with the same CUDA 13.5.1 packages as the
-sample build, plus NVRTC 13.5.1, CMake, Ninja, `m4`, `patch`, `python3-pip`, and
-Rustup.
-The bundle keeps CUDA Runtime 13.0.3 for the pinned CUDA Python tests. CUB
-uses native GPU code, and the PTX tests use the guest's driver JIT. Run the
-archive on a host that meets the [QEMU requirements](../README.md#run-locally).
+Build the bundles on Ubuntu 26.04 amd64 with the same CUDA 13.5.1 packages as
+the sample build, plus NVRTC 13.5.1, CMake, Ninja, `m4`, `patch`, `python3-pip`,
+and Rustup. The standard bundle keeps CUDA Runtime 13.0.3 for the pinned CUDA
+Python tests on R580. The Rubin bundle uses CUDA Runtime 13.5.1. CUB uses
+native GPU code, and the PTX tests use the guest's driver JIT. Run the archive
+on a host that meets the [QEMU requirements](../README.md#run-locally).
 
 ```sh
 sudo sh scripts/install-upstream-cuda-toolchain.sh
@@ -108,6 +111,15 @@ rustup toolchain install nightly-2026-02-17 --profile minimal
 scripts/build-cuda-compatibility-tests.sh build/cuda-compatibility.tar.gz
 scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gh100 \
   --cuda-compatibility-suite build/cuda-compatibility.tar.gz
+```
+
+For GR100, build the same suite with CUDA Toolkit 13.5.1 and native
+`sm_107` CUB binaries.
+
+```sh
+scripts/build-cuda-compatibility-tests.sh build/cuda-compatibility-gr100.tar.gz gr100
+scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gr100 \
+  --cuda-compatibility-suite build/cuda-compatibility-gr100.tar.gz
 ```
 
 [cuda-python]: https://github.com/NVIDIA/cuda-python/tree/v13.0.3/cuda_bindings/tests

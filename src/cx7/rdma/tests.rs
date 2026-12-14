@@ -23,6 +23,10 @@ const QP_DOORBELL_RECORD: u64 = 0x3010;
 const RECEIVE_BUFFERS: u64 = 0x4000;
 const GUEST_SIZE: u64 = 0x5000;
 const BUFFER_STRIDE: u64 = 512;
+const RECEIVE_ENTRIES: usize = 4;
+const RECEIVE_WQE_BYTES: u64 = 16;
+const SEND_BUFFER: u64 = RECEIVE_BUFFERS + RECEIVE_ENTRIES as u64 * BUFFER_STRIDE;
+const SEND_OPCODE: u8 = 0x0a;
 const CQE_SIZE: usize = 64;
 const GRH_SIZE: usize = 40;
 const RECEIVE_SIZE: usize = GRH_SIZE + MAD_SIZE;
@@ -35,7 +39,12 @@ fn ring_command(page: u64) -> [u8; 0x118] {
     input
 }
 
-struct ManagementReceive {
+enum ManagementQp {
+    SubnetManagement = 7,
+    GeneralServices = 8,
+}
+
+struct ManagementQueue {
     memory: File,
     dma: DmaMappings,
     events: Events,
@@ -48,8 +57,8 @@ struct ManagementReceive {
     lkey: u32,
 }
 
-impl ManagementReceive {
-    fn new() -> Self {
+impl ManagementQueue {
+    fn new(kind: ManagementQp) -> Self {
         let memory = File::from(memfd_create("cx7-rdma-guest", MemfdFlags::CLOEXEC).unwrap());
         memory.set_len(GUEST_SIZE).unwrap();
         let mut dma = DmaMappings::default();
@@ -82,6 +91,7 @@ impl ManagementReceive {
         let key_tag = 0x42;
         key_context[7] = key_tag;
         set_bits(key_context, 0x14, 1, 1); // Local write.
+        set_bits(key_context, 0x15, 1, 1); // Local read.
         set_bits(key_context, 0x20, 24, 0xff_ffff); // Any QP.
         set_bits(key_context, 0x60, 1, 1); // Whole physical address range.
         set_bits(key_context, 0x68, 24, u64::from(pd));
@@ -99,9 +109,10 @@ impl ManagementReceive {
 
         let mut create_qp = ring_command(QP_RING);
         let qp_context = &mut create_qp[24..];
-        set_bits(qp_context, 0x8, 8, 8); // General Services Interface.
+        set_bits(qp_context, 0x8, 8, kind as u64);
         set_bits(qp_context, 0x28, 24, u64::from(pd));
-        set_bits(qp_context, 0x49, 4, 2); // Four receive WQEs.
+        set_bits(qp_context, 0x49, 4, u64::from(RECEIVE_ENTRIES.ilog2()));
+        set_bits(qp_context, 0x51, 4, 1); // Two send work queue basic blocks.
         set_bits(qp_context, 0x68, 24, u64::from(uar));
         set_bits(qp_context, 0x3e8, 24, u64::from(cq));
         set_bits(qp_context, 0x4e8, 24, u64::from(cq));
@@ -137,11 +148,52 @@ impl ManagementReceive {
             wqe[4..8].copy_from_slice(&self.lkey.to_be_bytes());
             wqe[8..16].copy_from_slice(&address.to_be_bytes());
             self.memory
-                .write_all_at(&wqe, QP_RING + index * 16)
+                .write_all_at(&wqe, QP_RING + index * RECEIVE_WQE_BYTES)
                 .unwrap();
         }
         self.memory
             .write_all_at(&count.to_be_bytes(), QP_DOORBELL_RECORD)
+            .unwrap();
+    }
+
+    fn post_smp_send(&self, packet: &[u8; MAD_SIZE]) {
+        let mut wqe = [0; 96];
+        // Four control/address segments followed by two data segments. This
+        // WQE occupies two 64-byte blocks and requests a send completion.
+        wqe[3] = SEND_OPCODE;
+        wqe[4..8].copy_from_slice(&((self.qp << 8) | 6).to_be_bytes());
+        wqe[11] = 8;
+        wqe[30..32].copy_from_slice(&0xffffu16.to_be_bytes()); // Directed-route LID.
+        let (first, second) = packet.split_at(37);
+        for (segment, offset, data) in [
+            (64, SEND_BUFFER, first),
+            (80, SEND_BUFFER + BUFFER_STRIDE, second),
+        ] {
+            self.memory.write_all_at(data, offset).unwrap();
+            wqe[segment..segment + 4].copy_from_slice(&(data.len() as u32).to_be_bytes());
+            wqe[segment + 4..segment + 8].copy_from_slice(&self.lkey.to_be_bytes());
+            wqe[segment + 8..segment + 16].copy_from_slice(&(GUEST_BASE + offset).to_be_bytes());
+        }
+        self.memory
+            .write_all_at(&wqe, QP_RING + RECEIVE_ENTRIES as u64 * RECEIVE_WQE_BYTES)
+            .unwrap();
+        self.memory
+            .write_all_at(&2u32.to_be_bytes(), QP_DOORBELL_RECORD + 4)
+            .unwrap();
+    }
+
+    fn ring_send_doorbell(&mut self, management: &mut ManagementPort) {
+        let mut doorbell = [0; 8];
+        doorbell[4..].copy_from_slice(&(self.qp << 8).to_be_bytes());
+        self.rdma
+            .doorbell(
+                u64::from(self.uar) * PAGE as u64 + 0x800,
+                &doorbell,
+                &self.dma,
+                &mut self.events,
+                &self.interrupts,
+                management,
+            )
             .unwrap();
     }
 
@@ -187,10 +239,16 @@ impl ManagementReceive {
         data
     }
 
-    fn assert_receive_cqe(&self, slot: u64, source_lid: u16, wqe: u16, owner: u8) {
+    fn assert_receive_cqe(
+        &self,
+        slot: u64,
+        (source_lid, source_qpn): (u16, u32),
+        wqe: u16,
+        owner: u8,
+    ) {
         let cqe = self.read::<CQE_SIZE>(CQ_RING + slot * CQE_SIZE as u64);
         assert_eq!(&cqe[22..24], &source_lid.to_be_bytes());
-        assert_eq!(word(&cqe, 24), 1); // GSI source QP.
+        assert_eq!(word(&cqe, 24), source_qpn);
         assert_eq!(word(&cqe, 44), RECEIVE_SIZE as u32);
         assert_eq!(word(&cqe, 56), self.qp);
         assert_eq!(&cqe[60..62], &wqe.to_be_bytes());
@@ -200,7 +258,7 @@ impl ManagementReceive {
 
 #[test]
 fn management_receive_publishes_a_cqe_and_notifies_the_armed_cq() {
-    let mut guest = ManagementReceive::new();
+    let mut guest = ManagementQueue::new(ManagementQp::GeneralServices);
     guest.post_receives(1);
     let mut interrupt = guest.arm_completion_interrupt();
     let mut signal = [0; 8];
@@ -214,7 +272,7 @@ fn management_receive_publishes_a_cqe_and_notifies_the_armed_cq() {
     let received = guest.read::<RECEIVE_SIZE>(RECEIVE_BUFFERS);
     assert_eq!(&received[..GRH_SIZE], &[0; GRH_SIZE]);
     assert_eq!(&received[GRH_SIZE..], &packet);
-    guest.assert_receive_cqe(0, 0x1234, 0, 0);
+    guest.assert_receive_cqe(0, (0x1234, 1), 0, 0);
 
     let event = guest.read::<64>(EQ_RING);
     assert_eq!(event[1], 0); // CQ completion event.
@@ -226,12 +284,12 @@ fn management_receive_publishes_a_cqe_and_notifies_the_armed_cq() {
 
 #[test]
 fn full_cq_preserves_unread_completions_until_the_guest_advances_the_consumer() {
-    let mut guest = ManagementReceive::new();
+    let mut guest = ManagementQueue::new(ManagementQp::GeneralServices);
     guest.post_receives(3);
     assert!(guest.deliver(0x101, &[1; MAD_SIZE]));
     assert!(guest.deliver(0x102, &[2; MAD_SIZE]));
-    guest.assert_receive_cqe(0, 0x101, 0, 0);
-    guest.assert_receive_cqe(1, 0x102, 1, 0);
+    guest.assert_receive_cqe(0, (0x101, 1), 0, 0);
+    guest.assert_receive_cqe(1, (0x102, 1), 1, 0);
     let unread = guest.read::<{ 2 * CQE_SIZE }>(CQ_RING);
 
     let packet = [3; MAD_SIZE];
@@ -245,7 +303,7 @@ fn full_cq_preserves_unread_completions_until_the_guest_advances_the_consumer() 
         .write_all_at(&1u32.to_be_bytes(), CQ_DOORBELL_RECORD)
         .unwrap();
     assert!(guest.deliver(0x103, &packet));
-    guest.assert_receive_cqe(0, 0x103, 2, 1);
+    guest.assert_receive_cqe(0, (0x103, 1), 2, 1);
     assert_eq!(
         guest.read::<CQE_SIZE>(CQ_RING + CQE_SIZE as u64),
         unread[CQE_SIZE..]
@@ -253,5 +311,66 @@ fn full_cq_preserves_unread_completions_until_the_guest_advances_the_consumer() 
     assert_eq!(
         &guest.read::<RECEIVE_SIZE>(third_buffer)[GRH_SIZE..],
         &packet
+    );
+}
+
+#[test]
+fn smp_send_returns_switch_node_info_and_completes_once() {
+    let mut guest = ManagementQueue::new(ManagementQp::SubnetManagement);
+    let mut management = ManagementPort::default();
+    guest.post_receives(2);
+    let mut interrupt = guest.arm_completion_interrupt();
+
+    // A directed-route NodeInfo GET on the standalone CX7 link to switch port 1.
+    let mut request = [0; MAD_SIZE];
+    request[..4].copy_from_slice(&[1, 0x81, 1, 1]);
+    request[6..8].copy_from_slice(&[1, 1]);
+    request[8..16].copy_from_slice(&0x0123_4567_89ab_cdefu64.to_be_bytes());
+    request[16..18].copy_from_slice(&0x0011u16.to_be_bytes());
+    request[32..36].fill(0xff); // Permissive source and destination LIDs.
+    request[129] = 1;
+    guest.post_smp_send(&request);
+    guest.ring_send_doorbell(&mut management);
+
+    let received = guest.read::<RECEIVE_SIZE>(RECEIVE_BUFFERS);
+    let reply = &received[GRH_SIZE..];
+    assert_eq!(&received[..GRH_SIZE], &[0; GRH_SIZE]);
+    assert_eq!(&reply[..6], &[1, 0x81, 1, 0x81, 0x80, 0]);
+    assert_eq!(&reply[8..18], &request[8..18]);
+    assert_eq!(reply[66], 2); // Switch node type.
+    assert_eq!(dword(reply, 76), 0x0200_0000_0000_0100);
+    assert_eq!(reply[193], 1); // Return path starts on switch port 1.
+
+    let completions = guest.read::<{ 2 * CQE_SIZE }>(CQ_RING);
+    let (receive_slot, send_slot) = if completions[63] >> 4 == 2 {
+        (0, 1)
+    } else {
+        (1, 0)
+    };
+    guest.assert_receive_cqe(receive_slot, (0, 0), 0, 0);
+    let send = guest.read::<CQE_SIZE>(CQ_RING + send_slot * CQE_SIZE as u64);
+    assert_eq!(word(&send, 56), (u32::from(SEND_OPCODE) << 24) | guest.qp);
+    assert_eq!(&send[60..62], &0u16.to_be_bytes());
+    assert_eq!(send[63], 0); // Successful send, owner phase zero.
+
+    let mut signal = [0; 8];
+    interrupt.read_exact(&mut signal).unwrap();
+    assert_eq!(u64::from_ne_bytes(signal), 1);
+
+    // Free CQ space and leave the next receive posted so a repeated send could
+    // create observable writes if the consumer failed to advance.
+    guest
+        .memory
+        .write_all_at(&2u32.to_be_bytes(), CQ_DOORBELL_RECORD)
+        .unwrap();
+    guest.ring_send_doorbell(&mut management);
+    assert_eq!(guest.read::<{ 2 * CQE_SIZE }>(CQ_RING), completions);
+    assert_eq!(
+        guest.read::<RECEIVE_SIZE>(RECEIVE_BUFFERS + BUFFER_STRIDE),
+        [0; RECEIVE_SIZE]
+    );
+    assert_eq!(
+        interrupt.read(&mut signal).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
     );
 }

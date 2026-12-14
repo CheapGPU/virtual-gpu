@@ -55,6 +55,15 @@ enum CachedInstruction {
     Decoded(Decoded),
 }
 
+struct LocalLoad {
+    address: u64,
+    length: usize,
+    width: usize,
+    destination: usize,
+    issued: u32,
+    enabled: u32,
+}
+
 pub(super) struct Grid {
     entry: usize,
     entry_instructions: Vec<Option<CachedInstruction>>,
@@ -100,7 +109,6 @@ impl Grid {
     }
 
     pub(super) fn step(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
-        let mut local_bytes = [0; WARP_THREADS * MAX_GLOBAL_LOAD_BYTES];
         while self.block < self.blocks && *budget != 0 {
             if self.dispatch.is_none()
                 || self.dispatch.is_some_and(|(_, decoded)| {
@@ -206,17 +214,31 @@ impl Grid {
             let count = count.min(*budget).min(self.remaining);
             *budget -= count;
             self.remaining -= count;
-            let mut lane_memory = *memory;
-            if let Some((address, length)) = self.local_load_range(dispatch, decoded, count) {
-                let bytes = &mut local_bytes[..length];
-                if memory.read_local_loads(address, bytes)? {
-                    lane_memory.local_loads = Some((address, bytes));
+            if count == WARP_THREADS
+                && matches!(
+                    decoded.instruction,
+                    Instruction::StoreGlobal {
+                        width: 4 | 8 | 16,
+                        system: false,
+                        ..
+                    }
+                )
+                && self.try_uniform_warp_store(dispatch.warp, &decoded)
+            {
+                continue;
+            }
+            if matches!(decoded.instruction, Instruction::LoadGlobal { .. })
+                && self.try_local_load(memory, &mut dispatch, &decoded, count)?
+            {
+                if dispatch.lanes != 0 {
+                    self.dispatch = Some((dispatch, decoded));
                 }
+                continue;
             }
             let inputs = DispatchInputs {
                 instruction: &decoded.instruction,
                 constants: &self.constants,
-                memory: &lane_memory,
+                memory,
                 block: self.block,
             };
             let mut yielded = false;
@@ -332,12 +354,110 @@ impl Grid {
         Ok(self.block == self.blocks)
     }
 
-    fn local_load_range(
-        &self,
-        dispatch: Dispatch,
-        decoded: Decoded,
+    // Keep the full-warp validation out of the scalar dispatch loop.
+    #[inline(never)]
+    fn try_uniform_warp_store(&mut self, warp: usize, decoded: &Decoded) -> bool {
+        let Instruction::StoreGlobal {
+            src,
+            address,
+            descriptor,
+            offset,
+            width,
+            ..
+        } = decoded.instruction
+        else {
+            unreachable!();
+        };
+        let start = usize::from(src);
+        let words = width / size_of::<u32>();
+        if address == ZERO_REGISTER || !start.is_multiple_of(words) || start + words > 256 {
+            return false;
+        }
+        let base = warp * WARP_THREADS;
+        let lanes = &mut self.cta.lanes[base..base + WARP_THREADS];
+        let first = &lanes[0];
+        let value = first.registers[start];
+        if lanes[1].registers[start] != value {
+            return false;
+        }
+        let Ok(destination) = global_address(
+            &first.registers,
+            &first.uniform,
+            address,
+            descriptor,
+            offset,
+            width,
+        ) else {
+            return false;
+        };
+        let length = width * WARP_THREADS;
+        if (destination as usize & (STAGING_PAGE_BYTES - 1)) + length > STAGING_PAGE_BYTES {
+            return false;
+        }
+        let address_register = usize::from(address);
+        // The first lane checked both register pairs and the effective address.
+        // Consecutive raw addresses preserve its alignment and offset.
+        let raw = u64::from(first.registers[address_register])
+            | (u64::from(first.registers[address_register + 1]) << 32);
+        if raw.checked_add((length - width) as u64).is_none() {
+            return false;
+        }
+        let descriptor_register = usize::from(descriptor);
+        let implicit_descriptor = descriptor_register == UNIFORM_ZERO_REGISTER;
+        let unconditional = decoded.predicate == TRUE_PREDICATE && !decoded.inverted;
+        for (index, lane) in lanes.iter().enumerate() {
+            let expected = raw + (index * width) as u64;
+            if lane.remaining == 0
+                || (!unconditional && !lane.enabled(*decoded))
+                || lane.registers[address_register] != expected as u32
+                || lane.registers[address_register + 1] != (expected >> 32) as u32
+                || (!implicit_descriptor
+                    && (lane.uniform[descriptor_register] | lane.uniform[descriptor_register + 1])
+                        != 0)
+                || lane.registers[start..start + words]
+                    .iter()
+                    .any(|&word| word != value)
+            {
+                return false;
+            }
+        }
+        if !self
+            .writes
+            .try_stage_uniform_range(destination, length, value)
+        {
+            return false;
+        }
+        for lane in lanes {
+            lane.remaining -= 1;
+            lane.pc += 1;
+        }
+        true
+    }
+
+    // Keep the coalesced read's scratch storage and writeback outside the
+    // dispatch loop used by every instruction.
+    #[inline(never)]
+    fn try_local_load(
+        &mut self,
+        memory: &Memory,
+        dispatch: &mut Dispatch,
+        decoded: &Decoded,
         count: usize,
-    ) -> Option<(u64, usize)> {
+    ) -> io::Result<bool> {
+        let Some(load) = self.local_load(*dispatch, *decoded, count) else {
+            return Ok(false);
+        };
+        let mut local_bytes = [0; WARP_THREADS * MAX_GLOBAL_LOAD_BYTES];
+        let bytes = &mut local_bytes[..load.length];
+        if !memory.read_local_loads(load.address, bytes)? {
+            return Ok(false);
+        }
+        self.write_local_load(dispatch.warp, &load, bytes);
+        dispatch.lanes ^= load.issued;
+        Ok(true)
+    }
+
+    fn local_load(&self, dispatch: Dispatch, decoded: Decoded, count: usize) -> Option<LocalLoad> {
         let Instruction::LoadGlobal {
             dst,
             address,
@@ -354,11 +474,12 @@ impl Grid {
 
         // Limit the read to enabled lanes in this slice of this instruction.
         let mut lanes = dispatch.lanes;
+        let mut enabled = 0;
         let mut start = None;
         let mut length = 0;
         for _ in 0..count {
-            let lane =
-                &self.cta.lanes[dispatch.warp * WARP_THREADS + lanes.trailing_zeros() as usize];
+            let index = lanes.trailing_zeros();
+            let lane = &self.cta.lanes[dispatch.warp * WARP_THREADS + index as usize];
             lanes &= lanes - 1;
             if lane.remaining == 0 {
                 return None;
@@ -366,6 +487,7 @@ impl Grid {
             if !lane.enabled(decoded) {
                 continue;
             }
+            enabled |= 1 << index;
             let next = global_address(
                 &lane.registers,
                 &lane.uniform,
@@ -393,7 +515,46 @@ impl Grid {
         {
             return None;
         }
-        Some((start, length))
+        Some(LocalLoad {
+            address: start,
+            length,
+            width,
+            destination: usize::from(dst),
+            issued: dispatch.lanes ^ lanes,
+            enabled,
+        })
+    }
+
+    fn write_local_load(&mut self, warp: usize, load: &LocalLoad, bytes: &[u8]) {
+        let lanes = &mut self.cta.lanes[warp * WARP_THREADS..];
+        let mut issued = load.issued;
+        let mut values = bytes.chunks_exact(load.width);
+        let words = load.width.div_ceil(size_of::<u32>());
+        // A destination can include RZ, which discards its word.
+        let end = (load.destination + words).min(usize::from(ZERO_REGISTER));
+        while issued != 0 {
+            let index = issued.trailing_zeros();
+            let bit = 1 << index;
+            issued ^= bit;
+            let lane = &mut lanes[index as usize];
+            // The local-load scan checked the budget for every issued lane,
+            // including lanes that skip the register write.
+            lane.remaining -= 1;
+            lane.pc += 1;
+            if load.enabled & bit != 0 {
+                let value = values.next().unwrap();
+                let registers = &mut lane.registers[load.destination..end];
+                if load.width == 2 {
+                    if let [register] = registers {
+                        *register = u32::from(u16::from_le_bytes(value.try_into().unwrap()));
+                    }
+                } else {
+                    for (register, word) in registers.iter_mut().zip(value.chunks_exact(4)) {
+                        *register = u32::from_le_bytes(word.try_into().unwrap());
+                    }
+                }
+            }
+        }
     }
 
     fn instruction(&mut self, memory: &Memory, dispatch: Dispatch) -> io::Result<Decoded> {
@@ -597,29 +758,7 @@ impl StagedWrites {
     fn stage_words(&mut self, address: u64, values: &[u32], valid: u64) -> io::Result<()> {
         let (base, index) = Self::split(address);
         debug_assert!(matches!(values.len(), 1 | 2 | 4) && index.is_multiple_of(values.len()));
-        let slot = match self.last_staged {
-            Some((last, slot)) if last == base => slot,
-            _ => {
-                let page_limit = self.page_slots.len() >= MAX_STAGED_PAGES;
-                let slot = match self.page_slots.entry(base) {
-                    std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
-                    std::collections::btree_map::Entry::Vacant(_) if page_limit => {
-                        return Err(invalid("shader writes exceed the staging limit"));
-                    }
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        let slot = self.pages.len();
-                        self.pages.push(Some(Box::new(DirtyPage {
-                            words: DirtyWords::Uniform(values[0]),
-                            dirty: [0; HALFWORDS_PER_PAGE / DIRTY_MASK_BITS],
-                        })));
-                        entry.insert(slot);
-                        slot
-                    }
-                };
-                self.last_staged = Some((base, slot));
-                slot
-            }
-        };
+        let slot = self.staging_slot(base, values[0])?;
         let page = self.pages[slot].as_deref_mut().unwrap();
         if let DirtyWords::Uniform(previous) = page.words {
             if values.iter().any(|&value| value != previous) {
@@ -636,6 +775,58 @@ impl StagedWrites {
         let half = index * 2;
         page.dirty[half / DIRTY_MASK_BITS] |= valid << (half % DIRTY_MASK_BITS);
         Ok(())
+    }
+
+    fn try_stage_uniform_range(&mut self, address: u64, length: usize, value: u32) -> bool {
+        let (base, index) = Self::split(address);
+        let Ok(slot) = self.staging_slot(base, value) else {
+            return false;
+        };
+        let page = self.pages[slot].as_deref_mut().unwrap();
+        if !matches!(page.words, DirtyWords::Uniform(previous) if previous == value) {
+            return false;
+        }
+        let first_bit = index * 2;
+        let last_bit = first_bit + length / size_of::<u16>() - 1;
+        let first = first_bit / DIRTY_MASK_BITS;
+        let last = last_bit / DIRTY_MASK_BITS;
+        let first_mask = u64::MAX << (first_bit % DIRTY_MASK_BITS);
+        let last_mask = u64::MAX >> (DIRTY_MASK_BITS - 1 - last_bit % DIRTY_MASK_BITS);
+        if first == last {
+            page.dirty[first] |= first_mask & last_mask;
+        } else {
+            page.dirty[first] |= first_mask;
+            page.dirty[first + 1..last].fill(u64::MAX);
+            page.dirty[last] |= last_mask;
+        }
+        true
+    }
+
+    fn staging_slot(&mut self, base: u64, value: u32) -> io::Result<usize> {
+        let slot = match self.last_staged {
+            Some((last, slot)) if last == base => slot,
+            _ => {
+                let page_limit = self.page_slots.len() >= MAX_STAGED_PAGES;
+                let slot = match self.page_slots.entry(base) {
+                    std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::btree_map::Entry::Vacant(_) if page_limit => {
+                        return Err(invalid("shader writes exceed the staging limit"));
+                    }
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let slot = self.pages.len();
+                        self.pages.push(Some(Box::new(DirtyPage {
+                            words: DirtyWords::Uniform(value),
+                            dirty: [0; HALFWORDS_PER_PAGE / DIRTY_MASK_BITS],
+                        })));
+                        entry.insert(slot);
+                        slot
+                    }
+                };
+                self.last_staged = Some((base, slot));
+                slot
+            }
+        };
+        Ok(slot)
     }
 
     fn validate(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
@@ -2234,6 +2425,70 @@ mod tests {
         assert_eq!(error.to_string(), "constant load exceeds its buffer");
     }
 
+    #[test]
+    fn warp_stores_preserve_predication_order_and_staging_boundaries() {
+        let model = Model::H100_SXM;
+        let framebuffer = File::from(memfd_create("gpu-warp-store", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let value = 0x1234_abcd;
+
+        for (address, width, offset, skip, mixed_page) in [
+            (0x3010u64, 16, 0, None, false),
+            (0x3004, 4, 0, None, false),
+            (0x1_0000_0010, 4, 32, None, false),
+            (0x3010, 16, 0, Some(7), false),
+            (0x3ff0, 16, 0, None, false),
+            (0x3010, 16, 0, None, true),
+        ] {
+            let mut grid = Grid::new(0, Vec::new(), 1, WARP_THREADS as u32, 0).unwrap();
+            let words = width / size_of::<u32>();
+            let end = address + (WARP_THREADS * width) as u64;
+            if mixed_page {
+                grid.writes.stage(end, &[value ^ 1]).unwrap();
+            }
+            for (index, lane) in grid.cta.lanes.iter_mut().enumerate() {
+                let base = address.checked_add_signed(-i64::from(offset)).unwrap();
+                set_pair(&mut lane.registers, 2, base + (index * width) as u64).unwrap();
+                lane.registers[8..8 + words].fill(value);
+                lane.predicates[0] = Some(index) != skip;
+            }
+            let dispatch = grid.cta.dispatch().unwrap();
+            grid.dispatch = Some((
+                dispatch,
+                Decoded {
+                    instruction: Instruction::StoreGlobal {
+                        src: 8,
+                        address: 2,
+                        descriptor: 0,
+                        offset,
+                        width,
+                        system: false,
+                    },
+                    predicate: 0,
+                    inverted: false,
+                },
+            ));
+
+            let mut budget = WARP_THREADS;
+            assert!(!grid.step(&memory, &mut budget).unwrap());
+            assert_eq!(budget, 0);
+            assert_eq!(grid.writes.read(address - 4), None);
+            for (index, lane) in grid.cta.lanes.iter().enumerate() {
+                assert_eq!(lane.pc, 1);
+                assert_eq!(lane.remaining, MAX_INSTRUCTIONS_PER_THREAD - 1);
+                for word in 0..words {
+                    let location = address + (index * width + word * 4) as u64;
+                    let expected = (Some(index) != skip).then_some((value, 3));
+                    assert_eq!(grid.writes.read(location), expected);
+                }
+            }
+            assert_eq!(grid.writes.read(end), mixed_page.then_some((value ^ 1, 3)));
+        }
+    }
+
     fn pending_load(addresses: &[u64], width: usize) -> Grid {
         let mut grid = Grid::new(0, Vec::new(), 1, addresses.len() as u32, 0).unwrap();
         for (lane, &address) in grid.cta.lanes.iter_mut().zip(addresses) {
@@ -2337,6 +2592,45 @@ mod tests {
         assert!(!grid.step(&memory, &mut 2).unwrap());
         assert_eq!(grid.cta.lanes[3].registers[4], 3);
         assert_eq!(grid.cta.lanes[4].registers[4], 4);
+    }
+
+    #[test]
+    fn coalesced_loads_write_halfwords_and_wide_values_without_changing_rz() {
+        let model = Model::H100_SXM;
+        let framebuffer =
+            File::from(memfd_create("gpu-warp-load-widths", MemfdFlags::CLOEXEC).unwrap());
+        framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+            .unwrap();
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let address = 0x3000;
+
+        let halfwords = [0xa1b2u16, 0xc3d4];
+        let bytes: Vec<_> = halfwords.into_iter().flat_map(u16::to_le_bytes).collect();
+        memory.write(address, &bytes).unwrap();
+        let mut half = pending_load(&[address, address + 2], 2);
+        assert!(!half.step(&memory, &mut 2).unwrap());
+        for (lane, value) in half.cta.lanes.iter().zip(halfwords) {
+            assert_eq!(lane.registers[4], u32::from(value));
+        }
+
+        let words = [1u32, 2, 3, 4, 5, 6, 7, 8];
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        memory.write(address, &bytes).unwrap();
+        let mut wide = pending_load(&[address, address + 16], 16);
+        let (_, decoded) = wide.dispatch.as_mut().unwrap();
+        let Instruction::LoadGlobal { dst, .. } = &mut decoded.instruction else {
+            unreachable!();
+        };
+        *dst = 252;
+        assert!(!wide.step(&memory, &mut 2).unwrap());
+        for (lane, values) in wide.cta.lanes.iter().zip(words.chunks_exact(4)) {
+            assert_eq!(&lane.registers[252..255], &values[..3]);
+            assert_eq!(lane.registers[usize::from(ZERO_REGISTER)], 0);
+        }
     }
 
     #[test]
