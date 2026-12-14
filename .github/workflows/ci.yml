@@ -310,7 +310,7 @@ jobs:
   build-cuda-compatibility:
     name: Build CUDA compatibility suite (${{ matrix.target }})
     needs: rust-quality
-    if: github.event_name == 'pull_request' && needs.rust-quality.outputs.docs-only != 'true'
+    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.rust-quality.outputs.docs-only != 'true'
     # Use the same supported nvcc host toolchain as the upstream CUDA samples.
     runs-on: ubuntu-24.04
     strategy:
@@ -359,3 +359,31 @@ jobs:
         run: |
           scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" \
             --cuda-compatibility-suite build/cuda-compatibility.tar.gz
+
+  cuda-compatibility-required:
+    name: CUDA compatibility required
+    needs: [rust-quality, build-cuda-compatibility, cuda-compatibility]
+    # Report a real result even when a dependency fails or the matrix is skipped.
+    if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Verify the compatibility result
+        env:
+          SCOPE_RESULT: ${{ needs.rust-quality.result }}
+          DOCS_ONLY: ${{ needs.rust-quality.outputs.docs-only }}
+          BUILD_RESULT: ${{ needs.build-cuda-compatibility.result }}
+          MATRIX_RESULT: ${{ needs.cuda-compatibility.result }}
+        run: |
+          case "$SCOPE_RESULT/$DOCS_ONLY/$BUILD_RESULT/$MATRIX_RESULT" in
+            success/true/skipped/skipped)
+              printf 'CUDA compatibility is out of scope for a documentation-only change.\n'
+              ;;
+            success/false/success/success)
+              printf 'The CUDA compatibility build and all model jobs passed.\n'
+              ;;
+            *)
+              printf 'CUDA compatibility verification failed (scope=%s, docs-only=%s, build=%s, matrix=%s).\n' \
+                "$SCOPE_RESULT" "$DOCS_ONLY" "$BUILD_RESULT" "$MATRIX_RESULT" >&2
+              exit 1
+              ;;
+          esac
