@@ -1140,12 +1140,17 @@ impl Lane {
                 target,
                 kind,
                 signed,
+                uniform: both_uniform,
                 source,
                 combine,
                 input,
                 extended,
             } => {
-                let left = registers[usize::from(left)];
+                let (left, predicates) = if both_uniform {
+                    (uniform[usize::from(left)], &mut *uniform_predicates)
+                } else {
+                    (registers[usize::from(left)], &mut *predicates)
+                };
                 let right = match source {
                     OperandSource::Immediate => right,
                     OperandSource::Register => registers[right as usize],
@@ -1711,6 +1716,32 @@ mod tests {
     use super::*;
     use crate::dma::DmaMappings;
     use crate::gpu::{bar2::Bar2, bar2::VirtualDirectory, Model};
+
+    #[test]
+    fn nccl_setup_compares_a_uniform_word_with_zero() {
+        let model = Model::Gb100;
+        let framebuffer =
+            File::from(memfd_create("gpu-nccl-compare", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+
+        // UISETP.NE.U32.AND UP0, UPT, UR5, URZ, UPT from the NCCL Tests kernels.
+        let instruction =
+            Instruction::decode(0x0000_00ff_0500_728c, 0x001f_d200_0bf0_5070).unwrap();
+        let mut lane = Lane::default();
+        let mut writes = StagedWrites::default();
+        for (word, expected) in [(u32::MAX, true), (0, false)] {
+            lane.uniform[5] = word;
+            lane.registers[5] = !word;
+            lane.predicates[0] = !expected;
+            lane.execute(instruction, (0, 0), &[], &memory, &mut writes, &mut [])
+                .unwrap();
+            assert_eq!(lane.uniform_predicates[0], expected);
+            assert_eq!(lane.predicates[0], !expected);
+        }
+    }
 
     #[test]
     fn wide_uniform_multiply_uses_zero_register_as_addend() {

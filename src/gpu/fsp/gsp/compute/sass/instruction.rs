@@ -4,7 +4,7 @@ use std::io;
 
 use rustc_apfloat::Round;
 
-use super::{invalid, TRUE_PREDICATE, ZERO_REGISTER};
+use super::{invalid, TRUE_PREDICATE, UNIFORM_ZERO_REGISTER, ZERO_REGISTER};
 
 #[derive(Clone, Copy)]
 pub(super) struct Decoded {
@@ -241,6 +241,7 @@ pub(super) enum Instruction {
         target: usize,
         kind: u32,
         signed: bool,
+        uniform: bool,
         source: OperandSource,
         combine: u32,
         input: u8,
@@ -981,6 +982,7 @@ impl Instruction {
                     target: ((mode >> 17) & 7) as usize,
                     kind: (mode >> 12) & 7,
                     signed: mode & 0x200 != 0,
+                    uniform: false,
                     source: match opcode {
                         0x720c => OperandSource::Register,
                         0x7c0c => OperandSource::Uniform,
@@ -989,6 +991,27 @@ impl Instruction {
                     combine: (mode >> 10) & 3,
                     input: ((mode >> 23) & 15) as u8,
                     extended: (mode & 0x100 != 0).then_some(((mode >> 4) & 15) as u8),
+                }
+            }
+            0x728c
+                if mode & !0x000e_0000 == 0x0bf0_5070
+                    && dst == 0
+                    && (src < 64 || src == ZERO_REGISTER)
+                    && (operand < 64 || operand == u32::from(ZERO_REGISTER)) =>
+            {
+                // Blackwell can encode URZ as 0xff in either uniform operand.
+                let register_mask = UNIFORM_ZERO_REGISTER as u8;
+                Self::Compare {
+                    left: src & register_mask,
+                    right: operand & u32::from(register_mask),
+                    target: ((mode >> 17) & 7) as usize,
+                    kind: (mode >> 12) & 7,
+                    signed: false,
+                    uniform: true,
+                    source: OperandSource::Uniform,
+                    combine: 0,
+                    input: TRUE_PREDICATE as u8,
+                    extended: None,
                 }
             }
             0x7802 if mode == 0xf00 && src == 0 => Self::MoveImmediate(dst, operand),
