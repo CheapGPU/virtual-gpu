@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
+mod minion_mailbox;
+
 use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
