@@ -65,6 +65,7 @@ pub(crate) struct VirtualDirectory {
     address: Address,
     shift: u8,
     register_mappings: bool,
+    peer_mappings: bool,
 }
 
 impl VirtualDirectory {
@@ -78,6 +79,7 @@ impl VirtualDirectory {
             address,
             shift,
             register_mappings: false,
+            peer_mappings: true,
         }
     }
 
@@ -86,6 +88,7 @@ impl VirtualDirectory {
             address: Address::Video(bar1_directory_base(model)),
             shift: DIRECTORY_SHIFT as u8,
             register_mappings: true,
+            peer_mappings: false,
         }
     }
 
@@ -185,8 +188,9 @@ impl Bar2 {
         Ok(VirtualDirectory {
             address: Self::directory(self.root()?, PAGE)?,
             shift: 47,
-            // R620 maps the GB202, Hopper and Rubin usermode doorbells through BAR2.
-            register_mappings: matches!(self.model, Model::Gb202 | Model::Gh100 | Model::Gr100),
+            // The R620 driver can map the usermode doorbell through BAR2.
+            register_mappings: true,
+            peer_mappings: matches!(self.model, Model::Gb100 | Model::Gb110),
         })
     }
 
@@ -528,7 +532,7 @@ impl Bar2 {
         while shift > 21 {
             let entry = self.read_entry(table.offset(((offset >> shift) & 511) * 8), dma)?;
             if shift == 29 && entry & LEAF != 0 {
-                return Self::page(entry, 1 << 29, directory.register_mappings);
+                return Self::page(entry, 1 << 29, directory);
             }
             table = Self::directory(entry, PAGE)?;
             shift -= if shift == 29 { 8 } else { 9 };
@@ -536,7 +540,7 @@ impl Bar2 {
         let dual = table.offset(((offset >> 21) & 255) * 16);
         let big_directory = self.read_entry(dual, dma)?;
         if big_directory & LEAF != 0 {
-            return Self::page(big_directory, 1 << 21, directory.register_mappings);
+            return Self::page(big_directory, 1 << 21, directory);
         }
 
         let small_directory = self.read_entry(dual.offset(8), dma)?;
@@ -544,14 +548,14 @@ impl Bar2 {
             let small_table = Self::directory(small_directory, PAGE)?;
             let entry = self.read_entry(small_table.offset(((offset >> 12) & 511) * 8), dma)?;
             if entry & LEAF != 0 {
-                return Self::page(entry, PAGE, directory.register_mappings);
+                return Self::page(entry, PAGE, directory);
             }
         }
 
         // A dual PDE can also point to a 64 KiB page table.
         let big_table = Self::directory(big_directory, 256)?;
         let entry = self.read_entry(big_table.offset(((offset >> 16) & 31) * 8), dma)?;
-        Self::page(entry, 1 << 16, directory.register_mappings)
+        Self::page(entry, 1 << 16, directory)
     }
 
     fn read_entry(&self, address: Address, dma: &DmaMappings) -> io::Result<u64> {
@@ -601,7 +605,7 @@ impl Bar2 {
         }
     }
 
-    fn page(entry: u64, size: u64, register_mappings: bool) -> io::Result<Page> {
+    fn page(entry: u64, size: u64, directory: VirtualDirectory) -> io::Result<Page> {
         let address = entry & ADDRESS_MASK & !(PAGE - 1);
         let kind = (entry >> 8) & 0xf;
         if entry & LEAF == 0 || !address.is_multiple_of(size) {
@@ -610,8 +614,8 @@ impl Bar2 {
         let base = match (kind, aperture(entry)) {
             (0 | 6, 0) => Address::Video(address),
             (0 | 6, 2 | 3) => Address::System(address),
-            (MESSAGE_KIND, 2 | 3) if register_mappings => Address::Register(address),
-            (0 | 6, 1) if !register_mappings => Address::Peer {
+            (MESSAGE_KIND, 2 | 3) if directory.register_mappings => Address::Register(address),
+            (0 | 6, 1) if directory.peer_mappings => Address::Peer {
                 id: (entry >> 61) as u8,
                 address,
             },
@@ -695,7 +699,13 @@ mod tests {
 
     #[test]
     fn bar2_routes_the_mapped_user_doorbell() {
-        for model in [Model::Gb202, Model::Gh100, Model::Gr100] {
+        for model in [
+            Model::Gb202,
+            Model::Gb100,
+            Model::Gb110,
+            Model::Gh100,
+            Model::Gr100,
+        ] {
             let framebuffer =
                 File::from(memfd_create("bar2-doorbell", MemfdFlags::CLOEXEC).unwrap());
             framebuffer.set_len(model.framebuffer_bytes()).unwrap();
@@ -708,6 +718,7 @@ mod tests {
                 (0x3000, 0x4002),
                 (0x4008, 0x5002),
                 (0x5000, 0x30000 | (MESSAGE_KIND << 8) | 5),
+                (0x5008, (2 << 61) | 0x6000 | 3),
             ] {
                 aperture
                     .write_framebuffer(address, &entry.to_le_bytes())
@@ -721,6 +732,16 @@ mod tests {
                 "{model:?}",
             );
             assert!(aperture.write(0x94, &token.to_le_bytes(), &dma).is_err());
+            if matches!(model, Model::Gb100 | Model::Gb110) {
+                let directory = aperture.bar2_directory().unwrap();
+                assert_eq!(
+                    aperture.walk(directory, 0x1000, &dma).unwrap().base,
+                    Address::Peer {
+                        id: 2,
+                        address: 0x6000
+                    },
+                );
+            }
         }
     }
 
