@@ -10,8 +10,8 @@ use super::*;
 use crate::gpu::bar2::Bar2;
 use crate::gpu::fsp::gsp::{
     Gsp, COMMAND_QUEUE_HEAD, COMMAND_QUEUE_TAIL, DMA_COHERENT_SYSTEM, GSP_RM_ALLOC,
-    LIBOS_ENTRY_SIZE, NV_OK, RMARGS_ID, RPC_HEADER_VERSION, RPC_SIGNATURE, STATUS_QUEUE_HEAD,
-    STATUS_QUEUE_TAIL,
+    LIBOS_ENTRY_SIZE, NV_ERR_BUFFER_TOO_SMALL, NV_OK, RMARGS_ID, RPC_HEADER_VERSION, RPC_SIGNATURE,
+    STATUS_QUEUE_HEAD, STATUS_QUEUE_TAIL,
 };
 
 const BASE: u64 = 0x1_0040_0000;
@@ -109,16 +109,9 @@ impl RubinGuest {
         assert!(self.gsp.write(COMMAND_QUEUE_HEAD, head, &self.dma));
     }
 
-    fn allocate(&mut self, parent: u32, handle: u32, class: u32, param_size: u32) {
-        let mut body = [0; 32];
-        put_word(&mut body, 0, CLIENT);
-        put_word(&mut body, 4, parent);
-        put_word(&mut body, 8, handle);
-        put_word(&mut body, 12, class);
-        put_word(&mut body, 20, param_size);
-        // Allocation parameters are zeroed and follow the declared RPC in page padding.
-        let sequence = self.gsp.read(COMMAND_QUEUE_TAIL).unwrap();
-        let head = self.write_command(sequence, &rpc_record(GSP_RM_ALLOC, sequence, &body));
+    fn submit_with_reply(&mut self, record: &[u8]) -> Packet {
+        let start = self.gsp.read(COMMAND_QUEUE_TAIL).unwrap();
+        let head = self.write_command(start, record);
         let status_start = self.gsp.read(STATUS_QUEUE_HEAD).unwrap();
         self.ring_doorbell(head);
         assert_eq!(self.gsp.read(COMMAND_QUEUE_TAIL), Some(head));
@@ -130,12 +123,26 @@ impl RubinGuest {
             status_start + 1,
         )
         .unwrap();
-        assert_eq!(word(&reply.payload, 12), GSP_RM_ALLOC);
-        assert_eq!(word(&reply.payload, 16), NV_OK);
-        assert_eq!(word(&reply.payload, RPC_HEADER_SIZE + 16), NV_OK);
         assert!(self
             .gsp
             .write(STATUS_QUEUE_TAIL, status_start + 1, &self.dma));
+        reply
+    }
+
+    fn allocate(&mut self, parent: u32, handle: u32, class: u32, param_size: u32) {
+        let mut body = [0; 32];
+        put_word(&mut body, 0, CLIENT);
+        put_word(&mut body, 4, parent);
+        put_word(&mut body, 8, handle);
+        put_word(&mut body, 12, class);
+        put_word(&mut body, 20, param_size);
+        // Allocation parameters are zeroed and follow the declared RPC in page padding.
+        let sequence = self.gsp.read(COMMAND_QUEUE_TAIL).unwrap();
+        let reply = self.submit_with_reply(&rpc_record(GSP_RM_ALLOC, sequence, &body));
+        assert_eq!(reply.kind, RM_RPC);
+        assert_eq!(word(&reply.payload, 12), GSP_RM_ALLOC);
+        assert_eq!(word(&reply.payload, 16), NV_OK);
+        assert_eq!(word(&reply.payload, RPC_HEADER_SIZE + 16), NV_OK);
     }
 }
 
@@ -149,6 +156,77 @@ fn rpc_record(function: u32, sequence: u32, body: &[u8]) -> Vec<u8> {
     put_word(&mut payload, RPC_SEQUENCE - RPC_OFFSET, sequence);
     payload[RPC_HEADER_SIZE..].copy_from_slice(body);
     frame(RM_RPC, &payload)
+}
+
+fn gmc_record(command: u32, token: u64, reply_capacity: u32, body: &[u8]) -> Vec<u8> {
+    let mut request = vec![0; GMC_HEADER + body.len()];
+    put_word(&mut request, 0, command);
+    put_word(&mut request, 4, body.len() as u32);
+    request[8..16].copy_from_slice(&token.to_le_bytes());
+    put_word(&mut request, 16, reply_capacity);
+    request[GMC_HEADER..].copy_from_slice(body);
+    frame(GMCAPI, &request)
+}
+
+#[test]
+fn gr100_init_preserves_system_info_until_the_guest_provides_enough_reply_space() {
+    let mut guest = RubinGuest::boot();
+    let system_info = StaticInfo {
+        pci_address: 0x0100,
+        bar_offsets: [0xc100_0000, 0x8_0000_0000, 0x8_1000_0000],
+    };
+    let mut properties = Vec::new();
+    for (bar, address) in system_info.bar_offsets.into_iter().enumerate() {
+        key64(&mut properties, 0x1010 + bar as u16, 0, address);
+    }
+    key64(&mut properties, 0x1020, 0, system_info.pci_address);
+    let config = static_config(&system_info, Model::Gr100);
+    let capacity = config.len() as u32;
+
+    let too_small = guest.submit_with_reply(&gmc_record(GSP_INIT, 41, capacity - 1, &properties));
+    assert_eq!(too_small.kind, GMCAPI);
+    assert_eq!(too_small.length, GMC_HEADER);
+    assert_eq!(word(&too_small.payload, 0), GSP_INIT | RESPONSE);
+    assert_eq!(word(&too_small.payload, 4), 0);
+    assert_eq!(double_word(&too_small.payload, 8), 41);
+    assert_eq!(word(&too_small.payload, 16), NV_ERR_BUFFER_TOO_SMALL);
+    assert_eq!(guest.gsp.static_info.pci_address, 0);
+    assert_eq!(guest.gsp.static_info.bar_offsets, [0; 3]);
+
+    let ready = guest.submit_with_reply(&gmc_record(GSP_INIT, 42, capacity, &properties));
+    assert_eq!(ready.kind, GMCAPI);
+    assert_eq!(word(&ready.payload, 0), GSP_INIT | RESPONSE);
+    assert_eq!(word(&ready.payload, 4), capacity);
+    assert_eq!(double_word(&ready.payload, 8), 42);
+    assert_eq!(word(&ready.payload, 16), NV_OK);
+    assert_eq!(&ready.payload[GMC_HEADER..ready.length], config);
+    assert_eq!(guest.gsp.static_info.pci_address, system_info.pci_address);
+    assert_eq!(guest.gsp.static_info.bar_offsets, system_info.bar_offsets);
+}
+
+#[test]
+fn gr100_suspend_consumes_the_command_and_stops_servicing_the_ring() {
+    let mut guest = RubinGuest::boot();
+    let init = gmc_record(GSP_INIT, 1, PAGE as u32, &[]);
+    let ready = guest.submit_with_reply(&init);
+    assert_eq!(ready.kind, GMCAPI);
+    assert_eq!(word(&ready.payload, 16), NV_OK);
+    assert!(guest.gsp.is_running());
+    let start = guest.gsp.read(COMMAND_QUEUE_TAIL).unwrap();
+    let status_head = guest.gsp.read(STATUS_QUEUE_HEAD).unwrap();
+
+    let suspend = gmc_record(GSP_SUSPEND, 2, 0, &(1u64 << 3).to_le_bytes()); // Fast unload.
+    let after_suspend = guest.write_command(start, &suspend);
+    let head = guest.write_command(after_suspend, &gmc_record(GSP_INIT, 3, PAGE as u32, &[]));
+    guest.ring_doorbell(head);
+    assert_eq!(guest.gsp.read(COMMAND_QUEUE_TAIL), Some(after_suspend));
+    assert_eq!(guest.gsp.read(STATUS_QUEUE_HEAD), Some(status_head));
+    assert!(!guest.gsp.is_running());
+
+    guest.ring_doorbell(head);
+    assert_eq!(guest.gsp.read(COMMAND_QUEUE_HEAD), Some(head));
+    assert_eq!(guest.gsp.read(COMMAND_QUEUE_TAIL), Some(after_suspend));
+    assert_eq!(guest.gsp.read(STATUS_QUEUE_HEAD), Some(status_head));
 }
 
 #[test]
