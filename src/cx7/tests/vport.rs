@@ -21,21 +21,25 @@ fn initialized_hca() -> CommandQueue {
     queue
 }
 
+fn submit_local_mad(queue: &mut CommandQueue, mad: &[u8; MAD_SIZE]) -> Vec<u8> {
+    let mut inline_args = [0; 8];
+    inline_args[3] = 1; // Local port number at input byte 11.
+    queue.submit_with_inline(
+        MAD_IFC,
+        0,
+        inline_args,
+        mad,
+        (INLINE_BYTES + MAD_SIZE) as u32,
+    )
+}
+
 fn write_smp(queue: &mut CommandQueue, attribute: u16, modifier: u32, data: &[u8; 64]) -> u8 {
     let mut mad = [0; MAD_SIZE];
     mad[..4].copy_from_slice(&[1, 1, 1, 2]); // LID-routed SMP Set.
     mad[16..18].copy_from_slice(&attribute.to_be_bytes());
     mad[20..24].copy_from_slice(&modifier.to_be_bytes());
     mad[64..128].copy_from_slice(data);
-    let mut inline_args = [0; 8];
-    inline_args[3] = 1; // Local port number at input byte 11.
-    let reply = queue.submit_with_inline(
-        MAD_IFC,
-        0,
-        inline_args,
-        &mad,
-        (INLINE_BYTES + MAD_SIZE) as u32,
-    );
+    let reply = submit_local_mad(queue, &mad);
     assert_eq!(reply[0], 0);
     let smp_reply = &reply[INLINE_BYTES..];
     assert_eq!(smp_reply[3], 0x81);
@@ -52,6 +56,31 @@ fn query_pkey(queue: &mut CommandQueue, index: u16) -> Vec<u8> {
         &[],
         (INLINE_BYTES + 4) as u32,
     )
+}
+
+#[test]
+fn mad_ifc_reports_local_performance_class_port_info() {
+    let mut queue = initialized_hca();
+    let transaction_id = 0x0123_4567_89ab_cdefu64.to_be_bytes();
+    let mut mad = [0; MAD_SIZE];
+    mad[..4].copy_from_slice(&[1, 4, 1, 1]); // Performance management GET.
+    mad[8..16].copy_from_slice(&transaction_id);
+    mad[16..18].copy_from_slice(&1u16.to_be_bytes()); // ClassPortInfo attribute.
+
+    let reply = submit_local_mad(&mut queue, &mad);
+    assert_eq!(reply[0], 0);
+    let response = &reply[INLINE_BYTES..];
+    assert_eq!(response[..6], [1, 4, 1, 0x81, 0, 0]); // Successful GET response.
+    assert_eq!(response[8..16], transaction_id);
+    assert_eq!(response[16..18], mad[16..18]);
+
+    // The performance MAD carries ClassPortInfo data after 64 bytes.
+    let info = &response[64..];
+    assert_eq!(info[..2], [1, 1]); // Base and class versions.
+    assert_eq!(info[2..4], [0; 2]); // Capability mask.
+    let capabilities_and_response_time = u32::from_be_bytes(info[4..8].try_into().unwrap());
+    assert_eq!(capabilities_and_response_time >> 5, 0); // Second capability mask.
+    assert_eq!(info[8..40], [0; 32]); // Redirect address and keys.
 }
 
 #[test]
