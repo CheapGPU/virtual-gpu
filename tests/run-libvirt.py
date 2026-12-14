@@ -128,7 +128,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
     # the existing time for VM setup and shutdown (#56).
     extended_nccl = hgx is not None and nccl_ranks > 2
     if hgx is not None:
-        extra_files = (*driver_and_cuda, "nvidia-nccl-guest.py", "install-nvlsm-guest.sh")
+        extra_files = (*driver_and_cuda, "nccl-packages.sh", "nvidia-nccl-guest.py", "install-nvlsm-guest.sh")
         nccl_seconds = 1200 if extended_nccl else 600
         prepare_disks(
             work, image, "nvidia-fabric-guest.sh",

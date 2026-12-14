@@ -153,6 +153,15 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
 
 
 class TestUpstreamCudaInputs(unittest.TestCase):
+    def test_builder_validates_target_independently_of_guest_driver_branch(self):
+        env = {name: value for name, value in os.environ.items() if name != "NVIDIA_DRIVER_BRANCH"}
+        result = subprocess.run(
+            [str(ROOT / "scripts/build-upstream-cuda-tests.sh"), "unused", "invalid"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("Unsupported CUDA sample target: invalid", result.stderr)
+
     def validate(self, model, profile, *names, suite=False):
         command = [sys.executable, str(ROOT / "tests/run-libvirt.py"), "--validate-only",
                    "--profile", profile, "--model", model]

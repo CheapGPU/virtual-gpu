@@ -3,6 +3,7 @@ set -eu
 
 export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 . /root/nvidia-packages-guest.sh
+. /root/nccl-packages.sh
 model=$1
 
 apt-get update -q
