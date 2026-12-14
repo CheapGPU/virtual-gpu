@@ -50,7 +50,7 @@ class TestActionInputs(unittest.TestCase):
 
 
 class TestFailureSummary(unittest.TestCase):
-    def report(self, transcript, *, profile="driver", model="hgx-b200", error=None):
+    def report(self, transcript, *, profile="driver", model="hgx-b200", error=None, upstream=()):
         error = error or RuntimeError("guest test failed")
 
         def fail(work, *_):
@@ -70,6 +70,10 @@ class TestFailureSummary(unittest.TestCase):
                     "--profile", profile, "--model", model]
             if model.startswith("hgx-"):
                 argv.extend(("--nccl-ranks", "8"))
+            for name in upstream:
+                test = root / name
+                test.touch(mode=0o755)
+                argv.extend(("--upstream-cuda-test", str(test)))
             stderr = io.StringIO()
             with (
                 patch.object(runner, "ROOT", root),
@@ -107,6 +111,14 @@ class TestFailureSummary(unittest.TestCase):
         self.assertIn("CUDA vector addition verified", report)
         self.assertIn("Guest exit code `1`", report)
 
+    def test_failure_summary_lists_the_selected_upstream_tests(self):
+        report = self.report(
+            "UPSTREAM_CUDA_TEST_START=deviceQuery\nUPSTREAM_CUDA_TEST_START=vectorAdd\n"
+            "GPU_VFIO_TEST_RESULT=1\n",
+            model="gh100", upstream=("deviceQuery", "vectorAdd"),
+        )
+        self.assertIn("Upstream CUDA tests `deviceQuery`, `vectorAdd`", report)
+
     def test_nested_exit_and_host_timeout_have_separate_results(self):
         report = self.report(
             "[   10.110] cloud-init[12]: [ 4.200] cloud-init[20]: GPU_NESTED_CUDA_RESULT=137\n",
@@ -120,6 +132,13 @@ class TestFailureSummary(unittest.TestCase):
 
 
 class TestUpstreamCudaInputs(unittest.TestCase):
+    def validate(self, model, profile, *names):
+        command = [sys.executable, str(ROOT / "tests/run-libvirt.py"), "--validate-only",
+                   "--profile", profile, "--model", model]
+        for name in names:
+            command.extend(("--upstream-cuda-test", name))
+        return subprocess.run(command, capture_output=True, text=True)
+
     def test_upstream_test_requires_its_stock_driver_model(self):
         for name, profile, model, status in (
             ("deviceQuery", "driver", "gh100", 0),
@@ -130,12 +149,19 @@ class TestUpstreamCudaInputs(unittest.TestCase):
             ("device-query", "driver", "gh100", 2),
         ):
             with self.subTest(name=name, profile=profile, model=model):
-                result = subprocess.run(
-                    [sys.executable, str(ROOT / "tests/run-libvirt.py"), "--validate-only",
-                     "--upstream-cuda-test", name, "--profile", profile, "--model", model],
-                    capture_output=True, text=True,
-                )
+                result = self.validate(model, profile, name)
                 self.assertEqual(result.returncode, status, result.stderr)
+
+    def test_repeated_options_validate_every_executable(self):
+        result = self.validate("gh100", "driver", "deviceQuery", "vectorAdd")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        incompatible = self.validate("gh100", "driver", "deviceQuery", "all_reduce_perf")
+        self.assertEqual(incompatible.returncode, 2)
+        self.assertIn("all_reduce_perf requires", incompatible.stderr)
+        duplicate = self.validate("gh100", "driver", "deviceQuery", "other/deviceQuery")
+        self.assertEqual(duplicate.returncode, 2)
+        self.assertIn("specify each upstream CUDA test at most once", duplicate.stderr)
 
 
 if __name__ == "__main__":

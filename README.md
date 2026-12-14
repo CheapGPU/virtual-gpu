@@ -85,10 +85,14 @@ Use `--vendor`, `--device`, and `--class-code` with that fixture.
 
 ### Run NVIDIA's upstream CUDA tests
 
-Use `--upstream-cuda-test` with a built NVIDIA test executable. The harness
-runs it after the regular stock-driver checks in the same guest and reports
-failures from either test. These cases are opt-in while we qualify upstream
-runtime and kernel coverage.
+Pull request CI runs `deviceQuery` and `vectorAdd` on H100 and RTX 5090.
+It also runs the two-rank `all_reduce_perf` check on HGX H100. Look for the
+`Upstream CUDA` checks on your pull request. Documentation-only changes skip
+these checks.
+
+For a local run, use `--upstream-cuda-test` with a built NVIDIA test executable.
+Repeat the option to run multiple tests in one guest after the regular
+stock-driver checks. The harness fails if any check fails.
 
 - Build `deviceQuery` and `vectorAdd` from [CUDA Samples v13.0][cuda-samples]
   with CUDA Toolkit 13.0.3 in a supported build environment such as Ubuntu
@@ -98,15 +102,16 @@ runtime and kernel coverage.
   Toolkit and the NCCL 2.32.7 headers. Link the CUDA Runtime statically and
   NCCL dynamically so the executable uses the guest's pinned NCCL package.
 
-Pass the executable's absolute path with its original basename.
+On an Ubuntu 24.04 amd64 host, run
+`scripts/build-upstream-cuda-tests.sh build/upstream-cuda` to build the same
+executables as CI. Pass each executable's absolute path with its original basename.
 
 ```sh
 scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gh100 \
-  --upstream-cuda-test /path/to/deviceQuery
-scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gh100 \
-  --upstream-cuda-test /path/to/vectorAdd
+  --upstream-cuda-test "$PWD/build/upstream-cuda/deviceQuery" \
+  --upstream-cuda-test "$PWD/build/upstream-cuda/vectorAdd"
 scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model hgx-h100 --nccl-ranks 2 \
-  --upstream-cuda-test /path/to/all_reduce_perf
+  --upstream-cuda-test "$PWD/build/upstream-cuda/all_reduce_perf"
 ```
 
 The harness uses each executable's exit status for its result. It also checks

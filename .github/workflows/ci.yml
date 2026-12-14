@@ -156,26 +156,9 @@ jobs:
         if: env.RUN_GPU_ACCEPTANCE == 'true'
         with:
           persist-credentials: false
-      - name: Install dependencies
+      - name: Install QEMU dependencies and enable KVM
         if: env.RUN_GPU_ACCEPTANCE == 'true'
-        run: |
-          # Match the guest's Ubuntu archive on this disposable hosted runner.
-          sudo sed -i 's|^URIs: .*|URIs: https://azure.archive.ubuntu.com/ubuntu|' \
-            /etc/apt/sources.list.d/ubuntu.sources
-          grep -qx 'URIs: https://azure.archive.ubuntu.com/ubuntu' /etc/apt/sources.list.d/ubuntu.sources
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential curl python3 \
-            qemu-system-x86 qemu-utils xorriso
-      - name: Enable KVM access for the runner user
-        if: env.RUN_GPU_ACCEPTANCE == 'true'
-        run: |
-          test -c /dev/kvm
-          # Keep access when udev updates the device between the two scenarios.
-          printf 'SUBSYSTEM=="misc", KERNEL=="kvm", GROUP:="%s", MODE:="0660"\n' "$(id -gn)" \
-            | sudo tee /etc/udev/rules.d/99-virtual-gpu-kvm.rules >/dev/null
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --action=change --settle /sys/class/misc/kvm
-          test -r /dev/kvm && test -w /dev/kvm
+        run: sh .github/setup-qemu-runner.sh
       - name: Enable QEMU acceptance coverage
         if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.coverage_source
         run: |
@@ -262,3 +245,59 @@ jobs:
           name: qemu-coverage-${{ matrix.model }}
           path: build/qemu-coverage/
           if-no-files-found: error
+
+  build-upstream-cuda-tests:
+    name: Build upstream CUDA tests
+    needs: rust-quality
+    if: github.event_name == 'pull_request' && needs.rust-quality.outputs.docs-only != 'true'
+    # CUDA Toolkit 13.0.3 supports Ubuntu 24.04 and its GCC/glibc toolchain.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the NVIDIA test executables
+        run: scripts/build-upstream-cuda-tests.sh build/upstream-cuda
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: upstream-cuda-tests
+          path: build/upstream-cuda/
+          if-no-files-found: error
+
+  upstream-cuda:
+    name: Upstream CUDA (${{ matrix.model }})
+    needs: build-upstream-cuda-tests
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [gh100, gb202, hgx-h100]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: upstream-cuda-tests
+          path: build/upstream-cuda
+      - name: Install QEMU dependencies and enable KVM
+        run: sh .github/setup-qemu-runner.sh
+      - name: Build virtual GPU
+        run: scripts/build.sh
+      - name: Run NVIDIA's upstream CUDA tests
+        env:
+          GPU_MODEL: ${{ matrix.model }}
+        run: |
+          bin="$PWD/build/upstream-cuda"
+          # Artifact extraction resets executable permissions.
+          chmod +x "$bin/deviceQuery" "$bin/vectorAdd" "$bin/all_reduce_perf"
+          case "$GPU_MODEL" in
+            gh100|gb202)
+              set -- --upstream-cuda-test "$bin/deviceQuery" --upstream-cuda-test "$bin/vectorAdd"
+              ;;
+            hgx-h100)
+              set -- --nccl-ranks 2 --upstream-cuda-test "$bin/all_reduce_perf"
+              ;;
+            *) exit 2 ;;
+          esac
+          scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" "$@"
