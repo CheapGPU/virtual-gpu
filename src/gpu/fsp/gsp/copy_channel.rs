@@ -64,11 +64,8 @@ pub(super) fn engine_type(params: &[u8]) -> u32 {
 
 pub(super) fn channel_count(model: Model, runlist: u32) -> u32 {
     match runlist {
-        super::rm_alloc::GRAPHICS_RUNLIST_ID if model.has_compute_channels() => {
-            COMPUTE_CHANNEL_COUNT
-        }
-        // The driver allocates copy channels for both UVM and CUDA contexts.
-        RUNLIST_ID if model.has_compute_channels() && model != Model::Gr100 => {
+        // The driver allocates channels for both UVM and CUDA contexts.
+        super::rm_alloc::GRAPHICS_RUNLIST_ID | RUNLIST_ID if model.has_compute_channels() => {
             COMPUTE_CHANNEL_COUNT
         }
         _ => BOOT_CHANNEL_COUNT,

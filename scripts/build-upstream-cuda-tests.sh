@@ -15,25 +15,11 @@ trap 'rm -rf -- "$work"' EXIT
 
 . "$root/scripts/cuda-toolkit.sh"
 cuda="$work/cuda"
+extract_cuda_toolkit "$cuda" "$work" "${model:-standard}"
 
 if [ "$model" = gr100 ]; then
-    # CUDA Toolkit 13.5.1 supplies the Rubin sm_107 compiler.
-    cuda_archive=https://developer.download.nvidia.com/compute/cuda/redist
-    mkdir "$cuda"
-    while read -r component version checksum; do
-        archive="$component-linux-x86_64-$version-archive.tar.xz"
-        download "$cuda_archive/$component/linux-x86_64/$archive" "$checksum" "$work/$archive"
-        tar -xf "$work/$archive" --strip-components=1 -C "$cuda"
-    done <<'EOF'
-cccl 13.3.5.0.6 5139f641e72df6b0c64ee9e68cabaeafa9a5e36a4b1f7d370a1dc0dac62dd72f
-cuda_crt 13.5.79 4112b29757a19e88b2a3e580575f067b16e2699d331b4323967ee1951bc7be5c
-cuda_cudart 13.5.76 f1d6e5fa74d91c7c18ebeeb13d0067530ad288b6b173b643167a97b8870a3826
-cuda_nvcc 13.5.79 76d11137cd996c32fbc81e6100625767101d6134a7f0a8d53ed6cbe8cb92b98d
-libnvvm 13.5.79 00f710d7596767458b8fb40ed184d7649ec6861e88666cd96288b5daa46ec130
-EOF
     set -- -gencode arch=compute_107,code=sm_107
 else
-    extract_cuda_toolkit "$cuda" "$work"
     set -- -gencode arch=compute_90,code=sm_90 -gencode arch=compute_100,code=sm_100 \
         -gencode arch=compute_103,code=sm_103 -gencode arch=compute_120,code=sm_120
 fi
