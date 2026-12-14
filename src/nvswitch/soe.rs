@@ -290,6 +290,8 @@ fn invalid(message: &'static str) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    mod bios;
+
     use std::fs::File;
 
     use rustix::fs::{memfd_create, MemfdFlags};
