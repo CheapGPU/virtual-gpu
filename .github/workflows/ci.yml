@@ -1,9 +1,8 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
+  # Main requires the merge queue, which validates the commit before it lands.
   merge_group:
     branches: [main]
   workflow_dispatch:
@@ -31,7 +30,7 @@ jobs:
       - name: Determine GPU acceptance scope
         id: scope
         env:
-          CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: |
           python3 - <<'PY'
           import os
