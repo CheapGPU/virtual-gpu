@@ -74,20 +74,38 @@ impl GuestQueue {
         self.gsp.service_commands(&self.dma).unwrap();
 
         let next_slot = (status_slot + 1) % 2;
+        assert_eq!(self.status_write_index(), next_slot);
+        let reply = self.read_status_slot(status_slot);
+        self.status_slot = next_slot;
+        reply
+    }
+
+    pub(super) fn assert_status_backpressure(&mut self, unread: &[u8; PAGE]) {
+        let write_slot = self.status_slot;
+        let unread_slot = (write_slot + 1) % 2;
+        assert_eq!(self.status_write_index(), write_slot);
+        assert_eq!(&self.read_status_slot(unread_slot), unread);
+
+        // Poll GSP without advancing the guest's status consumer.
+        let error = self.gsp.service_commands(&self.dma).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+        assert_eq!(self.status_write_index(), write_slot);
+        assert_eq!(&self.read_status_slot(unread_slot), unread);
+    }
+
+    fn status_write_index(&self) -> u32 {
         let mut write_index = [0; 4];
         self.file
             .read_exact_at(&mut write_index, (STATUS + TX_WRITE_INDEX) as u64)
             .unwrap();
-        assert_eq!(u32::from_le_bytes(write_index), next_slot);
+        u32::from_le_bytes(write_index)
+    }
 
+    fn read_status_slot(&self, slot: u32) -> [u8; PAGE] {
         let mut reply = [0; PAGE];
         self.file
-            .read_exact_at(
-                &mut reply,
-                (STATUS + (1 + status_slot as usize) * PAGE) as u64,
-            )
+            .read_exact_at(&mut reply, (STATUS + (1 + slot as usize) * PAGE) as u64)
             .unwrap();
-        self.status_slot = next_slot;
         reply
     }
 
