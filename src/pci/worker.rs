@@ -61,10 +61,9 @@ impl Endpoint {
             if state.stopping {
                 return;
             }
-            if state.step_gpu_work() {
-                drop(state);
-                thread::yield_now();
-            } else {
+            // Each bounded slice releases the lock. A pending VFIO request
+            // blocks the next slice through the wait predicate above.
+            if !state.step_gpu_work() {
                 // A GPU or an mmap writer on another endpoint may satisfy an
                 // acquire without a request on this endpoint's socket.
                 let (state, _) = self
