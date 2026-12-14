@@ -181,7 +181,7 @@ impl Grid {
             };
             let atomic = matches!(decoded.instruction, Instruction::ReduceAdd64 { .. });
             if atomic
-                && !self.writes.pages.is_empty()
+                && !self.writes.page_slots.is_empty()
                 && self
                     .cta
                     .predicated_lanes(dispatch, decoded.predicate, decoded.inverted)
@@ -436,12 +436,14 @@ impl Grid {
                 inverted,
             });
         }
-        let instruction = Instruction::decode(low, high).inspect_err(|error| {
-            log::debug!(
-                "Shader instruction at offset {:#x} was rejected: {error}",
-                (pc as i128 - self.entry as i128) * i128::from(INSTRUCTION_BYTES)
-            );
-        })?;
+        let instruction = Instruction::decode(low, high)
+            .inspect_err(|error| {
+                log::debug!(
+                    "Shader instruction at offset {:#x} was rejected: {error}",
+                    (pc as i128 - self.entry as i128) * i128::from(INSTRUCTION_BYTES)
+                );
+            })?
+            .resolve_constant_load(&self.constants);
         match entry_index {
             Some(offset) => {
                 self.entry_instructions[offset] = Some(CachedInstruction::Decoded(instruction))
@@ -469,7 +471,11 @@ impl Grid {
 
 #[derive(Default)]
 struct StagedWrites {
-    pages: BTreeMap<u64, Box<DirtyPage>>,
+    // Ordered addresses drive validation and publication. Slot indices stay
+    // valid as staging storage grows, so consecutive stores can reuse a slot.
+    page_slots: BTreeMap<u64, usize>,
+    pages: Vec<Option<Box<DirtyPage>>>,
+    last_staged: Option<(u64, usize)>,
     checked_through: Option<(u64, usize)>,
     mixed_pages: usize,
 }
@@ -516,19 +522,28 @@ impl StagedWrites {
 
     fn read(&self, address: u64) -> Option<(u32, u8)> {
         let (base, index) = Self::split(address);
-        let page = self.pages.get(&base)?;
+        let page = self.page(base)?;
         let valid = page.valid_halves(index);
         (valid != 0).then(|| (page.word(index), valid))
     }
 
     fn overlaps(&self, page: u64, mut words: std::ops::RangeInclusive<usize>) -> bool {
-        self.pages
-            .get(&page)
+        self.page(page)
             .is_some_and(|writes| words.any(|word| writes.valid_halves(word) != 0))
     }
 
-    fn stage(&mut self, address: u64, value: u32) -> io::Result<()> {
-        self.stage_word(address, value, 3)
+    fn page(&self, base: u64) -> Option<&DirtyPage> {
+        let slot = match self.last_staged {
+            Some((last, slot)) if last == base => slot,
+            _ => *self.page_slots.get(&base)?,
+        };
+        self.pages[slot].as_deref()
+    }
+
+    fn stage(&mut self, address: u64, values: &[u32]) -> io::Result<()> {
+        // A full word sets both halfword bits. Naturally aligned stores of
+        // one, two, or four words fit in a single dirty mask.
+        self.stage_words(address, values, (1 << (values.len() * 2)) - 1)
     }
 
     fn stage_half(&mut self, address: u64, value: u16) -> io::Result<()> {
@@ -536,26 +551,38 @@ impl StagedWrites {
         let shift = if high { 16 } else { 0 };
         let previous = self.read(address).map_or(0, |(word, _)| word);
         let value = (previous & !(0xffff << shift)) | (u32::from(value) << shift);
-        self.stage_word(address, value, if high { 2 } else { 1 })
+        self.stage_words(address, &[value], if high { 2 } else { 1 })
     }
 
-    fn stage_word(&mut self, address: u64, value: u32, valid: u64) -> io::Result<()> {
+    fn stage_words(&mut self, address: u64, values: &[u32], valid: u64) -> io::Result<()> {
         let (base, index) = Self::split(address);
-        let page_limit = self.pages.len() >= MAX_STAGED_PAGES;
-        let page = match self.pages.entry(base) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(_) if page_limit => {
-                return Err(invalid("shader writes exceed the staging limit"));
-            }
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(Box::new(DirtyPage {
-                    words: DirtyWords::Uniform(value),
-                    dirty: [0; HALFWORDS_PER_PAGE / 64],
-                }))
+        debug_assert!(matches!(values.len(), 1 | 2 | 4) && index.is_multiple_of(values.len()));
+        let slot = match self.last_staged {
+            Some((last, slot)) if last == base => slot,
+            _ => {
+                let page_limit = self.page_slots.len() >= MAX_STAGED_PAGES;
+                let slot = match self.page_slots.entry(base) {
+                    std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::btree_map::Entry::Vacant(_) if page_limit => {
+                        return Err(invalid("shader writes exceed the staging limit"));
+                    }
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let slot = self.pages.len();
+                        self.pages.push(Some(Box::new(DirtyPage {
+                            words: DirtyWords::Uniform(values[0]),
+                            dirty: [0; HALFWORDS_PER_PAGE / 64],
+                        })));
+                        entry.insert(slot);
+                        slot
+                    }
+                };
+                self.last_staged = Some((base, slot));
+                slot
             }
         };
+        let page = self.pages[slot].as_deref_mut().unwrap();
         if let DirtyWords::Uniform(previous) = page.words {
-            if previous != value {
+            if values.iter().any(|&value| value != previous) {
                 if self.mixed_pages >= MAX_MIXED_PAGES {
                     return Err(invalid("shader writes exceed the mixed staging limit"));
                 }
@@ -564,7 +591,7 @@ impl StagedWrites {
             }
         }
         if let DirtyWords::Mixed(words) = &mut page.words {
-            words[index] = value;
+            words[index..index + values.len()].copy_from_slice(values);
         }
         let half = index * 2;
         page.dirty[half / 64] |= valid << (half % 64);
@@ -573,24 +600,26 @@ impl StagedWrites {
 
     fn validate(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
         while *budget != 0 {
-            let (base, page, cursor) = match self.checked_through {
+            let (base, slot, cursor) = match self.checked_through {
                 Some((base, cursor)) if cursor < HALFWORDS_PER_PAGE => {
-                    (base, &self.pages[&base], cursor)
+                    (base, self.page_slots[&base], cursor)
                 }
                 Some((base, _)) => {
-                    let Some((&base, page)) = self.pages.range((Excluded(base), Unbounded)).next()
+                    let Some((&base, &slot)) =
+                        self.page_slots.range((Excluded(base), Unbounded)).next()
                     else {
                         return Ok(true);
                     };
-                    (base, page, 0)
+                    (base, slot, 0)
                 }
                 None => {
-                    let Some((&base, page)) = self.pages.first_key_value() else {
+                    let Some((&base, &slot)) = self.page_slots.first_key_value() else {
                         return Ok(true);
                     };
-                    (base, page, 0)
+                    (base, slot, 0)
                 }
             };
+            let page = self.pages[slot].as_deref().unwrap();
             let Some(start) = (cursor..HALFWORDS_PER_PAGE).find(|&index| page.is_dirty_half(index))
             else {
                 self.checked_through = Some((base, HALFWORDS_PER_PAGE));
@@ -608,13 +637,15 @@ impl StagedWrites {
     }
 
     fn publish(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
+        self.last_staged = None;
         let mut bytes = [0; STAGING_PAGE_BYTES];
         while *budget != 0 {
-            let Some(mut entry) = self.pages.first_entry() else {
+            let Some(entry) = self.page_slots.first_entry() else {
                 break;
             };
             let base = *entry.key();
-            let page = entry.get_mut();
+            let slot = *entry.get();
+            let page = self.pages[slot].as_deref_mut().unwrap();
             let first = page.first_dirty_half().unwrap();
             let halves = (first..HALFWORDS_PER_PAGE)
                 .take(budget.saturating_mul(2))
@@ -635,13 +666,15 @@ impl StagedWrites {
             *budget -= halves.div_ceil(2);
             if page.first_dirty_half().is_none() {
                 entry.remove();
+                self.pages[slot] = None;
             }
         }
-        if self.pages.is_empty() {
+        if self.page_slots.is_empty() {
+            self.pages.clear();
             self.checked_through = None;
             self.mixed_pages = 0;
         }
-        Ok(self.pages.is_empty())
+        Ok(self.page_slots.is_empty())
     }
 }
 
@@ -679,6 +712,46 @@ fn constant_value(constant: &[u8], offset: u32, width: usize) -> io::Result<u64>
     let mut value = [0; 8];
     value[..width].copy_from_slice(bytes);
     Ok(u64::from_le_bytes(value))
+}
+
+impl Decoded {
+    fn resolve_constant_load(mut self, constants: &[u8]) -> Self {
+        let Instruction::LoadConstant {
+            dst,
+            offset,
+            index: ZERO_REGISTER,
+            width,
+            uniform,
+        } = self.instruction
+        else {
+            return self;
+        };
+        let count = width / size_of::<u32>();
+        let start = usize::from(dst);
+        let registers = if uniform { 64 } else { 256 };
+        // The constant buffer is fixed for the grid. Leave invalid operands
+        // on the checked instruction so only an executing lane rejects them.
+        if !start.is_multiple_of(count) || start + count > registers {
+            return self;
+        }
+        let Ok(bytes) = constant_bytes(constants, offset, width) else {
+            return self;
+        };
+        let mut values = [0; 4];
+        for (value, bytes) in values.iter_mut().zip(bytes.chunks_exact(size_of::<u32>())) {
+            *value = u32::from_le_bytes(bytes.try_into().unwrap());
+        }
+        let pair = [values[0], values[1]];
+        self.instruction = match (count, uniform) {
+            (1, true) => Instruction::MoveUniformImmediate(dst, values[0]),
+            (1, false) => Instruction::MoveImmediate(dst, values[0]),
+            (2, true) => Instruction::MoveUniformImmediatePair(dst, pair),
+            (2, false) => Instruction::MoveImmediatePair(dst, pair),
+            (4, true) => Instruction::MoveUniformImmediateQuad(dst, values),
+            _ => return self,
+        };
+        self
+    }
 }
 
 fn pair(registers: &[u32], index: u8) -> io::Result<u64> {
@@ -1139,6 +1212,14 @@ impl Lane {
                 registers[usize::from(dst)] = 0;
             }
             Instruction::MoveUniformImmediate(dst, value) => uniform[usize::from(dst)] = value,
+            Instruction::MoveUniformImmediatePair(dst, values) => {
+                let start = usize::from(dst);
+                uniform[start..start + 2].copy_from_slice(&values);
+            }
+            Instruction::MoveUniformImmediateQuad(dst, values) => {
+                let start = usize::from(dst);
+                uniform[start..start + 4].copy_from_slice(&values);
+            }
             Instruction::ShiftLeft(dst, src, shift) => {
                 registers[usize::from(dst)] = registers[usize::from(src)] << shift;
             }
@@ -1238,6 +1319,10 @@ impl Lane {
                 };
             }
             Instruction::MoveImmediate(dst, value) => registers[usize::from(dst)] = value,
+            Instruction::MoveImmediatePair(dst, values) => {
+                let start = usize::from(dst);
+                registers[start..start + 2].copy_from_slice(&values);
+            }
             Instruction::MoveFromUniform(dst, src) => {
                 registers[usize::from(dst)] = uniform[usize::from(src)]
             }
@@ -1756,9 +1841,7 @@ impl Lane {
                     if !start.is_multiple_of(words) || start + words > registers.len() {
                         return Err(invalid("Invalid global store source registers"));
                     }
-                    for (index, value) in registers[start..start + words].iter().enumerate() {
-                        writes.stage(address + (index * 4) as u64, *value)?;
-                    }
+                    writes.stage(address, &registers[start..start + words])?;
                 }
             }
             Instruction::ReduceAdd64 {
@@ -2026,6 +2109,60 @@ mod tests {
     }
 
     #[test]
+    fn fixed_constant_loads_keep_predication_and_indexed_loads_keep_their_offsets() {
+        let model = Model::Gh100;
+        let framebuffer =
+            File::from(memfd_create("gpu-fixed-constant", MemfdFlags::CLOEXEC).unwrap());
+        framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+            .unwrap();
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let program = 0x3000;
+        for (pc, (low, high)) in [
+            (0x0000_0000_ff02_0b82u64, 0x0000_0a00u64), // @P0 LDC.64 R2, c[0][RZ]
+            (0x0000_0000_ff04_77ac, 0x0800_0c00),       // ULDC.128 UR4, c[0][0]
+            (0x0000_0000_0608_7b82, 0x0000_0800),       // LDC R8, c[0][R6]
+            (0x0000_0000_0000_794d, 0x0380_0000),       // EXIT
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let address = program + pc as u64 * INSTRUCTION_BYTES;
+            memory.write(address, &low.to_le_bytes()).unwrap();
+            memory.write(address + 8, &high.to_le_bytes()).unwrap();
+        }
+        let constants = [11u32, 22, 33, 44]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let mut grid = Grid::new(program, constants, 1, 2, 0).unwrap();
+        grid.cta.lanes[0].predicates[0] = true;
+        grid.cta.lanes[1].registers[6] = 4;
+        assert!(!grid.step(&memory, &mut 1).unwrap());
+        assert!(grid.step(&memory, &mut 7).unwrap());
+        let [enabled, disabled] = grid.cta.lanes.as_slice() else {
+            unreachable!();
+        };
+        assert_eq!(&enabled.registers[2..4], &[11, 22]);
+        assert_eq!(&disabled.registers[2..4], &[0, 0]);
+        assert_eq!(&enabled.uniform[4..8], &[11, 22, 33, 44]);
+        assert_eq!(&disabled.uniform[4..8], &[11, 22, 33, 44]);
+        assert_eq!(enabled.registers[8], 11);
+        assert_eq!(disabled.registers[8], 22);
+
+        let mut truncated = Grid::new(program, vec![0; 4], 1, 2, 0).unwrap();
+        truncated.cta.lanes[1].predicates[0] = true;
+        assert!(!truncated.step(&memory, &mut 1).unwrap());
+        assert_eq!(
+            truncated.step(&memory, &mut 1).unwrap_err().to_string(),
+            "constant load exceeds its buffer"
+        );
+    }
+
+    #[test]
     fn warp_load_observes_predication_and_resumes_at_the_next_lane() {
         let model = Model::Gh100;
         let framebuffer = File::from(memfd_create("gpu-warp-load", MemfdFlags::CLOEXEC).unwrap());
@@ -2048,8 +2185,7 @@ mod tests {
         assert_eq!(grid.cta.lanes[3].pc, 0);
 
         // The unmapped loads are satisfied by the shader's own pending writes.
-        grid.writes.stage(0x20_0000, 3).unwrap();
-        grid.writes.stage(0x20_0004, 4).unwrap();
+        grid.writes.stage(0x20_0000, &[3, 4]).unwrap();
         assert!(!grid.step(&memory, &mut 2).unwrap());
         assert_eq!(grid.cta.lanes[3].registers[4], 3);
         assert_eq!(grid.cta.lanes[4].registers[4], 4);
@@ -2074,6 +2210,26 @@ mod tests {
         assert!(!grid.step(&memory, &mut 2).unwrap());
         assert_eq!(grid.cta.lanes[0].registers[4], 42);
         assert_eq!(grid.cta.lanes[1].registers[4], 43);
+    }
+
+    #[test]
+    fn wide_store_forwards_its_words_at_the_end_of_a_page() {
+        let mut writes = StagedWrites::default();
+        writes.stage_half(0xffe, 9).unwrap();
+        assert_eq!(writes.read(0xffc), Some((9 << 16, 2)));
+        writes.stage(0x1000, &[5]).unwrap();
+        writes.stage(0xff0, &[1, 2, 3, 4]).unwrap();
+        assert_eq!(writes.read(0xff4), Some((2, 3)));
+        writes.stage(0xff4, &[6]).unwrap();
+        writes.stage_half(0xffa, 5).unwrap();
+
+        assert_eq!(writes.read(0xfec), None);
+        assert_eq!(writes.read(0xff0), Some((1, 3)));
+        assert_eq!(writes.read(0xff4), Some((6, 3)));
+        assert_eq!(writes.read(0xff8), Some(((5 << 16) | 3, 3)));
+        assert_eq!(writes.read(0xffc), Some((4, 3)));
+        assert_eq!(writes.read(0x1000), Some((5, 3)));
+        assert_eq!(writes.read(0x1004), None);
     }
 
     #[test]

@@ -13,6 +13,8 @@ mod minion;
 mod rom;
 mod routing;
 mod soe;
+#[cfg(test)]
+mod tests;
 
 // The LS10 driver's IO check reads BAR0 offset zero before discovering any
 // engines. The switch's chip ID also appears in dev_boot.h's PMC_BOOT_42.
