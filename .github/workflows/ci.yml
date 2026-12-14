@@ -254,12 +254,13 @@ jobs:
     name: Build upstream CUDA tests
     needs: rust-quality
     if: github.event_name == 'pull_request' && needs.rust-quality.outputs.docs-only != 'true'
-    # Both pinned CUDA toolkits support Ubuntu 24.04 and its GCC/glibc toolchain.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install the NVIDIA CUDA toolchain
+        run: sudo sh scripts/install-upstream-cuda-toolchain.sh
       - name: Build the NVIDIA test executables
         run: |
           scripts/build-upstream-cuda-tests.sh build/upstream-cuda
@@ -279,7 +280,8 @@ jobs:
       matrix:
         model: [
           gh100, h100-pcie, h200-sxm, gb202,
-          rtx-pro-6000-server, rtx-pro-6000-workstation, gr100, hgx-h100
+          rtx-pro-6000-server, rtx-pro-6000-workstation, gr100,
+          hgx-h100, hgx-b200, hgx-b300
         ]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -308,7 +310,7 @@ jobs:
             gh100|h100-pcie|h200-sxm|gb202|rtx-pro-6000-server|rtx-pro-6000-workstation)
               set -- --upstream-cuda-test "$bin/deviceQuery" --upstream-cuda-test "$bin/vectorAdd"
               ;;
-            hgx-h100)
+            hgx-h100|hgx-b200|hgx-b300)
               set -- --nccl-ranks 2 --upstream-cuda-test "$bin/all_reduce_perf"
               ;;
             *) exit 2 ;;

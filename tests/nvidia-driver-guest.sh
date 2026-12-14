@@ -54,6 +54,15 @@ if [ "$result" -ne 0 ]; then
     exit "$result"
 fi
 
+if [ "$1" = gr100 ]; then
+    kernel_log=$(dmesg --color=never)
+    if printf '%s\n' "$kernel_log" |
+        grep -E 'Malformed PCI extended capability chain|Unable to read NV_PF0_MSIX_CAPABILITY_HEADR_AND_CONTROL'; then
+        printf '%s\n' 'GR100 PCIe configuration failed stock-driver validation' >&2
+        exit 1
+    fi
+fi
+
 shift
 for test_name do
     sh /root/upstream-cuda-guest.sh "$test_name" "$expected" "$capability"

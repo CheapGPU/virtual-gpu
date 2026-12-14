@@ -1803,14 +1803,16 @@ mod tests {
         file.set_len(5 * PAGE as u64).unwrap();
         let address = 0x10_0000u64;
         let mut dma = DmaMappings::default();
-        dma.map(
-            DmaMapFlags::READ | DmaMapFlags::WRITE,
-            0,
-            address,
-            5 * PAGE as u64,
-            Some(file),
-        )
-        .unwrap();
+        for page in 0..5 {
+            dma.map(
+                DmaMapFlags::READ | DmaMapFlags::WRITE,
+                page * PAGE as u64,
+                address + page * PAGE as u64,
+                PAGE as u64,
+                Some(file.try_clone().unwrap()),
+            )
+            .unwrap();
+        }
         let mut request = Rpc {
             data: vec![0; PAGE],
             length: 216,
