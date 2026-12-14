@@ -7,7 +7,7 @@ VPD marker `SMDL=SW_MNG`. The local port reports `Initializing` and `LinkUp`.
 One virtual NVSwitch is connected to it through the management link.
 
 Run the driver test on a Linux host with KVM and QEMU, using the setup in
-the [README](../README.md#run-locally).
+the [testing guide](testing.md#run-locally).
 
 ```sh
 scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model cx7-bridge

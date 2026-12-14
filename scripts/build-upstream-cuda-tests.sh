@@ -3,32 +3,66 @@ set -eu
 
 root=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
 . "$root/tests/nvidia-packages-guest.sh"
-output=${1:?usage: $0 OUTPUT_DIRECTORY}
+output=${1:?usage: $0 OUTPUT_DIRECTORY [gr100]}
+model=${2:-}
+case "$model" in
+    ''|gr100) ;;
+    *) printf 'Unsupported CUDA sample target: %s\n' "$model" >&2; exit 2 ;;
+esac
 mkdir -p "$output" "$root/.work"
 work=$(mktemp -d "$root/.work/upstream-build.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 
 . "$root/scripts/cuda-toolkit.sh"
 cuda="$work/cuda"
-extract_cuda_toolkit "$cuda" "$work"
+
+if [ "$model" = gr100 ]; then
+    # CUDA Toolkit 13.5.1 supplies the Rubin sm_107 compiler.
+    cuda_archive=https://developer.download.nvidia.com/compute/cuda/redist
+    mkdir "$cuda"
+    while read -r component version checksum; do
+        archive="$component-linux-x86_64-$version-archive.tar.xz"
+        download "$cuda_archive/$component/linux-x86_64/$archive" "$checksum" "$work/$archive"
+        tar -xf "$work/$archive" --strip-components=1 -C "$cuda"
+    done <<'EOF'
+cccl 13.3.5.0.6 5139f641e72df6b0c64ee9e68cabaeafa9a5e36a4b1f7d370a1dc0dac62dd72f
+cuda_crt 13.5.79 4112b29757a19e88b2a3e580575f067b16e2699d331b4323967ee1951bc7be5c
+cuda_cudart 13.5.76 f1d6e5fa74d91c7c18ebeeb13d0067530ad288b6b173b643167a97b8870a3826
+cuda_nvcc 13.5.79 76d11137cd996c32fbc81e6100625767101d6134a7f0a8d53ed6cbe8cb92b98d
+libnvvm 13.5.79 00f710d7596767458b8fb40ed184d7649ec6861e88666cd96288b5daa46ec130
+EOF
+    set -- -gencode arch=compute_107,code=sm_107
+else
+    extract_cuda_toolkit "$cuda" "$work"
+    set -- -gencode arch=compute_90,code=sm_90 -gencode arch=compute_100,code=sm_100 \
+        -gencode arch=compute_103,code=sm_103 -gencode arch=compute_120,code=sm_120
+fi
 
 samples="$work/cuda-samples"
-nccl_tests="$work/nccl-tests"
-mkdir "$samples" "$nccl_tests"
-# CUDA Samples v13.0 and NCCL Tests v2.22.0.
+mkdir "$samples"
+# CUDA Samples v13.0.
 download https://codeload.github.com/NVIDIA/cuda-samples/tar.gz/3f1c50965017932fc81e6d94a3fc9e04c105b312 \
     8a9bdf5c583b6dff0dd63237fe88df4fd2aae2ce9b43e9bd3c8276d9ab21d6b2 "$work/cuda-samples.tgz"
-download https://codeload.github.com/NVIDIA/nccl-tests/tar.gz/826b3e67e00e479cba37196806a5e310bf1adb20 \
-    98a5e51a3b02f570afc5ac9e391befa641766d96dde55182faef63a7acbe2164 "$work/nccl-tests.tgz"
 tar -xf "$work/cuda-samples.tgz" --strip-components=1 -C "$samples"
-tar -xf "$work/nccl-tests.tgz" --strip-components=1 -C "$nccl_tests"
 
 "$cuda/bin/nvcc" --cudart static -L "$cuda/lib" -I "$samples/Common" \
     "$samples/Samples/1_Utilities/deviceQuery/deviceQuery.cpp" -o "$work/deviceQuery"
-"$cuda/bin/nvcc" --cudart static -L "$cuda/lib" -I "$samples/Common" \
-    -gencode arch=compute_90,code=sm_90 -gencode arch=compute_100,code=sm_100 \
-    -gencode arch=compute_103,code=sm_103 -gencode arch=compute_120,code=sm_120 \
+"$cuda/bin/nvcc" --cudart static -L "$cuda/lib" -I "$samples/Common" "$@" \
     "$samples/Samples/0_Introduction/vectorAdd/vectorAdd.cu" -o "$work/vectorAdd"
+
+install -m 755 "$work/deviceQuery" "$work/vectorAdd" "$output"
+install -m 644 "$samples/LICENSE" "$output/cuda-samples.LICENSE"
+install -m 644 "$cuda/LICENSE" "$output/cuda-toolkit.LICENSE"
+if [ "$model" = gr100 ]; then
+    exit 0
+fi
+
+nccl_tests="$work/nccl-tests"
+mkdir "$nccl_tests"
+# NCCL Tests v2.22.0.
+download https://codeload.github.com/NVIDIA/nccl-tests/tar.gz/826b3e67e00e479cba37196806a5e310bf1adb20 \
+    98a5e51a3b02f570afc5ac9e391befa641766d96dde55182faef63a7acbe2164 "$work/nccl-tests.tgz"
+tar -xf "$work/nccl-tests.tgz" --strip-components=1 -C "$nccl_tests"
 
 nccl_dev_deb="libnccl-dev_${nccl_package_version}_amd64.deb"
 download "$nccl_archive/$nccl_runtime_deb" "$nccl_runtime_sha256" "$work/$nccl_runtime_deb"
@@ -45,7 +79,5 @@ LIBRARY_PATH="$cuda/lib:$work/nccl/usr/lib/x86_64-linux-gnu" \
     NVCC_GENCODE="$nccl_gencode" \
     BUILDDIR="$work/nccl-build" "$work/nccl-build/all_reduce_perf"
 
-install -m 755 "$work/deviceQuery" "$work/vectorAdd" "$work/nccl-build/all_reduce_perf" "$output"
-install -m 644 "$samples/LICENSE" "$output/cuda-samples.LICENSE"
+install -m 755 "$work/nccl-build/all_reduce_perf" "$output"
 install -m 644 "$nccl_tests/LICENSE.txt" "$output/nccl-tests.LICENSE"
-install -m 644 "$cuda/LICENSE" "$output/cuda-toolkit.LICENSE"

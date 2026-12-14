@@ -21,6 +21,7 @@ use rectangle::{BlockLinearRegisters, Rectangle, Surface};
 pub(super) const PARAMS_SIZE: usize = 368;
 pub(super) const COPY_OBJECT_PARAMS_SIZE: usize = 8;
 pub(super) const ENGINE_TYPE: u32 = 13;
+pub(super) const GP100_UVM_SW: u32 = 0xc076;
 // NV2080_ENGINE_TYPE_COPY(0) for the GR0 runlist.
 pub(super) const GRAPHICS_COPY_ENGINE_TYPE: u32 = 9;
 pub(super) const RUNLIST_ID: u32 = 1;
@@ -48,14 +49,28 @@ const GRAPHICS_ENGINE: u16 = 1;
 const ADDRESS_SPACE_SYSTEM: u32 = 1;
 const ADDRESS_SPACE_FB: u32 = 2;
 
+// R620 adds hHandleVASpace and alignment padding before the u64 userdOffset array.
+fn channel_descriptor_shift(model: Model) -> usize {
+    usize::from(model == Model::Gr100) * 8
+}
+
+pub(super) fn params_size(model: Model) -> usize {
+    PARAMS_SIZE + channel_descriptor_shift(model)
+}
+
+pub(super) fn engine_type(params: &[u8], model: Model) -> u32 {
+    word(params, 128 + channel_descriptor_shift(model))
+}
+
 pub(super) fn channel_count(model: Model, runlist: u32) -> u32 {
-    // Hopper allocates additional copy-runlist channels when CUDA creates its
-    // context, alongside the channels the kernel allocates during boot.
     match runlist {
         super::rm_alloc::GRAPHICS_RUNLIST_ID if model.has_compute_channels() => {
             COMPUTE_CHANNEL_COUNT
         }
-        RUNLIST_ID if model == Model::Gh100 => COMPUTE_CHANNEL_COUNT,
+        // The driver allocates copy channels for both UVM and CUDA contexts.
+        RUNLIST_ID if model.has_compute_channels() && model != Model::Gr100 => {
+            COMPUTE_CHANNEL_COUNT
+        }
         _ => BOOT_CHANNEL_COUNT,
     }
 }
@@ -71,6 +86,7 @@ pub(super) struct GpfifoChannel {
     pub(super) userd: u64,
     pub(super) object: Option<u32>,
     pub(super) paired_copy: Option<u32>,
+    pub(super) uvm_object: Option<u32>,
     pub(super) enabled: bool,
     error_notifier: Option<u64>,
     model: Model,
@@ -86,7 +102,7 @@ impl GpfifoChannel {
         dma: &DmaMappings,
         model: Model,
     ) -> Result<Self, u32> {
-        if word(params, 128) != ENGINE_TYPE || word(params, 28) != 0 {
+        if engine_type(params, model) != ENGINE_TYPE || word(params, 28) != 0 {
             return Err(NV_ERR_NOT_SUPPORTED);
         }
         let mut channel = Self::parse(handle, params, dma, model, RUNLIST_ID)?;
@@ -101,9 +117,10 @@ impl GpfifoChannel {
         model: Model,
         runlist: u32,
     ) -> Result<Self, u32> {
-        let notifier = double_word(params, 248);
-        if word(params, 264) != ADDRESS_SPACE_SYSTEM
-            || double_word(params, 256) < 2 * NOTIFIER_SIZE
+        let descriptor = 248 + channel_descriptor_shift(model);
+        let notifier = double_word(params, descriptor);
+        if word(params, descriptor + 16) != ADDRESS_SPACE_SYSTEM
+            || double_word(params, descriptor + 8) < 2 * NOTIFIER_SIZE
             || !notifier.is_multiple_of(NOTIFIER_SIZE)
             || dma
                 .check_write(notifier, (2 * NOTIFIER_SIZE) as usize)
@@ -124,17 +141,20 @@ impl GpfifoChannel {
     ) -> Result<Self, u32> {
         // The stock graphics initialization channel deliberately has no
         // command ring address, subcontext, or error notifier descriptor.
+        let shift = channel_descriptor_shift(model);
         if double_word(params, 8) != 0
             || word(params, 24) != 0
-            || params[248..272].iter().any(|&byte| byte != 0)
+            || params[248 + shift..272 + shift]
+                .iter()
+                .any(|&byte| byte != 0)
         {
             return Err(NV_ERR_INVALID_ARGUMENT);
         }
-        let ramfc = framebuffer_descriptor(params, 192, USERD_SIZE, model)?;
-        let method = double_word(params, 216);
-        let method_size = double_word(params, 224);
+        let ramfc = framebuffer_descriptor(params, 192 + shift, USERD_SIZE, model)?;
+        let method = double_word(params, 216 + shift);
+        let method_size = double_word(params, 224 + shift);
         if !ramfc.is_multiple_of(USERD_SIZE)
-            || word(params, 232) != ADDRESS_SPACE_SYSTEM
+            || word(params, 232 + shift) != ADDRESS_SPACE_SYSTEM
             || method_size < PAGE as u64
             || !method.is_multiple_of(PAGE as u64)
             || usize::try_from(method_size)
@@ -166,8 +186,9 @@ impl GpfifoChannel {
         {
             return Err(NV_ERR_INVALID_ARGUMENT);
         }
-        let instance = framebuffer_descriptor(params, 144, PAGE as u64, model)?;
-        let userd = framebuffer_descriptor(params, 168, USERD_SIZE, model)?;
+        let shift = channel_descriptor_shift(model);
+        let instance = framebuffer_descriptor(params, 144 + shift, PAGE as u64, model)?;
+        let userd = framebuffer_descriptor(params, 168 + shift, USERD_SIZE, model)?;
         if !instance.is_multiple_of(PAGE as u64) || !userd.is_multiple_of(USERD_SIZE) {
             return Err(NV_ERR_INVALID_ADDRESS);
         }
@@ -182,6 +203,7 @@ impl GpfifoChannel {
             userd,
             object: None,
             paired_copy: None,
+            uvm_object: None,
             enabled: false,
             error_notifier: None,
             model,
@@ -193,8 +215,8 @@ impl GpfifoChannel {
 
     pub(super) fn token(self) -> u32 {
         // GB100 and GB110 use the GB100 kernel HAL token format.
-        // GB202 also sets the runlist-doorbell enable bit.
-        let esched = u32::from(self.model == Model::Gb202) << 30;
+        // GB202 and GR100 set the runlist-doorbell enable bit.
+        let esched = u32::from(matches!(self.model, Model::Gb202 | Model::Gr100)) << 30;
         esched | (self.runlist << 16) | self.id
     }
 
@@ -342,25 +364,44 @@ impl GpfifoChannel {
         let low = word(&entry, 0);
         let high = word(&entry, 4);
         let bytes = ((high >> 10) as usize & GP_ENTRY_LENGTH_MASK) * size_of::<u32>();
+        let mut state = self.copy;
+        if bytes == 0 {
+            // clc96f.h defines NOP and SET_PB_SEGMENT_EXTENDED_BASE control entries.
+            match high {
+                0 if low == 0 => {}
+                4 if low & !0x01ff_ff00 == 0 => state.pushbuffer_base = u64::from(low >> 8) << 40,
+                _ => return Err(invalid("Unsupported GPFIFO control entry")),
+            }
+            return Ok(PushWork {
+                state,
+                commands: Vec::new().into_iter(),
+                compute: None,
+            });
+        }
         // A subroutine entry also supplies a bounded fetch address and length.
-        if low & 3 != 0 || high & 0x8000_0100 != 0 || bytes == 0 {
+        // Waiting for earlier entries is implicit because the queue retires in order.
+        if low & 3 != 0 || high & 0x100 != 0 {
             log::trace!(
                 "Copy FIFO entry runlist={} channel={} index={} low_flags={:#x} high_flags={:#x} bytes={bytes}",
-                self.runlist, self.id, self.get, low & 3, high & 0x8000_0300
+                self.runlist,
+                self.id,
+                self.get,
+                low & 3,
+                high & 0x8000_0300
             );
             return Err(invalid("Unsupported copy pushbuffer entry"));
         }
-        let address = (u64::from(high & 0xff) << 32) | u64::from(low);
+        let address = state.pushbuffer_base | (u64::from(high & 0xff) << 32) | u64::from(low);
         let mut methods = vec![0; bytes];
         bar2.read_virtual(directory, address, &mut methods, dma)?;
-        let mut state = self.copy;
+        state.uvm_allowed = self.uvm_object.is_some();
         let compute = self.runlist == super::rm_alloc::GRAPHICS_RUNLIST_ID;
         let copy_class =
             (!compute || self.paired_copy.is_some()).then_some(self.model.copy_object_class());
         let compute_class = self.model.compute_object_class().filter(|_| compute);
         let commands = state.decode(&methods, copy_class, compute_class)?;
         for command in &commands {
-            command.validate(bar2, directory, dma)?;
+            command.validate(bar2, directory, dma, self.model)?;
         }
         Ok(PushWork {
             state,
@@ -413,6 +454,8 @@ struct CopyState {
     subchannels: [u16; 8],
     source: u64,
     destination: u64,
+    source_target: u32,
+    destination_target: u32,
     source_pitch: u32,
     destination_pitch: u32,
     source_block: BlockLinearRegisters,
@@ -421,9 +464,13 @@ struct CopyState {
     line_count: u32,
     copy_semaphore: Semaphore,
     host_semaphore: Semaphore,
-    remap_value: u32,
+    mem_op_c: u32,
+    remap_const_a: u32,
+    remap_const_b: u32,
     remap_components: u32,
     compute: ComputeState,
+    uvm_allowed: bool,
+    pushbuffer_base: u64,
 }
 
 impl CopyState {
@@ -457,6 +504,11 @@ impl CopyState {
                     compute_class,
                     &mut commands,
                 )?;
+                continue;
+            }
+            if opcode == 3 && method == 0x008 && count_or_data <= (methods.len() - cursor) / 4 {
+                // The UVM driver embeds page table data as the arguments of a host NOP.
+                cursor += count_or_data * 4;
                 continue;
             }
             if !matches!(opcode, 1 | 3 | 5)
@@ -501,9 +553,9 @@ impl CopyState {
         let length: u64 = commands
             .iter()
             .map(|command| match command {
-                CopyCommand::Transfer { length, .. } | CopyCommand::Fill { length, .. } => {
-                    *length as u64
-                }
+                CopyCommand::Transfer { length, .. }
+                | CopyCommand::Fill { length, .. }
+                | CopyCommand::Clear { length, .. } => *length as u64,
                 CopyCommand::Rectangle(copy) => copy.byte_count(),
                 CopyCommand::InlineWrite { expected, .. } => *expected as u64,
                 CopyCommand::InlineQmd { .. } => QMD_BYTES as u64,
@@ -528,11 +580,42 @@ impl CopyState {
         commands: &mut Vec<CopyCommand>,
     ) -> io::Result<()> {
         match method {
-            0 if Some(value) == copy_class || Some(value) == compute_class => {
+            0 if Some(value) == copy_class
+                || Some(value) == compute_class
+                || (self.uvm_allowed && value == GP100_UVM_SW) =>
+            {
                 self.subchannels[subchannel] = value as u16;
+                if self.uvm_allowed && subchannel == 0 && Some(value) == copy_class {
+                    // UVM binds the dedicated CE through the host subchannel
+                    // during initialization and issues CE methods on subchannel 4.
+                    self.subchannels[4] = value as u16;
+                }
                 return Ok(());
             }
             0x008 => return Ok(()), // NV906F_NOP.
+            // Host barriers and TLB invalidations retire in queue order.
+            // The software MMU walks current page tables and has no cached translations.
+            0x078 if self.uvm_allowed && subchannel == 0 && value <= 1 => return Ok(()), // WFI.
+            0x028 | 0x02c if self.uvm_allowed && subchannel == 0 => return Ok(()),
+            0x030 if self.uvm_allowed && subchannel == 0 => self.mem_op_c = value,
+            0x034 if self.uvm_allowed && subchannel == 0 => {
+                let replay = (self.mem_op_c >> 2) & 7;
+                let supported = match value >> 27 {
+                    5 => self.mem_op_c <= 1, // MEMBAR.
+                    9 => replay == 0,        // MMU_TLB_INVALIDATE.
+                    // The driver asks to replay when enabling an empty fault queue.
+                    10 => replay <= 2,    // MMU_TLB_INVALIDATE_TARGETED.
+                    14 | 16 | 17 => true, // L2 flush or system-memory invalidation.
+                    _ => false,
+                };
+                if !supported {
+                    log::debug!(
+                        "Unsupported UVM memory operation operand={:#010x} command={value:#010x}",
+                        self.mem_op_c
+                    );
+                    return Err(invalid("Unsupported UVM memory operation"));
+                }
+            }
             0x05c => self.host_semaphore.address = set_low(self.host_semaphore.address, value),
             0x060 if value < (1 << 25) => {
                 self.host_semaphore.address = set_high(self.host_semaphore.address, value)
@@ -557,6 +640,8 @@ impl CopyState {
                 }
                 0x244 => self.copy_semaphore.address = set_low(self.copy_semaphore.address, value),
                 0x248 => self.copy_semaphore.payload = value,
+                0x260 if self.uvm_allowed && value <= 2 => self.source_target = value,
+                0x264 if self.uvm_allowed && value <= 2 => self.destination_target = value,
                 0x400 if value < (1 << 25) => self.source = set_high(self.source, value),
                 0x404 => self.source = set_low(self.source, value),
                 0x408 if value < (1 << 25) => self.destination = set_high(self.destination, value),
@@ -565,8 +650,16 @@ impl CopyState {
                 0x414 => self.destination_pitch = value,
                 0x418 => self.line_length = value,
                 0x41c => self.line_count = value,
-                0x700 => self.remap_value = value,
-                0x708 if value == 0x0003_0004 => self.remap_components = value,
+                0x6fc if self.uvm_allowed && value == 0 => (), // Non-discardable scrub.
+                0x700 => self.remap_const_a = value,
+                0x704 if self.uvm_allowed => self.remap_const_b = value,
+                0x708
+                    if value == 0x0003_0004
+                        || (self.uvm_allowed
+                            && matches!(value, 0x0000_0005 | 0x0003_0005 | 0x0103_0054)) =>
+                {
+                    self.remap_components = value;
+                }
                 0x70c => self.destination_block.block_size = value,
                 0x710 => self.destination_block.width = value,
                 0x714 => self.destination_block.height = value,
@@ -584,13 +677,25 @@ impl CopyState {
                 0x74c => self.destination_block.x = value,
                 0x750 => self.destination_block.y = value,
                 0x300 => self.launch(value, commands)?,
-                _ => return Err(invalid("Unsupported DMA copy method")),
+                _ => {
+                    log::debug!(
+                        "Unsupported DMA copy method {method:#06x}={value:#010x} on subchannel {subchannel}"
+                    );
+                    return Err(invalid("Unsupported DMA copy method"));
+                }
             },
             _ if Some(u32::from(self.subchannels[subchannel])) == compute_class => {
                 self.compute.method(method, value, commands)?;
             }
+            0x100
+                if self.uvm_allowed && u32::from(self.subchannels[subchannel]) == GP100_UVM_SW =>
+            {
+                return Ok(()); // NVC076_NO_OPERATION.
+            }
             _ => {
-                log::debug!("Unsupported GPU channel method {method:#06x}={value:#010x} on subchannel {subchannel}");
+                log::debug!(
+                    "Unsupported GPU channel method {method:#06x}={value:#010x} on subchannel {subchannel}"
+                );
                 return Err(invalid("Unsupported channel method"));
             }
         }
@@ -610,36 +715,84 @@ impl CopyState {
         const FLUSH: u32 = (1 << 2) | (1 << 25);
         const DISABLE_PLC: u32 = 1 << 26;
         const REMAP: u32 = 1 << 10;
+        const SRC_PHYSICAL: u32 = 1 << 12;
+        const DST_PHYSICAL: u32 = 1 << 13;
+        const FAST_SCRUB: u32 = 1 << 23;
+        let physical = if self.uvm_allowed && flags & (LINEAR | MULTI_LINE) == LINEAR {
+            SRC_PHYSICAL | DST_PHYSICAL | FAST_SCRUB
+        } else {
+            0
+        };
         let release = flags & SEMAPHORE_TYPE;
-        if flags & !(TRANSFER | LINEAR | MULTI_LINE | SEMAPHORE_TYPE | FLUSH | DISABLE_PLC | REMAP)
+        if flags
+            & !(TRANSFER
+                | LINEAR
+                | MULTI_LINE
+                | SEMAPHORE_TYPE
+                | FLUSH
+                | DISABLE_PLC
+                | REMAP
+                | physical)
             != 0
             || !matches!(release, 0 | RELEASE_WORD | RELEASE_TIMESTAMP)
         {
+            log::debug!("Unsupported DMA copy launch flags={flags:#010x}");
             return Err(invalid("Unsupported DMA copy launch flags"));
         }
         match flags & TRANSFER {
             0 if release != 0 => {}
             1 | 2 if flags & (LINEAR | MULTI_LINE) == LINEAR && self.line_length != 0 => {
                 let length = self.line_length as usize;
-                if flags & REMAP == 0 {
+                let destination = CopyEndpoint::new(
+                    self.destination,
+                    self.destination_target,
+                    flags & DST_PHYSICAL != 0,
+                )?;
+                if flags & FAST_SCRUB != 0 {
+                    let CopyEndpoint::Physical(CopyAddress::Framebuffer(offset)) = destination
+                    else {
+                        return Err(invalid("DMA scrub requires a physical framebuffer address"));
+                    };
+                    if flags & (SRC_PHYSICAL | REMAP) != 0
+                        || !offset.is_multiple_of(PAGE as u64)
+                        || !length.is_multiple_of(PAGE)
+                    {
+                        return Err(invalid("Invalid DMA scrub range or flags"));
+                    }
+                    commands.push(CopyCommand::Clear { offset, length });
+                } else if flags & REMAP == 0 {
                     commands.push(CopyCommand::Transfer {
-                        source: self.source,
-                        destination: self.destination,
-                        length,
-                    });
-                } else if self.remap_components == 0x0003_0004 && self.destination.is_multiple_of(4)
-                {
-                    // LINE_LENGTH_IN counts components in CONST_A remap mode.
-                    let length = length
-                        .checked_mul(4)
-                        .ok_or_else(|| invalid("DMA fill is too large"))?;
-                    commands.push(CopyCommand::Fill {
-                        destination: self.destination,
-                        value: self.remap_value,
+                        source: CopyEndpoint::new(
+                            self.source,
+                            self.source_target,
+                            flags & SRC_PHYSICAL != 0,
+                        )?,
+                        destination,
                         length,
                     });
                 } else {
-                    return Err(invalid("Unsupported DMA remap mode"));
+                    let (pattern, width) = match self.remap_components {
+                        0x0003_0004 => (u64::from(self.remap_const_a), 4),
+                        0x0000_0005 => (u64::from(self.remap_const_b), 1),
+                        0x0003_0005 => (u64::from(self.remap_const_b), 4),
+                        0x0103_0054 => (
+                            u64::from(self.remap_const_a) | u64::from(self.remap_const_b) << 32,
+                            8,
+                        ),
+                        _ => return Err(invalid("Unsupported DMA remap mode")),
+                    };
+                    if flags & SRC_PHYSICAL != 0 || !self.destination.is_multiple_of(width as u64) {
+                        return Err(invalid("Invalid DMA fill alignment or source type"));
+                    }
+                    let length = length
+                        .checked_mul(width)
+                        .ok_or_else(|| invalid("DMA fill is too large"))?;
+                    commands.push(CopyCommand::Fill {
+                        destination,
+                        pattern,
+                        width,
+                        length,
+                    });
                 }
             }
             1 | 2 if flags & REMAP == 0 => {
@@ -911,15 +1064,20 @@ fn set_high(address: u64, value: u32) -> u64 {
 enum CopyCommand {
     Acquire(Semaphore),
     ScheduleQmd(u64),
+    Clear {
+        offset: u64,
+        length: usize,
+    },
     Rectangle(Box<Rectangle>),
     Transfer {
-        source: u64,
-        destination: u64,
+        source: CopyEndpoint,
+        destination: CopyEndpoint,
         length: usize,
     },
     Fill {
-        destination: u64,
-        value: u32,
+        destination: CopyEndpoint,
+        pattern: u64,
+        width: usize,
         length: usize,
     },
     InlineWrite {
@@ -943,6 +1101,7 @@ impl CopyCommand {
         bar2: &Bar2,
         directory: VirtualDirectory,
         dma: &DmaMappings,
+        model: Model,
     ) -> io::Result<()> {
         match *self {
             Self::ScheduleQmd(address) => {
@@ -951,20 +1110,21 @@ impl CopyCommand {
             Self::Acquire(semaphore) => {
                 bar2.check_virtual_read(directory, semaphore.address, 4, dma)
             }
+            Self::Clear { offset, length } => Bar2::check_clear_range(model, offset, length as u64),
             Self::Rectangle(ref copy) => copy.validate(bar2, directory, dma),
             Self::Transfer {
                 source,
                 destination,
                 length,
             } => {
-                bar2.check_virtual_read(directory, source, length, dma)?;
-                bar2.check_virtual_write(directory, destination, length, dma)
+                source.check(bar2, directory, length, false, dma, model)?;
+                destination.check(bar2, directory, length, true, dma, model)
             }
             Self::Fill {
                 destination,
                 length,
                 ..
-            } => bar2.check_virtual_write(directory, destination, length, dma),
+            } => destination.check(bar2, directory, length, true, dma, model),
             Self::InlineWrite {
                 destination,
                 expected,
@@ -1010,26 +1170,41 @@ impl CopyCommand {
                 return Execution::inline(bar2, directory, dma, destination, &bytes, model)
                     .map(Some);
             }
+            Self::Clear { offset, length } => bar2.clear_framebuffer(offset, length as u64),
             Self::Rectangle(copy) => copy.execute(bar2, directory, dma),
             Self::Transfer {
                 source,
                 destination,
                 length,
-            } => bar2.copy_virtual(directory, source, destination, length, dma),
+            } => {
+                if let (CopyEndpoint::Virtual(source), CopyEndpoint::Virtual(destination)) =
+                    (source, destination)
+                {
+                    bar2.copy_virtual(directory, source, destination, length, dma)
+                } else {
+                    let mut bytes = Vec::new();
+                    bytes.try_reserve_exact(length).map_err(io::Error::other)?;
+                    bytes.resize(length, 0);
+                    source.read(bar2, directory, &mut bytes, dma)?;
+                    destination.write(bar2, directory, 0, &bytes, dma)
+                }
+            }
             Self::Fill {
                 destination,
-                value,
+                pattern,
+                width,
                 length,
             } => {
-                let pattern = value.to_le_bytes();
+                let pattern = pattern.to_le_bytes();
                 let mut bytes = [0; 4096];
-                for word in bytes.chunks_exact_mut(4) {
-                    word.copy_from_slice(&pattern);
+                for word in bytes.chunks_exact_mut(width) {
+                    word.copy_from_slice(&pattern[..width]);
                 }
                 for offset in (0..length).step_by(bytes.len()) {
-                    bar2.write_virtual(
+                    destination.write(
+                        bar2,
                         directory,
-                        destination + offset as u64,
+                        offset as u64,
                         &bytes[..(length - offset).min(bytes.len())],
                         dma,
                     )?;
@@ -1059,6 +1234,73 @@ impl CopyCommand {
             }
         }?;
         Ok(None)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CopyEndpoint {
+    Virtual(u64),
+    Physical(CopyAddress),
+}
+
+impl CopyEndpoint {
+    fn new(address: u64, target: u32, physical: bool) -> io::Result<Self> {
+        if physical {
+            Ok(Self::Physical(CopyAddress::physical(target, address)?))
+        } else {
+            Ok(Self::Virtual(address))
+        }
+    }
+
+    fn check(
+        self,
+        bar2: &Bar2,
+        directory: VirtualDirectory,
+        length: usize,
+        write: bool,
+        dma: &DmaMappings,
+        model: Model,
+    ) -> io::Result<()> {
+        match self {
+            Self::Virtual(address) if write => {
+                bar2.check_virtual_write(directory, address, length, dma)
+            }
+            Self::Virtual(address) => bar2.check_virtual_read(directory, address, length, dma),
+            Self::Physical(address) => address.check(length, write, dma, model),
+        }
+    }
+
+    fn read(
+        self,
+        bar2: &Bar2,
+        directory: VirtualDirectory,
+        bytes: &mut [u8],
+        dma: &DmaMappings,
+    ) -> io::Result<()> {
+        match self {
+            Self::Virtual(address) => bar2.read_virtual(directory, address, bytes, dma),
+            Self::Physical(CopyAddress::Framebuffer(address)) => {
+                bar2.read_framebuffer(address, bytes)
+            }
+            Self::Physical(CopyAddress::System(address)) => dma.read_exact(address, bytes),
+        }
+    }
+
+    fn write(
+        self,
+        bar2: &Bar2,
+        directory: VirtualDirectory,
+        offset: u64,
+        bytes: &[u8],
+        dma: &DmaMappings,
+    ) -> io::Result<()> {
+        match self {
+            Self::Virtual(address) => bar2.write_virtual(directory, address + offset, bytes, dma),
+            Self::Physical(CopyAddress::Framebuffer(address)) => {
+                bar2.write_framebuffer(address + offset, bytes)
+            }
+            Self::Physical(CopyAddress::System(address)) => dma.write_all(address + offset, bytes),
+        }
     }
 }
 
@@ -1516,7 +1758,7 @@ mod tests {
                 }
                 let commands = state.decode(&packets, Some(class), None)?;
                 for command in &commands {
-                    command.validate(&bar2, directory, &dma)?;
+                    command.validate(&bar2, directory, &dma, model)?;
                 }
                 for command in commands {
                     command.execute(&bar2, directory, &dma, model)?;
@@ -1633,6 +1875,7 @@ mod tests {
             userd: 0x8000,
             object: Some(2),
             paired_copy: Some(3),
+            uvm_object: None,
             enabled: true,
             error_notifier: None,
             model: Model::Gb110,
@@ -1749,7 +1992,8 @@ mod tests {
     fn compute_inline_dma_preserves_bytes_after_a_partial_final_word() {
         let file = File::from(memfd_create("inline-copy", MemfdFlags::CLOEXEC).unwrap());
         file.set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE).unwrap();
-        let bar2 = Bar2::new(file, Model::Gb110);
+        let model = Model::Gb110;
+        let bar2 = Bar2::new(file, model);
         let dma = DmaMappings::default();
         let directory = VirtualDirectory::new(0x1000, false, 21);
         let backing = 0x0020_0000u64;
@@ -1776,13 +2020,15 @@ mod tests {
         let incomplete = CopyState::default()
             .decode(&methods[..methods.len() - 8], None, Some(0xcdc0))
             .unwrap();
-        assert!(incomplete[0].validate(&bar2, directory, &dma).is_err());
+        assert!(incomplete[0]
+            .validate(&bar2, directory, &dma, model)
+            .is_err());
 
         let commands = CopyState::default()
             .decode(&methods, None, Some(0xcdc0))
             .unwrap();
         for command in commands {
-            command.validate(&bar2, directory, &dma).unwrap();
+            command.validate(&bar2, directory, &dma, model).unwrap();
             command
                 .execute(&bar2, directory, &dma, Model::Gb110)
                 .unwrap();
@@ -1890,6 +2136,7 @@ mod tests {
             userd: 0x8000,
             object: Some(2),
             paired_copy: None,
+            uvm_object: None,
             enabled: true,
             error_notifier: None,
             model,

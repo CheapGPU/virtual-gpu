@@ -161,6 +161,7 @@ class TestUpstreamCudaInputs(unittest.TestCase):
     def test_upstream_test_requires_its_stock_driver_model(self):
         for name, profile, model, status in (
             ("deviceQuery", "driver", "gh100", 0),
+            ("vectorAdd", "driver", "gr100", 0),
             ("vectorAdd", "driver", "gb202", 0),
             ("all_reduce_perf", "driver", "hgx-h100", 0),
             ("all_reduce_perf", "driver", "gb202", 2),
@@ -171,12 +172,13 @@ class TestUpstreamCudaInputs(unittest.TestCase):
                 result = self.validate(model, profile, name)
                 self.assertEqual(result.returncode, status, result.stderr)
 
-    def test_compatibility_suite_accepts_all_standalone_driver_models(self):
+    def test_compatibility_suite_accepts_models_with_native_cub_targets(self):
         for model, profile, status in (
             ("gh100", "driver", 0),
             ("gb100", "driver", 0),
             ("gb102", "driver", 0),
             ("gb202", "driver", 0),
+            ("gr100", "driver", 2),
             ("hgx-h100", "driver", 2),
             ("gb202", "vfio-passthrough", 2),
         ):

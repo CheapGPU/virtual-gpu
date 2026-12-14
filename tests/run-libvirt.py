@@ -23,7 +23,9 @@ HGX_MODELS = {
     "hgx-b200": (10, "8192M"),
     "hgx-b300": (10, "8192M"),
 }
-STANDALONE_GPU_MODELS = ("gb202", "gb100", "gb102", "gh100")
+STANDALONE_GPU_MODELS = ("gb202", "gb100", "gb102", "gh100", "gr100")
+# The CUDA 13.0.3 compatibility bundle has native CUB binaries for these models.
+CUDA_COMPATIBILITY_MODELS = ("gb202", "gb100", "gb102", "gh100")
 DRIVER_MODELS = (*STANDALONE_GPU_MODELS, "ls10", *HGX_MODELS, "cx7-bridge")
 UPSTREAM_CUDA_TEST_MODELS = {
     "deviceQuery": STANDALONE_GPU_MODELS,
@@ -153,6 +155,9 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
 
     # HGX boots eight separate GSP instances in the guest.
     memory = hgx[1] if hgx else "2048M"
+    if model == "gr100":
+        # R620 builds the open module with DKMS against the pinned guest kernel.
+        memory = "4096M"
     if nested_cuda:
         # Leave RAM for the supplier kernel and libvirt while VFIO pins the inner VM's RAM.
         memory = "3072M"
@@ -453,8 +458,9 @@ def main():
         if not driver or args.model not in models:
             parser.error(f"{test.name} requires the driver profile with "
                          f"one of: {', '.join(models)}")
-    if args.cuda_compatibility_suite and (not driver or args.model not in STANDALONE_GPU_MODELS):
-        parser.error("--cuda-compatibility-suite requires the driver profile with a standalone GPU")
+    if args.cuda_compatibility_suite and (not driver or args.model not in CUDA_COMPATIBILITY_MODELS):
+        models = ", ".join(CUDA_COMPATIBILITY_MODELS)
+        parser.error(f"--cuda-compatibility-suite requires the driver profile with one of: {models}")
     if args.validate_only:
         return
     if args.image is None or args.gpu_binary is None:

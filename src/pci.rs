@@ -26,6 +26,7 @@ use crate::gpu::Model;
 use crate::nvswitch::Ls10;
 
 const CONFIG_SIZE: usize = 256;
+const PCIE_CONFIG_SIZE: usize = 4096;
 const MEMORY_64: u32 = 0x04;
 const PREFETCHABLE_MEMORY_64: u32 = 0x0c;
 pub(crate) const NVIDIA_BAR0_SIZE: u64 = 16 * 1024 * 1024;
@@ -98,8 +99,8 @@ impl SoftwareInterrupt {
         true
     }
 
-    fn signal(&mut self, fd: Option<&File>) -> io::Result<()> {
-        if self.asserted() && !self.masked && !self.delivered {
+    fn signal(&mut self, fd: Option<&File>, intx: bool) -> io::Result<()> {
+        if self.asserted() && (!intx || !self.masked) && !self.delivered {
             if let Some(mut fd) = fd {
                 fd.write_all(&1u64.to_ne_bytes())?;
                 self.delivered = true;
@@ -186,7 +187,7 @@ impl Profile {
                 file_backed: true,
             }],
             Self::Nvidia(Model::Gb100 | Model::Gb110) => &NVIDIA_B200_B300_BARS,
-            Self::Nvidia(Model::Gh100) => &NVIDIA_H100_BARS,
+            Self::Nvidia(Model::Gh100 | Model::Gr100) => &NVIDIA_H100_BARS,
             Self::Nvidia(_) => &NVIDIA_BARS,
             Self::Cx7 => &[Bar {
                 index: 0,
@@ -204,20 +205,36 @@ impl Profile {
     }
 }
 
+const PCIE_CAP: usize = 0x40;
+const GR100_MSIX_CAP: usize = 0x7c;
+// QEMU owns MSI-X table and pending-bit access in these two BAR0 pages.
+const GR100_MSIX_TABLE: u32 = NVIDIA_BAR0_SIZE as u32 - 0x2000;
+const GR100_MSIX_PBA: u32 = NVIDIA_BAR0_SIZE as u32 - 0x1000;
 const VPD_CAP: usize = 0x40;
 const MSIX_CAP: usize = 0x48;
+const GH100_PCIE_CAP: usize = 0x60;
+// dev_xtl_ep_pri.h and dev_xtl_ep_pcfg_gpu.h define the link register mirror.
+const GH100_PCIE_CONFIG_MIRROR: u64 = 0x92000;
+const GH100_LINK_CAPABILITIES: u64 = 0x6c;
+const GH100_LINK_CONTROL_STATUS: u64 = 0x70;
+// dev_vm.h defines 4096 notification entries per access counter buffer.
+const ACCESS_COUNTER_BUFFER_SIZE: u64 = INTR_BASE + 0x3110;
+const SECOND_ACCESS_COUNTER_BUFFER_SIZE: u64 = INTR_BASE + 0x3210;
+pub(crate) const ACCESS_COUNTER_ENTRIES: u32 = 4096;
 
 struct PciConfig {
-    bytes: [u8; CONFIG_SIZE],
-    writable: [u8; CONFIG_SIZE],
+    bytes: Vec<u8>,
+    writable: Vec<u8>,
     vpd: Option<Vec<u8>>,
 }
 
 impl PciConfig {
     fn new(identity: PciIdentity, profile: Profile) -> Self {
+        let rubin = matches!(profile, Profile::Nvidia(Model::Gr100));
+        let size = if rubin { PCIE_CONFIG_SIZE } else { CONFIG_SIZE };
         let mut config = Self {
-            bytes: [0; CONFIG_SIZE],
-            writable: [0; CONFIG_SIZE],
+            bytes: vec![0; size],
+            writable: vec![0; size],
             vpd: matches!(profile, Profile::Cx7).then(cx7_vpd),
         };
         let device_vendor = identity.device_vendor_id().to_le_bytes();
@@ -234,6 +251,31 @@ impl PciConfig {
         config.writable[0x0c..0x0e].fill(0xff);
         config.writable[0x3c] = 0xff;
 
+        // NVIDIA's BIF HAL obtains the link rate for UVM registration.
+        let pcie_cap = match profile {
+            Profile::Nvidia(Model::Gb100 | Model::Gb110 | Model::Gr100) => Some(PCIE_CAP),
+            Profile::Nvidia(Model::Gh100 | Model::Gb202) => Some(GH100_PCIE_CAP),
+            _ => None,
+        };
+        if let Some(capability) = pcie_cap {
+            config.bytes[6] |= 0x10; // PCI_STATUS_CAP_LIST.
+            config.bytes[0x34] = capability as u8;
+            config.bytes[capability] = 0x10; // PCI Express capability.
+            config.bytes[capability + 2] = 2; // Version 2 endpoint.
+
+            // Match the Gen1 link already reported by GSP-RM, with one lane.
+            const GEN1_X1: u8 = 0x11;
+            config.bytes[capability + 0x0c] = GEN1_X1; // Link Capabilities.
+            config.bytes[capability + 0x12] = GEN1_X1; // Link Status.
+            config.bytes[capability + 0x2c] = 1 << 1; // Supported Link Speeds.
+            if rubin {
+                config.bytes[capability + 1] = GR100_MSIX_CAP as u8;
+                config.add_msix(GR100_MSIX_CAP, 1, GR100_MSIX_TABLE, GR100_MSIX_PBA);
+            } else {
+                config.bytes[capability + 0x30] = 1; // Target Link Speed.
+            }
+        }
+
         if matches!(profile, Profile::Ls10) {
             config.bytes[6] = 0x10; // PCI_STATUS_CAP_LIST.
             config.bytes[0x34] = 0x40;
@@ -249,13 +291,12 @@ impl PciConfig {
             config.bytes[0x34] = VPD_CAP as u8;
             config.bytes[VPD_CAP..VPD_CAP + 2].copy_from_slice(&[0x03, MSIX_CAP as u8]);
             config.writable[VPD_CAP + 2..VPD_CAP + 4].copy_from_slice(&[0xfc, 0xff]);
-            config.bytes[MSIX_CAP] = 0x11; // MSI-X capability.
-            config.bytes[MSIX_CAP + 2] = (MSI_X_VECTORS - 1) as u8;
-            config.writable[MSIX_CAP + 3] = 0xc0;
-            config.bytes[MSIX_CAP + 4..MSIX_CAP + 8]
-                .copy_from_slice(&(MSI_X_TABLE as u32).to_le_bytes());
-            config.bytes[MSIX_CAP + 8..MSIX_CAP + 12]
-                .copy_from_slice(&(MSI_X_PBA as u32).to_le_bytes());
+            config.add_msix(
+                MSIX_CAP,
+                MSI_X_VECTORS,
+                MSI_X_TABLE as u32,
+                MSI_X_PBA as u32,
+            );
         }
 
         for bar in profile.bars() {
@@ -269,14 +310,22 @@ impl PciConfig {
         config
     }
 
+    fn add_msix(&mut self, offset: usize, vectors: usize, table: u32, pba: u32) {
+        self.bytes[offset] = 0x11; // MSI-X capability.
+        self.bytes[offset + 2..offset + 4].copy_from_slice(&((vectors - 1) as u16).to_le_bytes());
+        self.writable[offset + 3] = 0xc0;
+        self.bytes[offset + 4..offset + 8].copy_from_slice(&table.to_le_bytes());
+        self.bytes[offset + 8..offset + 12].copy_from_slice(&pba.to_le_bytes());
+    }
+
     fn read(&self, offset: u64, data: &mut [u8]) -> io::Result<()> {
-        let offset = checked_offset(CONFIG_SIZE as u64, offset, data.len())?;
+        let offset = checked_offset(self.bytes.len() as u64, offset, data.len())?;
         data.copy_from_slice(&self.bytes[offset..offset + data.len()]);
         Ok(())
     }
 
     fn write(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
-        let offset = checked_offset(CONFIG_SIZE as u64, offset, data.len())?;
+        let offset = checked_offset(self.bytes.len() as u64, offset, data.len())?;
         for (index, value) in data.iter().enumerate() {
             let index = offset + index;
             let mask = self.writable[index];
@@ -378,7 +427,7 @@ impl Device {
         (0..VFIO_PCI_NUM_REGIONS)
             .map(|index| {
                 let length = if index == VFIO_PCI_CONFIG_REGION_INDEX {
-                    CONFIG_SIZE as u64
+                    self.config.bytes.len() as u64
                 } else {
                     self.bar(index).map_or(0, |bar| bar.len)
                 };
@@ -438,16 +487,16 @@ impl Device {
     pub fn irqs(&self) -> Vec<IrqInfo> {
         (0..VFIO_PCI_NUM_IRQS)
             .map(|index| {
-                let count = if index == VFIO_PCI_MSIX_IRQ_INDEX && self.cx7.is_some() {
-                    MSI_X_VECTORS as u32
-                } else if matches!(
-                    index,
-                    VFIO_PCI_INTX_IRQ_INDEX | VFIO_PCI_ERR_IRQ_INDEX | VFIO_PCI_REQ_IRQ_INDEX
-                ) || (index == VFIO_PCI_MSI_IRQ_INDEX && self.ls10.is_some())
-                {
-                    1
-                } else {
-                    0
+                let count = match index {
+                    VFIO_PCI_MSIX_IRQ_INDEX if self.cx7.is_some() => MSI_X_VECTORS as u32,
+                    VFIO_PCI_MSIX_IRQ_INDEX
+                        if matches!(self.profile, Profile::Nvidia(Model::Gr100)) =>
+                    {
+                        1
+                    }
+                    VFIO_PCI_MSI_IRQ_INDEX if self.ls10.is_some() => 1,
+                    VFIO_PCI_INTX_IRQ_INDEX | VFIO_PCI_ERR_IRQ_INDEX | VFIO_PCI_REQ_IRQ_INDEX => 1,
+                    _ => 0,
                 };
                 let flags = if index == VFIO_PCI_INTX_IRQ_INDEX {
                     VFIO_IRQ_INFO_EVENTFD | VFIO_IRQ_INFO_MASKABLE | VFIO_IRQ_INFO_AUTOMASKED
@@ -463,6 +512,17 @@ impl Device {
                 }
             })
             .collect()
+    }
+
+    fn signal_software_interrupt(&mut self) -> io::Result<()> {
+        if let (Profile::Nvidia(Model::Gr100), Some(msix)) = (
+            self.profile,
+            &self.interrupts[VFIO_PCI_MSIX_IRQ_INDEX as usize],
+        ) {
+            return self.software_interrupt.signal(Some(msix), false);
+        }
+        let intx = self.interrupts[VFIO_PCI_INTX_IRQ_INDEX as usize].as_ref();
+        self.software_interrupt.signal(intx, true)
     }
 
     fn bar(&self, index: u32) -> Option<&Bar> {
@@ -553,8 +613,30 @@ impl ServerBackend for Device {
                     log::debug!("BAR2 read of {} bytes failed: {error}", data.len());
                 });
         }
-        // Dedicated FSP registers take precedence over the wide PRAMIN window.
+        // Dedicated BAR0 registers take precedence over the wide PRAMIN window.
         if region == 0 && data.len() == 4 && self.fsp.is_some() {
+            let pcie_register = offset.wrapping_sub(GH100_PCIE_CONFIG_MIRROR);
+            if matches!(self.profile, Profile::Nvidia(Model::Gh100 | Model::Gb202))
+                && matches!(
+                    pcie_register,
+                    GH100_LINK_CAPABILITIES | GH100_LINK_CONTROL_STATUS
+                )
+            {
+                return self.config.read(pcie_register, data);
+            }
+            if matches!(
+                (self.profile, offset),
+                (
+                    Profile::Nvidia(Model::Gh100 | Model::Gb202),
+                    ACCESS_COUNTER_BUFFER_SIZE
+                ) | (
+                    Profile::Nvidia(Model::Gb100 | Model::Gb110),
+                    ACCESS_COUNTER_BUFFER_SIZE | SECOND_ACCESS_COUNTER_BUFFER_SIZE
+                )
+            ) {
+                data.copy_from_slice(&ACCESS_COUNTER_ENTRIES.to_le_bytes());
+                return Ok(());
+            }
             if let Some(value) = self.software_interrupt.read(offset) {
                 data.copy_from_slice(&value.to_le_bytes());
                 return Ok(());
@@ -619,10 +701,9 @@ impl ServerBackend for Device {
         if let Some(file) = self.bars.get(region as usize).and_then(Option::as_ref) {
             return file.write_all_at(data, offset);
         }
-        if let (3, Some(fsp)) = (region, &self.fsp) {
+        if let (3, Some(fsp)) = (region, &mut self.fsp) {
             return fsp
-                .bar2()
-                .and_then(|bar2| bar2.write(offset, data, &self.dma))
+                .write_bar2(offset, data, &self.dma)
                 .inspect_err(|error| {
                     log::debug!("BAR2 write of {} bytes failed: {error}", data.len());
                 });
@@ -630,9 +711,7 @@ impl ServerBackend for Device {
         if let (0, Some(fsp), Ok(bytes)) = (region, &mut self.fsp, data.try_into()) {
             let value = u32::from_le_bytes(bytes);
             if self.software_interrupt.write(offset, value) {
-                return self
-                    .software_interrupt
-                    .signal(self.interrupts[VFIO_PCI_INTX_IRQ_INDEX as usize].as_ref());
+                return self.signal_software_interrupt();
             }
             if fsp.write(offset, value, &self.dma) {
                 return Ok(());
@@ -740,8 +819,11 @@ impl ServerBackend for Device {
             } else if flags & VFIO_IRQ_SET_ACTION_UNMASK != 0 {
                 self.software_interrupt.masked = false;
             }
-            self.software_interrupt
-                .signal(self.interrupts[index as usize].as_ref())?;
+            self.signal_software_interrupt()?;
+        }
+        if index == VFIO_PCI_MSIX_IRQ_INDEX && matches!(self.profile, Profile::Nvidia(Model::Gr100))
+        {
+            self.signal_software_interrupt()?;
         }
         Ok(())
     }
@@ -752,17 +834,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gb202_signals_the_armed_software_vector_and_clears_it_on_acknowledgement() {
+    fn nvidia_signals_the_armed_software_vector_and_clears_it_on_acknowledgement() {
+        check_software_interrupt(Model::Gb202, VFIO_PCI_INTX_IRQ_INDEX);
+        check_software_interrupt(Model::Gr100, VFIO_PCI_MSIX_IRQ_INDEX);
+    }
+
+    fn check_software_interrupt(model: Model, index: u32) {
         use std::io::Read;
         use std::os::fd::OwnedFd;
         use std::os::unix::net::UnixStream;
 
-        let mut device = Device::new(Profile::Nvidia(Model::Gb202), PciIdentity::GB202).unwrap();
+        let mut device = Device::new(Profile::Nvidia(model), model.identity()).unwrap();
         let (output, mut input) = UnixStream::pair().unwrap();
         input.set_nonblocking(true).unwrap();
+        if index == VFIO_PCI_MSIX_IRQ_INDEX {
+            device
+                .set_irqs(
+                    VFIO_PCI_INTX_IRQ_INDEX,
+                    VFIO_IRQ_SET_ACTION_MASK,
+                    0,
+                    1,
+                    vec![],
+                )
+                .unwrap();
+        }
         device
             .set_irqs(
-                VFIO_PCI_INTX_IRQ_INDEX,
+                index,
                 VFIO_IRQ_SET_ACTION_TRIGGER | VFIO_IRQ_SET_DATA_EVENTFD,
                 0,
                 1,
@@ -802,6 +900,32 @@ mod tests {
             input.read(&mut signal).unwrap_err().kind(),
             io::ErrorKind::WouldBlock,
         );
+    }
+
+    #[test]
+    fn gr100_exposes_pcie_configuration_and_one_msix_vector() {
+        let mut device =
+            Device::new(Profile::Nvidia(Model::Gr100), Model::Gr100.identity()).unwrap();
+        let config = VFIO_PCI_CONFIG_REGION_INDEX;
+        assert_eq!(device.regions()[config as usize].region_info.size, 4096);
+
+        let mut header = [0xff; 4];
+        device.region_read(config, 0x100, &mut header).unwrap();
+        assert_eq!(header, [0; 4]); // No extended capabilities.
+        device.region_read(config, 4092, &mut header).unwrap();
+        assert!(device.region_read(config, 4093, &mut header).is_err());
+
+        let mut pointer = [0];
+        device.region_read(config, 0x34, &mut pointer).unwrap();
+        device
+            .region_read(config, u64::from(pointer[0]), &mut header)
+            .unwrap();
+        assert_eq!(header[0], 0x10); // PCI Express.
+        device
+            .region_read(config, u64::from(header[1]), &mut header)
+            .unwrap();
+        assert_eq!(header, [0x11, 0, 0, 0]); // MSI-X, one vector, disabled at reset.
+        assert_eq!(device.irqs()[VFIO_PCI_MSIX_IRQ_INDEX as usize].count, 1);
     }
 
     #[test]

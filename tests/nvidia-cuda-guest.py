@@ -10,6 +10,7 @@ CUDA_MODELS = {
     "gb100": ("B200", (10, 0)),
     "gb102": ("B300", (10, 3)),
     "gh100": ("H100", (9, 0)),
+    "gr100": ("GR100", (10, 7)),
     "gb202": ("RTX5090", (12, 0)),
 }
 
@@ -59,6 +60,8 @@ SHARED_RESULT_STORE = b"""
 
 def vector_add_ptx(arch, shared=False):
     ptx = VECTOR_ADD.replace(b"sm_MODEL", f"sm_{arch}".encode())
+    if arch == "107":
+        ptx = ptx.replace(b".version 8.8", b".version 9.4")
     return ptx.replace(
         b"SHARED_DECLARATIONS", SHARED_DECLARATIONS if shared else b"",
     ).replace(

@@ -1,20 +1,34 @@
 # Test Virtual GPU
 
-Follow the [quick start](../README.md#quick-start) to set up the host and run
-the default smoke test. Use a model from the [support matrix](support-matrix.md)
-with `--model` locally or the `model` input in GitHub Actions.
+Use the [GitHub Actions quick start](../README.md#use-in-github-actions) to
+run the built-in checks in CI.
 
-Run `make test` for the Rust unit tests. The smoke test verifies the Ubuntu
-guest image against its pinned checksum, and the VM installs packages from the
-Ubuntu Azure HTTPS archive. The GitHub Action builds the model from the same
-commit as the test and runs the same smoke-test script.
+## Run locally
+
+Use an x86-64 Linux host with read and write access to `/dev/kvm`, Rust 1.87
+or newer, and QEMU with `vfio-user-pci`. On Ubuntu 26.04, install the host
+dependencies and run the default RTX 5090 smoke test.
+
+```sh
+sudo apt-get install build-essential cargo curl python3 qemu-system-x86 qemu-utils xorriso
+scripts/build.sh
+scripts/smoke-test.sh --gpu-binary build/virtual-gpu
+```
+
+Set `--model` to a value from the [support matrix](../README.md#support-matrix)
+to select a different device. Run `make test` for the Rust unit tests.
+
+The smoke test verifies the Ubuntu guest image against its pinned checksum.
+The VM installs packages from the Ubuntu Azure HTTPS archive. The GR100 test
+also fetches pinned NVIDIA driver packages. The GitHub Action builds the
+model from the same commit as the test and runs the same script.
 
 ## Run NVIDIA's upstream CUDA tests
 
 Pull request CI runs `deviceQuery` and `vectorAdd` on H100, B200, B300,
-and RTX 5090. It also runs the two-rank `all_reduce_perf` check on HGX H100.
-Look for the `Upstream CUDA` checks on your pull request. Documentation-only
-changes skip these checks.
+RTX 5090, and Rubin GR100. It also runs the two-rank `all_reduce_perf`
+check on HGX H100, B200, and B300. Look for the `Upstream CUDA` checks on
+your pull request. Documentation-only changes skip these checks.
 
 For a local run, use `--upstream-cuda-test` with a built NVIDIA test executable.
 Repeat the option to run multiple tests in one guest after the regular
@@ -24,13 +38,16 @@ stock-driver checks. The harness fails if any check fails.
   with CUDA Toolkit 13.0.3 in a supported build environment such as Ubuntu
   24.04. Link the CUDA Runtime statically and include the selected GPU's
   `sm_90`, `sm_100`, `sm_103`, or `sm_120` target when building `vectorAdd`.
+  For Rubin GR100, use CUDA Toolkit 13.5.1 and target `sm_107`.
 - Build `all_reduce_perf` from [NCCL Tests v2.22.0][nccl-tests] with the same
-  Toolkit and the NCCL 2.32.7 headers. Link the CUDA Runtime statically and
-  NCCL dynamically so the executable uses the guest's pinned NCCL package.
+  Toolkit and the NCCL 2.32.7 headers. Include `sm_90` for H100, `sm_100` for
+  B200, and `sm_103` for B300. Link the CUDA Runtime statically and NCCL
+  dynamically so the executable uses the guest's pinned NCCL package.
 
 On an Ubuntu 24.04 amd64 host, run
 `scripts/build-upstream-cuda-tests.sh build/upstream-cuda` to build the same
-executables as CI. Pass each executable's absolute path with its original basename.
+executables as CI. See the [GR100 test commands](gr100.md) for the Rubin
+executables. Pass each executable's absolute path with its original basename.
 
 ```sh
 scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gh100 \
@@ -87,14 +104,11 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gh100 \
 
 ## Run NCCL AllReduce on HGX
 
-For HGX H100, B200, and B300, set `--nccl-ranks` locally or `nccl-ranks` in
-GitHub Actions to `2`, `4`, or `8`. The default is two ranks.
+For HGX H100, B200, and B300, set `--nccl-ranks` to `2`, `4`, or `8`.
+The default is two ranks.
 
-```yaml
-- uses: CheapGPU/virtual-gpu@main
-  with:
-    model: hgx-b200
-    nccl-ranks: '8'
+```sh
+scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model hgx-b200 --nccl-ranks 8
 ```
 
 ## Run nested VFIO passthrough
@@ -109,8 +123,10 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu --profile vfio-passthrough 
   --vendor 1002 --device 73bf --class-code 030000
 ```
 
-In GitHub Actions, set the same profile and model. Quote PCI IDs and class
-codes to preserve leading zeros.
+## Test a configurable PCI device in GitHub Actions
+
+Use the `pci` model with the `vfio-passthrough` profile to set a custom PCI
+identity. Quote PCI IDs and class codes to preserve leading zeros.
 
 ```yaml
 - uses: CheapGPU/virtual-gpu@main
@@ -122,5 +138,5 @@ codes to preserve leading zeros.
     class-code: '030000'
 ```
 
-See the [support matrix](support-matrix.md#nested-vfio-passthrough) for
-inner-guest checks and CI coverage.
+See the [coverage notes](support-matrix.md#nested-vfio-passthrough) for
+shared nested VFIO checks and CI coverage.

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::dma::DmaMappings;
 use crate::gpu::bar2::{Bar2, VirtualDirectory};
@@ -10,9 +10,9 @@ use super::copy_channel::{self, GpfifoChannel};
 use super::global_va::GlobalDirectory;
 use super::{
     double_word, put_word, word, Rpc, GMMU_V3_VA_SIZE, INTERNAL_CLIENT, INTERNAL_DEVICE,
-    INTERNAL_SUBDEVICE, NV_ERR_INSUFFICIENT_RESOURCES, NV_ERR_INVALID_ARGUMENT,
-    NV_ERR_INVALID_CLIENT, NV_ERR_INVALID_DATA, NV_ERR_INVALID_OBJECT_HANDLE, NV_ERR_INVALID_STATE,
-    NV_OK, PAGE, RPC_SEQUENCE,
+    INTERNAL_SUBDEVICE, NV_ERR_INSUFFICIENT_RESOURCES, NV_ERR_INVALID_ADDRESS,
+    NV_ERR_INVALID_ARGUMENT, NV_ERR_INVALID_CLIENT, NV_ERR_INVALID_DATA,
+    NV_ERR_INVALID_OBJECT_HANDLE, NV_ERR_INVALID_STATE, NV_OK, PAGE, RPC_SEQUENCE,
 };
 
 // NVIDIA 580.196.07's rpc_gsp_rm_alloc_v03_00 and the RM class headers.
@@ -32,6 +32,8 @@ const NV01_MEMORY_VIRTUAL: u32 = 0x70;
 const VIRTUAL_MEMORY_PARAMS_SIZE: usize = 24;
 const NV04_DISPLAY_COMMON: u32 = 0x73;
 const NV01_EVENT_OS_EVENT: u32 = 0x79;
+const NV_EVENT_BUFFER: u32 = 0x90cd;
+const EVENT_BUFFER_PARAMS_SIZE: usize = 72;
 const NV01_EVENT_KERNEL_CALLBACK_EX: u32 = 0x7e;
 const NV01_DEVICE_0: u32 = 0x80;
 const NV20_SUBDEVICE_0: u32 = 0x2080;
@@ -45,6 +47,8 @@ const FERMI_CONTEXT_SHARE_A: u32 = 0x9067;
 const CONTEXT_SHARE_PARAMS_SIZE: usize = 12;
 pub(super) const SUBCONTEXT_COUNT: usize = 2;
 const KEPLER_CHANNEL_GROUP_A: u32 = 0xa06c;
+const UVM_CHANNEL_RETAINER: u32 = 0xc574;
+const UVM_CHANNEL_RETAINER_PARAMS_SIZE: usize = 8;
 const CHANNEL_GROUP_PARAMS_SIZE: usize = 20;
 // The kernel uses the default Volta runlist setting (timeout 128, scale 3).
 const DEFAULT_GROUP_TIMESLICE_US: u64 = 128 << 3;
@@ -57,6 +61,7 @@ const GRAPHICS_ENGINE_TYPE: u32 = 1;
 pub(super) const PROMOTE_CONTEXT_PARAMS_SIZE: usize = 48 + 16 * 32;
 const CONTEXT_ENTRY_SIZE: usize = 32;
 const CONTEXT_BUFFER_MAIN: u16 = 0;
+const CONTEXT_BUFFER_PM: u16 = 1;
 const CONTEXT_BUFFER_PATCH: u16 = 2;
 const CONTEXT_FB_UNCACHED: u32 = 4;
 pub(super) const GRAPHICS_RUNLIST_ID: u32 = 0;
@@ -67,6 +72,11 @@ const SUBDEVICE_PARAMS_SIZE: usize = 4;
 const DEVICE_SHARE_CLIENT: usize = 4;
 const EVENT_PARAMS_SIZE: usize = 24;
 const VASPACE_PARAMS_SIZE: usize = 56;
+// nvos.h defines ownership and faulting together for a CUDA UVM address space.
+const VASPACE_SHARED_MANAGEMENT: u32 = 1 << 2;
+const VASPACE_EXTERNALLY_OWNED: u32 = 1 << 3;
+const VASPACE_ENABLE_PAGE_FAULTING: u32 = 1 << 6;
+const VASPACE_UVM: u32 = VASPACE_EXTERNALLY_OWNED | VASPACE_ENABLE_PAGE_FAULTING;
 const VASPACE_HEAP_MANAGED_PAGE_TABLES: u32 = 1 << 13;
 const VASPACE_INDEX_GPU_NEW: u32 = 0;
 const VASPACE_INDEX_GPU_DEVICE: u32 = 3;
@@ -107,17 +117,23 @@ struct Device {
     copy_channel: Option<GpfifoChannel>,
     initialization_channel: Option<DeviceChannel>,
     virtual_memory: Option<VirtualMemory>,
+    registered_memory: HashSet<u32>,
+    uvm_references: HashMap<u32, UvmReference>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PrivateVaspace {
+    generation: u32,
     base: u64,
     size: u64,
     directory: Option<GlobalDirectory>,
+    external_directory: Option<VirtualDirectory>,
+    uvm: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ChannelGroup {
+    generation: u32,
     address_space: u32,
     engine: u32,
     timeslice_us: u64,
@@ -127,12 +143,30 @@ struct ChannelGroup {
     channels: HashMap<u32, DeviceChannel>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UvmReference {
+    Group {
+        client: u32,
+        group: u32,
+        generation: u32,
+    },
+    Channel {
+        parent: u32,
+        client: u32,
+        channel: u32,
+        generation: u64,
+    },
+    Child {
+        parent: u32,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DeviceChannel {
     fifo: GpfifoChannel,
     address_space: u32,
     subcontext: Option<u32>,
-    context: Option<[ContextBuffer; 2]>,
+    context: Option<ContextBuffers>,
     compute_preemption: ComputePreemption,
     debugger: Option<DebuggerSession>,
     compute_events: [Option<RegisteredEvent>; COMPUTE_EVENT_COUNT],
@@ -153,14 +187,21 @@ struct DebuggerSession {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ContextBuffer {
     physical_address: u64,
-    virtual_address: u64,
+    virtual_address: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ContextBuffers {
+    main: ContextBuffer,
+    patch: ContextBuffer,
+    pm: Option<ContextBuffer>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ContextShare {
     handle: u32,
     address_space: u32,
-    context: Option<[ContextBuffer; 2]>,
+    context: Option<ContextBuffers>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,6 +215,7 @@ impl DeviceChannel {
         self.fifo.handle == handle
             || self.fifo.object == Some(handle)
             || self.fifo.paired_copy == Some(handle)
+            || self.fifo.uvm_object == Some(handle)
             || self
                 .debugger
                 .is_some_and(|session| session.handle == handle)
@@ -192,6 +234,8 @@ impl DeviceChannel {
             self.compute_events.fill(None);
         } else if self.fifo.paired_copy == Some(handle) {
             self.fifo.paired_copy = None;
+        } else if self.fifo.uvm_object == Some(handle) {
+            self.fifo.uvm_object = None;
         } else if self
             .debugger
             .is_some_and(|session| session.handle == handle)
@@ -242,10 +286,7 @@ impl Device {
         )
     }
 
-    fn graphics_context_mut(
-        &mut self,
-        channel_handle: u32,
-    ) -> Option<&mut Option<[ContextBuffer; 2]>> {
+    fn graphics_context_mut(&mut self, channel_handle: u32) -> Option<&mut Option<ContextBuffers>> {
         if let Some(channel) = self
             .initialization_channel
             .as_mut()
@@ -269,6 +310,7 @@ impl Device {
 
     fn owns_context_resource(&self, handle: u32) -> bool {
         self.owns_vaspace(handle)
+            || self.uvm_references.contains_key(&handle)
             || self
                 .initialization_channel
                 .is_some_and(|channel| channel.owns(handle))
@@ -296,6 +338,7 @@ impl Device {
         self.handle == handle
             || self.has_virtual_memory(handle)
             || self.owns_context_resource(handle)
+            || self.registered_memory.contains(&handle)
             || self
                 .subdevice
                 .is_some_and(|subdevice| subdevice.owns(handle))
@@ -383,6 +426,20 @@ impl RootClient {
         }
         if device.has_virtual_memory(handle) {
             device.virtual_memory = None;
+            return Ok(());
+        }
+        if device.uvm_references.remove(&handle).is_some() {
+            device
+                .uvm_references
+                .retain(|_, reference| match reference {
+                    UvmReference::Child { parent } | UvmReference::Channel { parent, .. } => {
+                        *parent != handle
+                    }
+                    UvmReference::Group { .. } => true,
+                });
+            return Ok(());
+        }
+        if device.registered_memory.remove(&handle) {
             return Ok(());
         }
         if device.vaspace == Some(handle) {
@@ -509,11 +566,10 @@ impl RootClient {
             .values_mut()
             .flat_map(|group| group.channels.values_mut())
             .find(|channel| channel.fifo.object.is_some() && channel.fifo.token() == token)?;
-        let directory = device
-            .private_vaspaces
-            .get(&channel.address_space)?
-            .directory?
-            .root()?;
+        let space = device.private_vaspaces.get(&channel.address_space)?;
+        let directory = space
+            .external_directory
+            .or_else(|| space.directory?.root())?;
         Some((&mut channel.fifo, directory))
     }
 
@@ -546,12 +602,66 @@ impl RootClient {
             device.server_directory = Some(directory);
             return Ok(());
         }
-        let space = device
+        let generation = device
             .private_vaspaces
-            .get_mut(&handle)
-            .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
-        space.directory = Some(directory);
+            .get(&handle)
+            .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?
+            .generation;
+        for space in device
+            .private_vaspaces
+            .values_mut()
+            .filter(|space| space.generation == generation)
+        {
+            space.directory = Some(directory);
+        }
         Ok(())
+    }
+
+    pub(super) fn update_vaspace_aliases(&mut self, source: &Self) {
+        if let (Some(device), Some(source)) = (&mut self.device, &source.device) {
+            for space in device
+                .private_vaspaces
+                .values_mut()
+                .filter(|space| space.uvm)
+            {
+                if let Some(updated) = source
+                    .private_vaspaces
+                    .values()
+                    .find(|updated| updated.generation == space.generation)
+                {
+                    *space = *updated;
+                }
+            }
+        }
+    }
+
+    pub(super) fn replace_uvm_directory(
+        &mut self,
+        device: u32,
+        handle: u32,
+        directory: Option<VirtualDirectory>,
+    ) -> Result<Option<VirtualDirectory>, u32> {
+        let device = self
+            .device
+            .as_mut()
+            .filter(|existing| existing.handle == device)
+            .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
+        let space = *device
+            .private_vaspaces
+            .get(&handle)
+            .filter(|space| space.uvm)
+            .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
+        if space.external_directory.is_some() == directory.is_some() {
+            return Err(NV_ERR_INVALID_STATE);
+        }
+        for alias in device
+            .private_vaspaces
+            .values_mut()
+            .filter(|alias| alias.generation == space.generation)
+        {
+            alias.external_directory = directory;
+        }
+        Ok(space.directory.and_then(GlobalDirectory::root))
     }
 
     pub(super) fn promote_graphics_context(
@@ -559,12 +669,13 @@ impl RootClient {
         params: &[u8],
         model: Model,
     ) -> Result<(), u32> {
+        let count = word(params, 40) as usize;
         if word(params, 0) != GRAPHICS_ENGINE_TYPE
             || word(params, 12) != self.handle
             || [4, 8, 20, 24, 28, 32, 36]
                 .iter()
                 .any(|&offset| word(params, offset) != 0)
-            || word(params, 40) != 2
+            || !matches!(count, 2 | 3)
         {
             return Err(NV_ERR_INVALID_ARGUMENT);
         }
@@ -579,30 +690,45 @@ impl RootClient {
             .get(&channel.address_space)
             .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
 
-        let mut buffers = [None; 2];
-        for entry in params[48..48 + 2 * CONTEXT_ENTRY_SIZE].chunks_exact(CONTEXT_ENTRY_SIZE) {
+        let mut buffers: [Option<ContextBuffer>; 3] = [None; 3];
+        for entry in params[48..48 + count * CONTEXT_ENTRY_SIZE].chunks_exact(CONTEXT_ENTRY_SIZE) {
             let slot = match u16::from_le_bytes(entry[28..30].try_into().unwrap()) {
                 CONTEXT_BUFFER_MAIN => 0,
                 CONTEXT_BUFFER_PATCH => 1,
+                CONTEXT_BUFFER_PM if space.uvm => 2,
                 _ => return Err(NV_ERR_INVALID_ARGUMENT),
             };
             if double_word(entry, 16) != PAGE as u64
                 || word(entry, 24) != CONTEXT_FB_UNCACHED
-                || entry[30..32] != [1, 0]
                 || buffers[slot].is_some()
             {
                 return Err(NV_ERR_INVALID_ARGUMENT);
             }
             let physical_address = double_word(entry, 0);
-            let virtual_address = double_word(entry, 8);
+            let address = double_word(entry, 8);
+            let virtual_address = match entry[30..32] {
+                [1, 0]
+                    if address.is_multiple_of(PAGE as u64)
+                        && address
+                            .checked_sub(space.base)
+                            .is_some_and(|offset| offset <= space.size - PAGE as u64) =>
+                {
+                    Some(address)
+                }
+                // UVM owns the mappings for externally managed contexts.
+                [1, 1] if address == 0 && space.uvm => None,
+                _ => return Err(NV_ERR_INVALID_ARGUMENT),
+            };
             if !physical_address.is_multiple_of(PAGE as u64)
-                || !virtual_address.is_multiple_of(PAGE as u64)
-                || !virtual_address
-                    .checked_sub(space.base)
-                    .is_some_and(|offset| offset <= space.size - PAGE as u64)
                 || Bar2::check_clear_range(model, physical_address, PAGE as u64).is_err()
             {
                 return Err(super::NV_ERR_INVALID_ADDRESS);
+            }
+            if buffers.iter().flatten().any(|buffer| {
+                buffer.physical_address == physical_address
+                    || (virtual_address.is_some() && buffer.virtual_address == virtual_address)
+            }) {
+                return Err(NV_ERR_INVALID_ARGUMENT);
             }
             buffers[slot] = Some(ContextBuffer {
                 physical_address,
@@ -610,17 +736,135 @@ impl RootClient {
             });
         }
 
-        let [Some(main), Some(patch)] = buffers else {
+        let [Some(main), Some(patch), pm] = buffers else {
             return Err(NV_ERR_INVALID_ARGUMENT);
         };
-        if main.physical_address == patch.physical_address
-            || main.virtual_address == patch.virtual_address
+        *device
+            .graphics_context_mut(channel_handle)
+            .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)? = Some(ContextBuffers { main, patch, pm });
+        Ok(())
+    }
+
+    pub(super) fn retained_channel_generation(&self, client: u32, channel: u32) -> Option<u64> {
+        self.device
+            .as_ref()?
+            .uvm_references
+            .values()
+            .find_map(|reference| match *reference {
+                UvmReference::Channel {
+                    client: origin,
+                    channel: handle,
+                    generation,
+                    ..
+                } if origin == client && handle == channel => Some(generation),
+                _ => None,
+            })
+    }
+
+    pub(super) fn bind_graphics_context(
+        &mut self,
+        params: &[u8],
+        generation: u64,
+    ) -> Result<(), u32> {
+        let count = word(params, 40) as usize;
+        if word(params, 0) != GRAPHICS_ENGINE_TYPE
+            || !matches!(count, 2 | 3)
+            || [4, 8, 20, 24, 28, 32, 36]
+                .iter()
+                .any(|&offset| word(params, offset) != 0)
         {
             return Err(NV_ERR_INVALID_ARGUMENT);
         }
-        *device
-            .graphics_context_mut(channel_handle)
-            .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)? = Some([main, patch]);
+        let handle = word(params, 16);
+        let device = self.device.as_mut().ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
+        let channel = device
+            .device_channels()
+            .find(|channel| channel.fifo.handle == handle && channel.fifo.generation == generation)
+            .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
+        let space = *device
+            .private_vaspaces
+            .get(&channel.address_space)
+            .filter(|space| space.uvm)
+            .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
+        let context = device
+            .graphics_context_mut(handle)
+            .and_then(Option::as_mut)
+            .ok_or(NV_ERR_INVALID_STATE)?;
+        let mut addresses = [None; 3];
+        for entry in params[48..48 + CONTEXT_ENTRY_SIZE * count].chunks_exact(CONTEXT_ENTRY_SIZE) {
+            let buffer = u16::from_le_bytes(entry[28..30].try_into().unwrap());
+            let address = double_word(entry, 8);
+            let slot = match buffer {
+                CONTEXT_BUFFER_MAIN => 0,
+                CONTEXT_BUFFER_PATCH => 1,
+                CONTEXT_BUFFER_PM if context.pm.is_some() => 2,
+                _ => return Err(NV_ERR_INVALID_ARGUMENT),
+            };
+            if double_word(entry, 0) != 0
+                || double_word(entry, 16) != 0
+                || word(entry, 24) != 0
+                || entry[30..32] != [0, 0]
+                || addresses[slot].is_some()
+                || addresses.contains(&Some(address))
+            {
+                return Err(NV_ERR_INVALID_ARGUMENT);
+            }
+            if !address.is_multiple_of(PAGE as u64)
+                || !address
+                    .checked_sub(space.base)
+                    .is_some_and(|offset| offset <= space.size - PAGE as u64)
+            {
+                return Err(NV_ERR_INVALID_ADDRESS);
+            }
+            addresses[slot] = Some(address);
+        }
+        if addresses[0].is_none()
+            || addresses[1].is_none()
+            || addresses[2].is_some() != context.pm.is_some()
+        {
+            return Err(NV_ERR_INVALID_ARGUMENT);
+        }
+        context.main.virtual_address = addresses[0];
+        context.patch.virtual_address = addresses[1];
+        if let Some(pm) = &mut context.pm {
+            pm.virtual_address = addresses[2];
+        }
+        Ok(())
+    }
+
+    pub(super) fn evict_graphics_context(
+        &mut self,
+        params: &[u8],
+        generation: u64,
+    ) -> Result<(), u32> {
+        if word(params, 0) != GRAPHICS_ENGINE_TYPE || word(params, 8) != 0 {
+            return Err(NV_ERR_INVALID_ARGUMENT);
+        }
+        let handle = word(params, 16);
+        let device = self.device.as_mut().ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
+        let channel = device
+            .device_channels()
+            .find(|channel| channel.fifo.handle == handle && channel.fifo.generation == generation)
+            .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
+        if channel.fifo.enabled {
+            return Err(NV_ERR_INVALID_STATE);
+        }
+        if channel.subcontext.is_some_and(|subcontext| {
+            device
+                .device_channels()
+                .any(|other| other.subcontext == Some(subcontext) && other.fifo.enabled)
+        }) {
+            return Ok(());
+        }
+        let context = device
+            .graphics_context_mut(handle)
+            .and_then(Option::as_mut)
+            .ok_or(NV_ERR_INVALID_STATE)?;
+        context.main.virtual_address = None;
+        context.patch.virtual_address = None;
+        if let Some(pm) = &mut context.pm {
+            pm.virtual_address = None;
+        }
         Ok(())
     }
 
@@ -842,9 +1086,247 @@ pub(super) fn free(
     (rpc.reply(&response, status, status_sequence), status)
 }
 
+pub(super) fn duplicate_object(
+    rpc: &Rpc,
+    target: &mut Option<RootClient>,
+    source: Option<&RootClient>,
+    sequence: u32,
+) -> (Vec<u8>, u32) {
+    // rpc_dup_object_v03_00 contains NVOS55_PARAMETERS.
+    const SIZE: usize = 28;
+    let params = rpc.payload();
+    if params.len() != SIZE {
+        return (
+            rpc.reply(&[], NV_ERR_INVALID_DATA, sequence),
+            NV_ERR_INVALID_DATA,
+        );
+    }
+    let result = (|| {
+        let source = source
+            .filter(|root| root.handle == word(params, 12))
+            .ok_or(NV_ERR_INVALID_CLIENT)?;
+        let target = target
+            .as_mut()
+            .filter(|root| root.handle == word(params, 0))
+            .ok_or(NV_ERR_INVALID_CLIENT)?;
+        let device = target.device.as_mut().ok_or(NV_ERR_INVALID_OBJECT_PARENT)?;
+        let handle = word(params, 8);
+        if handle == 0
+            || handle == target.handle
+            || device.owns(handle)
+            || word(params, 20) & !1 != 0
+        {
+            return Err(NV_ERR_INVALID_ARGUMENT);
+        }
+        let parent = word(params, 4);
+        let client = source.handle;
+        let source = source.device.as_ref().ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
+        let object = word(params, 16);
+        let reference = if parent == device.handle {
+            if let Some(space) = source
+                .private_vaspaces
+                .get(&object)
+                .filter(|space| space.uvm)
+            {
+                device
+                    .private_vaspaces
+                    .try_reserve(1)
+                    .map_err(|_| NV_ERR_INSUFFICIENT_RESOURCES)?;
+                device.private_vaspaces.insert(handle, *space);
+                return Ok(());
+            }
+            let group = source
+                .channel_groups
+                .get(&object)
+                .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
+            UvmReference::Group {
+                client,
+                group: object,
+                generation: group.generation,
+            }
+        } else {
+            let group = referenced_group(device, parent, client, source)?;
+            if !group
+                .subcontexts
+                .iter()
+                .flatten()
+                .any(|subcontext| subcontext.handle == object)
+            {
+                return Err(NV_ERR_INVALID_OBJECT_HANDLE);
+            }
+            UvmReference::Child { parent }
+        };
+        device
+            .uvm_references
+            .try_reserve(1)
+            .map_err(|_| NV_ERR_INSUFFICIENT_RESOURCES)?;
+        device.uvm_references.insert(handle, reference);
+        Ok(())
+    })();
+    let status = result.err().unwrap_or(NV_OK);
+    if status != NV_OK {
+        log::debug!("GSP rejected RM object duplication, status {status:#x}");
+    }
+    let mut response = [0; SIZE];
+    response[..24].copy_from_slice(&params[..24]);
+    put_word(&mut response, 24, status);
+    (rpc.reply(&response, status, sequence), status)
+}
+
+fn referenced_group<'a>(
+    device: &Device,
+    parent: u32,
+    source_client: u32,
+    source: &'a Device,
+) -> Result<&'a ChannelGroup, u32> {
+    let Some(UvmReference::Group {
+        client,
+        group,
+        generation,
+    }) = device.uvm_references.get(&parent).copied()
+    else {
+        return Err(NV_ERR_INVALID_OBJECT_PARENT);
+    };
+    source
+        .channel_groups
+        .get(&group)
+        .filter(|group| client == source_client && group.generation == generation)
+        .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)
+}
+
+fn retain_uvm_channel(
+    header: &[u8],
+    root_client: Option<RootClient>,
+    parameters: &[u8],
+    clients: &HashMap<u32, RootClient>,
+) -> Result<RootClient, u32> {
+    let mut root = root_client
+        .filter(|root| root.handle == word(header, CLIENT))
+        .ok_or(NV_ERR_INVALID_CLIENT)?;
+    let device = root.device.as_mut().ok_or(NV_ERR_INVALID_OBJECT_PARENT)?;
+    let handle = word(header, OBJECT);
+    if handle == 0 || handle == root.handle || device.owns(handle) {
+        return Err(NV_ERR_INVALID_OBJECT_NEW);
+    }
+    let client = word(parameters, 0);
+    let source = clients
+        .get(&client)
+        .and_then(|root| root.device.as_ref())
+        .ok_or(NV_ERR_INVALID_CLIENT)?;
+    let parent = word(header, PARENT);
+    let group = referenced_group(device, parent, client, source)?;
+    let channel = group
+        .channels
+        .get(&word(parameters, 4))
+        .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?
+        .fifo;
+    device
+        .uvm_references
+        .try_reserve(1)
+        .map_err(|_| NV_ERR_INSUFFICIENT_RESOURCES)?;
+    device.uvm_references.insert(
+        handle,
+        UvmReference::Channel {
+            parent,
+            client,
+            channel: channel.handle,
+            generation: channel.generation,
+        },
+    );
+    Ok(root)
+}
+
+pub(super) fn register_memory(
+    rpc: &Rpc,
+    root: &mut Option<RootClient>,
+    dma: &DmaMappings,
+    model: Model,
+    status_sequence: u32,
+) -> (Vec<u8>, u32) {
+    let params = rpc.payload();
+    let result = root
+        .as_mut()
+        .ok_or(NV_ERR_INVALID_CLIENT)
+        .and_then(|root| register_memory_pages(params, root, dma, model));
+    let status = result.err().unwrap_or(NV_OK);
+    if status != NV_OK {
+        log::debug!("GSP rejected RM memory registration, status {status:#x}");
+    }
+    (rpc.reply(&[], status, status_sequence), status)
+}
+
+fn register_memory_pages(
+    params: &[u8],
+    root: &mut RootClient,
+    dma: &DmaMappings,
+    model: Model,
+) -> Result<(), u32> {
+    // R620 rpc_alloc_memory_v30_0A followed by direct pte_desc entries.
+    const PAGES_OFFSET: usize = 64;
+    const MEMORY_LIST_SYSTEM: u32 = 0x81;
+    const MEMORY_LIST_FBMEM: u32 = 0x82;
+    let pages = params.get(PAGES_OFFSET..).ok_or(NV_ERR_INVALID_DATA)?;
+    let count = word(params, 40) as usize;
+    let class = word(params, CLASS);
+    let length = double_word(params, 32);
+    let adjust = u64::from(word(params, 20));
+    if !matches!(class, MEMORY_LIST_SYSTEM | MEMORY_LIST_FBMEM) {
+        return Err(NV_ERR_INVALID_CLASS);
+    }
+    if count == 0
+        || count.checked_mul(size_of::<u64>()) != Some(pages.len())
+        || word(params, 56) != (count as u32) << 16
+        || word(params, 44) != PAGE as u32
+        || length == 0
+        || adjust >= PAGE as u64
+    {
+        return Err(NV_ERR_INVALID_DATA);
+    }
+
+    let device = root
+        .device
+        .as_mut()
+        .filter(|device| device.handle == word(params, PARENT))
+        .ok_or(NV_ERR_INVALID_OBJECT_PARENT)?;
+    let handle = word(params, OBJECT);
+    if handle == 0 || root.handle == handle || device.owns(handle) {
+        return Err(NV_ERR_INVALID_OBJECT_NEW);
+    }
+
+    let span = length.checked_add(adjust).ok_or(NV_ERR_INVALID_LIMIT)?;
+    let page = PAGE as u64;
+    if count > 1 && span.div_ceil(page) != count as u64 {
+        return Err(NV_ERR_INVALID_DATA);
+    }
+    for record in pages.chunks_exact(size_of::<u64>()) {
+        let address = double_word(record, 0)
+            .checked_mul(page)
+            .ok_or(NV_ERR_INVALID_ADDRESS)?;
+        let size = if count == 1 {
+            usize::try_from(span).map_err(|_| NV_ERR_INVALID_LIMIT)?
+        } else {
+            PAGE
+        };
+        let valid = if class == MEMORY_LIST_SYSTEM {
+            dma.check_read(address, size).is_ok()
+        } else {
+            address
+                .checked_add(size as u64)
+                .is_some_and(|end| end <= model.usable_framebuffer_bytes())
+        };
+        if !valid {
+            return Err(NV_ERR_INVALID_ADDRESS);
+        }
+    }
+
+    device.registered_memory.insert(handle);
+    Ok(())
+}
+
 pub(super) fn reply(
     rpc: &Rpc,
     root_client: Option<RootClient>,
+    clients: &HashMap<u32, RootClient>,
     dma: &DmaMappings,
     model: Model,
     status_sequence: u32,
@@ -882,12 +1364,19 @@ pub(super) fn reply(
         NV20_SUBDEVICE_0 => SUBDEVICE_PARAMS_SIZE,
         NV40_I2C | NV04_DISPLAY_COMMON => 0,
         GT200_DEBUGGER if model.has_compute_channels() => DEBUGGER_PARAMS_SIZE,
+        NV_EVENT_BUFFER if model == Model::Gr100 => EVENT_BUFFER_PARAMS_SIZE,
         NV01_EVENT_KERNEL_CALLBACK_EX => EVENT_PARAMS_SIZE,
         NV01_EVENT_OS_EVENT if model.has_compute_channels() => EVENT_PARAMS_SIZE,
         FERMI_VASPACE_A => VASPACE_PARAMS_SIZE,
+        copy_channel::GP100_UVM_SW => 0,
+        UVM_CHANNEL_RETAINER => UVM_CHANNEL_RETAINER_PARAMS_SIZE,
+        FERMI_CONTEXT_SHARE_A if model == Model::Gr100 => 16,
         FERMI_CONTEXT_SHARE_A if model.has_compute_channels() => CONTEXT_SHARE_PARAMS_SIZE,
+        KEPLER_CHANNEL_GROUP_A if model == Model::Gr100 => 32,
         KEPLER_CHANNEL_GROUP_A if model.has_compute_channels() => CHANNEL_GROUP_PARAMS_SIZE,
-        _ if is_channel_class || class == VOLTA_CHANNEL_GPFIFO_A => copy_channel::PARAMS_SIZE,
+        _ if is_channel_class || class == VOLTA_CHANNEL_GPFIFO_A => {
+            copy_channel::params_size(model)
+        }
         class if class == copy_object_class => copy_channel::COPY_OBJECT_PARAMS_SIZE,
         _ => {
             let sequence = word(&rpc.data, RPC_SEQUENCE);
@@ -922,9 +1411,13 @@ pub(super) fn reply(
                 allocate_graphics_object(header, root_client, &queue_parameters[..parameter_size])
             }
             FERMI_CONTEXT_SHARE_A => allocate_context_share(header, root_client, queue_parameters),
-            KEPLER_CHANNEL_GROUP_A => allocate_channel_group(header, root_client, queue_parameters),
+            KEPLER_CHANNEL_GROUP_A => {
+                allocate_channel_group(header, root_client, queue_parameters, status_sequence)
+            }
             NV40_I2C | NV04_DISPLAY_COMMON => reject_display_allocation(header, root_client),
             GT200_DEBUGGER => allocate_debugger(header, root_client, queue_parameters),
+            // The guest can initialize without the optional GSP operational-event stream.
+            NV_EVENT_BUFFER => Err(super::NV_ERR_NOT_SUPPORTED),
             NV01_EVENT_KERNEL_CALLBACK_EX | NV01_EVENT_OS_EVENT => {
                 let notify_index = word(queue_parameters, EVENT_NOTIFY_INDEX);
                 allocate_event(header, root_client, notify_index)
@@ -936,9 +1429,13 @@ pub(super) fn reply(
                 if model.has_compute_channels()
                     && word(queue_parameters, 0) == VASPACE_INDEX_GPU_NEW =>
             {
-                allocate_private_vaspace(header, root_client, queue_parameters)
+                allocate_private_vaspace(header, root_client, queue_parameters, status_sequence)
             }
             FERMI_VASPACE_A => Err(super::NV_ERR_NOT_SUPPORTED),
+            copy_channel::GP100_UVM_SW => allocate_uvm_object(header, root_client),
+            UVM_CHANNEL_RETAINER => {
+                retain_uvm_channel(header, root_client, queue_parameters, clients)
+            }
             _ if is_channel_class || class == VOLTA_CHANNEL_GPFIFO_A => {
                 if model.has_compute_channels()
                     && is_channel_class
@@ -952,7 +1449,7 @@ pub(super) fn reply(
                     allocate_group_channel(header, root_client, queue_parameters, dma, model)
                 } else if model.has_compute_channels()
                     && is_channel_class
-                    && word(queue_parameters, 128) == GRAPHICS_ENGINE_TYPE
+                    && copy_channel::engine_type(queue_parameters, model) == GRAPHICS_ENGINE_TYPE
                 {
                     allocate_initialization_channel(
                         header,
@@ -1005,12 +1502,16 @@ pub(super) fn reply(
                 NV20_SUBDEVICE_0 | NV2081_BINAPI => {
                     // The subdevice ID and the Binary API reserved word are zero.
                 }
-                KEPLER_CHANNEL_GROUP_A | FERMI_CONTEXT_SHARE_A | GT200_DEBUGGER => {
+                KEPLER_CHANNEL_GROUP_A
+                | FERMI_CONTEXT_SHARE_A
+                | GT200_DEBUGGER
+                | UVM_CHANNEL_RETAINER => {
                     params.copy_from_slice(&queue_parameters[..parameter_size]);
                 }
                 _ if is_channel_class || class == copy_object_class => {
                     params.copy_from_slice(&queue_parameters[..parameter_size]);
                 }
+                copy_channel::GP100_UVM_SW => {}
                 FERMI_VASPACE_A if word(queue_parameters, 0) == VASPACE_INDEX_GPU_NEW => {
                     let space =
                         &client.device.as_ref().unwrap().private_vaspaces[&word(header, OBJECT)];
@@ -1105,6 +1606,8 @@ fn allocate_device(header: &[u8], root_client: Option<RootClient>) -> Result<Roo
                 copy_channel: None,
                 initialization_channel: None,
                 virtual_memory: None,
+                registered_memory: HashSet::new(),
+                uvm_references: HashMap::new(),
             });
             Ok(client)
         }
@@ -1207,7 +1710,7 @@ fn allocate_copy_channel(
         .filter(|device| device.handle == word(header, PARENT))
         .ok_or(NV_ERR_INVALID_OBJECT_PARENT)?;
     if word(header, CLASS) != model.copy_channel_class()
-        || word(params, 128) != copy_channel::ENGINE_TYPE
+        || copy_channel::engine_type(params, model) != copy_channel::ENGINE_TYPE
     {
         return Err(NV_ERR_INVALID_CLASS);
     }
@@ -1346,6 +1849,27 @@ fn allocate_graphics_object(
     Ok(client)
 }
 
+fn allocate_uvm_object(header: &[u8], root_client: Option<RootClient>) -> Result<RootClient, u32> {
+    let mut client = root_client
+        .filter(|root| root.handle == word(header, CLIENT))
+        .ok_or(NV_ERR_INVALID_CLIENT)?;
+    let device = client.device.as_mut().ok_or(NV_ERR_INVALID_OBJECT_PARENT)?;
+    let handle = word(header, OBJECT);
+    if handle == 0 || handle == client.handle || device.owns(handle) {
+        return Err(NV_ERR_INVALID_OBJECT_NEW);
+    }
+    let channel = device
+        .device_channels_mut()
+        .find(|channel| channel.fifo.handle == word(header, PARENT))
+        .filter(|channel| channel.fifo.runlist == copy_channel::RUNLIST_ID)
+        .ok_or(NV_ERR_INVALID_OBJECT_PARENT)?;
+    if channel.fifo.uvm_object.is_some() {
+        return Err(NV_ERR_IN_USE);
+    }
+    channel.fifo.uvm_object = Some(handle);
+    Ok(client)
+}
+
 fn allocate_copy_object(
     header: &[u8],
     root_client: Option<RootClient>,
@@ -1450,6 +1974,7 @@ fn allocate_channel_group(
     header: &[u8],
     root_client: Option<RootClient>,
     parameters: &[u8],
+    generation: u32,
 ) -> Result<RootClient, u32> {
     let mut client = root_client
         .filter(|root| root.handle == word(header, CLIENT))
@@ -1493,6 +2018,7 @@ fn allocate_channel_group(
     device.channel_groups.insert(
         handle,
         ChannelGroup {
+            generation,
             address_space,
             engine,
             timeslice_us: DEFAULT_GROUP_TIMESLICE_US,
@@ -1539,7 +2065,7 @@ fn allocate_group_channel(
         return Err(super::NV_ERR_NOT_SUPPORTED);
     }
     let subcontext = word(parameters, 24);
-    let engine = word(parameters, 128);
+    let engine = copy_channel::engine_type(parameters, model);
     let (runlist, address_space) = match group.engine {
         GRAPHICS_ENGINE_TYPE if matches!(engine, 0 | GRAPHICS_ENGINE_TYPE) => {
             let context = group
@@ -1653,6 +2179,7 @@ fn allocate_private_vaspace(
     header: &[u8],
     root_client: Option<RootClient>,
     parameters: &[u8],
+    generation: u32,
 ) -> Result<RootClient, u32> {
     let mut client = root_client
         .filter(|root| root.handle == word(header, CLIENT))
@@ -1677,9 +2204,12 @@ fn allocate_private_vaspace(
     {
         return Err(NV_ERR_INVALID_OBJECT_NEW);
     }
-    // CPU-RM provides the heap-backed page tables via COPY_SERVER_RESERVED_PDES.
-    if word(parameters, 4) & !VASPACE_HEAP_MANAGED_PAGE_TABLES != 0
-        || double_word(parameters, 16) != 0
+    let flags = word(parameters, 4);
+    // CPU-RM provides heap-backed page tables, while UVM manages its own.
+    if !matches!(
+        flags,
+        0 | VASPACE_HEAP_MANAGED_PAGE_TABLES | VASPACE_SHARED_MANAGEMENT | VASPACE_UVM
+    ) || double_word(parameters, 16) != 0
         || double_word(parameters, 24) != 0
         || !matches!(word(parameters, 32), 0 | 65536)
         || word(parameters, 48) != 0
@@ -1710,9 +2240,12 @@ fn allocate_private_vaspace(
     device.private_vaspaces.insert(
         handle,
         PrivateVaspace {
+            generation,
             base,
             size,
             directory: None,
+            external_directory: None,
+            uvm: matches!(flags, VASPACE_SHARED_MANAGEMENT | VASPACE_UVM),
         },
     );
     Ok(client)
@@ -1929,6 +2462,7 @@ mod tests {
         reply(
             rpc,
             root_client,
+            &HashMap::new(),
             &DmaMappings::default(),
             Model::Gb202,
             sequence,
@@ -1957,6 +2491,8 @@ mod tests {
                 copy_channel: None,
                 initialization_channel: None,
                 virtual_memory: None,
+                registered_memory: HashSet::new(),
+                uvm_references: HashMap::new(),
             }),
         };
         let mut request = Rpc {
@@ -2076,6 +2612,8 @@ mod tests {
                     copy_channel: None,
                     initialization_channel: None,
                     virtual_memory: None,
+                    registered_memory: HashSet::new(),
+                    uvm_references: HashMap::new(),
                 }),
             })
         );
@@ -2123,6 +2661,8 @@ mod tests {
                 copy_channel: None,
                 initialization_channel: None,
                 virtual_memory: None,
+                registered_memory: HashSet::new(),
+                uvm_references: HashMap::new(),
             }),
             ..root
         };
@@ -2208,6 +2748,8 @@ mod tests {
                 copy_channel: None,
                 initialization_channel: None,
                 virtual_memory: None,
+                registered_memory: HashSet::new(),
+                uvm_references: HashMap::new(),
             }),
         });
         let mut request = Rpc {
@@ -2448,6 +2990,8 @@ mod tests {
                 copy_channel: None,
                 initialization_channel: None,
                 virtual_memory: None,
+                registered_memory: HashSet::new(),
+                uvm_references: HashMap::new(),
             }),
         });
         // A rejected range must not consume the handle for a later valid

@@ -1,6 +1,6 @@
 # Connect the device to QEMU
 
-Build `virtual-gpu` using the [local quick start](../README.md#run-locally).
+Build `virtual-gpu` using the [local quick start](testing.md#run-locally).
 Start one model process per QEMU connection with its own socket.
 
 ```sh
@@ -31,6 +31,7 @@ interface in that order.
 | NVIDIA GeForce RTX 5090 | `10de` | `2b85` | `030000` (VGA controller) |
 | NVIDIA H100 80GB HBM3 | `10de` | `2330` | `030200` (3D controller) |
 | NVIDIA B300 SXM6 AC | `10de` | `3182` | `030200` (3D controller) |
+| NVIDIA VR NVL72 (Rubin GR100) | `10de` | `3041` | `030200` (3D controller) |
 | NVIDIA T4 | `10de` | `1eb8` | `030200` (3D controller) |
 | AMD Radeon RX 7900 XTX | `1002` | `744c` | `030000` (VGA controller) |
 | AMD Radeon RX 6800 XT | `1002` | `73bf` | `030000` (VGA controller) |
