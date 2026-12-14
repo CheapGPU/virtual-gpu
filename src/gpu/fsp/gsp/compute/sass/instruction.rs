@@ -66,6 +66,11 @@ pub(super) enum Instruction {
         left: u8,
         right: u8,
     },
+    SubtractUniformPair {
+        dst: u8,
+        minuend: u8,
+        subtrahend: u8,
+    },
     ShiftLeftHigh {
         dst: u8,
         low: u8,
@@ -109,7 +114,7 @@ pub(super) enum Instruction {
     UniformMultiplyAdd {
         dst: u8,
         left: u8,
-        right: u8,
+        right: ScalarOperand,
         addend: u8,
         wide: bool,
     },
@@ -464,8 +469,11 @@ impl Instruction {
                 if dst < 64
                     && src < 64
                     && (opcode == 0x7890 || operand < 64)
-                    && matches!(mode, 0x0ff1_e03f | 0x0fff_e03f | 0x087f_e43f) =>
+                    && (matches!(mode, 0x0ff1_e03f | 0x0fff_e03f | 0x087f_e43f)
+                        || (opcode == 0x7290
+                            && matches!(mode & !0x100, 0x0ff1_e0ff | 0x087f_e4ff))) =>
             {
+                let extended = mode & 0x400 != 0;
                 Self::Add3 {
                     dst,
                     left: src,
@@ -475,10 +483,14 @@ impl Instruction {
                         ScalarOperand::Register(operand as u8)
                     },
                     third: 63,
-                    carry_in: [if mode == 0x087f_e43f { 0 } else { 15 }, 15],
+                    carry_in: if extended {
+                        [((mode >> 23) & 15) as u8, ((mode >> 13) & 15) as u8]
+                    } else {
+                        [15; 2]
+                    },
                     carry_out: [((mode >> 17) & 7) as usize, TRUE_PREDICATE],
-                    negated: 0,
-                    extended: mode == 0x087f_e43f,
+                    negated: ((mode >> 8) & 1) as u8,
+                    extended,
                     uniform: true,
                 }
             }
@@ -492,19 +504,30 @@ impl Instruction {
                     carry_out: ((mode >> 17) & 7) as usize,
                 }
             }
-            0x7c10 if mode & !0x0380_0000 == 0x087f_e4ff && operand < 64 => Self::AddUniform {
-                dst,
-                left: src,
-                right: operand as u8,
-                negate_right: false,
-                carry_in: Some(((mode >> 23) & 7) as usize),
-                carry_out: TRUE_PREDICATE,
-            },
+            0x7c10 if mode & !0x0380_0000 == 0x087f_e4ff && operand & !0x8000_003f == 0 => {
+                Self::AddUniform {
+                    dst,
+                    left: src,
+                    right: (operand & 0x3f) as u8,
+                    negate_right: operand & 0x8000_0000 != 0,
+                    carry_in: Some(((mode >> 23) & 7) as usize),
+                    carry_out: TRUE_PREDICATE,
+                }
+            }
             0x7c35 if mode == 0x0f8e_0200 && operand < 64 => Self::AddWideUniform {
                 dst,
                 left: src,
                 right: operand as u8,
             },
+            0x7297 if mode == 0x0fff_e1ff && dst < 64 && src < 64 && operand < 64 => {
+                // UIADD3.64 with a negated first source, URZ third source,
+                // and both carry outputs discarded.
+                Self::SubtractUniformPair {
+                    dst,
+                    minuend: operand as u8,
+                    subtrahend: src,
+                }
+            }
             0x7819 if matches!(mode & !0xff, 0x0001_0200 | 0x0001_0e00) && operand < 64 => {
                 Self::ShiftLeftHigh {
                     dst,
@@ -596,23 +619,27 @@ impl Instruction {
                     offset: (operand as i32) >> 8,
                 }
             }
-            0x72a5 | 0x72a4
+            0x72a4 | 0x72a5 | 0x78a5
                 if dst < 64
                     && src < 64
-                    && operand < 64
-                    && mode & !0x3f
-                        == if opcode == 0x72a5 {
-                            0x0f8e_0000
-                        } else {
-                            0x0f8e_0200
-                        } =>
+                    && (opcode == 0x78a5 || operand < 64)
+                    && (matches!(
+                        (opcode, mode & !0x3f),
+                        (0x72a4, 0x0f8e_0200) | (0x72a5 | 0x78a5, 0x0f8e_0000)
+                    ) || (opcode == 0x78a5 && mode == 0x0f8e_00ff)) =>
             {
+                // The URZ addend is encoded as 0x3f on Hopper and 0xff in the
+                // Blackwell immediate form. Both use uniform register slot 63.
                 Self::UniformMultiplyAdd {
                     dst,
                     left: src,
-                    right: operand as u8,
+                    right: if opcode == 0x78a5 {
+                        ScalarOperand::Immediate(operand)
+                    } else {
+                        ScalarOperand::Register(operand as u8)
+                    },
                     addend: (mode & 0x3f) as u8,
-                    wide: opcode == 0x72a5,
+                    wide: opcode != 0x72a4,
                 }
             }
             0x7c25 if operand < 64 && mode & !0xff == 0x0f8e_0000 => Self::MultiplyWideByUniform {

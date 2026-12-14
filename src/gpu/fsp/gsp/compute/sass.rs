@@ -606,10 +606,13 @@ fn constant_value(constant: &[u8], offset: u32, width: usize) -> io::Result<u64>
 }
 
 fn pair(registers: &[u32], index: u8) -> io::Result<u64> {
-    if index == ZERO_REGISTER && registers.len() == 256 {
+    let index = usize::from(index);
+    // RZ and URZ supply zero for both words of a wide source operand.
+    if (registers.len() == 256 && index == usize::from(ZERO_REGISTER))
+        || (registers.len() == 64 && index == UNIFORM_ZERO_REGISTER)
+    {
         return Ok(0);
     }
-    let index = usize::from(index);
     if index % 2 != 0 || index + 1 >= registers.len() {
         return Err(invalid("Invalid source register pair"));
     }
@@ -832,11 +835,13 @@ impl Lane {
                 carry_in,
                 carry_out,
             } => {
-                let right = u64::from(uniform[usize::from(right)]);
+                let right = uniform[usize::from(right)];
                 let right = if negate_right {
-                    (1u64 << 32) - right
+                    // IADD3.X takes the complement and uses the carry from
+                    // the low word in place of the increment.
+                    u64::from(!right) + u64::from(carry_in.is_none())
                 } else {
-                    right
+                    u64::from(right)
                 };
                 let value = u64::from(registers[usize::from(left)])
                     + right
@@ -847,6 +852,14 @@ impl Lane {
             Instruction::AddWideUniform { dst, left, right } => {
                 let value = pair(registers, left)?.wrapping_add(pair(uniform, right)?);
                 set_pair(registers, dst, value)?;
+            }
+            Instruction::SubtractUniformPair {
+                dst,
+                minuend,
+                subtrahend,
+            } => {
+                let value = pair(uniform, minuend)?.wrapping_sub(pair(uniform, subtrahend)?);
+                set_pair(uniform, dst, value)?;
             }
             Instruction::ShiftLeftHigh {
                 dst,
@@ -889,8 +902,7 @@ impl Lane {
                 addend,
                 wide,
             } => {
-                let value =
-                    u64::from(uniform[usize::from(left)]) * u64::from(uniform[usize::from(right)]);
+                let value = u64::from(uniform[usize::from(left)]) * u64::from(right.value(uniform));
                 if wide {
                     let value = value.wrapping_add(pair(uniform, addend)?);
                     set_pair(uniform, dst, value)?;
@@ -1618,6 +1630,86 @@ mod tests {
         assert_eq!(writes.read(0xff8), Some(3));
         assert_eq!(writes.read(0xffc), Some(4));
         assert_eq!(writes.read(0x1000), None);
+    }
+
+    #[test]
+    fn wide_uniform_multiply_immediate_writes_both_result_words() {
+        let framebuffer =
+            File::from(memfd_create("gpu-uniform-multiply", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, Model::Gh100);
+        let dma = DmaMappings::default();
+        let memory = Memory::new(
+            &bar,
+            VirtualDirectory::new(0x1000, false, 21),
+            &dma,
+            Model::Gh100,
+        )
+        .unwrap();
+
+        // UIMAD.WIDE.U32 UR4, UR4, 0x200, URZ from the Hopper and Blackwell CUB kernels.
+        for high in [0x001f_cc00_0f8e_003f, 0x001f_c800_0f8e_00ff] {
+            let instruction = Instruction::decode(0x0000_0200_0404_78a5, high).unwrap();
+            let mut lane = Lane::default();
+            lane.uniform[4] = 0x0080_0001;
+
+            lane.execute(
+                instruction,
+                (0, 0),
+                &[],
+                &memory,
+                &mut StagedWrites::default(),
+                &mut [],
+            )
+            .unwrap();
+
+            assert_eq!(&lane.uniform[4..6], &[0x200, 1]);
+        }
+    }
+
+    #[test]
+    fn cub_setup_subtracts_the_block_start_from_the_output_length() {
+        let model = Model::Gh100;
+        let framebuffer = File::from(memfd_create("gpu-cub-setup", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+
+        // Hopper uses IADD3 with a uniform subtrahend followed by IADD3.X.
+        let hopper_low = Instruction::decode(0x8000_0004_0605_7c10, 0x004f_e400_0ff1_e0ff).unwrap();
+        let hopper_high =
+            Instruction::decode(0x8000_0005_0706_7c10, 0x000f_e400_087f_e4ff).unwrap();
+        // B200 and B300 emit UIADD3 and UIADD3.X. RTX 5090 emits UIADD3.64.
+        let uniform_low =
+            Instruction::decode(0x0000_0006_0406_7290, 0x002f_c800_0ff1_e1ff).unwrap();
+        let uniform_high =
+            Instruction::decode(0x0000_0007_0507_7290, 0x000f_e400_087f_e5ff).unwrap();
+        let uniform_wide =
+            Instruction::decode(0x0000_0006_0406_7297, 0x002f_c800_0fff_e1ff).unwrap();
+
+        let block_start = 0x0000_0001_0000_0001;
+        for output_length in [0x0000_0002_0000_0000, 0x0000_0002_0000_0003] {
+            let remaining = output_length - block_start;
+            let mut lane = Lane::default();
+            let mut writes = StagedWrites::default();
+            set_pair(&mut lane.uniform, 4, block_start).unwrap();
+            set_pair(&mut lane.registers, 6, output_length).unwrap();
+            for instruction in [hopper_low, hopper_high] {
+                lane.execute(instruction, (0, 0), &[], &memory, &mut writes, &mut [])
+                    .unwrap();
+            }
+            assert_eq!(lane.registers[5], remaining as u32);
+            assert_eq!(lane.registers[6], (remaining >> 32) as u32);
+
+            for instructions in [&[uniform_low, uniform_high][..], &[uniform_wide][..]] {
+                set_pair(&mut lane.uniform, 6, output_length).unwrap();
+                for &instruction in instructions {
+                    lane.execute(instruction, (0, 0), &[], &memory, &mut writes, &mut [])
+                        .unwrap();
+                }
+                assert_eq!(pair(&lane.uniform, 6).unwrap(), remaining);
+            }
+        }
     }
 
     #[test]
