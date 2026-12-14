@@ -14,7 +14,8 @@ export DEBIAN_FRONTEND=noninteractive
 . /root/nvidia-packages-guest.sh
 
 apt-get update -q
-install_nvidia_driver "nvidia-utils-$nvidia_driver_branch-server=$nvidia_package_version"
+install_nvidia_driver "$nvidia_module_flavor" \
+    "nvidia-utils-$nvidia_driver_branch$nvidia_utils_suffix=$nvidia_package_version"
 
 result=0
 devices=$(timeout 90 nvidia-smi -L) || result=$?

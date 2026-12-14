@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 
-use super::FmcImage;
+use super::{FmcImage, GSP_ARGUMENTS_MSGQ_V1_SIZE, GSP_ARGUMENTS_MSGQ_V2_SIZE};
 
-// NVIDIA 620.70.06's non-confidential GH100 FMC bindata archives.
+// Non-confidential GH100 FMC bindata archives.
 // The COT v1 fields contain big-endian RSA-3072 moduli and signatures.
-pub(super) const IMAGES: [FmcImage<384>; 2] = [
+pub(super) const IMAGES: [FmcImage<384>; 4] = [
+    // NVIDIA 620.70.06, debug and production images.
     FmcImage {
         digest: [
             0x82, 0xe5, 0x19, 0xbb, 0x60, 0xd1, 0x84, 0xb4, 0x46, 0xa1, 0x64, 0xd2, 0x4f, 0xc3,
@@ -14,6 +15,7 @@ pub(super) const IMAGES: [FmcImage<384>; 2] = [
         ],
         public_key: *include_bytes!("gh100-fmc-debug-rsa-modulus.bin"),
         size: 165_448,
+        gsp_arguments_size: GSP_ARGUMENTS_MSGQ_V2_SIZE,
     },
     FmcImage {
         digest: [
@@ -24,5 +26,29 @@ pub(super) const IMAGES: [FmcImage<384>; 2] = [
         ],
         public_key: *include_bytes!("gh100-fmc-prod-rsa-modulus.bin"),
         size: 165_448,
+        gsp_arguments_size: GSP_ARGUMENTS_MSGQ_V2_SIZE,
+    },
+    // NVIDIA 580.196.07, debug and production images.
+    FmcImage {
+        digest: [
+            0x8b, 0x5d, 0xa1, 0x48, 0x87, 0x04, 0x85, 0x27, 0x00, 0xe2, 0x86, 0xae, 0x42, 0x97,
+            0x3d, 0x57, 0x87, 0x9d, 0xad, 0xc6, 0xbf, 0x1e, 0x08, 0x44, 0xdb, 0xee, 0x0d, 0x60,
+            0xb6, 0x5a, 0x09, 0xe9, 0x5b, 0xd8, 0xcc, 0x42, 0x42, 0xca, 0x2f, 0xa3, 0x37, 0xfc,
+            0xe8, 0xd2, 0xb6, 0xbb, 0x32, 0x4d,
+        ],
+        public_key: *include_bytes!("gh100-fmc-debug-rsa-modulus.bin"),
+        size: 165_448,
+        gsp_arguments_size: GSP_ARGUMENTS_MSGQ_V1_SIZE,
+    },
+    FmcImage {
+        digest: [
+            0x0b, 0xde, 0x1a, 0x96, 0xe9, 0xaa, 0xa8, 0x86, 0xd4, 0xc5, 0xd9, 0xb7, 0x9c, 0xd1,
+            0x7d, 0x2d, 0xd8, 0x14, 0x7c, 0xa1, 0xee, 0xb4, 0x7c, 0x6b, 0xa5, 0x7c, 0x97, 0x61,
+            0xd0, 0xc7, 0x2f, 0x59, 0x7e, 0x01, 0xf9, 0xbf, 0x57, 0x97, 0xfd, 0x04, 0xfc, 0x03,
+            0x1d, 0x57, 0x92, 0xc8, 0x25, 0x4c,
+        ],
+        public_key: *include_bytes!("gh100-fmc-prod-rsa-modulus.bin"),
+        size: 165_448,
+        gsp_arguments_size: GSP_ARGUMENTS_MSGQ_V1_SIZE,
     },
 ];

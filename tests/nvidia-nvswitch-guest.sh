@@ -5,7 +5,7 @@ export DEBIAN_FRONTEND=noninteractive
 . /root/nvidia-packages-guest.sh
 
 apt-get update -q
-install_nvidia_driver
+install_nvidia_driver "$nvidia_module_flavor"
 
 switch=
 for device in /sys/bus/pci/devices/*; do

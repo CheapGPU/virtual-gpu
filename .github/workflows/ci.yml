@@ -114,7 +114,7 @@ jobs:
 
   acceptance:
     needs: rust-quality
-    name: acceptance (${{ matrix.model }}${{ matrix.nccl_ranks && format(', {0} ranks', matrix.nccl_ranks) || '' }})
+    name: acceptance (${{ matrix.target.model }}${{ matrix.target.nccl_ranks && format(', {0} ranks', matrix.target.nccl_ranks) || '' }}${{ matrix.driver_branch == '580' && ', R580' || '' }})
     runs-on: ubuntu-26.04
     env:
       RUN_GPU_ACCEPTANCE: ${{ needs.rust-quality.outputs.docs-only != 'true' }}
@@ -122,30 +122,40 @@ jobs:
       # Collect the driver result for every model.
       fail-fast: false
       matrix:
-        model: [gb202, gb100, gb102, gh100, gr100, ls10, hgx-h100, hgx-b200, hgx-b300, cx7-bridge]
-        nccl_ranks: ['']
-        include:
+        driver_branch: ['620', '580']
+        target:
           - model: gb202
             coverage_source: src/gpu/fsp/gsp/compute/sass.rs
+          - model: gb100
+          - model: gb102
+          - model: gh100
+          - model: gr100
           - model: ls10
             coverage_source: src/nvswitch.rs
           - model: cx7-bridge
             coverage_source: src/cx7/command.rs
           - model: hgx-h100
+          - model: hgx-h100
             nccl_ranks: '4'
           - model: hgx-h100
             nccl_ranks: '8'
           - model: hgx-b200
+          - model: hgx-b200
             nccl_ranks: '4'
           - model: hgx-b200
             nccl_ranks: '8'
           - model: hgx-b300
+          - model: hgx-b300
             nccl_ranks: '4'
           - model: hgx-b300
             nccl_ranks: '8'
+        exclude:
+          # The Rubin GR100 fixture uses R620.
+          - driver_branch: '580'
+            target: { model: gr100 }
     # GB202 boots both direct and nested stock-driver scenarios. The four-
     # and eight-rank cases keep the extra NCCL time from #56.
-    timeout-minutes: ${{ matrix.model == 'gb202' && 50 || matrix.nccl_ranks && 40 || 30 }}
+    timeout-minutes: ${{ matrix.target.model == 'gb202' && 50 || matrix.target.nccl_ranks && 40 || 30 }}
     # Keep every required matrix check. A job-level condition runs before matrix expansion.
     steps:
       - name: Report documentation-only scope
@@ -159,7 +169,7 @@ jobs:
         if: env.RUN_GPU_ACCEPTANCE == 'true'
         run: sh .github/setup-qemu-runner.sh
       - name: Enable QEMU acceptance coverage
-        if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.coverage_source
+        if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.coverage_source
         run: |
           rustup component add llvm-tools-preview
           profiles=$(mktemp -d "$RUNNER_TEMP/qemu-profiles.XXXXXX")
@@ -168,22 +178,23 @@ jobs:
             printf 'QEMU_COVERAGE_PROFILES=%s\n' "$profiles"
             printf 'LLVM_PROFILE_FILE=%s/device-%%p%%c.profraw\n' "$profiles"
           } >> "$GITHUB_ENV"
-      - name: Test ${{ matrix.model }} with the stock driver
+      - name: Test ${{ matrix.target.model }} with the stock driver
         if: env.RUN_GPU_ACCEPTANCE == 'true'
         uses: ./
         with:
-          model: ${{ matrix.model }}
-          nccl-ranks: ${{ matrix.nccl_ranks }}
+          model: ${{ matrix.target.model }}
+          driver-branch: ${{ matrix.driver_branch }}
+          nccl-ranks: ${{ matrix.target.nccl_ranks }}
       - name: Test PCI passthrough and group rejection
         id: nested_pci
-        if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.model == 'gb202' && github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough
+        if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.model == 'gb202' && matrix.driver_branch == '620' && github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough
         uses: ./
         with:
           profile: vfio-passthrough
           model: pci
       - name: Test GB202 VFIO assignment and CUDA in the inner guest
         id: nested_gb202
-        if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.model == 'gb202'
+        if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.model == 'gb202'
         env:
           # The stock driver only reported a generic FSP boot error in #92.
           # Record the device model's boot milestones and error kinds.
@@ -192,12 +203,14 @@ jobs:
         with:
           profile: vfio-passthrough
           model: gb202
+          driver-branch: ${{ matrix.driver_branch }}
       - name: Generate QEMU acceptance coverage
-        if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.coverage_source
+        if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.coverage_source
         shell: bash
         env:
-          COVERAGE_MODEL: ${{ matrix.model }}
-          COVERAGE_SOURCE: ${{ matrix.coverage_source }}
+          COVERAGE_MODEL: ${{ matrix.target.model }}
+          DRIVER_BRANCH: ${{ matrix.driver_branch }}
+          COVERAGE_SOURCE: ${{ matrix.target.coverage_source }}
           COVERAGE_NESTED_GPU: ${{ steps.nested_gb202.outcome == 'success' }}
           COVERAGE_NESTED_PCI: ${{ steps.nested_pci.outcome == 'success' }}
         run: |
@@ -223,7 +236,7 @@ jobs:
             exit 1
           fi
 
-          scenarios="$COVERAGE_MODEL stock driver"
+          scenarios="$COVERAGE_MODEL stock driver R$DRIVER_BRANCH"
           if [[ "$COVERAGE_NESTED_GPU" == true ]]; then
             scenarios+=", GB202 nested VFIO and CUDA"
           fi
@@ -238,17 +251,17 @@ jobs:
             printf '```\n'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload QEMU acceptance coverage
-        if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.coverage_source
+        if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.coverage_source
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
-          name: qemu-coverage-${{ matrix.model }}
+          name: qemu-coverage-${{ matrix.target.model }}${{ matrix.driver_branch == '580' && '-r580' || '' }}
           path: build/qemu-coverage/
           if-no-files-found: error
 
   build-upstream-cuda-tests:
     name: Build upstream CUDA tests
     needs: rust-quality
-    if: github.event_name == 'pull_request' && needs.rust-quality.outputs.docs-only != 'true'
+    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.rust-quality.outputs.docs-only != 'true'
     # Both pinned CUDA toolkits support Ubuntu 24.04 and its GCC/glibc toolchain.
     runs-on: ubuntu-24.04
     steps:
@@ -266,13 +279,17 @@ jobs:
           if-no-files-found: error
 
   upstream-cuda:
-    name: Upstream CUDA (${{ matrix.model }})
+    name: Upstream CUDA (${{ matrix.model }}${{ matrix.driver_branch == '580' && ', R580' || '' }})
     needs: build-upstream-cuda-tests
     runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
       matrix:
+        driver_branch: ['620', '580']
         model: [gh100, gb100, gb102, gb202, gr100, hgx-h100, hgx-b200, hgx-b300]
+        exclude:
+          - driver_branch: '580'
+            model: gr100
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -288,6 +305,7 @@ jobs:
       - name: Run NVIDIA's upstream CUDA tests
         env:
           GPU_MODEL: ${{ matrix.model }}
+          DRIVER_BRANCH: ${{ matrix.driver_branch }}
         run: |
           bin="$PWD/build/upstream-cuda"
           # Artifact extraction resets executable permissions.
@@ -305,7 +323,7 @@ jobs:
               ;;
             *) exit 2 ;;
           esac
-          scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" "$@"
+          scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" --driver-branch "$DRIVER_BRANCH" "$@"
 
   build-cuda-compatibility:
     name: Build CUDA compatibility suite (${{ matrix.target }})
@@ -334,13 +352,17 @@ jobs:
           if-no-files-found: error
 
   cuda-compatibility:
-    name: CUDA compatibility (${{ matrix.model }})
+    name: CUDA compatibility (${{ matrix.model }}${{ matrix.driver_branch == '580' && ', R580' || '' }})
     needs: build-cuda-compatibility
     runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
       matrix:
+        driver_branch: ['620', '580']
         model: [gh100, gb100, gb102, gb202, gr100]
+        exclude:
+          - driver_branch: '580'
+            model: gr100
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -356,34 +378,38 @@ jobs:
       - name: Run CUDA compatibility probes
         env:
           GPU_MODEL: ${{ matrix.model }}
+          DRIVER_BRANCH: ${{ matrix.driver_branch }}
         run: |
-          scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" \
+          scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" --driver-branch "$DRIVER_BRANCH" \
             --cuda-compatibility-suite build/cuda-compatibility.tar.gz
 
   cuda-compatibility-required:
     name: CUDA compatibility required
-    needs: [rust-quality, build-cuda-compatibility, cuda-compatibility]
+    needs: [rust-quality, acceptance, build-upstream-cuda-tests, upstream-cuda, build-cuda-compatibility, cuda-compatibility]
     # Report a real result even when a dependency fails or the matrix is skipped.
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
     runs-on: ubuntu-26.04
     steps:
-      - name: Verify the compatibility result
+      - name: Verify the stock-driver and CUDA matrices
         env:
           SCOPE_RESULT: ${{ needs.rust-quality.result }}
           DOCS_ONLY: ${{ needs.rust-quality.outputs.docs-only }}
-          BUILD_RESULT: ${{ needs.build-cuda-compatibility.result }}
-          MATRIX_RESULT: ${{ needs.cuda-compatibility.result }}
+          STOCK_RESULT: ${{ needs.acceptance.result }}
+          UPSTREAM_BUILD_RESULT: ${{ needs.build-upstream-cuda-tests.result }}
+          UPSTREAM_RESULT: ${{ needs.upstream-cuda.result }}
+          COMPAT_BUILD_RESULT: ${{ needs.build-cuda-compatibility.result }}
+          COMPAT_RESULT: ${{ needs.cuda-compatibility.result }}
         run: |
-          case "$SCOPE_RESULT/$DOCS_ONLY/$BUILD_RESULT/$MATRIX_RESULT" in
-            success/true/skipped/skipped)
+          case "$SCOPE_RESULT/$DOCS_ONLY/$STOCK_RESULT/$UPSTREAM_BUILD_RESULT/$UPSTREAM_RESULT/$COMPAT_BUILD_RESULT/$COMPAT_RESULT" in
+            success/true/success/skipped/skipped/skipped/skipped)
               printf 'CUDA compatibility is out of scope for a documentation-only change.\n'
               ;;
-            success/false/success/success)
-              printf 'The CUDA compatibility build and all model jobs passed.\n'
+            success/false/success/success/success/success/success)
+              printf 'The stock-driver, upstream CUDA, and CUDA compatibility matrices passed.\n'
               ;;
             *)
-              printf 'CUDA compatibility verification failed (scope=%s, docs-only=%s, build=%s, matrix=%s).\n' \
-                "$SCOPE_RESULT" "$DOCS_ONLY" "$BUILD_RESULT" "$MATRIX_RESULT" >&2
+              printf 'GPU acceptance verification failed (scope=%s, docs-only=%s, stock=%s, upstream build=%s, upstream=%s, compatibility build=%s, compatibility=%s).\n' \
+                "$SCOPE_RESULT" "$DOCS_ONLY" "$STOCK_RESULT" "$UPSTREAM_BUILD_RESULT" "$UPSTREAM_RESULT" "$COMPAT_BUILD_RESULT" "$COMPAT_RESULT" >&2
               exit 1
               ;;
           esac

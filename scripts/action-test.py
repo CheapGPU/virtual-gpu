@@ -17,6 +17,7 @@ def main():
         "profile": "profile",
         "model": "model",
         "nccl-ranks": "nccl-ranks",
+        "driver-branch": "driver-branch",
         "vendor-id": "vendor",
         "device-id": "device",
         "class-code": "class-code",

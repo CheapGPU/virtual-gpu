@@ -19,15 +19,17 @@ Set `--model` to a value from the [support matrix](../README.md#support-matrix)
 to select a different device. Run `make test` for the Rust unit tests.
 
 The smoke test verifies the Ubuntu guest image against its pinned checksum.
-The VM installs packages from the Ubuntu Azure HTTPS archive. The GR100 test
-also fetches pinned NVIDIA driver packages. The GitHub Action builds the
-model from the same commit as the test and runs the same script.
+The VM installs pinned packages from the Ubuntu Azure HTTPS archive. Pass
+`--driver-branch 580` to test R580. The default is R620, which Rubin GR100
+requires. The GitHub Action builds the model from the same commit as the
+test and runs the same script.
 
 ## Run NVIDIA's upstream CUDA tests
 
-Pull request CI runs `deviceQuery` and `vectorAdd` on H100, B200, B300,
+Pull request and merge-queue CI run `deviceQuery` and `vectorAdd` on H100, B200, B300,
 RTX 5090, and Rubin GR100. It also runs the two-rank `all_reduce_perf`
-check on HGX H100, B200, and B300. Look for the `Upstream CUDA` checks on
+check on HGX H100, B200, and B300. Each driver branch runs the same applicable cases.
+Look for the `Upstream CUDA` checks on
 your pull request. Documentation-only changes skip these checks.
 
 For a local run, use `--upstream-cuda-test` with a built NVIDIA test executable.
@@ -69,11 +71,12 @@ bandwidth are informational.
 
 ## Run the CUDA compatibility suite
 
-The `CUDA compatibility` jobs run the same cases on H100, B200, B300, RTX 5090,
-and Rubin GR100 with the stock NVIDIA driver and QEMU. They run on pull requests
+The `CUDA compatibility` jobs run the same cases on H100, B200, B300, and RTX 5090
+with both stock driver branches. They also run on Rubin GR100 with R620. They run on pull requests
 and their merge-queue candidates when the change affects more than documentation.
-The `CUDA compatibility required` check combines the bundle build and all five
-model results. Documentation-only changes pass the check without booting a guest.
+The `CUDA compatibility required` check combines the stock-driver, upstream CUDA,
+and CUDA compatibility results. Documentation-only changes pass the check without
+booting a guest.
 The GitHub Actions summary lists pass, fail, skip, timeout, or execution error
 for every completed case. Each model job and the local command fail if a case
 fails to pass or the guest cannot complete the suite.

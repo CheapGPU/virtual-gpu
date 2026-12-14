@@ -43,6 +43,10 @@ On a runner that already has Rust 1.87 or newer, QEMU with `vfio-user-pci`, the
 `/dev/kvm`, add just the Virtual GPU step. For reproducible runs, pin the
 setup checkout and the action to the same commit SHA.
 
+Set `driver-branch` to `'580'` to run the selected scenario with NVIDIA
+R580. The default is `'620'`. See the [driver coverage notes](docs/support-matrix.md#stock-driver)
+for the pinned package versions and model coverage.
+
 ### Test HGX with NCCL
 
 Set `model` to an HGX entry in the support matrix. Set `nccl-ranks` to `2`,

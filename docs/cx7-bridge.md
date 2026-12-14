@@ -19,8 +19,8 @@ The test boots one Ubuntu 26.04 VM with the stock `mlx5_core`, `mlx5_ib`,
 and `ib_umad` drivers. It checks the PCI identity and VPD, locates the port's
 `umad` and `issm` character devices, and uses the Ubuntu `libibumad` package
 to open port 1 and register a subnet management agent. It also runs the
-original `nvidia-fabricmanager-start.sh --mode precheck` from Ubuntu's
-Fabric Manager 620.70.06 package and checks that the script recognizes
+original `nvidia-fabricmanager-start.sh --mode precheck` from the
+[selected Ubuntu Fabric Manager package](support-matrix.md#stock-driver) and checks that the script recognizes
 the switch-management device and finds the InfiniBand interface.
 
 The same VM runs the original NVLink Subnet Manager (NVLSM) 2025.12.211 from
