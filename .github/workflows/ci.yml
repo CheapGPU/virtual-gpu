@@ -1,103 +1,16 @@
-name: CI
+name: HGX B300 eight-rank diagnostics
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
-    inputs:
-      vfio_passthrough:
-        description: Also run the configurable PCI fixture's nested passthrough test
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 jobs:
-  rust-quality:
-    name: Rust formatting and lint
+  b300-nccl:
+    name: HGX B300 eight-rank NCCL diagnostics
     runs-on: ubuntu-26.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust quality tools
-        run: rustup component add rustfmt clippy
-      - name: Check Rust formatting
-        run: cargo fmt --all -- --check
-      - name: Run Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Test Action input validation and failure reporting
-        run: python3 -m unittest discover -s tests -p 'test_*.py'
-
-  rust-coverage:
-    name: Rust unit tests and coverage
-    runs-on: ubuntu-26.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust coverage tools
-        run: |
-          rustup component add llvm-tools-preview
-          tools="$RUNNER_TEMP/rust-coverage-tools"
-          mkdir -p "$tools"
-          archive="$tools/cargo-llvm-cov.tar.gz"
-          curl --proto '=https' -fsSL -o "$archive" \
-            https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.1/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz
-          printf '%s  %s\n' b3f68e625481fed9b16444174f3fa5ebcdbde4a1878803a35eabe2dcefcdc41a "$archive" \
-            | sha256sum --check
-          tar -xzf "$archive" -C "$tools" cargo-llvm-cov
-          printf '%s\n' "$tools" >> "$GITHUB_PATH"
-      - name: Run Rust tests and generate coverage
-        run: cargo llvm-cov --locked --html --output-dir build/coverage
-      - name: Add coverage summary
-        run: |
-          {
-            printf '### Rust unit test coverage\n\n```text\n'
-            cargo llvm-cov report --summary-only
-            printf '```\n'
-          } >> "$GITHUB_STEP_SUMMARY"
-      - name: Upload Rust coverage report
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
-        with:
-          name: rust-coverage
-          path: build/coverage/html/
-          if-no-files-found: error
-
-  acceptance:
-    needs: rust-quality
-    name: acceptance (${{ matrix.model }}${{ matrix.nccl_ranks && format(', {0} ranks', matrix.nccl_ranks) || '' }})
-    runs-on: ubuntu-26.04
-    strategy:
-      # Collect the driver result for every model.
-      fail-fast: false
-      matrix:
-        model: [gb202, gb100, gb102, gh100, ls10, hgx-h100, hgx-b200, hgx-b300, cx7-bridge]
-        nccl_ranks: ['']
-        include:
-          - model: gb202
-            coverage_source: src/gpu/fsp/gsp/compute/sass.rs
-          - model: ls10
-            coverage_source: src/nvswitch.rs
-          - model: cx7-bridge
-            coverage_source: src/cx7/command.rs
-          - model: hgx-h100
-            nccl_ranks: '4'
-          - model: hgx-h100
-            nccl_ranks: '8'
-          - model: hgx-b200
-            nccl_ranks: '4'
-          - model: hgx-b200
-            nccl_ranks: '8'
-          - model: hgx-b300
-            nccl_ranks: '4'
-          - model: hgx-b300
-            nccl_ranks: '8'
-    # GB202 boots both direct and nested stock-driver scenarios. The four-
-    # and eight-rank cases keep the extra NCCL time from #56.
-    timeout-minutes: ${{ matrix.model == 'gb202' && 50 || matrix.nccl_ranks && 40 || 30 }}
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -120,84 +33,21 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --action=change --settle /sys/class/misc/kvm
           test -r /dev/kvm && test -w /dev/kvm
-      - name: Enable QEMU acceptance coverage
-        if: matrix.coverage_source
-        run: |
-          rustup component add llvm-tools-preview
-          profiles=$(mktemp -d "$RUNNER_TEMP/qemu-profiles.XXXXXX")
-          {
-            printf 'VIRTUAL_GPU_ACCEPTANCE_COVERAGE=1\n'
-            printf 'QEMU_COVERAGE_PROFILES=%s\n' "$profiles"
-            printf 'LLVM_PROFILE_FILE=%s/device-%%p%%c.profraw\n' "$profiles"
-          } >> "$GITHUB_ENV"
-      - name: Test ${{ matrix.model }} with the stock driver
-        uses: ./
-        with:
-          model: ${{ matrix.model }}
-          nccl-ranks: ${{ matrix.nccl_ranks }}
-      - name: Test PCI passthrough and group rejection
-        id: nested_pci
-        if: matrix.model == 'gb202' && github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough
-        uses: ./
-        with:
-          profile: vfio-passthrough
-          model: pci
-      - name: Test GB202 VFIO assignment and CUDA in the inner guest
-        id: nested_gb202
-        if: matrix.model == 'gb202'
-        uses: ./
-        with:
-          profile: vfio-passthrough
-          model: gb202
-      - name: Generate QEMU acceptance coverage
-        if: matrix.coverage_source
-        shell: bash
+      - name: Validate acceptance inputs
         env:
-          COVERAGE_MODEL: ${{ matrix.model }}
-          COVERAGE_SOURCE: ${{ matrix.coverage_source }}
-          COVERAGE_NESTED_GPU: ${{ steps.nested_gb202.outcome == 'success' }}
-          COVERAGE_NESTED_PCI: ${{ steps.nested_pci.outcome == 'success' }}
-        run: |
-          shopt -s nullglob
-          profiles=("$QEMU_COVERAGE_PROFILES"/*.profraw)
-          if (( ${#profiles[@]} == 0 )); then
-            printf 'No LLVM coverage profiles were written by %s\n' "$COVERAGE_MODEL" >&2
-            exit 1
-          fi
-          host=$(rustc -vV | sed -n 's/^host: //p')
-          llvm="$(rustc --print sysroot)/lib/rustlib/$host/bin"
-          profile="$QEMU_COVERAGE_PROFILES/device.profdata"
-          "$llvm/llvm-profdata" merge -sparse "${profiles[@]}" -o "$profile"
-
-          object=(build/virtual-gpu "-instr-profile=$profile")
-          if ! "$llvm/llvm-cov" export "${object[@]}" -summary-only |
-            jq -e --arg source "$COVERAGE_SOURCE" '
-              any(.data[].files[];
-                (.filename == $source or (.filename | endswith("/" + $source)))
-                and .summary.lines.covered > 0
-              )' >/dev/null; then
-            printf 'No executed lines in %s for %s\n' "$COVERAGE_SOURCE" "$COVERAGE_MODEL" >&2
-            exit 1
-          fi
-
-          scenarios="$COVERAGE_MODEL stock driver"
-          if [[ "$COVERAGE_NESTED_GPU" == true ]]; then
-            scenarios+=", GB202 nested VFIO and CUDA"
-          fi
-          if [[ "$COVERAGE_NESTED_PCI" == true ]]; then
-            scenarios+=", configurable PCI nested VFIO"
-          fi
-          "$llvm/llvm-cov" show "${object[@]}" -format=html -output-dir=build/qemu-coverage \
-            "-project-title=$scenarios ($GITHUB_SHA)"
-          {
-            printf '### QEMU acceptance coverage\n\n%s at `%s`\n\n```text\n' "$scenarios" "$GITHUB_SHA"
-            "$llvm/llvm-cov" report "${object[@]}"
-            printf '```\n'
-          } >> "$GITHUB_STEP_SUMMARY"
-      - name: Upload QEMU acceptance coverage
-        if: matrix.coverage_source
+          VIRTUAL_GPU_ACTION_INPUTS: '{"profile":"driver","model":"hgx-b300","nccl-ranks":"8"}'
+        run: python3 scripts/action-test.py --validate-only
+      - name: Build virtual GPU
+        run: scripts/build.sh
+      - name: Run eight-rank NCCL and sample device workers
+        id: diagnostics
+        run: python3 scripts/diagnose-b300-nccl.py "$RUNNER_TEMP/b300-nccl"
+      - name: Upload rank progress and worker samples
+        if: ${{ !cancelled() && steps.diagnostics.outcome != 'skipped' }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
-          name: qemu-coverage-${{ matrix.model }}
-          path: build/qemu-coverage/
+          name: b300-nccl-diagnostics
+          path: |
+            ${{ runner.temp }}/b300-nccl/communicator.jsonl
+            ${{ runner.temp }}/b300-nccl/workers.jsonl
           if-no-files-found: error

@@ -87,6 +87,8 @@ while remaining=$((deadline - $(date +%s))) && [ "$remaining" -gt 0 ]; do
         apt-get install -qy --no-install-recommends "$nccl_deb"
         rm "$nccl_deb"
         printf '%s\n' NCCL_PACKAGE_INSTALL_READY
+        # The diagnostic run needs per-rank events during ncclCommInitAll.
+        NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,BOOTSTRAP NCCL_DEBUG_FILE=/dev/stdout \
         timeout --verbose --kill-after=5 "$3" python3 -u /root/nvidia-nccl-guest.py "$model" "$2"
         printf '%s\n' NCCL_PROCESS_EXITED
         exit 0
