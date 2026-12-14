@@ -22,12 +22,6 @@ pub(super) enum Instruction {
         width: usize,
         uniform: bool,
     },
-    MoveImmediateWords {
-        dst: u8,
-        values: [u32; 4],
-        count: u8,
-        uniform: bool,
-    },
     ReadThreadX(u8),
     ReadBlockX(u8),
     ReadLaneId(u8),
@@ -378,6 +372,9 @@ pub(super) enum Instruction {
     Yield,
     Nop,
     Exit,
+    MoveImmediatePair(u8, [u32; 2]),
+    MoveUniformImmediatePair(u8, [u32; 2]),
+    MoveUniformImmediateQuad(u8, [u32; 4]),
 }
 
 #[derive(Clone, Copy)]

@@ -700,15 +700,14 @@ impl Decoded {
         for (value, bytes) in values.iter_mut().zip(bytes.chunks_exact(size_of::<u32>())) {
             *value = u32::from_le_bytes(bytes.try_into().unwrap());
         }
+        let pair = [values[0], values[1]];
         self.instruction = match (count, uniform) {
             (1, true) => Instruction::MoveUniformImmediate(dst, values[0]),
             (1, false) => Instruction::MoveImmediate(dst, values[0]),
-            _ => Instruction::MoveImmediateWords {
-                dst,
-                values,
-                count: count as u8,
-                uniform,
-            },
+            (2, true) => Instruction::MoveUniformImmediatePair(dst, pair),
+            (2, false) => Instruction::MoveImmediatePair(dst, pair),
+            (4, true) => Instruction::MoveUniformImmediateQuad(dst, values),
+            _ => return self,
         };
         self
     }
@@ -865,21 +864,6 @@ impl Lane {
                 } else {
                     registers[usize::from(dst)] = value as u32;
                 }
-            }
-            Instruction::MoveImmediateWords {
-                dst,
-                values,
-                count,
-                uniform: to_uniform,
-            } => {
-                let destination = if to_uniform {
-                    uniform.as_mut_slice()
-                } else {
-                    registers.as_mut_slice()
-                };
-                let start = usize::from(dst);
-                let count = usize::from(count);
-                destination[start..start + count].copy_from_slice(&values[..count]);
             }
             Instruction::ReadThreadX(dst) => registers[usize::from(dst)] = thread,
             Instruction::ReadBlockX(dst) => registers[usize::from(dst)] = block,
@@ -1182,6 +1166,14 @@ impl Lane {
                 registers[usize::from(dst)] = 0;
             }
             Instruction::MoveUniformImmediate(dst, value) => uniform[usize::from(dst)] = value,
+            Instruction::MoveUniformImmediatePair(dst, values) => {
+                let start = usize::from(dst);
+                uniform[start..start + 2].copy_from_slice(&values);
+            }
+            Instruction::MoveUniformImmediateQuad(dst, values) => {
+                let start = usize::from(dst);
+                uniform[start..start + 4].copy_from_slice(&values);
+            }
             Instruction::ShiftLeft(dst, src, shift) => {
                 registers[usize::from(dst)] = registers[usize::from(src)] << shift;
             }
@@ -1276,6 +1268,10 @@ impl Lane {
                 };
             }
             Instruction::MoveImmediate(dst, value) => registers[usize::from(dst)] = value,
+            Instruction::MoveImmediatePair(dst, values) => {
+                let start = usize::from(dst);
+                registers[start..start + 2].copy_from_slice(&values);
+            }
             Instruction::MoveFromUniform(dst, src) => {
                 registers[usize::from(dst)] = uniform[usize::from(src)]
             }
