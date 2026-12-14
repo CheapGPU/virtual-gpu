@@ -108,7 +108,7 @@ impl<'a> Memory<'a> {
             // Blackwell B's QMD SASS field uses an ISA identifier, and CUDA
             // 580 uses 0xa4 for this model's sm_120 code.
             Model::Gb202 => (&QMD_5_0, 0xa4),
-            Model::Gh100 => (&QMD_4_0, major << 4 | minor),
+            Model::Gh100(_) => (&QMD_4_0, major << 4 | minor),
             Model::Gb100 | Model::Gb110 => (&QMD_4_1, major << 4 | minor),
         };
         Ok(Self {
@@ -496,7 +496,7 @@ mod tests {
 
     #[test]
     fn resumable_shader_validates_and_orders_stores_and_releases() {
-        for model in [Model::Gh100, Model::Gb110] {
+        for model in [Model::H100_SXM, Model::Gb110] {
             check_resumable_shader(model);
         }
     }

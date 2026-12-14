@@ -96,7 +96,7 @@ impl BootInputs {
             Model::Gb100 | Model::Gb110 => {
                 CotRequest::decode(payload, 2)?.read_inputs(dma, &gb100::IMAGES, verify_p384)
             }
-            Model::Gh100 => {
+            Model::Gh100(_) => {
                 CotRequest::decode(payload, 1)?.read_inputs(dma, &gh100::IMAGES, verify_rsa_pss)
             }
         }

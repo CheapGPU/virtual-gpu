@@ -7,15 +7,41 @@ pub enum Model {
     Gb202,
     Gb100,
     Gb110,
-    Gh100,
+    Gh100(Gh100Board),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gh100Board {
+    H100Sxm,
+    H100Pcie,
+    H200Sxm,
+}
+
+impl Gh100Board {
+    fn pci_ids(self) -> (u16, u16) {
+        // Device and subsystem IDs from NVIDIA's R580 supported products table.
+        match self {
+            Self::H100Sxm => (0x2330, 0x16c0),
+            Self::H100Pcie => (0x2331, 0x1626),
+            Self::H200Sxm => (0x2335, 0x18be),
+        }
+    }
 }
 
 impl Model {
+    pub(crate) const H100_SXM: Self = Self::Gh100(Gh100Board::H100Sxm);
+    pub(crate) const H100_PCIE: Self = Self::Gh100(Gh100Board::H100Pcie);
+    pub(crate) const H200_SXM: Self = Self::Gh100(Gh100Board::H200Sxm);
+
+    pub(crate) fn is_gh100(self) -> bool {
+        matches!(self, Self::Gh100(_))
+    }
+
     pub(crate) const fn framebuffer_bytes(self) -> u64 {
         match self {
             // Four-rank stock NCCL on Hopper and Blackwell exhausted the
             // 1 GiB BAR while allocating a 256 MiB transport buffer.
-            Self::Gb100 | Self::Gb110 | Self::Gh100 => 2 * 1024 * 1024 * 1024,
+            Self::Gb100 | Self::Gb110 | Self::Gh100(_) => 2 * 1024 * 1024 * 1024,
             _ => NVIDIA_FRAMEBUFFER_SIZE,
         }
     }
@@ -32,7 +58,7 @@ impl Model {
         match self {
             Self::Gb100 => Some((10, 0)),
             Self::Gb110 => Some((10, 3)),
-            Self::Gh100 => Some((9, 0)),
+            Self::Gh100(_) => Some((9, 0)),
             Self::Gb202 => Some((12, 0)),
         }
     }
@@ -40,7 +66,7 @@ impl Model {
     pub(super) fn compute_object_class(self) -> Option<u32> {
         match self {
             Self::Gb100 | Self::Gb110 => Some(0xcdc0),
-            Self::Gh100 => Some(0xcbc0),
+            Self::Gh100(_) => Some(0xcbc0),
             Self::Gb202 => Some(0xcec0),
         }
     }
@@ -58,9 +84,9 @@ impl Model {
                 device: 0x3182,
                 class: 0x030200,
             },
-            Self::Gh100 => PciIdentity {
+            Self::Gh100(board) => PciIdentity {
                 vendor: 0x10de,
-                device: 0x2330,
+                device: board.pci_ids().0,
                 class: 0x030200,
             },
         }
@@ -71,7 +97,7 @@ impl Model {
             Self::Gb202 => identity.device,
             Self::Gb100 => 0x1999,
             Self::Gb110 => 0x20e6,
-            Self::Gh100 => 0x16c0,
+            Self::Gh100(board) => board.pci_ids().1,
         }
     }
 
@@ -82,7 +108,7 @@ impl Model {
             Self::Gb100 => (0x1a00_00a1, 0x1a0a_1000),
             // B300 uses GB110, implementation 3 in NVIDIA's g_hal_archimpl.h.
             Self::Gb110 => (0x1a30_00a1, 0x1a3a_1000),
-            Self::Gh100 => (0x1800_00a1, 0x180a_1000),
+            Self::Gh100(_) => (0x1800_00a1, 0x180a_1000),
         };
         [(0, boot_0), (0xa00, boot_42)]
     }
@@ -91,7 +117,7 @@ impl Model {
         // NV_THERM_I2CS_SCRATCH in each architecture's dev_therm.h.
         match self {
             Self::Gb202 => 0xad00bc,
-            Self::Gb100 | Self::Gb110 | Self::Gh100 => 0x0200bc,
+            Self::Gb100 | Self::Gb110 | Self::Gh100(_) => 0x0200bc,
         }
     }
 
@@ -100,7 +126,9 @@ impl Model {
             Self::Gb202 => ("NVIDIA GeForce RTX 5090", "GeForce RTX 5090"),
             Self::Gb100 => ("NVIDIA B200", "B200"),
             Self::Gb110 => ("NVIDIA B300 SXM6 AC", "B300 SXM6 AC"),
-            Self::Gh100 => ("NVIDIA H100 80GB HBM3", "H100 80GB HBM3"),
+            Self::Gh100(Gh100Board::H100Sxm) => ("NVIDIA H100 80GB HBM3", "H100 80GB HBM3"),
+            Self::Gh100(Gh100Board::H100Pcie) => ("NVIDIA H100 PCIe", "H100 PCIe"),
+            Self::Gh100(Gh100Board::H200Sxm) => ("NVIDIA H200", "H200"),
         }
     }
 
@@ -108,7 +136,7 @@ impl Model {
         // NV_PFAULT_MMU_ENG_ID_CE0 in each chip's dev_fault.h.
         let first = match self {
             Self::Gb100 | Self::Gb110 | Self::Gb202 => 65,
-            Self::Gh100 => 43,
+            Self::Gh100(_) => 43,
         };
         first + instance
     }
@@ -117,7 +145,7 @@ impl Model {
         match self {
             Self::Gb202 => 0xca6f,
             Self::Gb100 | Self::Gb110 => 0xc96f,
-            Self::Gh100 => 0xc86f,
+            Self::Gh100(_) => 0xc86f,
         }
     }
 
@@ -134,7 +162,7 @@ impl Model {
         match self {
             Self::Gb202 => 0xcab5,
             Self::Gb100 | Self::Gb110 => 0xc9b5,
-            Self::Gh100 => 0xc8b5,
+            Self::Gh100(_) => 0xc8b5,
         }
     }
 }

@@ -5,7 +5,7 @@ inputs:
     description: Test scenario (driver or vfio-passthrough)
     default: driver
   model:
-    description: Device model (gb202, gb100, gb102, gh100, ls10, hgx-h100, hgx-b200, hgx-b300, cx7-bridge, or pci)
+    description: Device model (gb202, gb100, gb102, gh100, h100-pcie, h200-sxm, ls10, hgx-h100, hgx-b200, hgx-b300, cx7-bridge, or pci)
     default: gb202
   nccl-ranks:
     description: NCCL rank count for HGX models (2, 4, or 8, default 2)

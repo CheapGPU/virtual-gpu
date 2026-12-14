@@ -170,7 +170,7 @@ const fn nvidia_bars(framebuffer_bytes: u64) -> [Bar; 3] {
 
 const NVIDIA_BARS: [Bar; 3] = nvidia_bars(NVIDIA_FRAMEBUFFER_SIZE);
 const NVIDIA_B200_B300_BARS: [Bar; 3] = nvidia_bars(Model::Gb100.framebuffer_bytes());
-const NVIDIA_H100_BARS: [Bar; 3] = nvidia_bars(Model::Gh100.framebuffer_bytes());
+const NVIDIA_GH100_BARS: [Bar; 3] = nvidia_bars(Model::H100_SXM.framebuffer_bytes());
 
 pub(crate) fn nvidia_bar_sizes(model: Model) -> [u64; 3] {
     nvidia_bars(model.framebuffer_bytes()).map(|bar| bar.len)
@@ -186,7 +186,7 @@ impl Profile {
                 file_backed: true,
             }],
             Self::Nvidia(Model::Gb100 | Model::Gb110) => &NVIDIA_B200_B300_BARS,
-            Self::Nvidia(Model::Gh100) => &NVIDIA_H100_BARS,
+            Self::Nvidia(Model::Gh100(_)) => &NVIDIA_GH100_BARS,
             Self::Nvidia(_) => &NVIDIA_BARS,
             Self::Cx7 => &[Bar {
                 index: 0,
@@ -480,7 +480,7 @@ impl Device {
 
     fn pramin_framebuffer_offset(&self, offset: u64, len: usize) -> io::Result<Option<u64>> {
         let size = match self.profile {
-            Profile::Nvidia(Model::Gb202 | Model::Gh100) => PRAMIN_1_MIB_SIZE,
+            Profile::Nvidia(Model::Gb202 | Model::Gh100(_)) => PRAMIN_1_MIB_SIZE,
             _ => PRAMIN_SIZE,
         };
         if !(PRAMIN_START..PRAMIN_START + size).contains(&offset) {
@@ -892,9 +892,32 @@ mod tests {
     }
 
     #[test]
+    fn gh100_boards_expose_distinct_pci_identities() {
+        for (model, device, subsystem) in [
+            (Model::H100_SXM, 0x2330, 0x16c0),
+            (Model::H100_PCIE, 0x2331, 0x1626),
+            (Model::H200_SXM, 0x2335, 0x18be),
+        ] {
+            let config = PciConfig::new(model.identity(), Profile::Nvidia(model));
+            let mut vendor_device = [0; 4];
+            let mut vendor_subsystem = [0; 4];
+            let mut class = [0; 3];
+            config.read(0x00, &mut vendor_device).unwrap();
+            config.read(0x2c, &mut vendor_subsystem).unwrap();
+            config.read(0x09, &mut class).unwrap();
+            assert_eq!(u32::from_le_bytes(vendor_device), (device << 16) | 0x10de);
+            assert_eq!(
+                u32::from_le_bytes(vendor_subsystem),
+                (subsystem << 16) | 0x10de
+            );
+            assert_eq!(class, [0x00, 0x02, 0x03]);
+        }
+    }
+
+    #[test]
     fn gh100_pramin_stops_before_adjacent_bar0_registers() {
         let mut device =
-            Device::new(Profile::Nvidia(Model::Gh100), Model::Gh100.identity()).unwrap();
+            Device::new(Profile::Nvidia(Model::H100_SXM), Model::H100_SXM.identity()).unwrap();
         let framebuffer = device.bars[1].as_ref().unwrap().try_clone().unwrap();
         device.region_write(0, 0x7ffffc, b"LAST").unwrap();
         let mut data = [0; 4];

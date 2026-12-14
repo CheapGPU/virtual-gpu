@@ -6,6 +6,8 @@ case "$1" in
   gb100) expected='NVIDIA B200'; capability=10.0 ;;
   gb102) expected='NVIDIA B300 SXM6 AC'; capability=10.3 ;;
   gh100) expected='NVIDIA H100 80GB HBM3'; capability=9.0 ;;
+  h100-pcie) expected='NVIDIA H100 PCIe'; capability=9.0 ;;
+  h200-sxm) expected='NVIDIA H200'; capability=9.0 ;;
   *) printf 'Unknown NVIDIA model: %s\n' "$1" >&2; exit 2 ;;
 esac
 
@@ -28,16 +30,12 @@ if [ "$result" -ne 0 ] || ! printf '%s\n' "$devices" |
     exit 1
 fi
 
-case "$1" in
-    gb202|gb100|gb102|gh100)
-        result=0
-        timeout --kill-after=5 90 python3 -u /root/nvidia-cuda-guest.py "$1" || result=$?
-        if [ "$result" -ne 0 ]; then
-            dmesg --color=never | tail -70
-            exit "$result"
-        fi
-        ;;
-esac
+result=0
+timeout --kill-after=5 90 python3 -u /root/nvidia-cuda-guest.py "$1" || result=$?
+if [ "$result" -ne 0 ]; then
+    dmesg --color=never | tail -70
+    exit "$result"
+fi
 
 shift
 for test_name do

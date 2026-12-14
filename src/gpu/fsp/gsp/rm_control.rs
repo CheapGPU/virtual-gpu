@@ -462,7 +462,7 @@ pub(super) fn reply(
         CLK_DOMAIN_DATA if state.model.has_compute_channels() => CLK_DOMAIN_DATA_SIZE,
         PERF_CLOCK_INFO if state.model.has_compute_channels() => PERF_CLOCK_INFO_SIZE,
         PERF_CLOCK_CAPABILITIES if state.model.has_compute_channels() => 4,
-        CLK_LEGACY_REQUEST if state.model == Model::Gh100 => 4,
+        CLK_LEGACY_REQUEST if state.model.is_gh100() => 4,
         GET_CHIP_INFO => CHIP_INFO_SIZE,
         GET_OEM_BOARD_INFO => 136,
         GET_USER_REGISTER_ACCESS_MAP => REGISTER_MAP_PARAMS_SIZE,
@@ -1144,7 +1144,7 @@ pub(super) fn reply(
             CE_UPDATE_CLASS_DB => {
                 let engine_mask = match state.model {
                     Model::Gb100 | Model::Gb110 | Model::Gb202 => BLACKWELL_COPY_ENGINE_MASK,
-                    Model::Gh100 => (1 << 10) - 1,
+                    Model::Gh100(_) => (1 << 10) - 1,
                 };
                 let enabled = if state.model.has_compute_channels() {
                     SCRUB_LCE_MASK | GRAPHICS_COPY_ENGINE_MASK
@@ -1159,7 +1159,7 @@ pub(super) fn reply(
                         put_word(params, 0, SCRUB_PCE_MASK);
                         put_word(params, 128, SCRUB_PCE_MASK);
                     }
-                    Model::Gh100 => {
+                    Model::Gh100(_) => {
                         // Hopper's default async mapping assigns the first
                         // NVLink hub (index 2) to CE4 without a linked peer.
                         put_word(params, 2 * size_of::<u32>(), SCRUB_PCE_MASK);
@@ -1449,7 +1449,7 @@ fn ce_mapping_status(params: &[u8], model: Model) -> u32 {
         Model::Gb100 | Model::Gb110 | Model::Gb202 => SCRUB_LCE_MASK,
         // Hopper's topology calculation includes the four GR-related LCEs.
         // The class database still only enables the simulated async CE4.
-        Model::Gh100 => (1 << (COPY_ENGINE_INSTANCE + 1)) - 1,
+        Model::Gh100(_) => (1 << (COPY_ENGINE_INSTANCE + 1)) - 1,
     };
     match params[CE_MAPPING_FLAGS] {
         0 => NV_OK,
