@@ -1,0 +1,95 @@
+/* SPDX-License-Identifier: MIT */
+
+use super::*;
+
+#[test]
+fn shared_memory_instructions_preserve_width_and_addressing() {
+    let model = Model::Gb110;
+    let framebuffer = File::from(memfd_create("gpu-shared-memory", MemfdFlags::CLOEXEC).unwrap());
+    framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+    let bar = Bar2::new(framebuffer, model);
+    bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+        .unwrap();
+    let dma = DmaMappings::default();
+    let memory = Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+    let program = 0x3000;
+    let values = [
+        [0x89ab_cdefu32, 0x1234_5678, 0x7654_3210, 0xfedc_ba98],
+        [0x0123_4567u32, 0x89ab_cdef, 0xa5b6_c7d8, 0xf102_0304],
+    ];
+    let targets = [32, 64];
+    let sentinel_byte = 0x5a;
+    let sentinel_register = 0xdead_beef;
+
+    // Both programs store from R4 and load into R8, using different address
+    // registers for the store and load. UR5 contributes 0x30 when selected.
+    let addressing = [
+        // STS [R2+0x10], R4; LDS R8, [R3+UR5-0x10].
+        (
+            (0x0000_1004_0200_7388u64, 0, 0x10),
+            (0xffff_f005_0308_7984u64, 0x0800_0000, 0x20),
+        ),
+        // STS [R2+UR5-0x10], R4; LDS R8, [R3+0x10].
+        (
+            (0xffff_f004_0200_7988, 0x0800_0005, 0x20),
+            (0x0000_1000_0308_7984, 0, 0x10),
+        ),
+    ];
+    for (form, ((store_low, store_mode, store_bias), (load_low, load_mode, load_bias))) in
+        addressing.into_iter().enumerate()
+    {
+        for (width, width_mode, first_word_mask) in [
+            (1usize, 0u64, 0xffu32),
+            (2, 0x400, 0xffff),
+            (4, 0x800, u32::MAX),
+            (8, 0xa00, u32::MAX),
+            (16, 0xc00, u32::MAX),
+        ] {
+            let mut code = Vec::new();
+            for (low, high) in [
+                (store_low, store_mode | width_mode),
+                (load_low, load_mode | width_mode),
+                (0x794d, 0x0380_0000), // EXIT.
+            ] {
+                code.extend_from_slice(&low.to_le_bytes());
+                code.extend_from_slice(&high.to_le_bytes());
+            }
+            memory.write(program, &code).unwrap();
+
+            let mut grid = Grid::new(program, Vec::new(), 1, 2, 96).unwrap();
+            grid.cta.shared.fill(sentinel_byte);
+            let mut expected_shared = [sentinel_byte; 96];
+            for ((lane, target), registers) in grid.cta.lanes.iter_mut().zip(targets).zip(values) {
+                lane.registers[2] = (target - store_bias) as u32;
+                lane.registers[3] = (target - load_bias) as u32;
+                lane.registers[4..8].copy_from_slice(&registers);
+                lane.registers[8..13].fill(sentinel_register);
+                lane.uniform[5] = 0x30;
+                let bytes: Vec<_> = registers.into_iter().flat_map(u32::to_le_bytes).collect();
+                expected_shared[target..target + width].copy_from_slice(&bytes[..width]);
+            }
+
+            // Pause after the store so a matching read with the wrong address
+            // or width cannot hide an incorrect write.
+            assert!(!grid.step(&memory, &mut 2).unwrap());
+            assert_eq!(
+                grid.cta.shared, expected_shared,
+                "store form {form}, width {width}"
+            );
+
+            assert!(!grid.step(&memory, &mut 2).unwrap());
+            let words = width.div_ceil(size_of::<u32>());
+            for (thread, (lane, stored)) in grid.cta.lanes.iter().zip(values).enumerate() {
+                let mut expected = [sentinel_register; 5];
+                expected[..words].copy_from_slice(&stored[..words]);
+                expected[0] &= first_word_mask;
+                assert_eq!(
+                    &lane.registers[8..13],
+                    &expected,
+                    "load form {form}, width {width}, lane {thread}"
+                );
+            }
+            assert!(grid.step(&memory, &mut 2).unwrap());
+        }
+    }
+}
