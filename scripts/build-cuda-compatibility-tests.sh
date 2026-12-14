@@ -64,7 +64,9 @@ sed -i 's/\r$//' "$work/ptx-tests/src/test.rs"
 patch -d "$work/ptx-tests" -p1 < "$root/tests/ptx-sample-limit.patch"
 # Run outside the source directory to avoid its -Ctarget-cpu=native setting.
 cd "$root"
-CARGO_TARGET_DIR="$work/ptx-build" cargo +nightly-2026-02-17 build --locked --release \
+# The bundled GMP configure probe uses pre-C23 function declarations.
+CC="${CC:-gcc} -std=gnu17" CARGO_TARGET_DIR="$work/ptx-build" \
+    cargo +nightly-2026-02-17 build --locked --release \
     --manifest-path "$work/ptx-tests/Cargo.toml"
 install "$work/ptx-build/release/ptx_tests" "$suite/bin/ptx_tests"
 
