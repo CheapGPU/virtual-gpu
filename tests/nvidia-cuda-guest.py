@@ -12,6 +12,7 @@ CUDA_MODELS = {
     "gh100": ("H100", (9, 0)),
     "h100-pcie": ("H100PCIe", (9, 0)),
     "h200-sxm": ("H200", (9, 0)),
+    "gr100": ("GR100", (10, 7)),
     "gb202": ("RTX5090", (12, 0)),
     "rtx-pro-6000-server": ("RTX_PRO_6000_SERVER", (12, 0)),
     "rtx-pro-6000-workstation": ("RTX_PRO_6000_WORKSTATION", (12, 0)),
@@ -63,6 +64,8 @@ SHARED_RESULT_STORE = b"""
 
 def vector_add_ptx(arch, shared=False):
     ptx = VECTOR_ADD.replace(b"sm_MODEL", f"sm_{arch}".encode())
+    if arch == "107":
+        ptx = ptx.replace(b".version 8.8", b".version 9.4")
     return ptx.replace(
         b"SHARED_DECLARATIONS", SHARED_DECLARATIONS if shared else b"",
     ).replace(

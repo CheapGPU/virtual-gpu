@@ -122,6 +122,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Profile::Nvidia(Model::RTX_PRO_6000_WORKSTATION),
             Model::RTX_PRO_6000_WORKSTATION.identity(),
         ),
+        [flag, socket] if flag == "--gr100" => (
+            socket,
+            Profile::Nvidia(Model::Gr100),
+            Model::Gr100.identity(),
+        ),
         [flag, socket] if flag == "--gh100" => (
             socket,
             Profile::Nvidia(Model::H100_SXM),
@@ -174,7 +179,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Usage: virtual-gpu SOCKET VENDOR_ID DEVICE_ID CLASS_CODE\n       virtual-gpu --gb202|--gb100|--gb102|--gh100|--h100-pcie|--h200-sxm|--rtx-pro-6000-server|--rtx-pro-6000-workstation|--ls10|--cx7-bridge SOCKET\n       virtual-gpu --hgx-h100|--hgx-b200|--hgx-b300 SOCKET_DIRECTORY",
+                "Usage: virtual-gpu SOCKET VENDOR_ID DEVICE_ID CLASS_CODE\n       virtual-gpu --gb202|--gb100|--gb102|--gh100|--h100-pcie|--h200-sxm|--gr100|--rtx-pro-6000-server|--rtx-pro-6000-workstation|--ls10|--cx7-bridge SOCKET\n       virtual-gpu --hgx-h100|--hgx-b200|--hgx-b300 SOCKET_DIRECTORY",
             )
             .into());
         }

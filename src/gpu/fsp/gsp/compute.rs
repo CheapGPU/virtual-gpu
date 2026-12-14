@@ -110,6 +110,8 @@ impl<'a> Memory<'a> {
             Model::Gb202(_) => (&QMD_5_0, 0xa4),
             Model::Gh100(_) => (&QMD_4_0, major << 4 | minor),
             Model::Gb100 | Model::Gb110 => (&QMD_4_1, major << 4 | minor),
+            // R620 encodes the sm_107 ISA as 0xa5 in the QMD v4.1 SASS field.
+            Model::Gr100 => (&QMD_4_1, 0xa5),
         };
         Ok(Self {
             bar,

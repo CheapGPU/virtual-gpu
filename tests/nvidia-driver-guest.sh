@@ -10,6 +10,7 @@ case "$1" in
   gh100) expected='NVIDIA H100 80GB HBM3'; capability=9.0 ;;
   h100-pcie) expected='NVIDIA H100 PCIe'; capability=9.0 ;;
   h200-sxm) expected='NVIDIA H200'; capability=9.0 ;;
+  gr100) expected='NVIDIA VR NVL72'; capability=10.7 ;;
   *) printf 'Unknown NVIDIA model: %s\n' "$1" >&2; exit 2 ;;
 esac
 
@@ -17,14 +18,28 @@ export DEBIAN_FRONTEND=noninteractive
 . /root/nvidia-packages-guest.sh
 
 apt-get update -q
-install_nvidia_driver open "nvidia-utils-$nvidia_driver_branch=$nvidia_package_version"
+if [ "$1" = gr100 ]; then
+    install_nvidia_rubin_driver
+else
+    install_nvidia_driver open "nvidia-utils-$nvidia_driver_branch=$nvidia_package_version"
+fi
 
 result=0
 devices=$(timeout 90 nvidia-smi -L) || result=$?
 printf '%s\n' "$devices"
 printf 'nvidia-smi -L exit status: %s\n' "$result"
-if [ "$result" -ne 0 ] || ! printf '%s\n' "$devices" |
-    grep -qE "^GPU [0-9]+: $expected([[:space:]]|$)"; then
+lists_expected_device() {
+    if [ "$1" = gr100 ]; then
+        printf '%s\n' "$devices" | awk -v expected="$expected" '
+            /^GPU / { count++ }
+            $0 ~ "^GPU 0: " expected " [(]UUID: GPU-[[:xdigit:]-]+[)]$" { matches++ }
+            END { exit !(count == 1 && matches == 1) }
+        '
+    else
+        printf '%s\n' "$devices" | grep -qE "^GPU [0-9]+: $expected([[:space:]]|$)"
+    fi
+}
+if [ "$result" -ne 0 ] || ! lists_expected_device "$1"; then
     dmesg --color=never |
         grep -E 'NVRM: (Xid|.*FSP boot|.*WaitForGfwBootOk|.*RmInitAdapter|.*rm_init_adapter)' |
         tail -n 12

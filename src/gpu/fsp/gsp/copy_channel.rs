@@ -48,6 +48,19 @@ const GRAPHICS_ENGINE: u16 = 1;
 const ADDRESS_SPACE_SYSTEM: u32 = 1;
 const ADDRESS_SPACE_FB: u32 = 2;
 
+// R620 adds hHandleVASpace and alignment padding before the u64 userdOffset array.
+fn channel_descriptor_shift(model: Model) -> usize {
+    usize::from(model == Model::Gr100) * 8
+}
+
+pub(super) fn params_size(model: Model) -> usize {
+    PARAMS_SIZE + channel_descriptor_shift(model)
+}
+
+pub(super) fn engine_type(params: &[u8], model: Model) -> u32 {
+    word(params, 128 + channel_descriptor_shift(model))
+}
+
 pub(super) fn channel_count(model: Model, runlist: u32) -> u32 {
     // Hopper allocates additional copy-runlist channels when CUDA creates its
     // context, alongside the channels the kernel allocates during boot.
@@ -86,7 +99,7 @@ impl GpfifoChannel {
         dma: &DmaMappings,
         model: Model,
     ) -> Result<Self, u32> {
-        if word(params, 128) != ENGINE_TYPE || word(params, 28) != 0 {
+        if engine_type(params, model) != ENGINE_TYPE || word(params, 28) != 0 {
             return Err(NV_ERR_NOT_SUPPORTED);
         }
         let mut channel = Self::parse(handle, params, dma, model, RUNLIST_ID)?;
@@ -101,9 +114,10 @@ impl GpfifoChannel {
         model: Model,
         runlist: u32,
     ) -> Result<Self, u32> {
-        let notifier = double_word(params, 248);
-        if word(params, 264) != ADDRESS_SPACE_SYSTEM
-            || double_word(params, 256) < 2 * NOTIFIER_SIZE
+        let descriptor = 248 + channel_descriptor_shift(model);
+        let notifier = double_word(params, descriptor);
+        if word(params, descriptor + 16) != ADDRESS_SPACE_SYSTEM
+            || double_word(params, descriptor + 8) < 2 * NOTIFIER_SIZE
             || !notifier.is_multiple_of(NOTIFIER_SIZE)
             || dma
                 .check_write(notifier, (2 * NOTIFIER_SIZE) as usize)
@@ -124,17 +138,20 @@ impl GpfifoChannel {
     ) -> Result<Self, u32> {
         // The stock graphics initialization channel deliberately has no
         // command ring address, subcontext, or error notifier descriptor.
+        let shift = channel_descriptor_shift(model);
         if double_word(params, 8) != 0
             || word(params, 24) != 0
-            || params[248..272].iter().any(|&byte| byte != 0)
+            || params[248 + shift..272 + shift]
+                .iter()
+                .any(|&byte| byte != 0)
         {
             return Err(NV_ERR_INVALID_ARGUMENT);
         }
-        let ramfc = framebuffer_descriptor(params, 192, USERD_SIZE, model)?;
-        let method = double_word(params, 216);
-        let method_size = double_word(params, 224);
+        let ramfc = framebuffer_descriptor(params, 192 + shift, USERD_SIZE, model)?;
+        let method = double_word(params, 216 + shift);
+        let method_size = double_word(params, 224 + shift);
         if !ramfc.is_multiple_of(USERD_SIZE)
-            || word(params, 232) != ADDRESS_SPACE_SYSTEM
+            || word(params, 232 + shift) != ADDRESS_SPACE_SYSTEM
             || method_size < PAGE as u64
             || !method.is_multiple_of(PAGE as u64)
             || usize::try_from(method_size)
@@ -166,8 +183,9 @@ impl GpfifoChannel {
         {
             return Err(NV_ERR_INVALID_ARGUMENT);
         }
-        let instance = framebuffer_descriptor(params, 144, PAGE as u64, model)?;
-        let userd = framebuffer_descriptor(params, 168, USERD_SIZE, model)?;
+        let shift = channel_descriptor_shift(model);
+        let instance = framebuffer_descriptor(params, 144 + shift, PAGE as u64, model)?;
+        let userd = framebuffer_descriptor(params, 168 + shift, USERD_SIZE, model)?;
         if !instance.is_multiple_of(PAGE as u64) || !userd.is_multiple_of(USERD_SIZE) {
             return Err(NV_ERR_INVALID_ADDRESS);
         }
@@ -193,8 +211,8 @@ impl GpfifoChannel {
 
     pub(super) fn token(self) -> u32 {
         // GB100 and GB110 use the GB100 kernel HAL token format.
-        // GB202 also sets the runlist-doorbell enable bit.
-        let esched = u32::from(self.model.is_gb202()) << 30;
+        // GB202 and GR100 set the runlist-doorbell enable bit.
+        let esched = u32::from(matches!(self.model, Model::Gb202(_) | Model::Gr100)) << 30;
         esched | (self.runlist << 16) | self.id
     }
 

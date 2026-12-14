@@ -24,7 +24,7 @@ HGX_MODELS = {
     "hgx-b300": (10, "8192M"),
 }
 STANDALONE_GPU_MODELS = (
-    "gb202", "gb100", "gb102", "gh100", "h100-pcie", "h200-sxm",
+    "gb202", "gb100", "gb102", "gh100", "h100-pcie", "h200-sxm", "gr100",
     "rtx-pro-6000-server", "rtx-pro-6000-workstation",
 )
 DRIVER_MODELS = (*STANDALONE_GPU_MODELS, "ls10", *HGX_MODELS, "cx7-bridge")
@@ -149,6 +149,9 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
 
     # HGX boots eight separate GSP instances in the guest.
     memory = hgx[1] if hgx else "2048M"
+    if model == "gr100":
+        # R620 builds the open module with DKMS against the pinned guest kernel.
+        memory = "4096M"
     if nested_cuda:
         # Leave RAM for the supplier kernel and libvirt while VFIO pins the inner VM's RAM.
         memory = "3072M"

@@ -186,7 +186,7 @@ impl Profile {
                 file_backed: true,
             }],
             Self::Nvidia(Model::Gb100 | Model::Gb110) => &NVIDIA_B200_B300_BARS,
-            Self::Nvidia(Model::Gh100(_)) => &NVIDIA_GH100_BARS,
+            Self::Nvidia(Model::Gh100(_) | Model::Gr100) => &NVIDIA_GH100_BARS,
             Self::Nvidia(_) => &NVIDIA_BARS,
             Self::Cx7 => &[Bar {
                 index: 0,
@@ -619,10 +619,9 @@ impl ServerBackend for Device {
         if let Some(file) = self.bars.get(region as usize).and_then(Option::as_ref) {
             return file.write_all_at(data, offset);
         }
-        if let (3, Some(fsp)) = (region, &self.fsp) {
+        if let (3, Some(fsp)) = (region, &mut self.fsp) {
             return fsp
-                .bar2()
-                .and_then(|bar2| bar2.write(offset, data, &self.dma))
+                .write_bar2(offset, data, &self.dma)
                 .inspect_err(|error| {
                     log::debug!("BAR2 write of {} bytes failed: {error}", data.len());
                 });

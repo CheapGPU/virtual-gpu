@@ -8,6 +8,7 @@ pub enum Model {
     Gb100,
     Gb110,
     Gh100(Gh100Board),
+    Gr100,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,7 +57,7 @@ impl Model {
         match self {
             // Four-rank stock NCCL on Hopper and Blackwell exhausted the
             // 1 GiB BAR while allocating a 256 MiB transport buffer.
-            Self::Gb100 | Self::Gb110 | Self::Gh100(_) => 2 * 1024 * 1024 * 1024,
+            Self::Gb100 | Self::Gb110 | Self::Gh100(_) | Self::Gr100 => 2 * 1024 * 1024 * 1024,
             _ => NVIDIA_FRAMEBUFFER_SIZE,
         }
     }
@@ -75,12 +76,13 @@ impl Model {
             Self::Gb110 => Some((10, 3)),
             Self::Gh100(_) => Some((9, 0)),
             Self::Gb202(_) => Some((12, 0)),
+            Self::Gr100 => Some((10, 7)),
         }
     }
 
     pub(super) fn compute_object_class(self) -> Option<u32> {
         match self {
-            Self::Gb100 | Self::Gb110 => Some(0xcdc0),
+            Self::Gb100 | Self::Gb110 | Self::Gr100 => Some(0xcdc0),
             Self::Gh100(_) => Some(0xcbc0),
             Self::Gb202(_) => Some(0xcec0),
         }
@@ -99,6 +101,11 @@ impl Model {
                 vendor: 0x10de,
                 device: 0x2bb1,
                 class: 0x030000,
+            },
+            Self::Gr100 => PciIdentity {
+                vendor: 0x10de,
+                device: 0x3041,
+                class: 0x030200,
             },
             Self::Gb100 => PciIdentity {
                 vendor: 0x10de,
@@ -126,6 +133,7 @@ impl Model {
             Self::Gb100 => 0x1999,
             Self::Gb110 => 0x20e6,
             Self::Gh100(board) => board.pci_ids().1,
+            Self::Gr100 => 0x221a,
         }
     }
 
@@ -137,6 +145,7 @@ impl Model {
             // B300 uses GB110, implementation 3 in NVIDIA's g_hal_archimpl.h.
             Self::Gb110 => (0x1a30_00a1, 0x1a3a_1000),
             Self::Gh100(_) => (0x1800_00a1, 0x180a_1000),
+            Self::Gr100 => (0x1c00_00a1, 0x1c0a_1000),
         };
         [(0, boot_0), (0xa00, boot_42)]
     }
@@ -144,7 +153,7 @@ impl Model {
     pub(super) fn fsp_boot_status_register(self) -> u64 {
         // NV_THERM_I2CS_SCRATCH in each architecture's dev_therm.h.
         match self {
-            Self::Gb202(_) => 0xad00bc,
+            Self::Gb202(_) | Self::Gr100 => 0xad00bc,
             Self::Gb100 | Self::Gb110 | Self::Gh100(_) => 0x0200bc,
         }
     }
@@ -160,6 +169,7 @@ impl Model {
                 "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
                 "RTX PRO 6000 Blackwell Workstation Edition",
             ),
+            Self::Gr100 => ("NVIDIA VR NVL72", "VR NVL72"),
             Self::Gb100 => ("NVIDIA B200", "B200"),
             Self::Gb110 => ("NVIDIA B300 SXM6 AC", "B300 SXM6 AC"),
             Self::Gh100(Gh100Board::H100Sxm) => ("NVIDIA H100 80GB HBM3", "H100 80GB HBM3"),
@@ -171,7 +181,7 @@ impl Model {
     pub(super) fn copy_engine_fault_id(self, instance: u32) -> u32 {
         // NV_PFAULT_MMU_ENG_ID_CE0 in each chip's dev_fault.h.
         let first = match self {
-            Self::Gb100 | Self::Gb110 | Self::Gb202(_) => 65,
+            Self::Gb100 | Self::Gb110 | Self::Gb202(_) | Self::Gr100 => 65,
             Self::Gh100(_) => 43,
         };
         first + instance
@@ -180,7 +190,7 @@ impl Model {
     pub(super) fn copy_channel_class(self) -> u32 {
         match self {
             Self::Gb202(_) => 0xca6f,
-            Self::Gb100 | Self::Gb110 => 0xc96f,
+            Self::Gb100 | Self::Gb110 | Self::Gr100 => 0xc96f,
             Self::Gh100(_) => 0xc86f,
         }
     }
@@ -197,7 +207,7 @@ impl Model {
     pub(super) fn copy_object_class(self) -> u32 {
         match self {
             Self::Gb202(_) => 0xcab5,
-            Self::Gb100 | Self::Gb110 => 0xc9b5,
+            Self::Gb100 | Self::Gb110 | Self::Gr100 => 0xc9b5,
             Self::Gh100(_) => 0xc8b5,
         }
     }

@@ -62,6 +62,7 @@ pub(super) struct Grid {
     block: u32,
     cta: Cta,
     dispatch: Option<(Dispatch, Decoded)>,
+    shuffle_sources: [u32; WARP_THREADS],
     store_publication: Option<StorePublication>,
     remaining: usize,
     writes: StagedWrites,
@@ -89,6 +90,7 @@ impl Grid {
             block: 0,
             cta: Cta::new(threads, shared, entry),
             dispatch: None,
+            shuffle_sources: [0; WARP_THREADS],
             store_publication: None,
             remaining: MAX_INSTRUCTIONS_PER_GRID,
             writes: StagedWrites::default(),
@@ -149,10 +151,25 @@ impl Grid {
                         };
                         decoded.instruction = Instruction::MoveUniformImmediate(dst, value);
                     }
+                    if let Instruction::Shuffle { src, .. } = decoded.instruction {
+                        // Snapshot inputs once, including across service slices, so an in-place
+                        // shuffle can never read a register it has already written.
+                        let start = dispatch.warp * WARP_THREADS;
+                        let count = (self.cta.lanes.len() - start).min(WARP_THREADS);
+                        self.shuffle_sources[count..].fill(0);
+                        for (value, lane) in self
+                            .shuffle_sources
+                            .iter_mut()
+                            .zip(&self.cta.lanes[start..])
+                        {
+                            *value = lane.registers[usize::from(src)];
+                        }
+                    }
                     self.cta.open_reconvergence(dispatch, decoded)?;
                     if matches!(
                         decoded.instruction,
-                        Instruction::Branch(..)
+                        Instruction::BranchUniform(..)
+                            | Instruction::Branch(..)
                             | Instruction::JumpImmediate(_)
                             | Instruction::JumpRegister(_)
                             | Instruction::ReturnRelative(..)
@@ -164,7 +181,7 @@ impl Grid {
             };
             let atomic = matches!(decoded.instruction, Instruction::ReduceAdd64 { .. });
             if atomic
-                && !self.writes.pages.is_empty()
+                && !self.writes.page_slots.is_empty()
                 && self
                     .cta
                     .predicated_lanes(dispatch, decoded.predicate, decoded.inverted)
@@ -196,10 +213,10 @@ impl Grid {
             }
             let mut yielded = false;
             for _ in 0..count {
-                let lane = dispatch.lanes.trailing_zeros();
-                let bit = 1 << lane;
+                let lane_index = dispatch.lanes.trailing_zeros();
+                let bit = 1 << lane_index;
                 dispatch.lanes ^= bit;
-                let thread = dispatch.warp * WARP_THREADS + lane as usize;
+                let thread = dispatch.warp * WARP_THREADS + lane_index as usize;
                 let lane = &mut self.cta.lanes[thread];
                 if lane.remaining == 0 {
                     let offset =
@@ -232,6 +249,38 @@ impl Grid {
                         Instruction::SynchronizeWarp => {
                             self.cta
                                 .wait_for_warp(dispatch.warp, bit, dispatch.pc + 1)?;
+                        }
+                        Instruction::Shuffle {
+                            dst,
+                            lane: selector,
+                            clamp,
+                            predicate,
+                            mode,
+                            ..
+                        } => {
+                            let lane_mask = WARP_THREADS as u32 - 1;
+                            let selector = selector.value(&lane.registers) & lane_mask;
+                            let control = clamp.value(&lane.registers);
+                            let segment_mask = (control >> 8) & lane_mask;
+                            let segment_base = lane_index & segment_mask;
+                            let lane_bits = lane_mask ^ segment_mask;
+                            let bound = segment_base | (control & lane_bits);
+                            let source = match mode {
+                                instruction::ShuffleMode::Up => lane_index
+                                    .checked_sub(selector)
+                                    .filter(|&source| source >= bound),
+                                instruction::ShuffleMode::Index => {
+                                    let source = segment_base | (selector & lane_bits);
+                                    (source <= bound).then_some(source)
+                                }
+                            };
+                            if dst != ZERO_REGISTER {
+                                lane.registers[usize::from(dst)] =
+                                    self.shuffle_sources[source.unwrap_or(lane_index) as usize];
+                            }
+                            if predicate != TRUE_PREDICATE {
+                                lane.predicates[predicate] = source.is_some();
+                            }
                         }
                         _ => {
                             if matches!(
@@ -387,12 +436,14 @@ impl Grid {
                 inverted,
             });
         }
-        let instruction = Instruction::decode(low, high).inspect_err(|error| {
-            log::debug!(
-                "Shader instruction at offset {:#x} was rejected: {error}",
-                (pc as i128 - self.entry as i128) * i128::from(INSTRUCTION_BYTES)
-            );
-        })?;
+        let instruction = Instruction::decode(low, high)
+            .inspect_err(|error| {
+                log::debug!(
+                    "Shader instruction at offset {:#x} was rejected: {error}",
+                    (pc as i128 - self.entry as i128) * i128::from(INSTRUCTION_BYTES)
+                );
+            })?
+            .resolve_constant_load(&self.constants);
         match entry_index {
             Some(offset) => {
                 self.entry_instructions[offset] = Some(CachedInstruction::Decoded(instruction))
@@ -420,7 +471,11 @@ impl Grid {
 
 #[derive(Default)]
 struct StagedWrites {
-    pages: BTreeMap<u64, Box<DirtyPage>>,
+    // Ordered addresses drive validation and publication. Slot indices stay
+    // valid as staging storage grows, so consecutive stores can reuse a slot.
+    page_slots: BTreeMap<u64, usize>,
+    pages: Vec<Option<Box<DirtyPage>>>,
+    last_staged: Option<(u64, usize)>,
     checked_through: Option<(u64, usize)>,
     mixed_pages: usize,
 }
@@ -467,19 +522,28 @@ impl StagedWrites {
 
     fn read(&self, address: u64) -> Option<(u32, u8)> {
         let (base, index) = Self::split(address);
-        let page = self.pages.get(&base)?;
+        let page = self.page(base)?;
         let valid = page.valid_halves(index);
         (valid != 0).then(|| (page.word(index), valid))
     }
 
     fn overlaps(&self, page: u64, mut words: std::ops::RangeInclusive<usize>) -> bool {
-        self.pages
-            .get(&page)
+        self.page(page)
             .is_some_and(|writes| words.any(|word| writes.valid_halves(word) != 0))
     }
 
-    fn stage(&mut self, address: u64, value: u32) -> io::Result<()> {
-        self.stage_word(address, value, 3)
+    fn page(&self, base: u64) -> Option<&DirtyPage> {
+        let slot = match self.last_staged {
+            Some((last, slot)) if last == base => slot,
+            _ => *self.page_slots.get(&base)?,
+        };
+        self.pages[slot].as_deref()
+    }
+
+    fn stage(&mut self, address: u64, values: &[u32]) -> io::Result<()> {
+        // A full word sets both halfword bits. Naturally aligned stores of
+        // one, two, or four words fit in a single dirty mask.
+        self.stage_words(address, values, (1 << (values.len() * 2)) - 1)
     }
 
     fn stage_half(&mut self, address: u64, value: u16) -> io::Result<()> {
@@ -487,26 +551,38 @@ impl StagedWrites {
         let shift = if high { 16 } else { 0 };
         let previous = self.read(address).map_or(0, |(word, _)| word);
         let value = (previous & !(0xffff << shift)) | (u32::from(value) << shift);
-        self.stage_word(address, value, if high { 2 } else { 1 })
+        self.stage_words(address, &[value], if high { 2 } else { 1 })
     }
 
-    fn stage_word(&mut self, address: u64, value: u32, valid: u64) -> io::Result<()> {
+    fn stage_words(&mut self, address: u64, values: &[u32], valid: u64) -> io::Result<()> {
         let (base, index) = Self::split(address);
-        let page_limit = self.pages.len() >= MAX_STAGED_PAGES;
-        let page = match self.pages.entry(base) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(_) if page_limit => {
-                return Err(invalid("shader writes exceed the staging limit"));
-            }
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(Box::new(DirtyPage {
-                    words: DirtyWords::Uniform(value),
-                    dirty: [0; HALFWORDS_PER_PAGE / 64],
-                }))
+        debug_assert!(matches!(values.len(), 1 | 2 | 4) && index.is_multiple_of(values.len()));
+        let slot = match self.last_staged {
+            Some((last, slot)) if last == base => slot,
+            _ => {
+                let page_limit = self.page_slots.len() >= MAX_STAGED_PAGES;
+                let slot = match self.page_slots.entry(base) {
+                    std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::btree_map::Entry::Vacant(_) if page_limit => {
+                        return Err(invalid("shader writes exceed the staging limit"));
+                    }
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let slot = self.pages.len();
+                        self.pages.push(Some(Box::new(DirtyPage {
+                            words: DirtyWords::Uniform(values[0]),
+                            dirty: [0; HALFWORDS_PER_PAGE / 64],
+                        })));
+                        entry.insert(slot);
+                        slot
+                    }
+                };
+                self.last_staged = Some((base, slot));
+                slot
             }
         };
+        let page = self.pages[slot].as_deref_mut().unwrap();
         if let DirtyWords::Uniform(previous) = page.words {
-            if previous != value {
+            if values.iter().any(|&value| value != previous) {
                 if self.mixed_pages >= MAX_MIXED_PAGES {
                     return Err(invalid("shader writes exceed the mixed staging limit"));
                 }
@@ -515,7 +591,7 @@ impl StagedWrites {
             }
         }
         if let DirtyWords::Mixed(words) = &mut page.words {
-            words[index] = value;
+            words[index..index + values.len()].copy_from_slice(values);
         }
         let half = index * 2;
         page.dirty[half / 64] |= valid << (half % 64);
@@ -524,24 +600,26 @@ impl StagedWrites {
 
     fn validate(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
         while *budget != 0 {
-            let (base, page, cursor) = match self.checked_through {
+            let (base, slot, cursor) = match self.checked_through {
                 Some((base, cursor)) if cursor < HALFWORDS_PER_PAGE => {
-                    (base, &self.pages[&base], cursor)
+                    (base, self.page_slots[&base], cursor)
                 }
                 Some((base, _)) => {
-                    let Some((&base, page)) = self.pages.range((Excluded(base), Unbounded)).next()
+                    let Some((&base, &slot)) =
+                        self.page_slots.range((Excluded(base), Unbounded)).next()
                     else {
                         return Ok(true);
                     };
-                    (base, page, 0)
+                    (base, slot, 0)
                 }
                 None => {
-                    let Some((&base, page)) = self.pages.first_key_value() else {
+                    let Some((&base, &slot)) = self.page_slots.first_key_value() else {
                         return Ok(true);
                     };
-                    (base, page, 0)
+                    (base, slot, 0)
                 }
             };
+            let page = self.pages[slot].as_deref().unwrap();
             let Some(start) = (cursor..HALFWORDS_PER_PAGE).find(|&index| page.is_dirty_half(index))
             else {
                 self.checked_through = Some((base, HALFWORDS_PER_PAGE));
@@ -559,13 +637,15 @@ impl StagedWrites {
     }
 
     fn publish(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
+        self.last_staged = None;
         let mut bytes = [0; STAGING_PAGE_BYTES];
         while *budget != 0 {
-            let Some(mut entry) = self.pages.first_entry() else {
+            let Some(entry) = self.page_slots.first_entry() else {
                 break;
             };
             let base = *entry.key();
-            let page = entry.get_mut();
+            let slot = *entry.get();
+            let page = self.pages[slot].as_deref_mut().unwrap();
             let first = page.first_dirty_half().unwrap();
             let halves = (first..HALFWORDS_PER_PAGE)
                 .take(budget.saturating_mul(2))
@@ -586,13 +666,15 @@ impl StagedWrites {
             *budget -= halves.div_ceil(2);
             if page.first_dirty_half().is_none() {
                 entry.remove();
+                self.pages[slot] = None;
             }
         }
-        if self.pages.is_empty() {
+        if self.page_slots.is_empty() {
+            self.pages.clear();
             self.checked_through = None;
             self.mixed_pages = 0;
         }
-        Ok(self.pages.is_empty())
+        Ok(self.page_slots.is_empty())
     }
 }
 
@@ -630,6 +712,46 @@ fn constant_value(constant: &[u8], offset: u32, width: usize) -> io::Result<u64>
     let mut value = [0; 8];
     value[..width].copy_from_slice(bytes);
     Ok(u64::from_le_bytes(value))
+}
+
+impl Decoded {
+    fn resolve_constant_load(mut self, constants: &[u8]) -> Self {
+        let Instruction::LoadConstant {
+            dst,
+            offset,
+            index: ZERO_REGISTER,
+            width,
+            uniform,
+        } = self.instruction
+        else {
+            return self;
+        };
+        let count = width / size_of::<u32>();
+        let start = usize::from(dst);
+        let registers = if uniform { 64 } else { 256 };
+        // The constant buffer is fixed for the grid. Leave invalid operands
+        // on the checked instruction so only an executing lane rejects them.
+        if !start.is_multiple_of(count) || start + count > registers {
+            return self;
+        }
+        let Ok(bytes) = constant_bytes(constants, offset, width) else {
+            return self;
+        };
+        let mut values = [0; 4];
+        for (value, bytes) in values.iter_mut().zip(bytes.chunks_exact(size_of::<u32>())) {
+            *value = u32::from_le_bytes(bytes.try_into().unwrap());
+        }
+        let pair = [values[0], values[1]];
+        self.instruction = match (count, uniform) {
+            (1, true) => Instruction::MoveUniformImmediate(dst, values[0]),
+            (1, false) => Instruction::MoveImmediate(dst, values[0]),
+            (2, true) => Instruction::MoveUniformImmediatePair(dst, pair),
+            (2, false) => Instruction::MoveImmediatePair(dst, pair),
+            (4, true) => Instruction::MoveUniformImmediateQuad(dst, values),
+            _ => return self,
+        };
+        self
+    }
 }
 
 fn pair(registers: &[u32], index: u8) -> io::Result<u64> {
@@ -703,6 +825,11 @@ fn instruction_index(address: u64) -> io::Result<usize> {
     }
     usize::try_from(address / INSTRUCTION_BYTES)
         .map_err(|_| invalid("Shader branch exceeds the execution address space"))
+}
+
+fn branch_target(pc: usize, delta: isize) -> io::Result<usize> {
+    pc.checked_add_signed(delta)
+        .ok_or_else(|| invalid("shader branch target underflows"))
 }
 
 fn predicate_value(predicates: &[bool; 8], encoded: u8) -> bool {
@@ -781,6 +908,9 @@ impl Lane {
             }
             Instruction::ReadThreadX(dst) => registers[usize::from(dst)] = thread,
             Instruction::ReadBlockX(dst) => registers[usize::from(dst)] = block,
+            Instruction::ReadLaneId(dst) => {
+                registers[usize::from(dst)] = thread % WARP_THREADS as u32;
+            }
             Instruction::ReadUniformBlockId { dst, axis } => {
                 uniform[usize::from(dst)] = if axis == 0 { block } else { 0 };
             }
@@ -915,7 +1045,7 @@ impl Lane {
                 uniform: both_uniform,
                 greater_or_equal,
             } => {
-                let right = uniform[usize::from(right)];
+                let right = right.value(uniform);
                 let (left, output) = if both_uniform {
                     (uniform[usize::from(left)], &mut *uniform_predicates)
                 } else {
@@ -927,8 +1057,27 @@ impl Lane {
                     std::cmp::Ordering::Equal | std::cmp::Ordering::Greater => greater_or_equal,
                 };
             }
-            Instruction::CompareWideUnsigned { left, right } => {
-                predicates[0] = pair(registers, left)? >= pair(uniform, right)?;
+            Instruction::CompareWideUnsigned {
+                left,
+                right,
+                destination,
+                uniform: both_uniform,
+                greater_or_equal,
+            } => {
+                let right = match right {
+                    ScalarOperand::Immediate(value) => u64::from(value),
+                    ScalarOperand::Register(register) => pair(uniform, register)?,
+                };
+                let (left, output) = if both_uniform {
+                    (pair(uniform, left)?, &mut *uniform_predicates)
+                } else {
+                    (pair(registers, left)?, &mut *predicates)
+                };
+                output[destination] = if greater_or_equal {
+                    left >= right
+                } else {
+                    left < right
+                };
             }
             Instruction::UniformMultiplyAdd {
                 dst,
@@ -1063,6 +1212,14 @@ impl Lane {
                 registers[usize::from(dst)] = 0;
             }
             Instruction::MoveUniformImmediate(dst, value) => uniform[usize::from(dst)] = value,
+            Instruction::MoveUniformImmediatePair(dst, values) => {
+                let start = usize::from(dst);
+                uniform[start..start + 2].copy_from_slice(&values);
+            }
+            Instruction::MoveUniformImmediateQuad(dst, values) => {
+                let start = usize::from(dst);
+                uniform[start..start + 4].copy_from_slice(&values);
+            }
             Instruction::ShiftLeft(dst, src, shift) => {
                 registers[usize::from(dst)] = registers[usize::from(src)] << shift;
             }
@@ -1126,12 +1283,17 @@ impl Lane {
                 target,
                 kind,
                 signed,
+                uniform: both_uniform,
                 source,
                 combine,
                 input,
                 extended,
             } => {
-                let left = registers[usize::from(left)];
+                let (left, predicates) = if both_uniform {
+                    (uniform[usize::from(left)], &mut *uniform_predicates)
+                } else {
+                    (registers[usize::from(left)], &mut *predicates)
+                };
                 let right = match source {
                     OperandSource::Immediate => right,
                     OperandSource::Register => registers[right as usize],
@@ -1157,6 +1319,10 @@ impl Lane {
                 };
             }
             Instruction::MoveImmediate(dst, value) => registers[usize::from(dst)] = value,
+            Instruction::MoveImmediatePair(dst, values) => {
+                let start = usize::from(dst);
+                registers[start..start + 2].copy_from_slice(&values);
+            }
             Instruction::MoveFromUniform(dst, src) => {
                 registers[usize::from(dst)] = uniform[usize::from(src)]
             }
@@ -1246,19 +1412,27 @@ impl Lane {
                     right.value(registers)
                 };
             }
-            Instruction::SignedMinMax(dst, left, right, selector, uniform_right) => {
-                let left = registers[usize::from(left)] as i32;
-                let right = if uniform_right {
-                    uniform[usize::from(right)]
+            Instruction::IntegerMinMax {
+                dst,
+                left,
+                right,
+                selector,
+                uniform_right,
+                signed,
+            } => {
+                let left = registers[usize::from(left)];
+                let right = right.value(if uniform_right { uniform } else { registers });
+                let left_is_less = if signed {
+                    (left as i32) < (right as i32)
                 } else {
-                    registers[usize::from(right)]
-                } as i32;
-                let value = if predicate_value(predicates, selector) {
-                    left.min(right)
-                } else {
-                    left.max(right)
+                    left < right
                 };
-                registers[usize::from(dst)] = value as u32;
+                let select_minimum = predicate_value(predicates, selector);
+                registers[usize::from(dst)] = if left_is_less == select_minimum {
+                    left
+                } else {
+                    right
+                };
             }
             Instruction::PredicatesToRegister(dst, src, mask) => {
                 let bits = predicates
@@ -1562,11 +1736,17 @@ impl Lane {
                     target.copy_from_slice(&register.to_le_bytes()[..target.len()]);
                 }
             }
+            Instruction::BranchUniform(delta, condition) => {
+                if predicate_value(uniform_predicates, condition) {
+                    self.pc = branch_target(self.pc, delta)?;
+                }
+            }
             Instruction::BeginReconvergence { .. } | Instruction::Nop => {}
             Instruction::Yield
             | Instruction::BlockBarrier { .. }
             | Instruction::Reconverge(_)
             | Instruction::SynchronizeWarp
+            | Instruction::Shuffle { .. }
             | Instruction::BeginCollective { .. }
             | Instruction::EndCollective
             | Instruction::BranchIfDivergent { .. }
@@ -1587,10 +1767,7 @@ impl Lane {
             }
             Instruction::Branch(delta, condition) => {
                 if predicate_value(predicates, condition) {
-                    self.pc = self
-                        .pc
-                        .checked_add_signed(delta)
-                        .ok_or_else(|| invalid("shader branch target underflows"))?;
+                    self.pc = branch_target(self.pc, delta)?;
                 }
             }
             Instruction::LoadGlobal {
@@ -1664,9 +1841,7 @@ impl Lane {
                     if !start.is_multiple_of(words) || start + words > registers.len() {
                         return Err(invalid("Invalid global store source registers"));
                     }
-                    for (index, value) in registers[start..start + words].iter().enumerate() {
-                        writes.stage(address + (index * 4) as u64, *value)?;
-                    }
+                    writes.stage(address, &registers[start..start + words])?;
                 }
             }
             Instruction::ReduceAdd64 {
@@ -1697,6 +1872,82 @@ mod tests {
     use super::*;
     use crate::dma::DmaMappings;
     use crate::gpu::{bar2::Bar2, bar2::VirtualDirectory, Model};
+
+    #[test]
+    fn nccl_setup_compares_uniform_words() {
+        let model = Model::Gb100;
+        let framebuffer =
+            File::from(memfd_create("gpu-nccl-compare", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+
+        // NCCL Tests uses unsigned and signed register NE, immediate NE, and signed immediate GE.
+        let cases = [
+            (0x0000_00ff_0500_728c, 0x001f_d200_0bf0_5070, u32::MAX, true),
+            (0x0000_00ff_0500_728c, 0x001f_d200_0bf0_5070, 0, false),
+            (0x0000_00ff_0400_728c, 0x000f_d200_0bf0_5270, u32::MAX, true),
+            (0x0000_0001_0400_788c, 0x000f_e200_0bf0_5270, 1, false),
+            (
+                0x0000_0002_0500_788c,
+                0x002f_c400_0bf0_6270,
+                u32::MAX,
+                false,
+            ),
+            (0x0000_0002_0500_788c, 0x002f_c400_0bf0_6270, 2, true),
+        ];
+        let mut lane = Lane::default();
+        let mut writes = StagedWrites::default();
+        for (low, high, word, expected) in cases {
+            let instruction = Instruction::decode(low, high).unwrap();
+            lane.uniform[4] = word;
+            lane.uniform[5] = word;
+            lane.predicates[0] = !expected;
+            lane.uniform_predicates[0] = !expected;
+            lane.execute(instruction, (0, 0), &[], &memory, &mut writes, &mut [])
+                .unwrap();
+            assert_eq!(lane.uniform_predicates[0], expected);
+            assert_eq!(lane.predicates[0], !expected);
+        }
+    }
+
+    #[test]
+    fn nccl_setup_uses_the_blackwell_uniform_zero_encoding() {
+        let model = Model::Gb100;
+        let framebuffer =
+            File::from(memfd_create("gpu-nccl-arithmetic", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let mut lane = Lane::default();
+        let mut writes = StagedWrites::default();
+
+        // UIADD3 with URZ as its first and third operands clears the carry.
+        let low = Instruction::decode(0x0000_0004_ff0a_7290, 0x001f_e400_0ff1_e0ff).unwrap();
+        lane.uniform[4] = u32::MAX;
+        lane.uniform_predicates[0] = true;
+        lane.execute(low, (0, 0), &[], &memory, &mut writes, &mut [])
+            .unwrap();
+        assert_eq!(lane.uniform[10], u32::MAX);
+        assert!(!lane.uniform_predicates[0]);
+
+        // UIADD3.X uses a one-word immediate as well as the uniform carry.
+        let high = Instruction::decode(0x0000_0001_0505_7890, 0x000f_e400_087f_e4ff).unwrap();
+        lane.uniform[5] = u32::MAX - 1;
+        lane.uniform_predicates[0] = true;
+        lane.execute(high, (0, 0), &[], &memory, &mut writes, &mut [])
+            .unwrap();
+        assert_eq!(lane.uniform[5], 0);
+
+        // USHF.R.S32.HI sign-extends UR11 with URZ in the other input slot.
+        let shift = Instruction::decode(0x0000_001f_ff09_7899, 0x002f_c800_0801_140b).unwrap();
+        lane.uniform[11] = i32::MIN as u32;
+        lane.execute(shift, (0, 0), &[], &memory, &mut writes, &mut [])
+            .unwrap();
+        assert_eq!(lane.uniform[9], u32::MAX);
+    }
 
     #[test]
     fn wide_uniform_multiply_uses_zero_register_as_addend() {
@@ -1858,6 +2109,60 @@ mod tests {
     }
 
     #[test]
+    fn fixed_constant_loads_keep_predication_and_indexed_loads_keep_their_offsets() {
+        let model = Model::H100_SXM;
+        let framebuffer =
+            File::from(memfd_create("gpu-fixed-constant", MemfdFlags::CLOEXEC).unwrap());
+        framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+            .unwrap();
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let program = 0x3000;
+        for (pc, (low, high)) in [
+            (0x0000_0000_ff02_0b82u64, 0x0000_0a00u64), // @P0 LDC.64 R2, c[0][RZ]
+            (0x0000_0000_ff04_77ac, 0x0800_0c00),       // ULDC.128 UR4, c[0][0]
+            (0x0000_0000_0608_7b82, 0x0000_0800),       // LDC R8, c[0][R6]
+            (0x0000_0000_0000_794d, 0x0380_0000),       // EXIT
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let address = program + pc as u64 * INSTRUCTION_BYTES;
+            memory.write(address, &low.to_le_bytes()).unwrap();
+            memory.write(address + 8, &high.to_le_bytes()).unwrap();
+        }
+        let constants = [11u32, 22, 33, 44]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let mut grid = Grid::new(program, constants, 1, 2, 0).unwrap();
+        grid.cta.lanes[0].predicates[0] = true;
+        grid.cta.lanes[1].registers[6] = 4;
+        assert!(!grid.step(&memory, &mut 1).unwrap());
+        assert!(grid.step(&memory, &mut 7).unwrap());
+        let [enabled, disabled] = grid.cta.lanes.as_slice() else {
+            unreachable!();
+        };
+        assert_eq!(&enabled.registers[2..4], &[11, 22]);
+        assert_eq!(&disabled.registers[2..4], &[0, 0]);
+        assert_eq!(&enabled.uniform[4..8], &[11, 22, 33, 44]);
+        assert_eq!(&disabled.uniform[4..8], &[11, 22, 33, 44]);
+        assert_eq!(enabled.registers[8], 11);
+        assert_eq!(disabled.registers[8], 22);
+
+        let mut truncated = Grid::new(program, vec![0; 4], 1, 2, 0).unwrap();
+        truncated.cta.lanes[1].predicates[0] = true;
+        assert!(!truncated.step(&memory, &mut 1).unwrap());
+        assert_eq!(
+            truncated.step(&memory, &mut 1).unwrap_err().to_string(),
+            "constant load exceeds its buffer"
+        );
+    }
+
+    #[test]
     fn warp_load_observes_predication_and_resumes_at_the_next_lane() {
         let model = Model::H100_SXM;
         let framebuffer = File::from(memfd_create("gpu-warp-load", MemfdFlags::CLOEXEC).unwrap());
@@ -1880,8 +2185,7 @@ mod tests {
         assert_eq!(grid.cta.lanes[3].pc, 0);
 
         // The unmapped loads are satisfied by the shader's own pending writes.
-        grid.writes.stage(0x20_0000, 3).unwrap();
-        grid.writes.stage(0x20_0004, 4).unwrap();
+        grid.writes.stage(0x20_0000, &[3, 4]).unwrap();
         assert!(!grid.step(&memory, &mut 2).unwrap());
         assert_eq!(grid.cta.lanes[3].registers[4], 3);
         assert_eq!(grid.cta.lanes[4].registers[4], 4);
@@ -1906,6 +2210,26 @@ mod tests {
         assert!(!grid.step(&memory, &mut 2).unwrap());
         assert_eq!(grid.cta.lanes[0].registers[4], 42);
         assert_eq!(grid.cta.lanes[1].registers[4], 43);
+    }
+
+    #[test]
+    fn wide_store_forwards_its_words_at_the_end_of_a_page() {
+        let mut writes = StagedWrites::default();
+        writes.stage_half(0xffe, 9).unwrap();
+        assert_eq!(writes.read(0xffc), Some((9 << 16, 2)));
+        writes.stage(0x1000, &[5]).unwrap();
+        writes.stage(0xff0, &[1, 2, 3, 4]).unwrap();
+        assert_eq!(writes.read(0xff4), Some((2, 3)));
+        writes.stage(0xff4, &[6]).unwrap();
+        writes.stage_half(0xffa, 5).unwrap();
+
+        assert_eq!(writes.read(0xfec), None);
+        assert_eq!(writes.read(0xff0), Some((1, 3)));
+        assert_eq!(writes.read(0xff4), Some((6, 3)));
+        assert_eq!(writes.read(0xff8), Some(((5 << 16) | 3, 3)));
+        assert_eq!(writes.read(0xffc), Some((4, 3)));
+        assert_eq!(writes.read(0x1000), Some((5, 3)));
+        assert_eq!(writes.read(0x1004), None);
     }
 
     #[test]
@@ -1989,6 +2313,43 @@ mod tests {
     }
 
     #[test]
+    fn cub_setup_compares_unsigned_words_and_pairs_with_the_tile_size() {
+        let model = Model::RTX_5090;
+        let framebuffer = File::from(memfd_create("gpu-cub-compare", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+
+        // B200 and B300 compare the low word, then refine the predicate using the high word.
+        let low = Instruction::decode(0x0000_0200_0600_788c, 0x000f_c800_0bf0_6070).unwrap();
+        let high = Instruction::decode(0x0000_00ff_0700_728c, 0x000f_d200_0bf0_6100).unwrap();
+        // RTX 5090 compares the whole pair in one instruction.
+        let wide = Instruction::decode(0x0000_0200_0600_788c, 0x000f_d200_0bf1_6070).unwrap();
+
+        for value in [0, 0x1ff, 0x200, 0x201, 1 << 32, 1 << 63, u64::MAX] {
+            let mut lane = Lane::default();
+            let mut writes = StagedWrites::default();
+            set_pair(&mut lane.uniform, 6, value).unwrap();
+
+            let low_expected = value as u32 >= 0x200;
+            let expected = value >= 0x200;
+            for (instruction, expected, reset) in [
+                (low, low_expected, true),
+                (high, expected, false),
+                (wide, expected, true),
+            ] {
+                if reset {
+                    lane.uniform_predicates[0] = !expected;
+                }
+                lane.execute(instruction, (0, 0), &[], &memory, &mut writes, &mut [])
+                    .unwrap();
+                assert_eq!(lane.uniform_predicates[0], expected, "value {value:#x}");
+            }
+        }
+    }
+
+    #[test]
     fn an_instruction_skipped_by_one_warp_is_decoded_when_enabled() {
         let model = Model::Gb110;
         let backing = 0x20_0000u64;
@@ -2018,6 +2379,202 @@ mod tests {
                 assert!(matches!(active.unwrap().instruction, Instruction::Exit));
             } else {
                 assert_eq!(active.err().unwrap().kind(), ErrorKind::InvalidData);
+            }
+        }
+    }
+
+    #[test]
+    fn cub_uniform_branch_uses_the_uniform_predicate() {
+        let model = Model::RTX_5090;
+        let framebuffer =
+            File::from(memfd_create("gpu-uniform-branch", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        for (encoding, inverted) in [
+            (0x0000_0001_0028_7547, false),
+            (0x0000_0001_0828_7547, true),
+        ] {
+            let branch = Instruction::decode(encoding, 0x004f_ea00_0b80_0000).unwrap();
+            for condition in [false, true] {
+                // The stock kernel's branch at 0x90 either falls through to
+                // 0xa0 or jumps to 0x140. P0 is deliberately different from UP0.
+                let mut lane = Lane {
+                    pc: 0xa,
+                    ..Lane::default()
+                };
+                lane.predicates[0] = !condition;
+                lane.uniform_predicates[0] = condition;
+                lane.execute(
+                    branch,
+                    (0, 0),
+                    &[],
+                    &memory,
+                    &mut StagedWrites::default(),
+                    &mut [],
+                )
+                .unwrap();
+                assert_eq!(lane.pc, if condition != inverted { 0x14 } else { 0xa });
+            }
+        }
+    }
+
+    #[test]
+    fn cub_shuffle_uses_original_registers_across_slices_and_stays_in_its_warp() {
+        let model = Model::H100_SXM;
+        let framebuffer = File::from(memfd_create("gpu-cub-shuffle", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+
+        let threads = WARP_THREADS + 3;
+        for (low, high, destination, register_form) in [
+            (0x0420_0000_0400_7989, 0x0004_ec00_0000_00ff, 0, false),
+            (0x0420_0000_0404_7989, 0x0004_ec00_0000_00ff, 4, false),
+            (0x0400_000d_0e0c_7389, 0x0000_6400_0000_0010, 12, true),
+        ] {
+            let instructions = [
+                (0x0000_0000_0006_7919, 0x000e_6200_0000_0000), // S2R R6, SR_LANEID
+                (low, high),           // SHFL.UP with immediate or register operands
+                (0x794d, 0x0380_0000), // EXIT
+            ];
+            let mut grid = Grid::new(0, Vec::new(), 1, threads as u32, 0).unwrap();
+            for (slot, (low, high)) in grid.entry_instructions.iter_mut().zip(instructions) {
+                *slot = Some(CachedInstruction::Encoded { low, high });
+            }
+            for (thread, lane) in grid.cta.lanes.iter_mut().enumerate() {
+                lane.registers[4] = 100 + thread as u32;
+                lane.registers[14] = 100 + thread as u32;
+                lane.registers[13] = 2;
+                lane.registers[16] = (24 << 8) | 2; // Four eight-lane segments, starting at lane two.
+            }
+
+            // A five-lane service slice must not consume already shuffled inputs.
+            for _ in 0..(threads * instructions.len()).div_ceil(5) {
+                grid.step(&memory, &mut 5).unwrap();
+            }
+            assert_eq!(grid.block, 1);
+            for (thread, lane) in grid.cta.lanes.iter().enumerate() {
+                let lane_id = thread % WARP_THREADS;
+                let (valid, distance) = if register_form {
+                    (lane_id % 8 >= 4, 2)
+                } else {
+                    (lane_id != 0, 1)
+                };
+                let source = if valid { thread - distance } else { thread };
+                assert_eq!(lane.registers[6], lane_id as u32);
+                assert_eq!(lane.registers[destination], 100 + source as u32);
+                assert_eq!(lane.predicates[0], valid);
+            }
+        }
+    }
+
+    #[test]
+    fn cub_immediate_min_max_respects_signedness() {
+        let model = Model::Gb100;
+        let framebuffer = File::from(memfd_create("gpu-cub-min-max", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+
+        // VIMNMX.S32 R7, R7, 3, !PT and VIMNMX.U32 R5, R0, 3, !PT.
+        for (low, high, src, dst, expected) in [
+            (0x0000_0003_0707_7848, 0x000f_ca00_07fe_0100, 7, 7, 3),
+            (0x0000_0003_0005_7848, 0x000f_ca00_07fe_0000, 0, 5, u32::MAX),
+        ] {
+            let instruction = Instruction::decode(low, high).unwrap();
+            let mut lane = Lane::default();
+            lane.registers[src] = u32::MAX;
+            lane.execute(
+                instruction,
+                (0, 0),
+                &[],
+                &memory,
+                &mut StagedWrites::default(),
+                &mut [],
+            )
+            .unwrap();
+            assert_eq!(lane.registers[dst], expected);
+        }
+    }
+
+    #[test]
+    fn cub_unsigned_pair_less_uses_the_high_word_and_excludes_equality() {
+        let model = Model::RTX_5090;
+        let framebuffer =
+            File::from(memfd_create("gpu-cub-pair-less", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        // ISETP.LT.U64.AND P0, PT, R2, UR6, PT.
+        let instruction =
+            Instruction::decode(0x0000_0006_0200_7c0c, 0x001f_c600_0bf1_1070).unwrap();
+        for (left, right, expected) in [
+            (0xffff_ffff, 1 << 32, true),
+            (1 << 32, 1 << 32, false),
+            ((1 << 32) + 1, 1 << 32, false),
+            (1 << 63, 0, false),
+        ] {
+            let mut lane = Lane::default();
+            lane.predicates[0] = !expected;
+            set_pair(&mut lane.registers, 2, left).unwrap();
+            set_pair(&mut lane.uniform, 6, right).unwrap();
+            lane.execute(
+                instruction,
+                (0, 0),
+                &[],
+                &memory,
+                &mut StagedWrites::default(),
+                &mut [],
+            )
+            .unwrap();
+            assert_eq!(lane.predicates[0], expected);
+        }
+    }
+
+    #[test]
+    fn cub_index_shuffle_reads_the_requested_lane_in_its_segment() {
+        let model = Model::H100_SXM;
+        let framebuffer =
+            File::from(memfd_create("gpu-cub-shuffle-index", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+
+        // Native full-warp broadcast, in-place segment broadcasts, and an index past the clamp.
+        let threads = 2 * WARP_THREADS;
+        for (low, high, destination, index) in [
+            (0x03e0_1f00_080d_7f89, 0x000e_2200_000e_0000, 13, 0),
+            (0x00f8_0700_0808_7f89, 0x000e_2200_0000_0000, 8, 1),
+            (0x03e0_0f00_0808_7f89, 0x000e_2200_0000_0000, 8, 2),
+        ] {
+            let mut grid = Grid::new(0, Vec::new(), 1, threads as u32, 0).unwrap();
+            grid.entry_instructions[0] = Some(CachedInstruction::Encoded { low, high });
+            grid.entry_instructions[1] = Some(CachedInstruction::Encoded {
+                low: 0x794d,
+                high: 0x0380_0000,
+            });
+            for (thread, lane) in grid.cta.lanes.iter_mut().enumerate() {
+                lane.registers[8] = 100 + thread as u32;
+                lane.predicates[0] = index == 2;
+            }
+            for _ in 0..(threads * 2).div_ceil(5) {
+                grid.step(&memory, &mut 5).unwrap();
+            }
+            assert_eq!(grid.block, 1);
+            for (thread, lane) in grid.cta.lanes.iter().enumerate() {
+                let source = match index {
+                    0 => thread / WARP_THREADS * WARP_THREADS + 31,
+                    1 => thread / 8 * 8 + 7,
+                    _ => thread,
+                };
+                assert_eq!(lane.registers[destination], 100 + source as u32);
+                assert_eq!(lane.predicates[0], index == 1);
             }
         }
     }

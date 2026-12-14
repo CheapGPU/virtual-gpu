@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::dma::DmaMappings;
 use crate::gpu::bar2::{Bar2, VirtualDirectory};
@@ -10,9 +10,9 @@ use super::copy_channel::{self, GpfifoChannel};
 use super::global_va::GlobalDirectory;
 use super::{
     double_word, put_word, word, Rpc, GMMU_V3_VA_SIZE, INTERNAL_CLIENT, INTERNAL_DEVICE,
-    INTERNAL_SUBDEVICE, NV_ERR_INSUFFICIENT_RESOURCES, NV_ERR_INVALID_ARGUMENT,
-    NV_ERR_INVALID_CLIENT, NV_ERR_INVALID_DATA, NV_ERR_INVALID_OBJECT_HANDLE, NV_ERR_INVALID_STATE,
-    NV_OK, PAGE, RPC_SEQUENCE,
+    INTERNAL_SUBDEVICE, NV_ERR_INSUFFICIENT_RESOURCES, NV_ERR_INVALID_ADDRESS,
+    NV_ERR_INVALID_ARGUMENT, NV_ERR_INVALID_CLIENT, NV_ERR_INVALID_DATA,
+    NV_ERR_INVALID_OBJECT_HANDLE, NV_ERR_INVALID_STATE, NV_OK, PAGE, RPC_SEQUENCE,
 };
 
 // NVIDIA 580.196.07's rpc_gsp_rm_alloc_v03_00 and the RM class headers.
@@ -32,6 +32,8 @@ const NV01_MEMORY_VIRTUAL: u32 = 0x70;
 const VIRTUAL_MEMORY_PARAMS_SIZE: usize = 24;
 const NV04_DISPLAY_COMMON: u32 = 0x73;
 const NV01_EVENT_OS_EVENT: u32 = 0x79;
+const NV_EVENT_BUFFER: u32 = 0x90cd;
+const EVENT_BUFFER_PARAMS_SIZE: usize = 72;
 const NV01_EVENT_KERNEL_CALLBACK_EX: u32 = 0x7e;
 const NV01_DEVICE_0: u32 = 0x80;
 const NV20_SUBDEVICE_0: u32 = 0x2080;
@@ -107,6 +109,7 @@ struct Device {
     copy_channel: Option<GpfifoChannel>,
     initialization_channel: Option<DeviceChannel>,
     virtual_memory: Option<VirtualMemory>,
+    registered_memory: HashSet<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,6 +299,7 @@ impl Device {
         self.handle == handle
             || self.has_virtual_memory(handle)
             || self.owns_context_resource(handle)
+            || self.registered_memory.contains(&handle)
             || self
                 .subdevice
                 .is_some_and(|subdevice| subdevice.owns(handle))
@@ -383,6 +387,9 @@ impl RootClient {
         }
         if device.has_virtual_memory(handle) {
             device.virtual_memory = None;
+            return Ok(());
+        }
+        if device.registered_memory.remove(&handle) {
             return Ok(());
         }
         if device.vaspace == Some(handle) {
@@ -842,6 +849,93 @@ pub(super) fn free(
     (rpc.reply(&response, status, status_sequence), status)
 }
 
+pub(super) fn register_memory(
+    rpc: &Rpc,
+    root: &mut Option<RootClient>,
+    dma: &DmaMappings,
+    model: Model,
+    status_sequence: u32,
+) -> (Vec<u8>, u32) {
+    let params = rpc.payload();
+    let result = root
+        .as_mut()
+        .ok_or(NV_ERR_INVALID_CLIENT)
+        .and_then(|root| register_memory_pages(params, root, dma, model));
+    let status = result.err().unwrap_or(NV_OK);
+    if status != NV_OK {
+        log::debug!("GSP rejected RM memory registration, status {status:#x}");
+    }
+    (rpc.reply(&[], status, status_sequence), status)
+}
+
+fn register_memory_pages(
+    params: &[u8],
+    root: &mut RootClient,
+    dma: &DmaMappings,
+    model: Model,
+) -> Result<(), u32> {
+    // R620 rpc_alloc_memory_v30_0A followed by direct pte_desc entries.
+    const PAGES_OFFSET: usize = 64;
+    const MEMORY_LIST_SYSTEM: u32 = 0x81;
+    const MEMORY_LIST_FBMEM: u32 = 0x82;
+    let pages = params.get(PAGES_OFFSET..).ok_or(NV_ERR_INVALID_DATA)?;
+    let count = word(params, 40) as usize;
+    let class = word(params, CLASS);
+    let length = double_word(params, 32);
+    let adjust = u64::from(word(params, 20));
+    if !matches!(class, MEMORY_LIST_SYSTEM | MEMORY_LIST_FBMEM) {
+        return Err(NV_ERR_INVALID_CLASS);
+    }
+    if count == 0
+        || count.checked_mul(size_of::<u64>()) != Some(pages.len())
+        || word(params, 56) != (count as u32) << 16
+        || word(params, 44) != PAGE as u32
+        || length == 0
+        || adjust >= PAGE as u64
+    {
+        return Err(NV_ERR_INVALID_DATA);
+    }
+
+    let device = root
+        .device
+        .as_mut()
+        .filter(|device| device.handle == word(params, PARENT))
+        .ok_or(NV_ERR_INVALID_OBJECT_PARENT)?;
+    let handle = word(params, OBJECT);
+    if handle == 0 || root.handle == handle || device.owns(handle) {
+        return Err(NV_ERR_INVALID_OBJECT_NEW);
+    }
+
+    let span = length.checked_add(adjust).ok_or(NV_ERR_INVALID_LIMIT)?;
+    let page = PAGE as u64;
+    if count > 1 && span.div_ceil(page) != count as u64 {
+        return Err(NV_ERR_INVALID_DATA);
+    }
+    for record in pages.chunks_exact(size_of::<u64>()) {
+        let address = double_word(record, 0)
+            .checked_mul(page)
+            .ok_or(NV_ERR_INVALID_ADDRESS)?;
+        let size = if count == 1 {
+            usize::try_from(span).map_err(|_| NV_ERR_INVALID_LIMIT)?
+        } else {
+            PAGE
+        };
+        let valid = if class == MEMORY_LIST_SYSTEM {
+            dma.check_read(address, size).is_ok()
+        } else {
+            address
+                .checked_add(size as u64)
+                .is_some_and(|end| end <= model.usable_framebuffer_bytes())
+        };
+        if !valid {
+            return Err(NV_ERR_INVALID_ADDRESS);
+        }
+    }
+
+    device.registered_memory.insert(handle);
+    Ok(())
+}
+
 pub(super) fn reply(
     rpc: &Rpc,
     root_client: Option<RootClient>,
@@ -882,12 +976,17 @@ pub(super) fn reply(
         NV20_SUBDEVICE_0 => SUBDEVICE_PARAMS_SIZE,
         NV40_I2C | NV04_DISPLAY_COMMON => 0,
         GT200_DEBUGGER if model.has_compute_channels() => DEBUGGER_PARAMS_SIZE,
+        NV_EVENT_BUFFER if model == Model::Gr100 => EVENT_BUFFER_PARAMS_SIZE,
         NV01_EVENT_KERNEL_CALLBACK_EX => EVENT_PARAMS_SIZE,
         NV01_EVENT_OS_EVENT if model.has_compute_channels() => EVENT_PARAMS_SIZE,
         FERMI_VASPACE_A => VASPACE_PARAMS_SIZE,
+        FERMI_CONTEXT_SHARE_A if model == Model::Gr100 => 16,
         FERMI_CONTEXT_SHARE_A if model.has_compute_channels() => CONTEXT_SHARE_PARAMS_SIZE,
+        KEPLER_CHANNEL_GROUP_A if model == Model::Gr100 => 32,
         KEPLER_CHANNEL_GROUP_A if model.has_compute_channels() => CHANNEL_GROUP_PARAMS_SIZE,
-        _ if is_channel_class || class == VOLTA_CHANNEL_GPFIFO_A => copy_channel::PARAMS_SIZE,
+        _ if is_channel_class || class == VOLTA_CHANNEL_GPFIFO_A => {
+            copy_channel::params_size(model)
+        }
         class if class == copy_object_class => copy_channel::COPY_OBJECT_PARAMS_SIZE,
         _ => {
             let sequence = word(&rpc.data, RPC_SEQUENCE);
@@ -925,6 +1024,8 @@ pub(super) fn reply(
             KEPLER_CHANNEL_GROUP_A => allocate_channel_group(header, root_client, queue_parameters),
             NV40_I2C | NV04_DISPLAY_COMMON => reject_display_allocation(header, root_client),
             GT200_DEBUGGER => allocate_debugger(header, root_client, queue_parameters),
+            // The guest can initialize without the optional GSP operational-event stream.
+            NV_EVENT_BUFFER => Err(super::NV_ERR_NOT_SUPPORTED),
             NV01_EVENT_KERNEL_CALLBACK_EX | NV01_EVENT_OS_EVENT => {
                 let notify_index = word(queue_parameters, EVENT_NOTIFY_INDEX);
                 allocate_event(header, root_client, notify_index)
@@ -952,7 +1053,7 @@ pub(super) fn reply(
                     allocate_group_channel(header, root_client, queue_parameters, dma, model)
                 } else if model.has_compute_channels()
                     && is_channel_class
-                    && word(queue_parameters, 128) == GRAPHICS_ENGINE_TYPE
+                    && copy_channel::engine_type(queue_parameters, model) == GRAPHICS_ENGINE_TYPE
                 {
                     allocate_initialization_channel(
                         header,
@@ -1105,6 +1206,7 @@ fn allocate_device(header: &[u8], root_client: Option<RootClient>) -> Result<Roo
                 copy_channel: None,
                 initialization_channel: None,
                 virtual_memory: None,
+                registered_memory: HashSet::new(),
             });
             Ok(client)
         }
@@ -1207,7 +1309,7 @@ fn allocate_copy_channel(
         .filter(|device| device.handle == word(header, PARENT))
         .ok_or(NV_ERR_INVALID_OBJECT_PARENT)?;
     if word(header, CLASS) != model.copy_channel_class()
-        || word(params, 128) != copy_channel::ENGINE_TYPE
+        || copy_channel::engine_type(params, model) != copy_channel::ENGINE_TYPE
     {
         return Err(NV_ERR_INVALID_CLASS);
     }
@@ -1539,7 +1641,7 @@ fn allocate_group_channel(
         return Err(super::NV_ERR_NOT_SUPPORTED);
     }
     let subcontext = word(parameters, 24);
-    let engine = word(parameters, 128);
+    let engine = copy_channel::engine_type(parameters, model);
     let (runlist, address_space) = match group.engine {
         GRAPHICS_ENGINE_TYPE if matches!(engine, 0 | GRAPHICS_ENGINE_TYPE) => {
             let context = group
@@ -1957,6 +2059,7 @@ mod tests {
                 copy_channel: None,
                 initialization_channel: None,
                 virtual_memory: None,
+                registered_memory: HashSet::new(),
             }),
         };
         let mut request = Rpc {
@@ -2076,6 +2179,7 @@ mod tests {
                     copy_channel: None,
                     initialization_channel: None,
                     virtual_memory: None,
+                    registered_memory: HashSet::new(),
                 }),
             })
         );
@@ -2123,6 +2227,7 @@ mod tests {
                 copy_channel: None,
                 initialization_channel: None,
                 virtual_memory: None,
+                registered_memory: HashSet::new(),
             }),
             ..root
         };
@@ -2208,6 +2313,7 @@ mod tests {
                 copy_channel: None,
                 initialization_channel: None,
                 virtual_memory: None,
+                registered_memory: HashSet::new(),
             }),
         });
         let mut request = Rpc {
@@ -2448,6 +2554,7 @@ mod tests {
                 copy_channel: None,
                 initialization_channel: None,
                 virtual_memory: None,
+                registered_memory: HashSet::new(),
             }),
         });
         // A rejected range must not consume the handle for a later valid

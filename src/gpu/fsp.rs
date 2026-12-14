@@ -11,6 +11,7 @@ use crate::pci::PciIdentity;
 
 mod boot;
 mod gsp;
+mod mnoc;
 
 // NVIDIA 580.196.07's dev_fsp_pri.h, GB202 dev_therm_addendum.h,
 // fsp_mctp_format.h, fsp_nvdm_format.h and kern_fsp_retval.h define the mailbox.
@@ -42,6 +43,7 @@ pub struct Mailbox {
     pci_identity: PciIdentity,
     framebuffer: File,
     emem: [u32; 256],
+    mnoc: mnoc::Mnoc,
     control: u32,
     command_head: u32,
     command_tail: u32,
@@ -63,6 +65,7 @@ impl Mailbox {
             pci_identity,
             framebuffer,
             emem: [0; 256],
+            mnoc: mnoc::Mnoc::default(),
             control: 0,
             command_head: 0,
             command_tail: 0,
@@ -83,6 +86,7 @@ impl Mailbox {
             endpoint.stop_probe();
         }
         self.emem.fill(0);
+        self.mnoc = mnoc::Mnoc::default();
         self.control = 0;
         self.command_head = 0;
         self.command_tail = 0;
@@ -105,6 +109,25 @@ impl Mailbox {
             .filter(|gsp| gsp.is_running())
             .map(gsp::Gsp::bar2)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "BAR2 has no GSP directory"))
+    }
+
+    pub(crate) fn write_bar2(
+        &mut self,
+        offset: u64,
+        data: &[u8],
+        dma: &DmaMappings,
+    ) -> io::Result<()> {
+        let gsp = self
+            .gsp
+            .as_mut()
+            .filter(|gsp| gsp.is_running())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotConnected, "BAR2 has no GSP directory")
+            })?;
+        if let Some(token) = gsp.bar2().write(offset, data, dma)? {
+            gsp.submit_channel(token);
+        }
+        Ok(())
     }
 
     pub(crate) fn read_bar1(
@@ -134,6 +157,11 @@ impl Mailbox {
     }
 
     pub fn read(&mut self, offset: u64) -> Option<u32> {
+        if self.model == Model::Gr100 {
+            if let Some(value) = self.read_mnoc(offset) {
+                return Some(value);
+            }
+        }
         Some(match offset {
             // The modeled mailbox is ready after reset. FMC authentication
             // and GSP startup are later device states.
@@ -150,6 +178,9 @@ impl Mailbox {
     }
 
     pub fn write(&mut self, offset: u64, value: u32, dma: &DmaMappings) -> bool {
+        if self.model == Model::Gr100 && self.write_mnoc(offset, value, dma) {
+            return true;
+        }
         match offset {
             offset if self.is_fuse_register(offset) => {}
             EMEM_CONTROL => {
@@ -197,18 +228,28 @@ impl Mailbox {
             return;
         }
 
-        let transport = self.emem[0];
-        let message = self.emem[1];
+        let words = (self.command_tail / word_size + 1) as usize;
+        let packet = self.emem;
+        if let Some(response) = self.reply_to_packet(&packet[..words], dma) {
+            self.emem[..response.len()].copy_from_slice(&response);
+            self.command_head = self.command_tail;
+            self.message_head = 0;
+            self.message_tail = size_of_val(&response) as u32 - word_size;
+        }
+    }
+
+    fn reply_to_packet(&mut self, packet: &[u32], dma: &DmaMappings) -> Option<[u32; 5]> {
+        let transport = packet[0];
+        let message = packet[1];
         if transport & MCTP_SINGLE_PACKET != MCTP_SINGLE_PACKET
             || message & 0x00ff_ffff != MCTP_NVIDIA_PCI_HEADER
         {
-            return;
+            return None;
         }
 
         let command = message >> 24;
         let status = if command == NVDM_CHAIN_OF_TRUST {
-            let words = (self.command_tail / word_size + 1) as usize;
-            self.boot(&self.emem[2..words], dma)
+            self.boot(&packet[2..], dma)
                 .map(|mut gsp| {
                     if let Some(endpoint) = &self.fabric_endpoint {
                         gsp.connect_fabric(endpoint.clone());
@@ -225,17 +266,13 @@ impl Mailbox {
         } else {
             FSP_NOT_SUPPORTED
         };
-        let response = [
+        Some([
             MCTP_SINGLE_PACKET | (transport & MCTP_SEQUENCE_AND_TAG),
             MCTP_NVIDIA_PCI_HEADER | (NVDM_RESPONSE << 24),
             0, // Task ID for the RM channel.
             command,
             status,
-        ];
-        self.emem[..response.len()].copy_from_slice(&response);
-        self.command_head = self.command_tail;
-        self.message_head = 0;
-        self.message_tail = size_of_val(&response) as u32 - word_size;
+        ])
     }
 
     fn boot(&self, payload: &[u32], dma: &DmaMappings) -> io::Result<gsp::Gsp> {

@@ -1,21 +1,80 @@
 # Virtual GPU
 
-Run GPU driver and management software tests in QEMU on a CPU-only Linux host.
-Virtual GPU implements PCI device models in userspace and connects them to QEMU
-through [vfio-user](https://www.qemu.org/docs/master/system/devices/vfio-user.html).
+Run GPU driver, CUDA, NCCL, and device management checks in GitHub Actions on a
+CPU-only Linux runner. Virtual GPU implements PCI device models in userspace
+and connects them to QEMU through [vfio-user](https://www.qemu.org/docs/master/system/devices/vfio-user.html).
+
+## Use in GitHub Actions
+
+Add the following workflow to `.github/workflows/virtual-gpu.yml` in your
+repository. It sets up QEMU and KVM on an Ubuntu 26.04 runner and runs the
+built-in RTX 5090 driver and CUDA checks on pull requests. Once the workflow
+is on your default branch, you can also [run it manually](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)
+from the **Actions** tab.
+
+```yaml
+name: Virtual GPU
+on: [pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  virtual-gpu:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Check out the runner setup
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: CheapGPU/virtual-gpu
+          ref: main
+          path: virtual-gpu
+          persist-credentials: false
+      - name: Set up QEMU and KVM
+        run: sh virtual-gpu/.github/setup-qemu-runner.sh
+      - name: Test RTX 5090
+        uses: CheapGPU/virtual-gpu@main
+        with:
+          model: gb202
+```
+
+On a runner that already has Rust 1.87 or newer, QEMU with `vfio-user-pci`, the
+[host packages](.github/setup-qemu-runner.sh), and read/write access to
+`/dev/kvm`, add just the Virtual GPU step. For reproducible runs, pin the
+setup checkout and the action to the same commit SHA.
+
+### Test HGX with NCCL
+
+Set `model` to an HGX entry in the support matrix. Set `nccl-ranks` to `2`,
+`4`, or `8` to choose how many ranks run AllReduce. The default is two.
+
+```yaml
+- uses: CheapGPU/virtual-gpu@main
+  with:
+    model: hgx-b200
+    nccl-ranks: '8'
+```
+
+### Test nested VFIO passthrough
+
+Use `profile: vfio-passthrough` to test Linux assigning a device from an outer
+VM to an inner VM. Choose `gb202` for the RTX 5090 driver and CUDA checks, or
+see the [configurable PCI example](docs/testing.md#test-a-configurable-pci-device-in-github-actions).
+
+```yaml
+- uses: CheapGPU/virtual-gpu@main
+  with:
+    profile: vfio-passthrough
+    model: gb202
+```
 
 ## Support matrix
 
-These tables show the acceptance checks for each model on `main`. See the
-[release notes](https://github.com/CheapGPU/virtual-gpu/releases) for coverage
-at a version tag.
+Use a value from the **Model** column for the action's `model` input. These
+tables cover `main`. See the [release notes](https://github.com/CheapGPU/virtual-gpu/releases)
+for coverage at a version tag.
 
-### Stock driver
-
-The `driver` profile boots one Ubuntu 26.04 VM. The NVIDIA GPU and NVSwitch
-tests use the stock 580.196.07 driver. The CX7 Bridge test uses Linux `mlx5`.
-
-#### Standalone GPUs
+### Standalone GPUs
 
 | Model | Virtual hardware | Driver check | CUDA checks |
 | --- | --- | --- | --- |
@@ -27,8 +86,9 @@ tests use the stock 580.196.07 driver. The CX7 Bridge test uses Linux `mlx5`.
 | `h200-sxm` | [H200 SXM 141 GB](docs/gh100.md) | `nvidia-smi -L` | `sm_90` vector addition and device-to-device copies |
 | `gb100` | [B200](docs/gb100.md) | `nvidia-smi -L` | `sm_100` vector addition and device-to-device copies |
 | `gb102` | [B300 SXM6 AC](docs/gb100.md) | `nvidia-smi -L` | `sm_103` vector addition and device-to-device copies |
+| `gr100` | [Rubin GR100 (one Vera Rubin NVL72 GPU)](docs/gr100.md) | `nvidia-smi -L` | `sm_107` vector addition and device-to-device copies |
 
-#### HGX systems
+### HGX systems
 
 | Model | Virtual hardware | Fabric checks | CUDA checks | NCCL AllReduce |
 | --- | --- | --- | --- | --- |
@@ -36,178 +96,29 @@ tests use the stock 580.196.07 driver. The CX7 Bridge test uses Linux `mlx5`.
 | `hgx-b200` | [8 B200 GPUs and 2 NVSwitches](docs/nvswitch.md#hgx-b200-and-b300) | Fabric Manager and NVLSM registration | Shared memory, NVLink peer reads, and asynchronous peer copies | 2, 4, or 8 ranks |
 | `hgx-b300` | [8 B300 GPUs and 2 NVSwitches](docs/nvswitch.md#hgx-b200-and-b300) | Fabric Manager and NVLSM registration | Shared memory, NVLink peer reads, and asynchronous peer copies | 2, 4, or 8 ranks |
 
-See the
-[`v0.7.0` support matrix](https://github.com/CheapGPU/virtual-gpu/blob/v0.7.0/README.md#support-matrix)
-for the two-rank HGX H100 test and the two-, four-, and eight-rank HGX B200
-and B300 tests.
+### NVSwitch and ConnectX-7 Bridge
 
-#### NVSwitch
-
-| Model | Virtual hardware | Driver checks |
+| Model | Virtual hardware | Checks |
 | --- | --- | --- |
 | `ls10` | [Third-generation NVSwitch](docs/nvswitch.md) | `nvidia-nvswitch` bind, device open, and unbind |
-
-#### ConnectX-7 Bridge
-
-| Model | Virtual hardware | Management checks |
-| --- | --- | --- |
 | `cx7-bridge` | [ConnectX-7 Bridge](docs/cx7-bridge.md) | Fabric Manager precheck and NVLSM forwarding-table readback |
 
-### Nested VFIO passthrough
+### Nested VFIO
 
-The `vfio-passthrough` profile uses Linux VFIO and libvirt in an outer VM to
-assign a device to an inner VM. Both models check PCI identity and IRQ
-assignment in the inner guest, release and reattachment, and rejection of a
-shared IOMMU group. CI runs the GB202 case on pushes to `main`, pull requests,
-and `main` merge-queue candidates. Run the configurable PCI fixture via the
-workflow's `vfio_passthrough` input.
+Use these models with `profile: vfio-passthrough`.
 
 | Model | Virtual hardware | Inner-guest checks |
 | --- | --- | --- |
 | `gb202` | RTX 5090 with emulated VT-d | BAR sizes and flags, stock NVIDIA driver, CUDA vector addition, and device-to-device copies |
 | `pci` | Configurable PCI fixture | Selected vendor ID, device ID, and class code |
 
-## Run locally
+See the [coverage notes](docs/support-matrix.md) for driver versions, shared
+VFIO checks, and how repository CI runs them.
 
-Use an x86-64 Linux host with KVM access, Rust 1.87 or newer, and QEMU with
-`vfio-user-pci`. On Ubuntu 26.04, install the host dependencies and build:
+## Guides
 
-```sh
-sudo apt-get install build-essential cargo curl python3 qemu-system-x86 qemu-utils xorriso
-scripts/build.sh
-make test
-scripts/smoke-test.sh --gpu-binary build/virtual-gpu
-```
-
-The smoke test checks the Ubuntu image against its pinned checksum. The VM
-installs packages from the Ubuntu Azure HTTPS archive. Add `--model` with a
-value from the [support matrix](#support-matrix) to select a test.
-For a nested test, use `--profile vfio-passthrough --model gb202` for the
-RTX 5090 driver and CUDA test, or `--profile vfio-passthrough --model pci` for the
-configurable PCI fixture.
-Use `--vendor`, `--device`, and `--class-code` with that fixture.
-
-### Run NVIDIA's upstream CUDA tests
-
-Pull request CI runs `deviceQuery` and `vectorAdd` on the documented GH100
-and GB202 boards. It also runs the two-rank `all_reduce_perf` check on HGX H100.
-Look for the `Upstream CUDA` checks on your pull request.
-Documentation-only changes skip these checks.
-
-For a local run, use `--upstream-cuda-test` with a built NVIDIA test executable.
-Repeat the option to run multiple tests in one guest after the regular
-stock-driver checks. The harness fails if any check fails.
-
-- Build `deviceQuery` and `vectorAdd` from [CUDA Samples v13.0][cuda-samples]
-  with CUDA Toolkit 13.0.3 in a supported build environment such as Ubuntu
-  24.04. Link the CUDA Runtime statically and include the selected GPU's
-  `sm_90`, `sm_100`, `sm_103`, or `sm_120` target when building `vectorAdd`.
-- Build `all_reduce_perf` from [NCCL Tests v2.22.0][nccl-tests] with the same
-  Toolkit and the NCCL 2.32.7 headers. Link the CUDA Runtime statically and
-  NCCL dynamically so the executable uses the guest's pinned NCCL package.
-
-On an Ubuntu 24.04 amd64 host, run
-`scripts/build-upstream-cuda-tests.sh build/upstream-cuda` to build the same
-executables as CI. Pass each executable's absolute path with its original basename.
-
-```sh
-scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gh100 \
-  --upstream-cuda-test "$PWD/build/upstream-cuda/deviceQuery" \
-  --upstream-cuda-test "$PWD/build/upstream-cuda/vectorAdd"
-scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model hgx-h100 --nccl-ranks 2 \
-  --upstream-cuda-test "$PWD/build/upstream-cuda/all_reduce_perf"
-```
-
-The harness uses each executable's exit status for its result. It also checks
-that `deviceQuery` reports one CUDA device with the expected model and compute
-capability. The software GPU reports 0 MHz for the GPU and memory clock
-attributes because it has no physical clocks. `all_reduce_perf` runs its
-correctness check on a 512-byte INT32 sum at the selected rank count. Timing and
-bandwidth are informational.
-
-[cuda-samples]: https://github.com/NVIDIA/cuda-samples/tree/3f1c50965017932fc81e6d94a3fc9e04c105b312
-[nccl-tests]: https://github.com/NVIDIA/nccl-tests/tree/826b3e67e00e479cba37196806a5e310bf1adb20
-
-## Use in GitHub Actions
-
-Use a runner with Rust, the host dependencies above, and read/write access
-to `/dev/kvm`. See the [CI workflow](.github/workflows/ci.yml) for an Ubuntu
-26.04 example. The action builds the model from the same commit as the test
-and invokes the same `scripts/smoke-test.sh` entry point as local runs.
-
-```yaml
-- uses: CheapGPU/virtual-gpu@main
-```
-
-Set `model` to a value in the [support matrix](#support-matrix). On HGX H100,
-B200, and B300, set `nccl-ranks` to `2`, `4`, or `8`. The default is two.
-Use `--nccl-ranks` with `scripts/smoke-test.sh` to select the same test locally.
-
-```yaml
-- uses: CheapGPU/virtual-gpu@main
-  with:
-    model: hgx-b200
-    nccl-ranks: '8'
-```
-
-For an explicit nested VFIO test with a configurable PCI identity:
-
-```yaml
-- uses: CheapGPU/virtual-gpu@main
-  with:
-    profile: vfio-passthrough
-    model: pci
-    vendor-id: '1002'
-    device-id: '73bf'
-    class-code: '030000'
-```
-
-Quote PCI IDs and class codes to preserve leading zeros. Pin to a commit SHA
-for reproducible builds.
-
-## Connect the device to QEMU
-
-Start one model process per QEMU connection with its own socket:
-
-```sh
-build/virtual-gpu --gb202 .work/card.sock
-```
-
-Add the socket to a PCI bus in QEMU and use a shared memory backend with
-`share=on`. The [VM test harness](tests/run-libvirt.py) shows the full QEMU
-configuration. To expose the configurable PCI fixture directly, pass its
-vendor ID, device ID, and class code:
-
-```sh
-build/virtual-gpu .work/card.sock 1002 73bf 030000
-```
-
-See [NVSwitch](docs/nvswitch.md) for HGX H100 and
-[CX7 Bridge](docs/cx7-bridge.md) for the NVLink 5 management function.
-
-## PCI identities
-
-Pass the vendor and device IDs as four hexadecimal digits and the class code
-as six. The class code contains the base class, subclass, and programming
-interface in that order.
-
-| GPU example | Vendor ID | Device ID | Class code |
-| --- | --- | --- | --- |
-| NVIDIA GeForce RTX 5090 | `10de` | `2b85` | `030000` (VGA controller) |
-| NVIDIA H100 80GB HBM3 | `10de` | `2330` | `030200` (3D controller) |
-| NVIDIA B300 SXM6 AC | `10de` | `3182` | `030200` (3D controller) |
-| NVIDIA T4 | `10de` | `1eb8` | `030200` (3D controller) |
-| AMD Radeon RX 7900 XTX | `1002` | `744c` | `030000` (VGA controller) |
-| AMD Radeon RX 6800 XT | `1002` | `73bf` | `030000` (VGA controller) |
-
-Look up more devices in the
-[NVIDIA Linux driver table](https://download.nvidia.com/XFree86/Linux-x86_64/580.196.07/README/supportedchips.html)
-or the [AMD GPUOpen device table](https://github.com/GPUOpen-Tools/device_info/blob/dff4582fe929ae85e6224a5b4a8761eec4872d18/device_info.cpp).
-
-Multiple models can share a device ID. For a specific card, read its vendor
-and device IDs with `lspci -Dnn` and its full class code from
-`/sys/bus/pci/devices/<address>/class`. See the
-[PCI-SIG class-code table](https://pcisig.com/sites/default/files/files/PCI_Code-ID_r_1_12__v9_Jan_2020.pdf#page=12).
+- [Run locally and use upstream CUDA and NCCL tests](docs/testing.md)
+- [Connect a device to QEMU and choose a PCI identity](docs/qemu.md)
 
 ## License
 
