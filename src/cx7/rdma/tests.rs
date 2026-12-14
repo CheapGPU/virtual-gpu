@@ -29,6 +29,7 @@ const RECEIVE_ENTRIES: usize = 4;
 const RECEIVE_WQE_BYTES: u64 = 16;
 const SEND_BUFFER: u64 = RECEIVE_BUFFERS + RECEIVE_ENTRIES as u64 * BUFFER_STRIDE;
 const SEND_OPCODE: u8 = 0x0a;
+const SEND_WQE_BLOCKS: u16 = 2;
 const CQE_SIZE: usize = 64;
 const GRH_SIZE: usize = 40;
 const RECEIVE_SIZE: usize = GRH_SIZE + MAD_SIZE;
@@ -158,11 +159,11 @@ impl ManagementQueue {
             .unwrap();
     }
 
-    fn post_management_send(&self, packet: &[u8; MAD_SIZE], (lid, qpn): (u16, u32)) {
+    fn post_management_send(&self, index: u16, packet: &[u8; MAD_SIZE], (lid, qpn): (u16, u32)) {
         let mut wqe = [0; 96];
         // Four control/address segments followed by two data segments. This
         // WQE occupies two 64-byte blocks and requests a send completion.
-        wqe[3] = SEND_OPCODE;
+        wqe[..4].copy_from_slice(&((u32::from(index) << 8) | u32::from(SEND_OPCODE)).to_be_bytes());
         wqe[4..8].copy_from_slice(&((self.qp << 8) | 6).to_be_bytes());
         wqe[11] = 8;
         wqe[24..28].copy_from_slice(&qpn.to_be_bytes());
@@ -177,11 +178,13 @@ impl ManagementQueue {
             wqe[segment + 4..segment + 8].copy_from_slice(&self.lkey.to_be_bytes());
             wqe[segment + 8..segment + 16].copy_from_slice(&(GUEST_BASE + offset).to_be_bytes());
         }
+        // The send queue holds exactly one two-block WQE, so each send wraps here.
         self.memory
             .write_all_at(&wqe, QP_RING + RECEIVE_ENTRIES as u64 * RECEIVE_WQE_BYTES)
             .unwrap();
+        let producer = u32::from(index.wrapping_add(SEND_WQE_BLOCKS));
         self.memory
-            .write_all_at(&2u32.to_be_bytes(), QP_DOORBELL_RECORD + 4)
+            .write_all_at(&producer.to_be_bytes(), QP_DOORBELL_RECORD + 4)
             .unwrap();
     }
 
@@ -258,18 +261,27 @@ impl ManagementQueue {
         assert_eq!(cqe[63], 0x20 | owner); // Receive opcode and owner phase.
     }
 
-    fn assert_management_cqes(&self, source: (u16, u32)) -> [u8; 2 * CQE_SIZE] {
+    fn assert_send_cqe(&self, slot: u64, wqe: u16, owner: u8) {
+        let send = self.read::<CQE_SIZE>(CQ_RING + slot * CQE_SIZE as u64);
+        assert_eq!(word(&send, 56), (u32::from(SEND_OPCODE) << 24) | self.qp);
+        assert_eq!(&send[60..62], &wqe.to_be_bytes());
+        assert_eq!(send[63], owner); // Successful send and owner phase.
+    }
+
+    fn assert_management_cqes(
+        &self,
+        source: (u16, u32),
+        (receive_wqe, send_wqe): (u16, u16),
+        owner: u8,
+    ) -> [u8; 2 * CQE_SIZE] {
         let completions = self.read::<{ 2 * CQE_SIZE }>(CQ_RING);
         let (receive_slot, send_slot) = if completions[63] >> 4 == 2 {
             (0, 1)
         } else {
             (1, 0)
         };
-        self.assert_receive_cqe(receive_slot, source, 0, 0);
-        let send = self.read::<CQE_SIZE>(CQ_RING + send_slot * CQE_SIZE as u64);
-        assert_eq!(word(&send, 56), (u32::from(SEND_OPCODE) << 24) | self.qp);
-        assert_eq!(&send[60..62], &0u16.to_be_bytes());
-        assert_eq!(send[63], 0); // Successful send, owner phase zero.
+        self.assert_receive_cqe(receive_slot, source, receive_wqe, owner);
+        self.assert_send_cqe(send_slot, send_wqe, owner);
         completions
     }
 }
@@ -347,7 +359,7 @@ fn smp_send_returns_switch_node_info_and_completes_once() {
     request[16..18].copy_from_slice(&0x0011u16.to_be_bytes());
     request[32..36].fill(0xff); // Permissive source and destination LIDs.
     request[129] = 1;
-    guest.post_management_send(&request, (0xffff, 0)); // Permissive LID and QP0.
+    guest.post_management_send(0, &request, (0xffff, 0)); // Permissive LID and QP0.
     guest.ring_send_doorbell(&mut management);
 
     let received = guest.read::<RECEIVE_SIZE>(RECEIVE_BUFFERS);
@@ -359,7 +371,7 @@ fn smp_send_returns_switch_node_info_and_completes_once() {
     assert_eq!(dword(reply, 76), 0x0200_0000_0000_0100);
     assert_eq!(reply[193], 1); // Return path starts on switch port 1.
 
-    let completions = guest.assert_management_cqes((0, 0));
+    let completions = guest.assert_management_cqes((0, 0), (0, 0), 0);
 
     let mut signal = [0; 8];
     interrupt.read_exact(&mut signal).unwrap();
