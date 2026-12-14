@@ -164,7 +164,7 @@ impl Grid {
             };
             let atomic = matches!(decoded.instruction, Instruction::ReduceAdd64 { .. });
             if atomic
-                && !self.writes.pages.is_empty()
+                && !self.writes.page_slots.is_empty()
                 && self
                     .cta
                     .predicated_lanes(dispatch, decoded.predicate, decoded.inverted)
@@ -420,7 +420,11 @@ impl Grid {
 
 #[derive(Default)]
 struct StagedWrites {
-    pages: BTreeMap<u64, Box<DirtyPage>>,
+    // Ordered addresses drive validation and publication. Slot indices stay
+    // valid as staging storage grows, so consecutive stores can reuse a slot.
+    page_slots: BTreeMap<u64, usize>,
+    pages: Vec<Option<Box<DirtyPage>>>,
+    last_staged: Option<(u64, usize)>,
     checked_through: Option<(u64, usize)>,
     mixed_pages: usize,
 }
@@ -467,15 +471,22 @@ impl StagedWrites {
 
     fn read(&self, address: u64) -> Option<(u32, u8)> {
         let (base, index) = Self::split(address);
-        let page = self.pages.get(&base)?;
+        let page = self.page(base)?;
         let valid = page.valid_halves(index);
         (valid != 0).then(|| (page.word(index), valid))
     }
 
     fn overlaps(&self, page: u64, mut words: std::ops::RangeInclusive<usize>) -> bool {
-        self.pages
-            .get(&page)
+        self.page(page)
             .is_some_and(|writes| words.any(|word| writes.valid_halves(word) != 0))
+    }
+
+    fn page(&self, base: u64) -> Option<&DirtyPage> {
+        let slot = match self.last_staged {
+            Some((last, slot)) if last == base => slot,
+            _ => *self.page_slots.get(&base)?,
+        };
+        self.pages[slot].as_deref()
     }
 
     fn stage(&mut self, address: u64, values: &[u32]) -> io::Result<()> {
@@ -495,19 +506,30 @@ impl StagedWrites {
     fn stage_words(&mut self, address: u64, values: &[u32], valid: u64) -> io::Result<()> {
         let (base, index) = Self::split(address);
         debug_assert!(matches!(values.len(), 1 | 2 | 4) && index.is_multiple_of(values.len()));
-        let page_limit = self.pages.len() >= MAX_STAGED_PAGES;
-        let page = match self.pages.entry(base) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(_) if page_limit => {
-                return Err(invalid("shader writes exceed the staging limit"));
-            }
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(Box::new(DirtyPage {
-                    words: DirtyWords::Uniform(values[0]),
-                    dirty: [0; HALFWORDS_PER_PAGE / 64],
-                }))
+        let slot = match self.last_staged {
+            Some((last, slot)) if last == base => slot,
+            _ => {
+                let page_limit = self.page_slots.len() >= MAX_STAGED_PAGES;
+                let slot = match self.page_slots.entry(base) {
+                    std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::btree_map::Entry::Vacant(_) if page_limit => {
+                        return Err(invalid("shader writes exceed the staging limit"));
+                    }
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let slot = self.pages.len();
+                        self.pages.push(Some(Box::new(DirtyPage {
+                            words: DirtyWords::Uniform(values[0]),
+                            dirty: [0; HALFWORDS_PER_PAGE / 64],
+                        })));
+                        entry.insert(slot);
+                        slot
+                    }
+                };
+                self.last_staged = Some((base, slot));
+                slot
             }
         };
+        let page = self.pages[slot].as_deref_mut().unwrap();
         if let DirtyWords::Uniform(previous) = page.words {
             if values.iter().any(|&value| value != previous) {
                 if self.mixed_pages >= MAX_MIXED_PAGES {
@@ -527,24 +549,26 @@ impl StagedWrites {
 
     fn validate(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
         while *budget != 0 {
-            let (base, page, cursor) = match self.checked_through {
+            let (base, slot, cursor) = match self.checked_through {
                 Some((base, cursor)) if cursor < HALFWORDS_PER_PAGE => {
-                    (base, &self.pages[&base], cursor)
+                    (base, self.page_slots[&base], cursor)
                 }
                 Some((base, _)) => {
-                    let Some((&base, page)) = self.pages.range((Excluded(base), Unbounded)).next()
+                    let Some((&base, &slot)) =
+                        self.page_slots.range((Excluded(base), Unbounded)).next()
                     else {
                         return Ok(true);
                     };
-                    (base, page, 0)
+                    (base, slot, 0)
                 }
                 None => {
-                    let Some((&base, page)) = self.pages.first_key_value() else {
+                    let Some((&base, &slot)) = self.page_slots.first_key_value() else {
                         return Ok(true);
                     };
-                    (base, page, 0)
+                    (base, slot, 0)
                 }
             };
+            let page = self.pages[slot].as_deref().unwrap();
             let Some(start) = (cursor..HALFWORDS_PER_PAGE).find(|&index| page.is_dirty_half(index))
             else {
                 self.checked_through = Some((base, HALFWORDS_PER_PAGE));
@@ -562,13 +586,15 @@ impl StagedWrites {
     }
 
     fn publish(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
+        self.last_staged = None;
         let mut bytes = [0; STAGING_PAGE_BYTES];
         while *budget != 0 {
-            let Some(mut entry) = self.pages.first_entry() else {
+            let Some(entry) = self.page_slots.first_entry() else {
                 break;
             };
             let base = *entry.key();
-            let page = entry.get_mut();
+            let slot = *entry.get();
+            let page = self.pages[slot].as_deref_mut().unwrap();
             let first = page.first_dirty_half().unwrap();
             let halves = (first..HALFWORDS_PER_PAGE)
                 .take(budget.saturating_mul(2))
@@ -589,13 +615,15 @@ impl StagedWrites {
             *budget -= halves.div_ceil(2);
             if page.first_dirty_half().is_none() {
                 entry.remove();
+                self.pages[slot] = None;
             }
         }
-        if self.pages.is_empty() {
+        if self.page_slots.is_empty() {
+            self.pages.clear();
             self.checked_through = None;
             self.mixed_pages = 0;
         }
-        Ok(self.pages.is_empty())
+        Ok(self.page_slots.is_empty())
     }
 }
 
@@ -1913,15 +1941,19 @@ mod tests {
         let mut writes = StagedWrites::default();
         writes.stage_half(0xffe, 9).unwrap();
         assert_eq!(writes.read(0xffc), Some((9 << 16, 2)));
+        writes.stage(0x1000, &[5]).unwrap();
         writes.stage(0xff0, &[1, 2, 3, 4]).unwrap();
+        assert_eq!(writes.read(0xff4), Some((2, 3)));
+        writes.stage(0xff4, &[6]).unwrap();
         writes.stage_half(0xffa, 5).unwrap();
 
         assert_eq!(writes.read(0xfec), None);
         assert_eq!(writes.read(0xff0), Some((1, 3)));
-        assert_eq!(writes.read(0xff4), Some((2, 3)));
+        assert_eq!(writes.read(0xff4), Some((6, 3)));
         assert_eq!(writes.read(0xff8), Some(((5 << 16) | 3, 3)));
         assert_eq!(writes.read(0xffc), Some((4, 3)));
-        assert_eq!(writes.read(0x1000), None);
+        assert_eq!(writes.read(0x1000), Some((5, 3)));
+        assert_eq!(writes.read(0x1004), None);
     }
 
     #[test]
