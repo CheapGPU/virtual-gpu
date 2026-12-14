@@ -131,17 +131,37 @@ class TestFailureSummary(unittest.TestCase):
         self.assertIn("Host process timed out after 1800 seconds", report)
 
 
+class TestCudaCompatibilitySummary(unittest.TestCase):
+    def test_reports_each_case_and_rejects_incomplete_or_nonpassing_results(self):
+        case = "[   10.0] cloud-init[20]: CUDA_COMPAT_RESULT\tptx\taddc_cc_u32\t{}\t3.1\r\n"
+        completion = "CUDA_COMPAT_COMPLETE\tpass={}\tfail=0\tskip={}\ttimeout=0\terror=0\r\n"
+        for transcript, passed, message in (
+            (case.format("pass") + completion.format(1, 0), True, "Completed all cases."),
+            (case.format("skip") + completion.format(0, 1), False, "| `addc_cc_u32` | skip |"),
+            (case.format("pass") + completion.format(2, 0), False, "did not complete the suite"),
+        ):
+            with self.subTest(transcript=transcript), tempfile.TemporaryDirectory() as tmp:
+                console = pathlib.Path(tmp) / "guest.log"
+                console.write_bytes(transcript.encode())
+                with patch.object(runner, "publish_summary") as summary:
+                    self.assertEqual(runner.report_cuda_compatibility(console, "gh100"), passed)
+                self.assertIn(message, summary.call_args.args[0])
+
+
 class TestUpstreamCudaInputs(unittest.TestCase):
-    def validate(self, model, profile, *names):
+    def validate(self, model, profile, *names, suite=False):
         command = [sys.executable, str(ROOT / "tests/run-libvirt.py"), "--validate-only",
                    "--profile", profile, "--model", model]
         for name in names:
             command.extend(("--upstream-cuda-test", name))
+        if suite:
+            command.extend(("--cuda-compatibility-suite", "cuda-compatibility.tar.gz"))
         return subprocess.run(command, capture_output=True, text=True)
 
     def test_upstream_test_requires_its_stock_driver_model(self):
         for name, profile, model, status in (
             ("deviceQuery", "driver", "gh100", 0),
+            ("vectorAdd", "driver", "gr100", 0),
             ("vectorAdd", "driver", "gb202", 0),
             ("all_reduce_perf", "driver", "hgx-h100", 0),
             ("all_reduce_perf", "driver", "gb202", 2),
@@ -150,6 +170,20 @@ class TestUpstreamCudaInputs(unittest.TestCase):
         ):
             with self.subTest(name=name, profile=profile, model=model):
                 result = self.validate(model, profile, name)
+                self.assertEqual(result.returncode, status, result.stderr)
+
+    def test_compatibility_suite_accepts_models_with_native_cub_targets(self):
+        for model, profile, status in (
+            ("gh100", "driver", 0),
+            ("gb100", "driver", 0),
+            ("gb102", "driver", 0),
+            ("gb202", "driver", 0),
+            ("gr100", "driver", 2),
+            ("hgx-h100", "driver", 2),
+            ("gb202", "vfio-passthrough", 2),
+        ):
+            with self.subTest(model=model, profile=profile):
+                result = self.validate(model, profile, suite=True)
                 self.assertEqual(result.returncode, status, result.stderr)
 
     def test_repeated_options_validate_every_executable(self):

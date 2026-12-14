@@ -65,5 +65,8 @@ fi
 
 shift
 for test_name do
-    sh /root/upstream-cuda-guest.sh "$test_name" "$expected" "$capability"
+    case "$test_name" in
+        cuda-compatibility.tar.gz) python3 -u /root/cuda-compatibility-guest.py ;;
+        *) sh /root/upstream-cuda-guest.sh "$test_name" "$expected" "$capability" ;;
+    esac
 done

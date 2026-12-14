@@ -13,25 +13,18 @@ mkdir -p "$output" "$root/.work"
 work=$(mktemp -d "$root/.work/upstream-build.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 
-download() {
-    curl --fail --silent --show-error --location --retry 3 --output "$3" "$1"
-    printf '%s  %s\n' "$2" "$3" | sha256sum --check
-}
-
-cuda_archive=https://developer.download.nvidia.com/compute/cuda/redist
+. "$root/scripts/cuda-toolkit.sh"
 cuda="$work/cuda"
-mkdir "$cuda"
-install_components() {
+
+if [ "$model" = gr100 ]; then
+    # CUDA Toolkit 13.5.1 supplies the Rubin sm_107 compiler.
+    cuda_archive=https://developer.download.nvidia.com/compute/cuda/redist
+    mkdir "$cuda"
     while read -r component version checksum; do
         archive="$component-linux-x86_64-$version-archive.tar.xz"
         download "$cuda_archive/$component/linux-x86_64/$archive" "$checksum" "$work/$archive"
         tar -xf "$work/$archive" --strip-components=1 -C "$cuda"
-    done
-}
-
-if [ "$model" = gr100 ]; then
-    # CUDA Toolkit 13.5.1 supplies the Rubin sm_107 compiler.
-    install_components <<'EOF'
+    done <<'EOF'
 cccl 13.3.5.0.6 5139f641e72df6b0c64ee9e68cabaeafa9a5e36a4b1f7d370a1dc0dac62dd72f
 cuda_crt 13.5.79 4112b29757a19e88b2a3e580575f067b16e2699d331b4323967ee1951bc7be5c
 cuda_cudart 13.5.76 f1d6e5fa74d91c7c18ebeeb13d0067530ad288b6b173b643167a97b8870a3826
@@ -40,15 +33,9 @@ libnvvm 13.5.79 00f710d7596767458b8fb40ed184d7649ec6861e88666cd96288b5daa46ec130
 EOF
     set -- -gencode arch=compute_107,code=sm_107
 else
-    # CUDA Toolkit 13.0.3 for the R580 guest acceptance tests.
-    install_components <<'EOF'
-cuda_cccl 13.0.85 ed845eae8c1767706b6ee91e40c608a03f6f633551a849b63f7346d32d73ee60
-cuda_crt 13.0.88 5a3279a049ffc1cdb951c44cb95206acfdde9e9ae5e87825fc18d7e4a6878bb0
-cuda_cudart 13.0.96 25b8071951baba827be1580b841d363464f6ee6c39f48d33a81646f90cc95ed1
-cuda_nvcc 13.0.88 48e35be3cfbf4b4fbc16828eaec8a7048ee789403049dc409f7b643d6259cf7a
-libnvvm 13.0.88 17ef1665b63670887eeba7d908da5669fa8c66bb73b5b4c1367f49929c086353
-EOF
-    set -- -gencode arch=compute_90,code=sm_90 -gencode arch=compute_120,code=sm_120
+    extract_cuda_toolkit "$cuda" "$work"
+    set -- -gencode arch=compute_90,code=sm_90 -gencode arch=compute_100,code=sm_100 \
+        -gencode arch=compute_103,code=sm_103 -gencode arch=compute_120,code=sm_120
 fi
 
 samples="$work/cuda-samples"
