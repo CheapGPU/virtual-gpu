@@ -10,6 +10,9 @@ const QUERY_HCA_VPORT_PKEY: u16 = 0x765;
 const PORT_INFO: u16 = 0x0015;
 const PKEY_TABLE: u16 = 0x0016;
 const INVALID_SMP_FIELD: u8 = 0x1c;
+const MODIFY_HCA_VPORT_CONTEXT: u16 = 0x763;
+const QUERY_HCA_VPORT_GID: u16 = 0x764;
+const VPORT_CONTEXT_BYTES: usize = 512;
 
 fn initialized_hca() -> CommandQueue {
     let mut queue = CommandQueue::new();
@@ -63,12 +66,103 @@ fn vport_context_reports_the_port_configured_through_mad_ifc() {
     port_info[32] = active;
     assert_eq!(write_smp(&mut queue, PORT_INFO, 1, &port_info), 0);
 
-    let reply = queue.submit(QUERY_HCA_VPORT_CONTEXT, 0, &[], (INLINE_BYTES + 512) as u32);
-    assert_eq!(reply[0], 0);
-    let context = &reply[INLINE_BYTES..];
+    let context = query_vport_context(&mut queue);
     assert_eq!(context[0x23] & 0x0f, active);
     assert_eq!(context[0x60..0x62], lid.to_be_bytes());
     assert_eq!(context[0x64..0x66], sm_lid.to_be_bytes());
+
+    let configured_pkey = 0x8123u16.to_be_bytes();
+    let mut block = [0; 64];
+    block[..2].copy_from_slice(&configured_pkey);
+    assert_eq!(write_smp(&mut queue, PKEY_TABLE, 0, &block), 0);
+    let key = query_pkey(&mut queue, 0);
+    assert_eq!(key[0], 0);
+    assert_eq!(key[18..20], configured_pkey);
+
+    queue.device.reset();
+    queue.program_queue();
+    assert_eq!(queue.command_status(ENABLE_HCA), 0);
+    assert_eq!(queue.command_status(INIT_HCA), 0);
+
+    let context = query_vport_context(&mut queue);
+    assert_eq!(context[0x23] & 0x0f, 2, "port state after reset (Init)");
+    assert_eq!(context[0x60..0x62], [0; 2], "LID after reset");
+    assert_eq!(context[0x64..0x66], [0; 2], "SM LID after reset");
+    let key = query_pkey(&mut queue, 0);
+    assert_eq!(key[0], 0);
+    assert_eq!(key[18..20], DEFAULT_PKEY.to_be_bytes());
+}
+
+fn query_vport_context(queue: &mut CommandQueue) -> [u8; VPORT_CONTEXT_BYTES] {
+    let reply = queue.submit(
+        QUERY_HCA_VPORT_CONTEXT,
+        0,
+        &[],
+        (INLINE_BYTES + VPORT_CONTEXT_BYTES) as u32,
+    );
+    assert_eq!(reply[0], 0);
+    reply[INLINE_BYTES..].try_into().unwrap()
+}
+
+fn modify_cap_mask(queue: &mut CommandQueue, caps: u32, selected: u32) -> u8 {
+    let mut context = [0; VPORT_CONTEXT_BYTES];
+    context[0x40..0x44].copy_from_slice(&caps.to_be_bytes());
+    context[0x44..0x48].copy_from_slice(&selected.to_be_bytes());
+    queue.submit(MODIFY_HCA_VPORT_CONTEXT, 0, &context, INLINE_BYTES as u32)[0]
+}
+
+#[test]
+fn vport_sm_capability_changes_only_on_supported_updates() {
+    const IS_SM: u32 = 1 << 1;
+    const NOTICE_SUPPORT: u32 = 1 << 2;
+
+    let mut queue = initialized_hca();
+    let initial = query_vport_context(&mut queue);
+    assert_eq!(initial[0x40..0x44], [0; 4]);
+    assert_eq!(initial[0x44..0x48], IS_SM.to_be_bytes());
+
+    assert_eq!(modify_cap_mask(&mut queue, IS_SM, IS_SM), 0);
+    let enabled = query_vport_context(&mut queue);
+    assert_eq!(enabled[0x40..0x44], IS_SM.to_be_bytes());
+
+    // Reject the whole update when it asks to clear SM and change an unsupported bit.
+    assert_eq!(
+        modify_cap_mask(&mut queue, NOTICE_SUPPORT, IS_SM | NOTICE_SUPPORT),
+        BAD_PARAMETER
+    );
+    let after_rejection = query_vport_context(&mut queue);
+    assert_eq!(after_rejection[0x40..0x44], IS_SM.to_be_bytes());
+
+    assert_eq!(modify_cap_mask(&mut queue, 0, IS_SM), 0);
+    let cleared = query_vport_context(&mut queue);
+    assert_eq!(cleared[0x40..0x44], [0; 4]);
+}
+
+#[test]
+fn vport_gid_table_exposes_the_link_local_gid_and_checks_indices() {
+    let mut queue = initialized_hca();
+    let context = query_vport_context(&mut queue);
+    let mut query_gid = |index: u16| {
+        let mut inline_args = [0; 8];
+        inline_args[6..8].copy_from_slice(&index.to_be_bytes());
+        queue.submit_with_inline(
+            QUERY_HCA_VPORT_GID,
+            0,
+            inline_args,
+            &[],
+            (INLINE_BYTES + 16) as u32,
+        )
+    };
+
+    let gid = query_gid(0);
+    assert_eq!(gid[0], 0);
+    assert_eq!(gid[16..24], 0xfe80_0000_0000_0000u64.to_be_bytes());
+    assert_eq!(gid[24..32], context[0x30..0x38]); // Port GUID.
+
+    let unassigned = query_gid(1);
+    assert_eq!(unassigned[0], 0);
+    assert_eq!(unassigned[16..32], [0; 16]);
+    assert_eq!(query_gid(8)[0], BAD_PARAMETER);
 }
 
 #[test]
