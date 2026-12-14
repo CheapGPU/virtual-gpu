@@ -35,6 +35,8 @@ const BAR0_WINDOW_BASE_REGISTER: u64 = 0x10fd40;
 const BAR0_WINDOW_BASE_MASK: u32 = (1 << 23) - 1;
 const PRAMIN_START: u64 = 0x700000;
 const PRAMIN_SIZE: u64 = 2 * 1024 * 1024;
+// NVIDIA 580.196.07's GB202 dev_ram.h ends NV_PRAMIN at 0x007fffff.
+const GB202_PRAMIN_SIZE: u64 = 1024 * 1024;
 const PRAMIN_BASE_GRANULARITY: u64 = 1 << 16;
 pub(crate) const PCI_REVISION_ID: u8 = 0;
 // GB202 uses the Turing software interrupt HAL and the physical function
@@ -477,11 +479,15 @@ impl Device {
     }
 
     fn pramin_framebuffer_offset(&self, offset: u64, len: usize) -> io::Result<Option<u64>> {
-        if !(PRAMIN_START..PRAMIN_START + PRAMIN_SIZE).contains(&offset) {
+        let size = match self.profile {
+            Profile::Nvidia(Model::Gb202) => GB202_PRAMIN_SIZE,
+            _ => PRAMIN_SIZE,
+        };
+        if !(PRAMIN_START..PRAMIN_START + size).contains(&offset) {
             return Ok(None);
         }
         let relative = offset - PRAMIN_START;
-        checked_offset(PRAMIN_SIZE, relative, len)?;
+        checked_offset(size, relative, len)?;
         let framebuffer_offset =
             u64::from(self.bar0_window_base) * PRAMIN_BASE_GRANULARITY + relative;
         self.check_bar(1, framebuffer_offset, len)?;
@@ -845,7 +851,7 @@ mod tests {
             .unwrap();
         assert_eq!(directory, [0; 4]);
         assert!(device
-            .region_read(0, PRAMIN_START + PRAMIN_SIZE - 3, &mut directory)
+            .region_read(0, PRAMIN_START + GB202_PRAMIN_SIZE - 3, &mut directory)
             .is_err());
         let beyond_framebuffer = (NVIDIA_FRAMEBUFFER_SIZE / PRAMIN_BASE_GRANULARITY) as u32;
         device
@@ -865,6 +871,24 @@ mod tests {
             .region_read(0, BAR0_WINDOW_BASE_REGISTER, &mut data)
             .unwrap();
         assert_eq!(data, [0; 4]);
+    }
+
+    #[test]
+    fn gb202_bar0_register_access_is_independent_of_pramin_selector() {
+        let mut device = Device::new(Profile::Nvidia(Model::Gb202), PciIdentity::GB202).unwrap();
+        // The first short read recorded in the nested VT-d run in #118.
+        let register = 0x8a1d5c;
+        let mut initial = [0; 4];
+        device.region_read(0, register, &mut initial).unwrap();
+
+        let last_window = (NVIDIA_FRAMEBUFFER_SIZE / PRAMIN_BASE_GRANULARITY - 1) as u32;
+        device
+            .region_write(0, BAR0_WINDOW_BASE_REGISTER, &last_window.to_le_bytes())
+            .unwrap();
+        let mut selected = [0; 4];
+        device.region_read(0, register, &mut selected).unwrap();
+        assert_eq!(selected, initial);
+        device.region_write(0, register, &initial).unwrap();
     }
 
     #[test]
