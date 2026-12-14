@@ -123,7 +123,11 @@ jobs:
       # Collect the driver result for every model.
       fail-fast: false
       matrix:
-        model: [gb202, gb100, gb102, gh100, h100-pcie, h200-sxm, ls10, hgx-h100, hgx-b200, hgx-b300, cx7-bridge]
+        model: [
+          gb202, gb100, gb102, gh100, h100-pcie, h200-sxm,
+          rtx-pro-6000-server, rtx-pro-6000-workstation,
+          ls10, hgx-h100, hgx-b200, hgx-b300, cx7-bridge
+        ]
         nccl_ranks: ['']
         include:
           - model: gb202
@@ -271,7 +275,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model: [gh100, h100-pcie, h200-sxm, gb202, hgx-h100]
+        model: [
+          gh100, h100-pcie, h200-sxm, gb202,
+          rtx-pro-6000-server, rtx-pro-6000-workstation, hgx-h100
+        ]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -292,7 +299,7 @@ jobs:
           # Artifact extraction resets executable permissions.
           chmod +x "$bin/deviceQuery" "$bin/vectorAdd" "$bin/all_reduce_perf"
           case "$GPU_MODEL" in
-            gh100|h100-pcie|h200-sxm|gb202)
+            gh100|h100-pcie|h200-sxm|gb202|rtx-pro-6000-server|rtx-pro-6000-workstation)
               set -- --upstream-cuda-test "$bin/deviceQuery" --upstream-cuda-test "$bin/vectorAdd"
               ;;
             hgx-h100)

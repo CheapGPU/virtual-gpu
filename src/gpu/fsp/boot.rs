@@ -90,7 +90,7 @@ pub(super) struct BootInputs {
 impl BootInputs {
     pub(super) fn read(model: Model, payload: &[u32], dma: &DmaMappings) -> io::Result<Self> {
         match model {
-            Model::Gb202 => {
+            Model::Gb202(_) => {
                 CotRequest::decode(payload, 2)?.read_inputs(dma, &GB202_FMC_IMAGES, verify_p384)
             }
             Model::Gb100 | Model::Gb110 => {

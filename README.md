@@ -20,6 +20,8 @@ tests use the stock 580.196.07 driver. The CX7 Bridge test uses Linux `mlx5`.
 | Model | Virtual hardware | Driver check | CUDA checks |
 | --- | --- | --- | --- |
 | `gb202` | [GeForce RTX 5090](docs/gb202.md) | `nvidia-smi -L` | `sm_120` vector addition and device-to-device copies |
+| `rtx-pro-6000-server` | [RTX PRO 6000 Blackwell Server Edition](docs/gb202.md) | `nvidia-smi -L` | `sm_120` vector addition and device-to-device copies |
+| `rtx-pro-6000-workstation` | [RTX PRO 6000 Blackwell Workstation Edition](docs/gb202.md) | `nvidia-smi -L` | `sm_120` vector addition and device-to-device copies |
 | `gh100` | [H100 80GB HBM3](docs/gh100.md) | `nvidia-smi -L` | `sm_90` vector addition and device-to-device copies |
 | `h100-pcie` | [H100 PCIe 80 GB](docs/gh100.md) | `nvidia-smi -L` | `sm_90` vector addition and device-to-device copies |
 | `h200-sxm` | [H200 SXM 141 GB](docs/gh100.md) | `nvidia-smi -L` | `sm_90` vector addition and device-to-device copies |
@@ -87,9 +89,9 @@ Use `--vendor`, `--device`, and `--class-code` with that fixture.
 
 ### Run NVIDIA's upstream CUDA tests
 
-Pull request CI runs `deviceQuery` and `vectorAdd` on H100 SXM, H100 PCIe,
-H200 SXM, and RTX 5090. It also runs the two-rank `all_reduce_perf` check on
-HGX H100. Look for the `Upstream CUDA` checks on your pull request.
+Pull request CI runs `deviceQuery` and `vectorAdd` on the documented GH100
+and GB202 boards. It also runs the two-rank `all_reduce_perf` check on HGX H100.
+Look for the `Upstream CUDA` checks on your pull request.
 Documentation-only changes skip these checks.
 
 For a local run, use `--upstream-cuda-test` with a built NVIDIA test executable.

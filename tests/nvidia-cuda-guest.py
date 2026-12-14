@@ -13,6 +13,8 @@ CUDA_MODELS = {
     "h100-pcie": ("H100PCIe", (9, 0)),
     "h200-sxm": ("H200", (9, 0)),
     "gb202": ("RTX5090", (12, 0)),
+    "rtx-pro-6000-server": ("RTX_PRO_6000_SERVER", (12, 0)),
+    "rtx-pro-6000-workstation": ("RTX_PRO_6000_WORKSTATION", (12, 0)),
 }
 
 

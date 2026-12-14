@@ -194,7 +194,7 @@ impl GpfifoChannel {
     pub(super) fn token(self) -> u32 {
         // GB100 and GB110 use the GB100 kernel HAL token format.
         // GB202 also sets the runlist-doorbell enable bit.
-        let esched = u32::from(self.model == Model::Gb202) << 30;
+        let esched = u32::from(self.model.is_gb202()) << 30;
         esched | (self.runlist << 16) | self.id
     }
 
@@ -1360,7 +1360,7 @@ mod tests {
 
     #[test]
     fn clears_only_the_requested_bytes_before_reporting_completion() {
-        for model in [Model::Gb202, Model::H100_SXM, Model::Gb100, Model::Gb110] {
+        for model in [Model::RTX_5090, Model::H100_SXM, Model::Gb100, Model::Gb110] {
             check_scrub(model);
         }
     }
@@ -1473,7 +1473,7 @@ mod tests {
                 ],
             ),
             (
-                Model::Gb202,
+                Model::RTX_5090,
                 1,
                 &[
                     (1020, 4),
@@ -1487,7 +1487,7 @@ mod tests {
                 ],
             ),
             (
-                Model::Gb202,
+                Model::RTX_5090,
                 2,
                 &[
                     (1020, 4),

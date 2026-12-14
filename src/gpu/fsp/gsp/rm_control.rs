@@ -1061,7 +1061,7 @@ pub(super) fn reply(
             CE_GET_ALL_PHYSICAL_CAPS => {
                 // Both entries are available, with CE0 sharing the graphics runlist.
                 params[GRAPHICS_COPY_ENGINE_INSTANCE as usize * 2] = CE_CAP_GRCE;
-                if state.model == Model::Gb202 {
+                if state.model.is_gb202() {
                     // The standalone copy engine can transfer between GPU VA
                     // mappings in framebuffer and guest system memory.
                     params[COPY_ENGINE_INSTANCE as usize * 2] =
@@ -1143,7 +1143,7 @@ pub(super) fn reply(
             }
             CE_UPDATE_CLASS_DB => {
                 let engine_mask = match state.model {
-                    Model::Gb100 | Model::Gb110 | Model::Gb202 => BLACKWELL_COPY_ENGINE_MASK,
+                    Model::Gb100 | Model::Gb110 | Model::Gb202(_) => BLACKWELL_COPY_ENGINE_MASK,
                     Model::Gh100(_) => (1 << 10) - 1,
                 };
                 let enabled = if state.model.has_compute_channels() {
@@ -1155,7 +1155,7 @@ pub(super) fn reply(
             }
             CE_GET_HUB_PCE_MASK => {
                 match state.model {
-                    Model::Gb100 | Model::Gb110 | Model::Gb202 => {
+                    Model::Gb100 | Model::Gb110 | Model::Gb202(_) => {
                         put_word(params, 0, SCRUB_PCE_MASK);
                         put_word(params, 128, SCRUB_PCE_MASK);
                     }
@@ -1446,7 +1446,7 @@ fn ce_mapping_status(params: &[u8], model: Model) -> u32 {
         return NV_ERR_INVALID_ARGUMENT;
     }
     let expose_mask = match model {
-        Model::Gb100 | Model::Gb110 | Model::Gb202 => SCRUB_LCE_MASK,
+        Model::Gb100 | Model::Gb110 | Model::Gb202(_) => SCRUB_LCE_MASK,
         // Hopper's topology calculation includes the four GR-related LCEs.
         // The class database still only enables the simulated async CE4.
         Model::Gh100(_) => (1 << (COPY_ENGINE_INSTANCE + 1)) - 1,
@@ -1690,7 +1690,7 @@ mod tests {
             [0; 3],
             &DmaMappings::default(),
             &mut None,
-            &mut State::new(Model::Gb202),
+            &mut State::new(Model::RTX_5090),
             sequence,
         )
     }
@@ -1721,7 +1721,7 @@ mod tests {
         put_word(&mut request.data, 128, 16405);
         put_word(&mut request.data, 132, 16384);
 
-        let mut state = State::new(Model::Gb202);
+        let mut state = State::new(Model::RTX_5090);
         put_word(&mut request.data, 136, 1);
         let send = |request: &Rpc, state: &mut State| {
             reply(
@@ -1832,7 +1832,7 @@ mod tests {
                 [0; 3],
                 &dma,
                 &mut None,
-                &mut State::new(Model::Gb202),
+                &mut State::new(Model::RTX_5090),
                 19,
             )
             .unwrap();

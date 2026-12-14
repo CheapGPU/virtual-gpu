@@ -270,7 +270,7 @@ mod tests {
         framebuffer
             .set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE)
             .unwrap();
-        Mailbox::new(Model::Gb202, PciIdentity::GB202, framebuffer)
+        Mailbox::new(Model::RTX_5090, PciIdentity::GB202, framebuffer)
     }
 
     fn send_command(mailbox: &mut Mailbox, header: u32, command: u32) {
@@ -300,7 +300,7 @@ mod tests {
     #[test]
     fn mailbox_reports_unsupported_capability_and_incomplete_boot() {
         let mut mailbox = mailbox();
-        let boot_status = Model::Gb202.fsp_boot_status_register();
+        let boot_status = Model::RTX_5090.fsp_boot_status_register();
         mailbox.write(boot_status, 0, &DmaMappings::default());
         assert_eq!(mailbox.read(boot_status), Some(0xff));
         send_command(&mut mailbox, 0xe2000000, 0x16);

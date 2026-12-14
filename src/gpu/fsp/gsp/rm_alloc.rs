@@ -1930,7 +1930,7 @@ mod tests {
             rpc,
             root_client,
             &DmaMappings::default(),
-            Model::Gb202,
+            Model::RTX_5090,
             sequence,
         )
     }
@@ -1981,7 +1981,7 @@ mod tests {
                 [0; 3],
                 &DmaMappings::default(),
                 &mut Some(root.clone()),
-                &mut rm_control::State::new(crate::gpu::Model::Gb202),
+                &mut rm_control::State::new(crate::gpu::Model::RTX_5090),
                 44,
             )
             .unwrap();
@@ -2279,7 +2279,7 @@ mod tests {
                 [0; 3],
                 &dma,
                 root,
-                &mut rm_control::State::new(crate::gpu::Model::Gb202),
+                &mut rm_control::State::new(crate::gpu::Model::RTX_5090),
                 25,
             )
             .unwrap()

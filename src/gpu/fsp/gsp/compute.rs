@@ -107,7 +107,7 @@ impl<'a> Memory<'a> {
         let (layout, sass_version) = match model {
             // Blackwell B's QMD SASS field uses an ISA identifier, and CUDA
             // 580 uses 0xa4 for this model's sm_120 code.
-            Model::Gb202 => (&QMD_5_0, 0xa4),
+            Model::Gb202(_) => (&QMD_5_0, 0xa4),
             Model::Gh100(_) => (&QMD_4_0, major << 4 | minor),
             Model::Gb100 | Model::Gb110 => (&QMD_4_1, major << 4 | minor),
         };

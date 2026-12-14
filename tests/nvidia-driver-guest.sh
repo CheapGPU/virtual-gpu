@@ -3,6 +3,8 @@ set -eu
 
 case "$1" in
   gb202) expected='NVIDIA GeForce RTX 5090'; capability=12.0 ;;
+  rtx-pro-6000-server) expected='NVIDIA RTX PRO 6000 Blackwell Server Edition'; capability=12.0 ;;
+  rtx-pro-6000-workstation) expected='NVIDIA RTX PRO 6000 Blackwell Workstation Edition'; capability=12.0 ;;
   gb100) expected='NVIDIA B200'; capability=10.0 ;;
   gb102) expected='NVIDIA B300 SXM6 AC'; capability=10.3 ;;
   gh100) expected='NVIDIA H100 80GB HBM3'; capability=9.0 ;;

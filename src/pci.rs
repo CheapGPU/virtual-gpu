@@ -480,7 +480,7 @@ impl Device {
 
     fn pramin_framebuffer_offset(&self, offset: u64, len: usize) -> io::Result<Option<u64>> {
         let size = match self.profile {
-            Profile::Nvidia(Model::Gb202 | Model::Gh100(_)) => PRAMIN_1_MIB_SIZE,
+            Profile::Nvidia(Model::Gb202(_) | Model::Gh100(_)) => PRAMIN_1_MIB_SIZE,
             _ => PRAMIN_SIZE,
         };
         if !(PRAMIN_START..PRAMIN_START + size).contains(&offset) {
@@ -757,7 +757,7 @@ mod tests {
         use std::os::fd::OwnedFd;
         use std::os::unix::net::UnixStream;
 
-        let mut device = Device::new(Profile::Nvidia(Model::Gb202), PciIdentity::GB202).unwrap();
+        let mut device = Device::new(Profile::Nvidia(Model::RTX_5090), PciIdentity::GB202).unwrap();
         let (output, mut input) = UnixStream::pair().unwrap();
         input.set_nonblocking(true).unwrap();
         device
@@ -816,7 +816,7 @@ mod tests {
 
     #[test]
     fn gb202_reset_clears_framebuffer_and_pramin_window() {
-        let mut device = Device::new(Profile::Nvidia(Model::Gb202), PciIdentity::GB202).unwrap();
+        let mut device = Device::new(Profile::Nvidia(Model::RTX_5090), PciIdentity::GB202).unwrap();
         let framebuffer = device.bars[1].as_ref().unwrap().try_clone().unwrap();
         framebuffer.write_all_at(b"VRAM", 0).unwrap();
         let mut data = [0; 4];
@@ -875,7 +875,7 @@ mod tests {
 
     #[test]
     fn gb202_bar0_register_access_is_independent_of_pramin_selector() {
-        let mut device = Device::new(Profile::Nvidia(Model::Gb202), PciIdentity::GB202).unwrap();
+        let mut device = Device::new(Profile::Nvidia(Model::RTX_5090), PciIdentity::GB202).unwrap();
         // The first short read recorded in the nested VT-d run in #118.
         let register = 0x8a1d5c;
         let mut initial = [0; 4];
@@ -892,11 +892,14 @@ mod tests {
     }
 
     #[test]
-    fn gh100_boards_expose_distinct_pci_identities() {
-        for (model, device, subsystem) in [
-            (Model::H100_SXM, 0x2330, 0x16c0),
-            (Model::H100_PCIE, 0x2331, 0x1626),
-            (Model::H200_SXM, 0x2335, 0x18be),
+    fn nvidia_board_variants_expose_their_pci_identities() {
+        for (model, device, subsystem, class_code) in [
+            (Model::H100_SXM, 0x2330, 0x16c0, 0x030200u32),
+            (Model::H100_PCIE, 0x2331, 0x1626, 0x030200),
+            (Model::H200_SXM, 0x2335, 0x18be, 0x030200),
+            (Model::RTX_5090, 0x2b85, 0x2b85, 0x030000),
+            (Model::RTX_PRO_6000_SERVER, 0x2bb5, 0x204e, 0x030200),
+            (Model::RTX_PRO_6000_WORKSTATION, 0x2bb1, 0x204b, 0x030000),
         ] {
             let config = PciConfig::new(model.identity(), Profile::Nvidia(model));
             let mut vendor_device = [0; 4];
@@ -910,7 +913,7 @@ mod tests {
                 u32::from_le_bytes(vendor_subsystem),
                 (subsystem << 16) | 0x10de
             );
-            assert_eq!(class, [0x00, 0x02, 0x03]);
+            assert_eq!(class, class_code.to_le_bytes()[..3]);
         }
     }
 

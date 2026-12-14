@@ -23,7 +23,10 @@ HGX_MODELS = {
     "hgx-b200": (10, "8192M"),
     "hgx-b300": (10, "8192M"),
 }
-STANDALONE_GPU_MODELS = ("gb202", "gb100", "gb102", "gh100", "h100-pcie", "h200-sxm")
+STANDALONE_GPU_MODELS = (
+    "gb202", "gb100", "gb102", "gh100", "h100-pcie", "h200-sxm",
+    "rtx-pro-6000-server", "rtx-pro-6000-workstation",
+)
 DRIVER_MODELS = (*STANDALONE_GPU_MODELS, "ls10", *HGX_MODELS, "cx7-bridge")
 UPSTREAM_CUDA_TEST_MODELS = {
     "deviceQuery": STANDALONE_GPU_MODELS,

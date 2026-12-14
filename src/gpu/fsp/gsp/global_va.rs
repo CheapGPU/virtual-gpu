@@ -134,19 +134,19 @@ mod tests {
         put_word(&mut params, 80, 1);
         params[84] = 29;
 
-        let directory = GlobalDirectory::from_params(&params, &dma, Model::Gb202).unwrap();
+        let directory = GlobalDirectory::from_params(&params, &dma, Model::RTX_5090).unwrap();
         assert_eq!(directory.levels[0].unwrap().address, address);
         assert_eq!(directory.levels[1].unwrap().aperture, VIDEO);
 
         params[84] = 21;
         assert_eq!(
-            GlobalDirectory::from_params(&params, &dma, Model::Gb202).err(),
+            GlobalDirectory::from_params(&params, &dma, Model::RTX_5090).err(),
             Some(NV_ERR_INVALID_ARGUMENT)
         );
         params[84] = 29;
         params[40..48].copy_from_slice(&(address + PAGE as u64).to_le_bytes());
         assert_eq!(
-            GlobalDirectory::from_params(&params, &dma, Model::Gb202).err(),
+            GlobalDirectory::from_params(&params, &dma, Model::RTX_5090).err(),
             Some(NV_ERR_INVALID_ADDRESS)
         );
     }
