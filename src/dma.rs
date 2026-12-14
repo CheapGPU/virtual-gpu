@@ -31,6 +31,11 @@ pub struct DmaMappings {
     files: HashMap<FileIdentity, Weak<File>>,
 }
 
+enum BackingSpan<'a> {
+    Single(&'a File, u64),
+    Segments(Vec<(&'a File, u64, usize)>),
+}
+
 fn range_last(address: u64, size: u64) -> Option<u64> {
     address.checked_add(size.checked_sub(1)?)
 }
@@ -179,33 +184,51 @@ impl DmaMappings {
         if data.is_empty() {
             return Ok(());
         }
-        let (file, offset) = self.backing(address, data.len(), DmaMapFlags::READ)?;
-        file.read_exact_at(data, offset)
+        match self.backing_span(address, data.len(), DmaMapFlags::READ)? {
+            BackingSpan::Single(file, offset) => file.read_exact_at(data, offset),
+            BackingSpan::Segments(segments) => {
+                let mut consumed = 0;
+                for (file, offset, length) in segments {
+                    file.read_exact_at(&mut data[consumed..consumed + length], offset)?;
+                    consumed += length;
+                }
+                Ok(())
+            }
+        }
     }
 
     pub fn check_write(&self, address: u64, length: usize) -> io::Result<()> {
-        self.backing(address, length, DmaMapFlags::WRITE)
+        self.backing_span(address, length, DmaMapFlags::WRITE)
             .map(|_| ())
     }
 
     pub fn check_read(&self, address: u64, length: usize) -> io::Result<()> {
-        self.backing(address, length, DmaMapFlags::READ).map(|_| ())
+        self.backing_span(address, length, DmaMapFlags::READ)
+            .map(|_| ())
     }
 
     pub fn write_all(&self, address: u64, data: &[u8]) -> io::Result<()> {
         if data.is_empty() {
             return Ok(());
         }
-        let (file, offset) = self.backing(address, data.len(), DmaMapFlags::WRITE)?;
-        file.write_all_at(data, offset)
+        match self.backing_span(address, data.len(), DmaMapFlags::WRITE)? {
+            BackingSpan::Single(file, offset) => file.write_all_at(data, offset),
+            BackingSpan::Segments(segments) => {
+                let mut consumed = 0;
+                for (file, offset, length) in segments {
+                    file.write_all_at(&data[consumed..consumed + length], offset)?;
+                    consumed += length;
+                }
+                Ok(())
+            }
+        }
     }
 
     pub(crate) fn add_u64(&self, address: u64, value: u64) -> io::Result<()> {
-        let (file, offset) = self.backing(address, 8, DmaMapFlags::READ | DmaMapFlags::WRITE)?;
         let mut bytes = [0; 8];
-        file.read_exact_at(&mut bytes, offset)?;
+        self.read_exact(address, &mut bytes)?;
         let updated = u64::from_le_bytes(bytes).wrapping_add(value);
-        file.write_all_at(&updated.to_le_bytes(), offset)
+        self.write_all(address, &updated.to_le_bytes())
     }
 
     fn backing(
@@ -232,6 +255,54 @@ impl DmaMappings {
         })?;
         // The full interval, including the file offset, was validated when mapped.
         Ok((file, mapping.file_offset + (address - start)))
+    }
+
+    fn backing_span(
+        &self,
+        address: u64,
+        length: usize,
+        access: DmaMapFlags,
+    ) -> io::Result<BackingSpan<'_>> {
+        // QEMU can register contiguous guest RAM as separate DMA_MAP entries.
+        // Keep the common single-map access allocation-free.
+        match self.backing(address, length, access) {
+            Ok((file, offset)) => return Ok(BackingSpan::Single(file, offset)),
+            Err(error) if error.kind() != ErrorKind::InvalidInput => return Err(error),
+            Err(_) => {}
+        }
+
+        let last = range_last(address, length as u64)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "Unmapped DMA access range"))?;
+        let mut cursor = address;
+        let mut segments = Vec::new();
+        loop {
+            let (&start, mapping) = self
+                .ranges
+                .range(..=cursor)
+                .next_back()
+                .filter(|(_, mapping)| cursor <= mapping.last)
+                .ok_or_else(|| {
+                    io::Error::new(ErrorKind::InvalidInput, "Unmapped DMA access range")
+                })?;
+            if !mapping.access.contains(access) {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "DMA mapping does not permit the requested access",
+                ));
+            }
+            let file = mapping.file.as_deref().ok_or_else(|| {
+                io::Error::new(ErrorKind::Unsupported, "DMA mapping has no backing file")
+            })?;
+            let segment_last = mapping.last.min(last);
+            let segment_length = (segment_last - cursor + 1) as usize;
+            segments.push((file, mapping.file_offset + (cursor - start), segment_length));
+            if segment_last == last {
+                break;
+            }
+            cursor = segment_last + 1;
+        }
+        // Validate every segment before any caller writes to a backing file.
+        Ok(BackingSpan::Segments(segments))
     }
 }
 
@@ -358,6 +429,81 @@ mod tests {
         dma.map(DmaMapFlags::READ, 0, 0x3000, 4096, None).unwrap();
         let error = dma.read_exact(0x3000, &mut [0; 4]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn adjacent_dma_maps_cover_a_multi_page_guest_buffer() {
+        const PAGE_SIZE: u64 = 4096;
+        const ADDRESS: u64 = 0x10000;
+        const BUFFER_SIZE: usize = 16_405;
+
+        let file = File::from(memfd_create("guest-memory", MemfdFlags::CLOEXEC).unwrap());
+        file.set_len(4 * PAGE_SIZE).unwrap();
+        let tail = File::from(memfd_create("guest-memory-tail", MemfdFlags::CLOEXEC).unwrap());
+        tail.set_len(PAGE_SIZE).unwrap();
+        let mut dma = DmaMappings::default();
+        for page in 0..5 {
+            let (offset, backing) = if page == 4 {
+                (0, tail.try_clone().unwrap())
+            } else {
+                (page * PAGE_SIZE, file.try_clone().unwrap())
+            };
+            dma.map(
+                DmaMapFlags::READ | DmaMapFlags::WRITE,
+                offset,
+                ADDRESS + page * PAGE_SIZE,
+                PAGE_SIZE,
+                Some(backing),
+            )
+            .unwrap();
+        }
+
+        let expected = vec![0xa5; BUFFER_SIZE];
+        dma.check_write(ADDRESS, BUFFER_SIZE).unwrap();
+        dma.check_read(ADDRESS, BUFFER_SIZE).unwrap();
+        dma.write_all(ADDRESS, &expected).unwrap();
+        let mut actual = vec![0; BUFFER_SIZE];
+        dma.read_exact(ADDRESS, &mut actual).unwrap();
+        assert_eq!(actual, expected);
+
+        dma.unmap(DmaUnmapFlags::empty(), ADDRESS + 2 * PAGE_SIZE, PAGE_SIZE)
+            .unwrap();
+        assert_eq!(
+            dma.check_write(ADDRESS, BUFFER_SIZE).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert!(dma.write_all(ADDRESS, &vec![0x5a; BUFFER_SIZE]).is_err());
+        let mut first = [0; 4];
+        dma.read_exact(ADDRESS, &mut first).unwrap();
+        assert_eq!(first, [0xa5; 4]);
+
+        dma.map(
+            DmaMapFlags::READ,
+            2 * PAGE_SIZE,
+            ADDRESS + 2 * PAGE_SIZE,
+            PAGE_SIZE,
+            Some(file.try_clone().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(
+            dma.check_write(ADDRESS, BUFFER_SIZE).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+
+        dma.unmap(DmaUnmapFlags::empty(), ADDRESS + 2 * PAGE_SIZE, PAGE_SIZE)
+            .unwrap();
+        dma.map(
+            DmaMapFlags::READ | DmaMapFlags::WRITE,
+            0,
+            ADDRESS + 2 * PAGE_SIZE,
+            PAGE_SIZE,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            dma.check_write(ADDRESS, BUFFER_SIZE).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
     }
 
     #[test]
