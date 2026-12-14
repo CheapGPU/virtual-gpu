@@ -6,6 +6,7 @@ use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 use rustix::fs::{fallocate, FallocateFlags};
+use rustix::io::{pread, Errno};
 
 use super::Model;
 use crate::dma::DmaMappings;
@@ -293,6 +294,21 @@ impl Bar2 {
         self.read_accesses(accesses, buffer, dma)
     }
 
+    pub(crate) fn read_virtual_framebuffer(
+        &self,
+        directory: VirtualDirectory,
+        offset: u64,
+        buffer: &mut [u8],
+        dma: &DmaMappings,
+    ) -> io::Result<bool> {
+        let accesses = self.accesses(directory, offset, buffer.len(), false, dma)?;
+        if !matches!(accesses.as_slice(), [(Address::Video(_), _)]) {
+            return Ok(false);
+        }
+        self.read_accesses(accesses, buffer, dma)?;
+        Ok(true)
+    }
+
     pub(crate) fn copy_virtual(
         &self,
         directory: VirtualDirectory,
@@ -514,7 +530,25 @@ impl Bar2 {
         match address {
             Address::Video(address) => {
                 self.check_framebuffer(address, bytes.len())?;
-                self.framebuffer.read_exact_at(&mut bytes, address)?;
+                // Page walks perform many small reads through an already validated file range.
+                let mut filled = 0;
+                while filled < bytes.len() {
+                    match pread(
+                        self.framebuffer.as_ref(),
+                        &mut bytes[filled..],
+                        address + filled as u64,
+                    ) {
+                        Ok(0) => {
+                            return Err(io::Error::new(
+                                ErrorKind::UnexpectedEof,
+                                "failed to fill whole buffer",
+                            ));
+                        }
+                        Ok(count) => filled += count,
+                        Err(Errno::INTR) => continue,
+                        Err(error) => return Err(error.into()),
+                    }
+                }
             }
             Address::System(address) => dma.read_exact(address, &mut bytes)?,
             Address::Peer { .. } | Address::Register(_) => {
@@ -690,5 +724,14 @@ mod tests {
         assert!(bar2.read(SIZE - 2, &mut data, &dma).is_err());
         bar2.write_root(0).unwrap();
         assert!(bar2.read(0, &mut data, &dma).is_err());
+
+        framebuffer.set_len(0x3004).unwrap();
+        let truncated_directory = VirtualDirectory::new(0x3000, false, 21);
+        assert_eq!(
+            bar2.read_virtual(truncated_directory, 0, &mut data, &dma)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::UnexpectedEof
+        );
     }
 }
