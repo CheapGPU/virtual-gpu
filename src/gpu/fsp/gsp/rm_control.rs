@@ -115,6 +115,8 @@ const INTR_GET_KERNEL_TABLE: u32 = 0x2080_0a5c;
 const UVM_GET_ACCESS_COUNTER_BUFFER_ENABLED: u32 = 0x2080_0a0f;
 const UVM_REGISTER_ACCESS_COUNTER_BUFFER: u32 = 0x2080_0a1d;
 const UVM_UNREGISTER_ACCESS_COUNTER_BUFFER: u32 = 0x2080_0a1e;
+const VIDMEM_ACCESS_BIT_DUMP: u32 = 0xc763_0103;
+const VIDMEM_ACCESS_BIT_DUMP_SIZE: usize = 536;
 const UVM_REGISTER_ACCESS_COUNTER_BUFFER_SIZE: usize = 8 + 64 * size_of::<u64>();
 // dev_access_counter.h defines a 32-byte notification entry.
 const ACCESS_COUNTER_BYTES: usize = ACCESS_COUNTER_ENTRIES as usize * 32;
@@ -378,7 +380,7 @@ impl State {
     pub(super) fn has_uvm(&self) -> bool {
         matches!(
             self.model,
-            Model::Gh100 | Model::Gb100 | Model::Gb110 | Model::Gb202
+            Model::Gh100 | Model::Gb100 | Model::Gb110 | Model::Gb202 | Model::Gr100
         ) && self.fabric_endpoint.is_none()
     }
 
@@ -708,6 +710,7 @@ pub(super) fn reply(
         UVM_GET_ACCESS_COUNTER_BUFFER_ENABLED if state.model == Model::Gr100 => 1,
         UVM_REGISTER_ACCESS_COUNTER_BUFFER => UVM_REGISTER_ACCESS_COUNTER_BUFFER_SIZE,
         UVM_UNREGISTER_ACCESS_COUNTER_BUFFER => size_of::<u32>(),
+        VIDMEM_ACCESS_BIT_DUMP if state.model == Model::Gr100 => VIDMEM_ACCESS_BIT_DUMP_SIZE,
         MEMSYS_GET_STATIC_CONFIG => MEMSYS_STATIC_CONFIG_SIZE,
         BUS_GET_PCI_BAR_INFO => PCI_BAR_INFO_SIZE,
         BUS_GET_INFO_V2 if state.model.has_compute_channels() => BUS_INFO_V2_SIZE,
@@ -830,6 +833,19 @@ pub(super) fn reply(
             None => NV_ERR_INVALID_CLIENT,
             Some(root) if !root.has_subdevice(word(header, 4)) => NV_ERR_INVALID_OBJECT_HANDLE,
             Some(_) if !(9..17).contains(&word(request_params, 0)) => NV_ERR_INVALID_ARGUMENT,
+            Some(_) => NV_OK,
+        }
+    } else if command == VIDMEM_ACCESS_BIT_DUMP {
+        match root_client
+            .as_ref()
+            .filter(|root| root.handle == word(header, 0))
+        {
+            None => NV_ERR_INVALID_CLIENT,
+            Some(root) if !root.has_access_bit_buffer(word(header, 4)) => {
+                NV_ERR_INVALID_OBJECT_HANDLE
+            }
+            Some(_) if word(request_params, 4) > 2 => NV_ERR_INVALID_ARGUMENT,
+            Some(_) if request_params[0] != 0 => NV_ERR_NOT_SUPPORTED,
             Some(_) => NV_OK,
         }
     } else if matches!(
@@ -1427,6 +1443,10 @@ pub(super) fn reply(
                 const VERSION: &[u8] =
                     concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION")).as_bytes();
                 params[6..6 + VERSION.len()].copy_from_slice(VERSION);
+            }
+            VIDMEM_ACCESS_BIT_DUMP => {
+                // An empty reservation has no access bits in any dump mode.
+                put_word(params, 4, word(request_params, 4));
             }
             GPU_GET_INFO_V2 => {
                 params.copy_from_slice(request_params);

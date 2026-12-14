@@ -309,11 +309,15 @@ jobs:
           scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" "$@"
 
   build-cuda-compatibility:
-    name: Build CUDA compatibility suite
+    name: Build CUDA compatibility suite (${{ matrix.target }})
     needs: rust-quality
     if: github.event_name == 'pull_request' && needs.rust-quality.outputs.docs-only != 'true'
     # Use the same supported nvcc host toolchain as the upstream CUDA samples.
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [standard, gr100]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -321,10 +325,12 @@ jobs:
       - name: Install the ptx_tests Rust toolchain
         run: rustup toolchain install nightly-2026-02-17 --profile minimal
       - name: Build the compatibility bundle
-        run: scripts/build-cuda-compatibility-tests.sh build/cuda-compatibility.tar.gz
+        env:
+          CUDA_TARGET: ${{ matrix.target }}
+        run: scripts/build-cuda-compatibility-tests.sh build/cuda-compatibility.tar.gz "$CUDA_TARGET"
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
-          name: cuda-compatibility-suite
+          name: cuda-compatibility-suite-${{ matrix.target }}
           path: build/cuda-compatibility.tar.gz
           if-no-files-found: error
 
@@ -335,14 +341,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model: [gh100, gb100, gb102, gb202]
+        model: [gh100, gb100, gb102, gb202, gr100]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: cuda-compatibility-suite
+          name: cuda-compatibility-suite-${{ matrix.model == 'gr100' && 'gr100' || 'standard' }}
           path: build
       - name: Install QEMU dependencies and enable KVM
         run: sh .github/setup-qemu-runner.sh

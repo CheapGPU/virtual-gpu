@@ -178,7 +178,7 @@ class TestUpstreamCudaInputs(unittest.TestCase):
             ("gb100", "driver", 0),
             ("gb102", "driver", 0),
             ("gb202", "driver", 0),
-            ("gr100", "driver", 2),
+            ("gr100", "driver", 0),
             ("hgx-h100", "driver", 2),
             ("gb202", "vfio-passthrough", 2),
         ):

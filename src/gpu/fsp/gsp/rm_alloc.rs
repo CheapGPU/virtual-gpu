@@ -49,6 +49,9 @@ pub(super) const SUBCONTEXT_COUNT: usize = 2;
 const KEPLER_CHANNEL_GROUP_A: u32 = 0xa06c;
 const UVM_CHANNEL_RETAINER: u32 = 0xc574;
 const UVM_CHANNEL_RETAINER_PARAMS_SIZE: usize = 8;
+// R620 uses HOPPER_MMU_VIDMEM_ACCESS_BIT_BUFFER with the nvos.h output record.
+const VIDMEM_ACCESS_BIT_BUFFER: u32 = 0xc863;
+const VIDMEM_ACCESS_BIT_PARAMS_SIZE: usize = 528;
 const CHANNEL_GROUP_PARAMS_SIZE: usize = 20;
 // The kernel uses the default Volta runlist setting (timeout 128, scale 3).
 const DEFAULT_GROUP_TIMESLICE_US: u64 = 128 << 3;
@@ -362,12 +365,14 @@ struct Subdevice {
     graphics_event: Option<RegisteredEvent>,
     copy_event: Option<RegisteredEvent>,
     binary_api: Option<u32>,
+    access_bit_buffer: Option<u32>,
 }
 
 impl Subdevice {
     fn owns(self, handle: u32) -> bool {
         self.handle == handle
             || self.binary_api == Some(handle)
+            || self.access_bit_buffer == Some(handle)
             || [self.callback_event, self.graphics_event, self.copy_event]
                 .into_iter()
                 .flatten()
@@ -416,6 +421,13 @@ impl RootClient {
             .as_ref()
             .and_then(|device| device.subdevice)
             .is_some_and(|subdevice| subdevice.handle == handle)
+    }
+
+    pub(super) fn has_access_bit_buffer(&self, handle: u32) -> bool {
+        self.device
+            .as_ref()
+            .and_then(|device| device.subdevice)
+            .is_some_and(|subdevice| subdevice.access_bit_buffer == Some(handle))
     }
 
     fn remove_child(&mut self, handle: u32) -> Result<(), u32> {
@@ -523,9 +535,11 @@ impl RootClient {
             device.subdevice = None;
             return Ok(());
         }
-        if subdevice.binary_api == Some(handle) {
-            subdevice.binary_api = None;
-            return Ok(());
+        for slot in [&mut subdevice.binary_api, &mut subdevice.access_bit_buffer] {
+            if *slot == Some(handle) {
+                *slot = None;
+                return Ok(());
+            }
         }
         for slot in [
             &mut subdevice.callback_event,
@@ -1365,6 +1379,7 @@ pub(super) fn reply(
         NV40_I2C | NV04_DISPLAY_COMMON => 0,
         GT200_DEBUGGER if model.has_compute_channels() => DEBUGGER_PARAMS_SIZE,
         NV_EVENT_BUFFER if model == Model::Gr100 => EVENT_BUFFER_PARAMS_SIZE,
+        VIDMEM_ACCESS_BIT_BUFFER if model == Model::Gr100 => VIDMEM_ACCESS_BIT_PARAMS_SIZE,
         NV01_EVENT_KERNEL_CALLBACK_EX => EVENT_PARAMS_SIZE,
         NV01_EVENT_OS_EVENT if model.has_compute_channels() => EVENT_PARAMS_SIZE,
         FERMI_VASPACE_A => VASPACE_PARAMS_SIZE,
@@ -1406,7 +1421,9 @@ pub(super) fn reply(
             NV01_MEMORY_VIRTUAL => allocate_virtual_memory(header, root_client, queue_parameters),
             NV01_DEVICE_0 => allocate_device(header, root_client),
             NV20_SUBDEVICE_0 => allocate_subdevice(header, root_client),
-            NV2081_BINAPI => allocate_binary_api(header, root_client),
+            NV2081_BINAPI | VIDMEM_ACCESS_BIT_BUFFER => {
+                allocate_subdevice_resource(header, root_client)
+            }
             class if Some(class) == compute_object_class => {
                 allocate_graphics_object(header, root_client, &queue_parameters[..parameter_size])
             }
@@ -1501,6 +1518,9 @@ pub(super) fn reply(
                 }
                 NV20_SUBDEVICE_0 | NV2081_BINAPI => {
                     // The subdevice ID and the Binary API reserved word are zero.
+                }
+                VIDMEM_ACCESS_BIT_BUFFER => {
+                    // No framebuffer ranges are reserved for hardware access-bit tracking.
                 }
                 KEPLER_CHANNEL_GROUP_A
                 | FERMI_CONTEXT_SHARE_A
@@ -2279,27 +2299,23 @@ fn allocate_subdevice(header: &[u8], root_client: Option<RootClient>) -> Result<
                 graphics_event: None,
                 copy_event: None,
                 binary_api: None,
+                access_bit_buffer: None,
             });
             Ok(client)
         }
     }
 }
 
-fn allocate_binary_api(header: &[u8], root_client: Option<RootClient>) -> Result<RootClient, u32> {
+fn allocate_subdevice_resource(
+    header: &[u8],
+    root_client: Option<RootClient>,
+) -> Result<RootClient, u32> {
     let mut client = root_client
         .filter(|root| root.handle == word(header, CLIENT))
         .ok_or(NV_ERR_INVALID_CLIENT)?;
     let device = client.device.as_mut().ok_or(NV_ERR_INVALID_OBJECT_PARENT)?;
     let handle = word(header, OBJECT);
-    if handle == 0
-        || handle == client.handle
-        || handle == device.handle
-        || device.has_virtual_memory(handle)
-        || device.owns_context_resource(handle)
-        || device
-            .copy_channel
-            .is_some_and(|channel| channel.handle == handle || channel.object == Some(handle))
-    {
+    if handle == 0 || handle == client.handle || device.owns(handle) {
         return Err(NV_ERR_INVALID_OBJECT_NEW);
     }
     let subdevice = device
@@ -2307,13 +2323,15 @@ fn allocate_binary_api(header: &[u8], root_client: Option<RootClient>) -> Result
         .as_mut()
         .filter(|subdevice| subdevice.handle == word(header, PARENT))
         .ok_or(NV_ERR_INVALID_OBJECT_PARENT)?;
-    if subdevice.owns(handle) {
-        return Err(NV_ERR_INVALID_OBJECT_NEW);
-    }
-    if subdevice.binary_api.is_some() {
+    let slot = match word(header, CLASS) {
+        NV2081_BINAPI => &mut subdevice.binary_api,
+        VIDMEM_ACCESS_BIT_BUFFER => &mut subdevice.access_bit_buffer,
+        _ => unreachable!(),
+    };
+    if slot.is_some() {
         return Err(NV_ERR_INSUFFICIENT_RESOURCES);
     }
-    subdevice.binary_api = Some(handle);
+    *slot = Some(handle);
     Ok(client)
 }
 
@@ -2483,6 +2501,7 @@ mod tests {
                     graphics_event: None,
                     copy_event: None,
                     binary_api: None,
+                    access_bit_buffer: None,
                 }),
                 vaspace: None,
                 private_vaspaces: HashMap::new(),
@@ -2740,6 +2759,7 @@ mod tests {
                     graphics_event: None,
                     copy_event: None,
                     binary_api: None,
+                    access_bit_buffer: None,
                 }),
                 vaspace: None,
                 private_vaspaces: HashMap::new(),
@@ -2982,6 +3002,7 @@ mod tests {
                         notifier: NV2080_NOTIFIERS_POWER_RESUME,
                     }),
                     binary_api: None,
+                    access_bit_buffer: None,
                 }),
                 vaspace: None,
                 private_vaspaces: HashMap::new(),
