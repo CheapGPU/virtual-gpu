@@ -179,7 +179,7 @@ impl Grid {
             };
             let atomic = matches!(decoded.instruction, Instruction::ReduceAdd64 { .. });
             if atomic
-                && !self.writes.pages.is_empty()
+                && !self.writes.page_slots.is_empty()
                 && self
                     .cta
                     .predicated_lanes(dispatch, decoded.predicate, decoded.inverted)
@@ -461,7 +461,11 @@ impl Grid {
 
 #[derive(Default)]
 struct StagedWrites {
-    pages: BTreeMap<u64, Box<DirtyPage>>,
+    // Ordered addresses drive validation and publication. Slot indices stay
+    // valid as staging storage grows, so consecutive stores can reuse a slot.
+    page_slots: BTreeMap<u64, usize>,
+    pages: Vec<Option<Box<DirtyPage>>>,
+    last_staged: Option<(u64, usize)>,
     checked_through: Option<(u64, usize)>,
     mixed_pages: usize,
 }
@@ -508,19 +512,28 @@ impl StagedWrites {
 
     fn read(&self, address: u64) -> Option<(u32, u8)> {
         let (base, index) = Self::split(address);
-        let page = self.pages.get(&base)?;
+        let page = self.page(base)?;
         let valid = page.valid_halves(index);
         (valid != 0).then(|| (page.word(index), valid))
     }
 
     fn overlaps(&self, page: u64, mut words: std::ops::RangeInclusive<usize>) -> bool {
-        self.pages
-            .get(&page)
+        self.page(page)
             .is_some_and(|writes| words.any(|word| writes.valid_halves(word) != 0))
     }
 
-    fn stage(&mut self, address: u64, value: u32) -> io::Result<()> {
-        self.stage_word(address, value, 3)
+    fn page(&self, base: u64) -> Option<&DirtyPage> {
+        let slot = match self.last_staged {
+            Some((last, slot)) if last == base => slot,
+            _ => *self.page_slots.get(&base)?,
+        };
+        self.pages[slot].as_deref()
+    }
+
+    fn stage(&mut self, address: u64, values: &[u32]) -> io::Result<()> {
+        // A full word sets both halfword bits. Naturally aligned stores of
+        // one, two, or four words fit in a single dirty mask.
+        self.stage_words(address, values, (1 << (values.len() * 2)) - 1)
     }
 
     fn stage_half(&mut self, address: u64, value: u16) -> io::Result<()> {
@@ -528,26 +541,38 @@ impl StagedWrites {
         let shift = if high { 16 } else { 0 };
         let previous = self.read(address).map_or(0, |(word, _)| word);
         let value = (previous & !(0xffff << shift)) | (u32::from(value) << shift);
-        self.stage_word(address, value, if high { 2 } else { 1 })
+        self.stage_words(address, &[value], if high { 2 } else { 1 })
     }
 
-    fn stage_word(&mut self, address: u64, value: u32, valid: u64) -> io::Result<()> {
+    fn stage_words(&mut self, address: u64, values: &[u32], valid: u64) -> io::Result<()> {
         let (base, index) = Self::split(address);
-        let page_limit = self.pages.len() >= MAX_STAGED_PAGES;
-        let page = match self.pages.entry(base) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(_) if page_limit => {
-                return Err(invalid("shader writes exceed the staging limit"));
-            }
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(Box::new(DirtyPage {
-                    words: DirtyWords::Uniform(value),
-                    dirty: [0; HALFWORDS_PER_PAGE / 64],
-                }))
+        debug_assert!(matches!(values.len(), 1 | 2 | 4) && index.is_multiple_of(values.len()));
+        let slot = match self.last_staged {
+            Some((last, slot)) if last == base => slot,
+            _ => {
+                let page_limit = self.page_slots.len() >= MAX_STAGED_PAGES;
+                let slot = match self.page_slots.entry(base) {
+                    std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::btree_map::Entry::Vacant(_) if page_limit => {
+                        return Err(invalid("shader writes exceed the staging limit"));
+                    }
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let slot = self.pages.len();
+                        self.pages.push(Some(Box::new(DirtyPage {
+                            words: DirtyWords::Uniform(values[0]),
+                            dirty: [0; HALFWORDS_PER_PAGE / 64],
+                        })));
+                        entry.insert(slot);
+                        slot
+                    }
+                };
+                self.last_staged = Some((base, slot));
+                slot
             }
         };
+        let page = self.pages[slot].as_deref_mut().unwrap();
         if let DirtyWords::Uniform(previous) = page.words {
-            if previous != value {
+            if values.iter().any(|&value| value != previous) {
                 if self.mixed_pages >= MAX_MIXED_PAGES {
                     return Err(invalid("shader writes exceed the mixed staging limit"));
                 }
@@ -556,7 +581,7 @@ impl StagedWrites {
             }
         }
         if let DirtyWords::Mixed(words) = &mut page.words {
-            words[index] = value;
+            words[index..index + values.len()].copy_from_slice(values);
         }
         let half = index * 2;
         page.dirty[half / 64] |= valid << (half % 64);
@@ -565,24 +590,26 @@ impl StagedWrites {
 
     fn validate(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
         while *budget != 0 {
-            let (base, page, cursor) = match self.checked_through {
+            let (base, slot, cursor) = match self.checked_through {
                 Some((base, cursor)) if cursor < HALFWORDS_PER_PAGE => {
-                    (base, &self.pages[&base], cursor)
+                    (base, self.page_slots[&base], cursor)
                 }
                 Some((base, _)) => {
-                    let Some((&base, page)) = self.pages.range((Excluded(base), Unbounded)).next()
+                    let Some((&base, &slot)) =
+                        self.page_slots.range((Excluded(base), Unbounded)).next()
                     else {
                         return Ok(true);
                     };
-                    (base, page, 0)
+                    (base, slot, 0)
                 }
                 None => {
-                    let Some((&base, page)) = self.pages.first_key_value() else {
+                    let Some((&base, &slot)) = self.page_slots.first_key_value() else {
                         return Ok(true);
                     };
-                    (base, page, 0)
+                    (base, slot, 0)
                 }
             };
+            let page = self.pages[slot].as_deref().unwrap();
             let Some(start) = (cursor..HALFWORDS_PER_PAGE).find(|&index| page.is_dirty_half(index))
             else {
                 self.checked_through = Some((base, HALFWORDS_PER_PAGE));
@@ -600,13 +627,15 @@ impl StagedWrites {
     }
 
     fn publish(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
+        self.last_staged = None;
         let mut bytes = [0; STAGING_PAGE_BYTES];
         while *budget != 0 {
-            let Some(mut entry) = self.pages.first_entry() else {
+            let Some(entry) = self.page_slots.first_entry() else {
                 break;
             };
             let base = *entry.key();
-            let page = entry.get_mut();
+            let slot = *entry.get();
+            let page = self.pages[slot].as_deref_mut().unwrap();
             let first = page.first_dirty_half().unwrap();
             let halves = (first..HALFWORDS_PER_PAGE)
                 .take(budget.saturating_mul(2))
@@ -627,13 +656,15 @@ impl StagedWrites {
             *budget -= halves.div_ceil(2);
             if page.first_dirty_half().is_none() {
                 entry.remove();
+                self.pages[slot] = None;
             }
         }
-        if self.pages.is_empty() {
+        if self.page_slots.is_empty() {
+            self.pages.clear();
             self.checked_through = None;
             self.mixed_pages = 0;
         }
-        Ok(self.pages.is_empty())
+        Ok(self.page_slots.is_empty())
     }
 }
 
@@ -1237,12 +1268,17 @@ impl Lane {
                 target,
                 kind,
                 signed,
+                uniform: both_uniform,
                 source,
                 combine,
                 input,
                 extended,
             } => {
-                let left = registers[usize::from(left)];
+                let (left, predicates) = if both_uniform {
+                    (uniform[usize::from(left)], &mut *uniform_predicates)
+                } else {
+                    (registers[usize::from(left)], &mut *predicates)
+                };
                 let right = match source {
                     OperandSource::Immediate => right,
                     OperandSource::Register => registers[right as usize],
@@ -1782,9 +1818,7 @@ impl Lane {
                     if !start.is_multiple_of(words) || start + words > registers.len() {
                         return Err(invalid("Invalid global store source registers"));
                     }
-                    for (index, value) in registers[start..start + words].iter().enumerate() {
-                        writes.stage(address + (index * 4) as u64, *value)?;
-                    }
+                    writes.stage(address, &registers[start..start + words])?;
                 }
             }
             Instruction::ReduceAdd64 {
@@ -1815,6 +1849,82 @@ mod tests {
     use super::*;
     use crate::dma::DmaMappings;
     use crate::gpu::{bar2::Bar2, bar2::VirtualDirectory, Model};
+
+    #[test]
+    fn nccl_setup_compares_uniform_words() {
+        let model = Model::Gb100;
+        let framebuffer =
+            File::from(memfd_create("gpu-nccl-compare", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+
+        // NCCL Tests uses unsigned and signed register NE, immediate NE, and signed immediate GE.
+        let cases = [
+            (0x0000_00ff_0500_728c, 0x001f_d200_0bf0_5070, u32::MAX, true),
+            (0x0000_00ff_0500_728c, 0x001f_d200_0bf0_5070, 0, false),
+            (0x0000_00ff_0400_728c, 0x000f_d200_0bf0_5270, u32::MAX, true),
+            (0x0000_0001_0400_788c, 0x000f_e200_0bf0_5270, 1, false),
+            (
+                0x0000_0002_0500_788c,
+                0x002f_c400_0bf0_6270,
+                u32::MAX,
+                false,
+            ),
+            (0x0000_0002_0500_788c, 0x002f_c400_0bf0_6270, 2, true),
+        ];
+        let mut lane = Lane::default();
+        let mut writes = StagedWrites::default();
+        for (low, high, word, expected) in cases {
+            let instruction = Instruction::decode(low, high).unwrap();
+            lane.uniform[4] = word;
+            lane.uniform[5] = word;
+            lane.predicates[0] = !expected;
+            lane.uniform_predicates[0] = !expected;
+            lane.execute(instruction, (0, 0), &[], &memory, &mut writes, &mut [])
+                .unwrap();
+            assert_eq!(lane.uniform_predicates[0], expected);
+            assert_eq!(lane.predicates[0], !expected);
+        }
+    }
+
+    #[test]
+    fn nccl_setup_uses_the_blackwell_uniform_zero_encoding() {
+        let model = Model::Gb100;
+        let framebuffer =
+            File::from(memfd_create("gpu-nccl-arithmetic", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let mut lane = Lane::default();
+        let mut writes = StagedWrites::default();
+
+        // UIADD3 with URZ as its first and third operands clears the carry.
+        let low = Instruction::decode(0x0000_0004_ff0a_7290, 0x001f_e400_0ff1_e0ff).unwrap();
+        lane.uniform[4] = u32::MAX;
+        lane.uniform_predicates[0] = true;
+        lane.execute(low, (0, 0), &[], &memory, &mut writes, &mut [])
+            .unwrap();
+        assert_eq!(lane.uniform[10], u32::MAX);
+        assert!(!lane.uniform_predicates[0]);
+
+        // UIADD3.X uses a one-word immediate as well as the uniform carry.
+        let high = Instruction::decode(0x0000_0001_0505_7890, 0x000f_e400_087f_e4ff).unwrap();
+        lane.uniform[5] = u32::MAX - 1;
+        lane.uniform_predicates[0] = true;
+        lane.execute(high, (0, 0), &[], &memory, &mut writes, &mut [])
+            .unwrap();
+        assert_eq!(lane.uniform[5], 0);
+
+        // USHF.R.S32.HI sign-extends UR11 with URZ in the other input slot.
+        let shift = Instruction::decode(0x0000_001f_ff09_7899, 0x002f_c800_0801_140b).unwrap();
+        lane.uniform[11] = i32::MIN as u32;
+        lane.execute(shift, (0, 0), &[], &memory, &mut writes, &mut [])
+            .unwrap();
+        assert_eq!(lane.uniform[9], u32::MAX);
+    }
 
     #[test]
     fn wide_uniform_multiply_uses_zero_register_as_addend() {
@@ -2052,8 +2162,7 @@ mod tests {
         assert_eq!(grid.cta.lanes[3].pc, 0);
 
         // The unmapped loads are satisfied by the shader's own pending writes.
-        grid.writes.stage(0x20_0000, 3).unwrap();
-        grid.writes.stage(0x20_0004, 4).unwrap();
+        grid.writes.stage(0x20_0000, &[3, 4]).unwrap();
         assert!(!grid.step(&memory, &mut 2).unwrap());
         assert_eq!(grid.cta.lanes[3].registers[4], 3);
         assert_eq!(grid.cta.lanes[4].registers[4], 4);
@@ -2078,6 +2187,26 @@ mod tests {
         assert!(!grid.step(&memory, &mut 2).unwrap());
         assert_eq!(grid.cta.lanes[0].registers[4], 42);
         assert_eq!(grid.cta.lanes[1].registers[4], 43);
+    }
+
+    #[test]
+    fn wide_store_forwards_its_words_at_the_end_of_a_page() {
+        let mut writes = StagedWrites::default();
+        writes.stage_half(0xffe, 9).unwrap();
+        assert_eq!(writes.read(0xffc), Some((9 << 16, 2)));
+        writes.stage(0x1000, &[5]).unwrap();
+        writes.stage(0xff0, &[1, 2, 3, 4]).unwrap();
+        assert_eq!(writes.read(0xff4), Some((2, 3)));
+        writes.stage(0xff4, &[6]).unwrap();
+        writes.stage_half(0xffa, 5).unwrap();
+
+        assert_eq!(writes.read(0xfec), None);
+        assert_eq!(writes.read(0xff0), Some((1, 3)));
+        assert_eq!(writes.read(0xff4), Some((6, 3)));
+        assert_eq!(writes.read(0xff8), Some(((5 << 16) | 3, 3)));
+        assert_eq!(writes.read(0xffc), Some((4, 3)));
+        assert_eq!(writes.read(0x1000), Some((5, 3)));
+        assert_eq!(writes.read(0x1004), None);
     }
 
     #[test]
