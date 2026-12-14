@@ -273,6 +273,7 @@ pub(super) enum Instruction {
     PredicatesToRegister(u8, u8, u8),
     SignedMinMax(u8, u8, u8, u8, bool),
     Absolute(u8, u8),
+    FloatAdd(u8, u8, u8),
     IntToFloatUp(u8, u8, bool),
     FloatToUnsigned(u8, u8),
     Reciprocal(u8, u8),
@@ -974,6 +975,8 @@ impl Instruction {
             0x7305 if mode == 0x0021_f000 && src == 0 && operand < 256 => {
                 Self::FloatToUnsigned(dst, operand as u8)
             }
+            // FADD defaults to round-to-nearest with unmodified register operands.
+            0x7221 if mode == 0 && operand < 256 => Self::FloatAdd(dst, src, operand as u8),
             0x7308 if mode == 0x1000 && src == 0 && operand < 256 => {
                 Self::Reciprocal(dst, operand as u8)
             }

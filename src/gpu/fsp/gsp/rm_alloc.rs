@@ -774,6 +774,26 @@ impl RootClient {
         Ok(())
     }
 
+    pub(super) fn clear_sm_errors(&self, debugger: u32, target_channel: u32) -> Result<(), u32> {
+        let channel = self
+            .device
+            .iter()
+            .flat_map(Device::device_channels)
+            .find(|channel| {
+                channel
+                    .debugger
+                    .is_some_and(|session| session.handle == debugger)
+            })
+            .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
+        if channel.fifo.handle != target_channel {
+            return Err(NV_ERR_INVALID_OBJECT_HANDLE);
+        }
+
+        // A failed launch is recorded in the channel notifier. The software SMs
+        // have no latched state to clear before CUDA can dispose of the channel.
+        Ok(())
+    }
+
     pub(super) fn set_debug_exception_mask(&mut self, handle: u32, mask: u32) -> Result<(), u32> {
         let session = self
             .device
@@ -2372,6 +2392,11 @@ mod tests {
         put_word(&mut debugger, 4, 1);
         root = allocate_debugger(&header, Some(root), &debugger).unwrap();
         root.set_debug_exception_mask(5, 0x3a).unwrap();
+        assert_eq!(root.clear_sm_errors(5, 3), Ok(()));
+        assert_eq!(
+            root.clear_sm_errors(5, 4),
+            Err(NV_ERR_INVALID_OBJECT_HANDLE)
+        );
         assert_eq!(
             root.set_debug_exception_mask(5, 1 << 16),
             Err(NV_ERR_INVALID_ARGUMENT)

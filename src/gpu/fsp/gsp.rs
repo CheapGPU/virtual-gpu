@@ -500,6 +500,12 @@ impl Gsp {
             }
             Err(error) => {
                 log::debug!("GPU channel {:#x} rejected submission: {error}", job.token);
+                if let Err(error) = channel.report_error(dma) {
+                    log::debug!(
+                        "GPU channel {:#x} error notifier write failed: {error}",
+                        job.token
+                    );
+                }
                 true
             }
         }

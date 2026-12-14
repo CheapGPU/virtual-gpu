@@ -1162,6 +1162,11 @@ impl Lane {
             Instruction::Absolute(dst, src) => {
                 registers[usize::from(dst)] = (registers[usize::from(src)] as i32).unsigned_abs();
             }
+            Instruction::FloatAdd(dst, left, right) => {
+                let left = f32::from_bits(registers[usize::from(left)]);
+                let right = f32::from_bits(registers[usize::from(right)]);
+                registers[usize::from(dst)] = (left + right).to_bits();
+            }
             Instruction::IntToFloatUp(dst, src, signed) => {
                 let word = registers[usize::from(src)];
                 let value = if signed {
