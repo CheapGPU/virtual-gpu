@@ -44,6 +44,9 @@ const DEBUGGER_PARAMS_SIZE: usize = 12;
 // NV83DE_CTRL_DEBUG_SET_EXCEPTION_MASK_ALL in ctrl83dedebug.h.
 const DEBUG_EXCEPTION_MASK_ALL: u32 = 0xffff;
 const FERMI_CONTEXT_SHARE_A: u32 = 0x9067;
+const HOPPER_MMU_VIDMEM_ACCESS_BIT_BUFFER: u32 = 0xc863;
+// NV_VIDMEM_ACCESS_BIT_ALLOCATION_PARAMS in NVIDIA's nvos.h.
+const VIDMEM_ACCESS_BITS_PARAMS_SIZE: usize = 528;
 const CONTEXT_SHARE_PARAMS_SIZE: usize = 12;
 pub(super) const SUBCONTEXT_COUNT: usize = 2;
 const KEPLER_CHANNEL_GROUP_A: u32 = 0xa06c;
@@ -362,12 +365,14 @@ struct Subdevice {
     graphics_event: Option<RegisteredEvent>,
     copy_event: Option<RegisteredEvent>,
     binary_api: Option<u32>,
+    access_bits_buffer: Option<u32>,
 }
 
 impl Subdevice {
     fn owns(self, handle: u32) -> bool {
         self.handle == handle
             || self.binary_api == Some(handle)
+            || self.access_bits_buffer == Some(handle)
             || [self.callback_event, self.graphics_event, self.copy_event]
                 .into_iter()
                 .flatten()
@@ -523,9 +528,11 @@ impl RootClient {
             device.subdevice = None;
             return Ok(());
         }
-        if subdevice.binary_api == Some(handle) {
-            subdevice.binary_api = None;
-            return Ok(());
+        for slot in [&mut subdevice.binary_api, &mut subdevice.access_bits_buffer] {
+            if *slot == Some(handle) {
+                *slot = None;
+                return Ok(());
+            }
         }
         for slot in [
             &mut subdevice.callback_event,
@@ -1359,6 +1366,7 @@ pub(super) fn reply(
                 GR_ALLOCATION_PARAMS_SIZE
             }
         }
+        HOPPER_MMU_VIDMEM_ACCESS_BIT_BUFFER if r620 => VIDMEM_ACCESS_BITS_PARAMS_SIZE,
         NV01_ROOT => ROOT_PARAMS_SIZE,
         NV01_MEMORY_VIRTUAL => VIRTUAL_MEMORY_PARAMS_SIZE,
         NV01_DEVICE_0 => DEVICE_PARAMS_SIZE,
@@ -1405,7 +1413,14 @@ pub(super) fn reply(
             NV01_MEMORY_VIRTUAL => allocate_virtual_memory(header, root_client, queue_parameters),
             NV01_DEVICE_0 => allocate_device(header, root_client),
             NV20_SUBDEVICE_0 => allocate_subdevice(header, root_client),
-            NV2081_BINAPI => allocate_binary_api(header, root_client),
+            NV2081_BINAPI => allocate_subdevice_resource(header, root_client),
+            HOPPER_MMU_VIDMEM_ACCESS_BIT_BUFFER => {
+                if queue_parameters[520..528].iter().any(|&byte| byte != 0) {
+                    Err(NV_ERR_INVALID_ARGUMENT)
+                } else {
+                    allocate_subdevice_resource(header, root_client)
+                }
+            }
             class if Some(class) == compute_object_class => {
                 allocate_graphics_object(header, root_client, &queue_parameters[..parameter_size])
             }
@@ -1498,6 +1513,10 @@ pub(super) fn reply(
                     if parameter_size != 0 && word(queue_parameters, 0) == 2 {
                         put_word(params, 12, 0);
                     }
+                }
+                HOPPER_MMU_VIDMEM_ACCESS_BIT_BUFFER => {
+                    // This GPU tracks no hardware video-memory access bits.
+                    // Return an empty enabled mask and the default granularity.
                 }
                 NV20_SUBDEVICE_0 | NV2081_BINAPI => {
                     // The subdevice ID and the Binary API reserved word are zero.
@@ -2279,13 +2298,17 @@ fn allocate_subdevice(header: &[u8], root_client: Option<RootClient>) -> Result<
                 graphics_event: None,
                 copy_event: None,
                 binary_api: None,
+                access_bits_buffer: None,
             });
             Ok(client)
         }
     }
 }
 
-fn allocate_binary_api(header: &[u8], root_client: Option<RootClient>) -> Result<RootClient, u32> {
+fn allocate_subdevice_resource(
+    header: &[u8],
+    root_client: Option<RootClient>,
+) -> Result<RootClient, u32> {
     let mut client = root_client
         .filter(|root| root.handle == word(header, CLIENT))
         .ok_or(NV_ERR_INVALID_CLIENT)?;
@@ -2310,10 +2333,15 @@ fn allocate_binary_api(header: &[u8], root_client: Option<RootClient>) -> Result
     if subdevice.owns(handle) {
         return Err(NV_ERR_INVALID_OBJECT_NEW);
     }
-    if subdevice.binary_api.is_some() {
+    let slot = match word(header, CLASS) {
+        NV2081_BINAPI => &mut subdevice.binary_api,
+        HOPPER_MMU_VIDMEM_ACCESS_BIT_BUFFER => &mut subdevice.access_bits_buffer,
+        _ => unreachable!(),
+    };
+    if slot.is_some() {
         return Err(NV_ERR_INSUFFICIENT_RESOURCES);
     }
-    subdevice.binary_api = Some(handle);
+    *slot = Some(handle);
     Ok(client)
 }
 
@@ -2486,6 +2514,7 @@ mod tests {
                     graphics_event: None,
                     copy_event: None,
                     binary_api: None,
+                    access_bits_buffer: None,
                 }),
                 vaspace: None,
                 private_vaspaces: HashMap::new(),
@@ -2743,6 +2772,7 @@ mod tests {
                     graphics_event: None,
                     copy_event: None,
                     binary_api: None,
+                    access_bits_buffer: None,
                 }),
                 vaspace: None,
                 private_vaspaces: HashMap::new(),
@@ -2985,6 +3015,7 @@ mod tests {
                         notifier: NV2080_NOTIFIERS_POWER_RESUME,
                     }),
                     binary_api: None,
+                    access_bits_buffer: None,
                 }),
                 vaspace: None,
                 private_vaspaces: HashMap::new(),
@@ -3025,6 +3056,36 @@ mod tests {
         assert_eq!(double_word(&response, offset + 8), GMMU_V3_VA_SIZE - 1);
         root = allocated;
 
+        put_word(&mut allocation.data, start + PARENT, 3);
+        put_word(&mut allocation.data, start + OBJECT, 6);
+        put_word(
+            &mut allocation.data,
+            start + CLASS,
+            HOPPER_MMU_VIDMEM_ACCESS_BIT_BUFFER,
+        );
+        put_word(
+            &mut allocation.data,
+            start + PARAMS_SIZE,
+            VIDMEM_ACCESS_BITS_PARAMS_SIZE as u32,
+        );
+        allocation.data[offset..].fill(0);
+        let (response, status, allocated) = reply(
+            &allocation,
+            root,
+            &HashMap::new(),
+            &DmaMappings::default(),
+            Model::Gb202,
+            true,
+            1,
+        )
+        .unwrap();
+        assert_eq!(status, NV_OK);
+        assert_eq!(
+            &response[offset..offset + VIDMEM_ACCESS_BITS_PARAMS_SIZE],
+            &[0; VIDMEM_ACCESS_BITS_PARAMS_SIZE]
+        );
+        root = allocated;
+
         let mut request = Rpc {
             data: vec![0; PAGE],
             length: 48,
@@ -3035,6 +3096,8 @@ mod tests {
         for (client, parent, object, expected) in [
             (5, 0, 4, NV_ERR_INVALID_CLIENT),
             (1, 3, 4, NV_ERR_INVALID_OBJECT_PARENT),
+            (1, 0, 6, NV_OK),
+            (1, 0, 6, NV_ERR_INVALID_OBJECT_HANDLE),
             (1, 0, 5, NV_OK),
             (1, 0, 5, NV_ERR_INVALID_OBJECT_HANDLE),
             (1, 0, 2, NV_OK),

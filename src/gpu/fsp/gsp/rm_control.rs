@@ -662,7 +662,7 @@ pub(super) fn reply(
     };
     let command = word(header, COMMAND);
     let graphics_query = graphics_static_query(command, state.model, state.r620);
-    let nvlink_size = nvlink::size(command);
+    let nvlink_size = nvlink::size(command, state.r620);
     let params_size = match command {
         BINAPI_GET_LICENSABLE_FEATURES if state.r620 => 1376,
         BINAPI_GET_LICENSABLE_FEATURES if state.model.has_compute_channels() => {
@@ -725,6 +725,7 @@ pub(super) fn reply(
         GET_PCIE_P2P_CAPS if state.r620 => 5,
         GET_PCIE_P2P_CAPS => 3,
         FLA_BIND_INSTANCE_BLOCK | NVLINK_FABRIC_ADDRESS => 16,
+        START_FABRIC_PROBE if state.r620 => 4,
         START_FABRIC_PROBE => 2,
         GET_FABRIC_PROBE_INFO => 8,
         STOP_FABRIC_PROBE => 0,
@@ -1209,7 +1210,11 @@ pub(super) fn reply(
             }
             NVLINK_ENABLE_COMPUTE_PEER => NV_ERR_NOT_SUPPORTED,
             START_FABRIC_PROBE if state.fabric_endpoint.is_none() => NV_ERR_NOT_SUPPORTED,
-            START_FABRIC_PROBE if request_params[0] > 4 || request_params[1] != 0 => {
+            START_FABRIC_PROBE
+                if request_params[0] > 4
+                    || request_params[1] != 0
+                    || (state.r620 && request_params[2] != 0) =>
+            {
                 NV_ERR_INVALID_ARGUMENT
             }
             START_FABRIC_PROBE => {
@@ -2067,9 +2072,19 @@ fn encode_fifo_device_info(params: &mut [u8], base_index: u32, model: Model, r62
                 put_word(entry, 44, GRAPHICS_RUNLIST_PRI_BASE);
                 put_word(entry, 48, 1);
                 put_word(entry, 56, GRAPHICS_CHRAM_PRI_BASE);
-                put_word(entry, 60, 1); // Both engines on this runlist use PBDMA 1.
-                put_word(entry, 72 + added_engine_bytes, GRAPHICS_PBDMA_FAULT_ID);
-                put_word(entry, 80 + added_engine_bytes, 1);
+                put_word(entry, 60, 1);
+                let pbdma = 64 + added_engine_bytes;
+                if r620 && model == Model::Gh100 {
+                    // Hopper's GR and its paired copy engine share the runlist's two queues.
+                    put_word(entry, pbdma, 1);
+                    put_word(entry, pbdma + 4, 2);
+                    put_word(entry, pbdma + 8, GRAPHICS_PBDMA_FAULT_ID);
+                    put_word(entry, pbdma + 12, GRAPHICS_PBDMA_FAULT_ID + 1);
+                    put_word(entry, pbdma + 16, 2);
+                } else {
+                    put_word(entry, pbdma + 8, GRAPHICS_PBDMA_FAULT_ID);
+                    put_word(entry, pbdma + 16, 1);
+                }
             }
             _ => {}
         }

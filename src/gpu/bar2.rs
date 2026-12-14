@@ -185,8 +185,8 @@ impl Bar2 {
         Ok(VirtualDirectory {
             address: Self::directory(self.root()?, PAGE)?,
             shift: 47,
-            // R620 maps GR100's usermode doorbell through BAR2.
-            register_mappings: self.model == Model::Gr100,
+            // R620 maps the Hopper and Rubin usermode doorbells through BAR2.
+            register_mappings: matches!(self.model, Model::Gh100 | Model::Gr100),
         })
     }
 
