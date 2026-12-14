@@ -20,10 +20,55 @@ jobs:
   rust-quality:
     name: Rust formatting and lint
     runs-on: ubuntu-26.04
+    outputs:
+      docs-only: ${{ steps.scope.outputs.docs-only }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The event base can be earlier than the candidate's immediate parent.
+          fetch-depth: 0
           persist-credentials: false
+      - name: Determine GPU acceptance scope
+        id: scope
+        env:
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+
+          base = os.environ.get("CI_BASE_SHA", "")
+          head = os.environ["GITHUB_SHA"]
+          if os.environ["GITHUB_EVENT_NAME"] == "pull_request" and base:
+              # The first parent of GitHub's test merge is the base it actually used.
+              parent = subprocess.run(
+                  ["git", "rev-parse", "--verify", f"{head}^1"],
+                  capture_output=True,
+                  text=True,
+              )
+              if parent.returncode != 0 or parent.stdout.strip() != base:
+                  base = ""
+
+          docs_only = False
+          if base and subprocess.run(
+              ["git", "merge-base", "--is-ancestor", base, head],
+              stderr=subprocess.DEVNULL,
+          ).returncode == 0:
+              # A rename can cross the docs boundary, so inspect both paths.
+              diff = subprocess.run(
+                  ["git", "diff", "--name-only", "--no-renames", "-z", base, head, "--"],
+                  stdout=subprocess.PIPE,
+              )
+              paths = diff.stdout.split(b"\0")[:-1]
+              docs_only = diff.returncode == 0 and bool(paths) and all(
+                  path == b"README.md" or path.startswith(b"docs/") for path in paths
+              )
+
+          scope = str(docs_only).lower()
+          print(f"Documentation-only change: {scope}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"docs-only={scope}", file=output)
+          PY
       - name: Install Rust quality tools
         run: rustup component add rustfmt clippy
       - name: Check Rust formatting
@@ -72,6 +117,8 @@ jobs:
     needs: rust-quality
     name: acceptance (${{ matrix.model }}${{ matrix.nccl_ranks && format(', {0} ranks', matrix.nccl_ranks) || '' }})
     runs-on: ubuntu-26.04
+    env:
+      RUN_GPU_ACCEPTANCE: ${{ needs.rust-quality.outputs.docs-only != 'true' }}
     strategy:
       # Collect the driver result for every model.
       fail-fast: false
@@ -100,11 +147,17 @@ jobs:
     # GB202 boots both direct and nested stock-driver scenarios. The four-
     # and eight-rank cases keep the extra NCCL time from #56.
     timeout-minutes: ${{ matrix.model == 'gb202' && 50 || matrix.nccl_ranks && 40 || 30 }}
+    # Keep every required matrix check. A job-level condition runs before matrix expansion.
     steps:
+      - name: Report documentation-only scope
+        if: env.RUN_GPU_ACCEPTANCE == 'false'
+        run: echo 'GPU acceptance skipped for documentation-only changes.'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.RUN_GPU_ACCEPTANCE == 'true'
         with:
           persist-credentials: false
       - name: Install dependencies
+        if: env.RUN_GPU_ACCEPTANCE == 'true'
         run: |
           # Match the guest's Ubuntu archive on this disposable hosted runner.
           sudo sed -i 's|^URIs: .*|URIs: https://azure.archive.ubuntu.com/ubuntu|' \
@@ -114,6 +167,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends build-essential curl python3 \
             qemu-system-x86 qemu-utils xorriso
       - name: Enable KVM access for the runner user
+        if: env.RUN_GPU_ACCEPTANCE == 'true'
         run: |
           test -c /dev/kvm
           # Keep access when udev updates the device between the two scenarios.
@@ -123,7 +177,7 @@ jobs:
           sudo udevadm trigger --action=change --settle /sys/class/misc/kvm
           test -r /dev/kvm && test -w /dev/kvm
       - name: Enable QEMU acceptance coverage
-        if: matrix.coverage_source
+        if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.coverage_source
         run: |
           rustup component add llvm-tools-preview
           profiles=$(mktemp -d "$RUNNER_TEMP/qemu-profiles.XXXXXX")
@@ -133,20 +187,21 @@ jobs:
             printf 'LLVM_PROFILE_FILE=%s/device-%%p%%c.profraw\n' "$profiles"
           } >> "$GITHUB_ENV"
       - name: Test ${{ matrix.model }} with the stock driver
+        if: env.RUN_GPU_ACCEPTANCE == 'true'
         uses: ./
         with:
           model: ${{ matrix.model }}
           nccl-ranks: ${{ matrix.nccl_ranks }}
       - name: Test PCI passthrough and group rejection
         id: nested_pci
-        if: matrix.model == 'gb202' && github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough
+        if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.model == 'gb202' && github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough
         uses: ./
         with:
           profile: vfio-passthrough
           model: pci
       - name: Test GB202 VFIO assignment and CUDA in the inner guest
         id: nested_gb202
-        if: matrix.model == 'gb202'
+        if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.model == 'gb202'
         env:
           # The stock driver only reported a generic FSP boot error in #92.
           # Record the device model's boot milestones and error kinds.
@@ -156,7 +211,7 @@ jobs:
           profile: vfio-passthrough
           model: gb202
       - name: Generate QEMU acceptance coverage
-        if: matrix.coverage_source
+        if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.coverage_source
         shell: bash
         env:
           COVERAGE_MODEL: ${{ matrix.model }}
@@ -201,7 +256,7 @@ jobs:
             printf '```\n'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload QEMU acceptance coverage
-        if: matrix.coverage_source
+        if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.coverage_source
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
           name: qemu-coverage-${{ matrix.model }}
