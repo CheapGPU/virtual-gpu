@@ -349,6 +349,17 @@ impl Cta {
         Ok(())
     }
 
+    pub fn break_reconvergence(&mut self, warp: usize, lane: u32, id: usize) -> io::Result<()> {
+        let warp = &mut self.warps[warp];
+        let point = &mut warp.reconvergence[id];
+        if point.participating & lane == 0 || point.arrived & lane != 0 {
+            return Err(invalid("lane left an invalid warp reconvergence point"));
+        }
+        point.participating &= !lane;
+        Self::release_warp(warp, id);
+        Ok(())
+    }
+
     fn release_warp(warp: &mut Warp, id: usize) {
         let point = &mut warp.reconvergence[id];
         if point.participating == point.arrived {
@@ -468,6 +479,37 @@ mod tests {
         let resumed = block.dispatch().unwrap();
         assert_eq!(resumed.pc, 4);
         assert_eq!(resumed.lanes, 5);
+    }
+
+    #[test]
+    fn breaking_a_reliable_barrier_releases_waiting_lanes() {
+        let mut block = Cta::new(2, 0, 0);
+        // BSSY.RELIABLE B1, four instructions past the current PC.
+        let begin = Instruction::decode(0x0000_0030_0001_7945, 0x0380_0100).unwrap();
+        let dispatch = block.dispatch().unwrap();
+        block.open_reconvergence(dispatch, begin).unwrap();
+        block.invalidate_shared_pc(0);
+        block.lanes[0].pc = 4;
+        block.lanes[1].pc = 6;
+
+        let Instruction::Reconverge(id) = Instruction::decode(0x0001_7941, 0x0380_0100)
+            .unwrap()
+            .instruction
+        else {
+            panic!("expected BSYNC.RELIABLE");
+        };
+        block.synchronize_warp(0, 1, id, 4).unwrap();
+        assert_eq!(block.dispatch().unwrap().lanes, 2);
+
+        let Instruction::BreakReconvergence(id) = Instruction::decode(0x0001_8942, 0x0380_0100)
+            .unwrap()
+            .instruction
+        else {
+            panic!("expected BREAK.RELIABLE");
+        };
+        block.break_reconvergence(0, 2, id).unwrap();
+        assert_eq!(block.warps[0].ready, 3);
+        assert_eq!(block.lanes[1].pc, 6);
     }
 
     #[test]

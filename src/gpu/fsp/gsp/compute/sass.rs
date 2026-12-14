@@ -240,6 +240,9 @@ impl Grid {
                             self.cta
                                 .synchronize_warp(dispatch.warp, bit, id, dispatch.pc + 1)?;
                         }
+                        Instruction::BreakReconvergence(id) => {
+                            self.cta.break_reconvergence(dispatch.warp, bit, id)?;
+                        }
                         Instruction::BeginCollective { mask, end } => {
                             let mask = lane.registers[usize::from(mask)];
                             self.cta.begin_collective(dispatch.warp, bit, mask, end)?;
@@ -1770,6 +1773,7 @@ impl Lane {
             Instruction::Yield
             | Instruction::BlockBarrier { .. }
             | Instruction::Reconverge(_)
+            | Instruction::BreakReconvergence(_)
             | Instruction::SynchronizeWarp
             | Instruction::Shuffle { .. }
             | Instruction::BeginCollective { .. }
