@@ -271,7 +271,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model: [gh100, gb202, hgx-h100]
+        model: [gh100, gb202, hgx-h100, hgx-b200, hgx-b300]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -295,7 +295,7 @@ jobs:
             gh100|gb202)
               set -- --upstream-cuda-test "$bin/deviceQuery" --upstream-cuda-test "$bin/vectorAdd"
               ;;
-            hgx-h100)
+            hgx-h100|hgx-b200|hgx-b300)
               set -- --nccl-ranks 2 --upstream-cuda-test "$bin/all_reduce_perf"
               ;;
             *) exit 2 ;;
