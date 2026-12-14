@@ -565,6 +565,8 @@ impl GpuNode {
 mod tests {
     use super::*;
 
+    mod registration_probe;
+
     fn request(path: &[u8], attribute: u16, modifier: u32) -> [u8; MAD_SIZE] {
         let mut packet = [0; MAD_SIZE];
         packet[..4].copy_from_slice(&[1, SUBNET_DIRECTED_ROUTE, 1, 1]);
