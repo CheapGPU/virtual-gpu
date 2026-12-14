@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 
+use std::io::Read;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
+use std::os::unix::net::UnixStream;
 
 use rustix::fs::{memfd_create, MemfdFlags};
 
@@ -10,14 +13,22 @@ const QUEUE_ADDRESS: u64 = 0x0123_4000_0000;
 const LAST_SLOT: u64 = 31;
 const INPUT_MAILBOX: u64 = 0x1000;
 const OUTPUT_MAILBOX: u64 = 0x1400;
+const EVENT_RING: u64 = 0x2000;
+const GUEST_MEMORY_SIZE: u64 = 0x3000;
 const INLINE_BYTES: usize = 16;
 const CAPABILITY_BYTES: usize = 256;
+const EQ_ENTRY_SIZE: usize = 64;
+const EQ_VECTOR: u8 = 2;
+const COMMAND_EVENT: u8 = 0x0a;
 const QUERY_HCA_CAP: u16 = 0x100;
 const INIT_HCA: u16 = 0x102;
 const TEARDOWN_HCA: u16 = 0x103;
 const ENABLE_HCA: u16 = 0x104;
 const DISABLE_HCA: u16 = 0x105;
+const QUERY_PAGES: u16 = 0x107;
 const SET_HCA_CAP: u16 = 0x109;
+const CREATE_EQ: u16 = 0x301;
+const ALLOC_UAR: u16 = 0x802;
 const BAD_PARAMETER: u8 = 3;
 const BAD_STATE: u8 = 4;
 
@@ -29,14 +40,14 @@ struct CommandQueue {
 impl CommandQueue {
     fn new() -> Self {
         let memory = File::from(memfd_create("cx7-command-queue", MemfdFlags::CLOEXEC).unwrap());
-        memory.set_len(8192).unwrap();
+        memory.set_len(GUEST_MEMORY_SIZE).unwrap();
         let mut device = Cx7::default();
         device
             .dma_map(
                 DmaMapFlags::READ | DmaMapFlags::WRITE,
                 0,
                 QUEUE_ADDRESS,
-                8192,
+                GUEST_MEMORY_SIZE,
                 Some(memory.try_clone().unwrap()),
             )
             .unwrap();
@@ -98,6 +109,48 @@ impl CommandQueue {
     fn command_status(&mut self, opcode: u16) -> u8 {
         self.submit(opcode, 0, &[], INLINE_BYTES as u32)[0]
     }
+
+    fn create_command_eq(&mut self) -> (u32, u8) {
+        assert_eq!(self.command_status(ENABLE_HCA), 0);
+        assert_eq!(self.command_status(INIT_HCA), 0);
+        let allocation = self.submit(ALLOC_UAR, 0, &[], INLINE_BYTES as u32);
+        assert_eq!(allocation[0], 0);
+        let uar = u32::from_be_bytes(allocation[8..12].try_into().unwrap());
+
+        let empty_ring = [0xff; 2 * EQ_ENTRY_SIZE];
+        self.memory.write_all_at(&empty_ring, EVENT_RING).unwrap();
+        // mlx5_ifc create_eq_in after the inline header: EQ context, event mask and PAS.
+        let mut context = [0; 0x108];
+        context[0x0c] = 1; // log2 of the two-entry ring size.
+        context[0x0d..0x10].copy_from_slice(&uar.to_be_bytes()[1..]);
+        context[0x17] = EQ_VECTOR;
+        context[0x48..0x50].copy_from_slice(&(1u64 << COMMAND_EVENT).to_be_bytes());
+        context[0x100..].copy_from_slice(&(QUEUE_ADDRESS + EVENT_RING).to_be_bytes());
+        let reply = self.submit(CREATE_EQ, 0, &context, INLINE_BYTES as u32);
+        assert_eq!(reply[0], 0);
+        let eq = reply[11];
+        assert_ne!(eq, 0);
+
+        // The driver polls the command that creates its own EQ.
+        let mut ring = [0; 2 * EQ_ENTRY_SIZE];
+        self.memory.read_exact_at(&mut ring, EVENT_RING).unwrap();
+        assert_eq!(ring, empty_ring);
+        (uar, eq)
+    }
+
+    fn query_startup_pages(&mut self) {
+        assert_eq!(self.submit(QUERY_PAGES, 1, &[], INLINE_BYTES as u32)[0], 0);
+    }
+
+    fn assert_command_event(&self, index: u64, owner: u8) {
+        let mut entry = [0; EQ_ENTRY_SIZE];
+        self.memory
+            .read_exact_at(&mut entry, EVENT_RING + index * EQ_ENTRY_SIZE as u64)
+            .unwrap();
+        assert_eq!(entry[1], COMMAND_EVENT);
+        assert_eq!(&entry[32..36], &(1u32 << LAST_SLOT).to_be_bytes());
+        assert_eq!(entry[63], owner);
+    }
 }
 
 #[test]
@@ -143,4 +196,69 @@ fn hca_capability_mailboxes_report_maximum_and_keep_the_last_valid_setting() {
         assert_eq!(reply[0], 0);
         assert_eq!(reply[INLINE_BYTES + 0x13] & 0x1f, expected);
     }
+}
+
+#[test]
+fn command_completion_waits_for_the_guest_to_arm_msix() {
+    let mut queue = CommandQueue::new();
+    let (uar, eq) = queue.create_command_eq();
+    let (output, mut input) = UnixStream::pair().unwrap();
+    input.set_nonblocking(true).unwrap();
+    queue
+        .device
+        .set_interrupts(
+            u32::from(EQ_VECTOR),
+            1,
+            vec![File::from(OwnedFd::from(output))],
+        )
+        .unwrap();
+    let arm = (u64::from(uar) << 12) + 0x40;
+    let eq_number = u32::from(eq) << 24;
+    let mut signal = [0; 8];
+
+    queue.query_startup_pages();
+    queue.assert_command_event(0, 0);
+    assert_eq!(
+        input.read(&mut signal).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    queue.device.write(arm, &eq_number.to_be_bytes()).unwrap();
+    input.read_exact(&mut signal).unwrap();
+    assert_eq!(u64::from_ne_bytes(signal), 1);
+
+    queue.query_startup_pages();
+    queue.assert_command_event(1, 0);
+    assert_eq!(
+        input.read(&mut signal).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    queue
+        .device
+        .write(arm, &(eq_number | 1).to_be_bytes())
+        .unwrap();
+    input.read_exact(&mut signal).unwrap();
+    assert_eq!(u64::from_ne_bytes(signal), 1);
+}
+
+#[test]
+fn command_event_owner_changes_when_the_ring_wraps() {
+    let mut queue = CommandQueue::new();
+    let (uar, eq) = queue.create_command_eq();
+    let update_consumer = (u64::from(uar) << 12) + 0x48;
+    let eq_number = u32::from(eq) << 24;
+
+    for phase in 0..=1 {
+        queue.query_startup_pages();
+        queue.assert_command_event(0, phase);
+        queue.query_startup_pages();
+        queue.assert_command_event(1, phase);
+        let consumed = (u32::from(phase) + 1) * 2;
+        queue
+            .device
+            .write(update_consumer, &(eq_number | consumed).to_be_bytes())
+            .unwrap();
+    }
+    queue.query_startup_pages();
+    queue.assert_command_event(0, 0);
+    queue.assert_command_event(1, 1);
 }
