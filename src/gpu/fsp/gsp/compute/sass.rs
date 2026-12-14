@@ -525,10 +525,13 @@ fn constant_value(constant: &[u8], offset: u32, width: usize) -> io::Result<u64>
 }
 
 fn pair(registers: &[u32], index: u8) -> io::Result<u64> {
-    if index == ZERO_REGISTER && registers.len() == 256 {
+    let index = usize::from(index);
+    // RZ and URZ supply zero for both words of a wide source operand.
+    if (registers.len() == 256 && index == usize::from(ZERO_REGISTER))
+        || (registers.len() == 64 && index == UNIFORM_ZERO_REGISTER)
+    {
         return Ok(0);
     }
-    let index = usize::from(index);
     if index % 2 != 0 || index + 1 >= registers.len() {
         return Err(invalid("Invalid source register pair"));
     }
@@ -1420,6 +1423,35 @@ mod tests {
     use super::*;
     use crate::dma::DmaMappings;
     use crate::gpu::{bar2::Bar2, bar2::VirtualDirectory, Model};
+
+    #[test]
+    fn wide_uniform_multiply_uses_zero_register_as_addend() {
+        let model = Model::Gh100;
+        let framebuffer =
+            File::from(memfd_create("gpu-uniform-multiply", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        // UIMAD.WIDE.U32 UR4, UR5, UR4, URZ.
+        let instruction =
+            Instruction::decode(0x0000_0004_0504_72a5, 0x002f_cc00_0f8e_003f).unwrap();
+        let mut lane = Lane::default();
+        lane.uniform[4] = 0x1000_0001;
+        lane.uniform[5] = 0x10;
+
+        lane.execute(
+            instruction,
+            (0, 0),
+            &[],
+            &memory,
+            &mut StagedWrites::default(),
+            &mut [],
+        )
+        .unwrap();
+
+        assert_eq!(&lane.uniform[4..6], &[0x10, 1]);
+    }
 
     #[test]
     fn extended_add_propagates_the_carry_in_multiword_subtraction() {
