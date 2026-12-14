@@ -453,8 +453,8 @@ def main():
         if not driver or args.model not in models:
             parser.error(f"{test.name} requires the driver profile with "
                          f"one of: {', '.join(models)}")
-    if args.cuda_compatibility_suite and (not driver or args.model not in ("gh100", "gb202")):
-        parser.error("--cuda-compatibility-suite requires the driver profile with gh100 or gb202")
+    if args.cuda_compatibility_suite and (not driver or args.model not in STANDALONE_GPU_MODELS):
+        parser.error("--cuda-compatibility-suite requires the driver profile with a standalone GPU")
     if args.validate_only:
         return
     if args.image is None or args.gpu_binary is None:

@@ -85,10 +85,10 @@ Use `--vendor`, `--device`, and `--class-code` with that fixture.
 
 ### Run NVIDIA's upstream CUDA tests
 
-Pull request CI runs `deviceQuery` and `vectorAdd` on H100 and RTX 5090.
-It also runs the two-rank `all_reduce_perf` check on HGX H100. Look for the
-`Upstream CUDA` checks on your pull request. Documentation-only changes skip
-these checks.
+Pull request CI runs `deviceQuery` and `vectorAdd` on the four standalone
+GPUs (H100, B200, B300, and RTX 5090). It also runs the two-rank
+`all_reduce_perf` check on HGX H100. Look for the `Upstream CUDA` checks
+on your pull request. Documentation-only changes skip these checks.
 
 For a local run, use `--upstream-cuda-test` with a built NVIDIA test executable.
 Repeat the option to run multiple tests in one guest after the regular
@@ -126,11 +126,11 @@ bandwidth are informational.
 
 ### Run the CUDA compatibility suite
 
-The pull request `CUDA compatibility` jobs run the same cases on H100 and RTX
-5090 with the stock NVIDIA driver and QEMU. The GitHub Actions summary lists
-pass, fail, skip, timeout, or execution error for every completed case. The
-compatibility jobs are advisory. The compatibility command returns nonzero if
-any case fails to pass or the guest cannot complete the suite.
+The pull request `CUDA compatibility` jobs run the same cases on H100, B200,
+B300, and RTX 5090 with the stock NVIDIA driver and QEMU. The GitHub Actions
+summary lists pass, fail, skip, timeout, or execution error for every completed
+case. The compatibility jobs are advisory. The compatibility command returns
+nonzero if any case fails to pass or the guest cannot complete the suite.
 
 | Suite | What the selected upstream cases exercise |
 | --- | --- |

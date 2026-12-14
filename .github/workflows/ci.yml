@@ -271,7 +271,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model: [gh100, gb202, hgx-h100]
+        model: [gh100, gb100, gb102, gb202, hgx-h100]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -292,7 +292,7 @@ jobs:
           # Artifact extraction resets executable permissions.
           chmod +x "$bin/deviceQuery" "$bin/vectorAdd" "$bin/all_reduce_perf"
           case "$GPU_MODEL" in
-            gh100|gb202)
+            gh100|gb100|gb102|gb202)
               set -- --upstream-cuda-test "$bin/deviceQuery" --upstream-cuda-test "$bin/vectorAdd"
               ;;
             hgx-h100)
@@ -329,7 +329,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model: [gh100, gb202]
+        model: [gh100, gb100, gb102, gb202]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

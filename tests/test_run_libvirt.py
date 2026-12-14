@@ -149,11 +149,13 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
 
 
 class TestUpstreamCudaInputs(unittest.TestCase):
-    def validate(self, model, profile, *names):
+    def validate(self, model, profile, *names, suite=False):
         command = [sys.executable, str(ROOT / "tests/run-libvirt.py"), "--validate-only",
                    "--profile", profile, "--model", model]
         for name in names:
             command.extend(("--upstream-cuda-test", name))
+        if suite:
+            command.extend(("--cuda-compatibility-suite", "cuda-compatibility.tar.gz"))
         return subprocess.run(command, capture_output=True, text=True)
 
     def test_upstream_test_requires_its_stock_driver_model(self):
@@ -167,6 +169,19 @@ class TestUpstreamCudaInputs(unittest.TestCase):
         ):
             with self.subTest(name=name, profile=profile, model=model):
                 result = self.validate(model, profile, name)
+                self.assertEqual(result.returncode, status, result.stderr)
+
+    def test_compatibility_suite_accepts_all_standalone_driver_models(self):
+        for model, profile, status in (
+            ("gh100", "driver", 0),
+            ("gb100", "driver", 0),
+            ("gb102", "driver", 0),
+            ("gb202", "driver", 0),
+            ("hgx-h100", "driver", 2),
+            ("gb202", "vfio-passthrough", 2),
+        ):
+            with self.subTest(model=model, profile=profile):
+                result = self.validate(model, profile, suite=True)
                 self.assertEqual(result.returncode, status, result.stderr)
 
     def test_repeated_options_validate_every_executable(self):

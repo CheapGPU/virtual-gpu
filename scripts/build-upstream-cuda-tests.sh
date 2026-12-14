@@ -26,7 +26,8 @@ tar -xf "$work/nccl-tests.tgz" --strip-components=1 -C "$nccl_tests"
 "$cuda/bin/nvcc" --cudart static -L "$cuda/lib" -I "$samples/Common" \
     "$samples/Samples/1_Utilities/deviceQuery/deviceQuery.cpp" -o "$work/deviceQuery"
 "$cuda/bin/nvcc" --cudart static -L "$cuda/lib" -I "$samples/Common" \
-    -gencode arch=compute_90,code=sm_90 -gencode arch=compute_120,code=sm_120 \
+    -gencode arch=compute_90,code=sm_90 -gencode arch=compute_100,code=sm_100 \
+    -gencode arch=compute_103,code=sm_103 -gencode arch=compute_120,code=sm_120 \
     "$samples/Samples/0_Introduction/vectorAdd/vectorAdd.cu" -o "$work/vectorAdd"
 
 nccl_dev_deb="libnccl-dev_${nccl_package_version}_amd64.deb"
