@@ -244,10 +244,19 @@ impl Grid {
                         Instruction::ShuffleUp {
                             dst,
                             distance,
+                            clamp,
                             predicate,
                             ..
                         } => {
-                            let source = lane_index.checked_sub(distance);
+                            let lane_mask = WARP_THREADS as u32 - 1;
+                            let distance = distance.value(&lane.registers) & lane_mask;
+                            let control = lane.registers[usize::from(clamp)];
+                            let segment_mask = (control >> 8) & lane_mask;
+                            let lower_bound = (lane_index & segment_mask)
+                                | (control & (lane_mask ^ segment_mask));
+                            let source = lane_index
+                                .checked_sub(distance)
+                                .filter(|&source| source >= lower_bound);
                             if dst != ZERO_REGISTER {
                                 lane.registers[usize::from(dst)] =
                                     self.shuffle_sources[source.unwrap_or(lane_index) as usize];
@@ -1821,11 +1830,15 @@ mod tests {
             Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
 
         let threads = WARP_THREADS + 3;
-        for (low, destination) in [(0x0420_0000_0400_7989, 0), (0x0420_0000_0404_7989, 4)] {
+        for (low, high, destination, register_form) in [
+            (0x0420_0000_0400_7989, 0x0004_ec00_0000_00ff, 0, false),
+            (0x0420_0000_0404_7989, 0x0004_ec00_0000_00ff, 4, false),
+            (0x0400_000d_0e0c_7389, 0x0000_6400_0000_0010, 12, true),
+        ] {
             let instructions = [
                 (0x0000_0000_0006_7919, 0x000e_6200_0000_0000), // S2R R6, SR_LANEID
-                (low, 0x0004_ec00_0000_00ff),                   // SHFL.UP P0, R0 or R4, R4, 1, RZ
-                (0x794d, 0x0380_0000),                          // EXIT
+                (low, high),           // SHFL.UP with immediate or register operands
+                (0x794d, 0x0380_0000), // EXIT
             ];
             let mut grid = Grid::new(0, Vec::new(), 1, threads as u32, 0).unwrap();
             for (slot, (low, high)) in grid.entry_instructions.iter_mut().zip(instructions) {
@@ -1833,6 +1846,9 @@ mod tests {
             }
             for (thread, lane) in grid.cta.lanes.iter_mut().enumerate() {
                 lane.registers[4] = 100 + thread as u32;
+                lane.registers[14] = 100 + thread as u32;
+                lane.registers[13] = 2;
+                lane.registers[16] = (24 << 8) | 2; // Four eight-lane segments, starting at lane two.
             }
 
             // A five-lane service slice must not consume already shuffled inputs.
@@ -1842,10 +1858,15 @@ mod tests {
             assert_eq!(grid.block, 1);
             for (thread, lane) in grid.cta.lanes.iter().enumerate() {
                 let lane_id = thread % WARP_THREADS;
-                let source = if lane_id == 0 { thread } else { thread - 1 };
+                let (valid, distance) = if register_form {
+                    (lane_id % 8 >= 4, 2)
+                } else {
+                    (lane_id != 0, 1)
+                };
+                let source = if valid { thread - distance } else { thread };
                 assert_eq!(lane.registers[6], lane_id as u32);
                 assert_eq!(lane.registers[destination], 100 + source as u32);
-                assert_eq!(lane.predicates[0], lane_id != 0);
+                assert_eq!(lane.predicates[0], valid);
             }
         }
     }

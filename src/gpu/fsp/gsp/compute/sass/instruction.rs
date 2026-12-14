@@ -26,7 +26,8 @@ pub(super) enum Instruction {
     ShuffleUp {
         dst: u8,
         src: u8,
-        distance: u32,
+        distance: ScalarOperand,
+        clamp: u8,
         predicate: usize,
     },
     ReadUniformBlockId {
@@ -391,12 +392,20 @@ impl Instruction {
             0x7919 if mode == 0x2100 && src == 0 && operand == 0 => Self::ReadThreadX(dst),
             0x7919 if mode == 0x2500 && src == 0 && operand == 0 => Self::ReadBlockX(dst),
             0x7919 if mode == 0 && src == 0 && operand == 0 => Self::ReadLaneId(dst),
-            0x7989 if operand & !(31 << 21) == 0x0400_0000 && mode & !0x000e_0000 == 0xff => {
-                // SHFL.UP with an immediate distance and RZ for the clamp and segment mask.
+            0x7389 | 0x7989
+                if mode & !0x000e_00ff == 0
+                    && operand & !(if opcode == 0x7989 { 31 << 21 } else { 0xff })
+                        == 0x0400_0000 =>
+            {
                 Self::ShuffleUp {
                     dst,
                     src,
-                    distance: (operand >> 21) & 31,
+                    distance: if opcode == 0x7989 {
+                        ScalarOperand::Immediate((operand >> 21) & 31)
+                    } else {
+                        ScalarOperand::Register(operand as u8)
+                    },
+                    clamp: mode as u8,
                     predicate: ((mode >> 17) & 7) as usize,
                 }
             }
