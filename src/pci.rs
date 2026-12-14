@@ -212,6 +212,15 @@ const GR100_MSIX_TABLE: u32 = NVIDIA_BAR0_SIZE as u32 - 0x2000;
 const GR100_MSIX_PBA: u32 = NVIDIA_BAR0_SIZE as u32 - 0x1000;
 const VPD_CAP: usize = 0x40;
 const MSIX_CAP: usize = 0x48;
+const GH100_PCIE_CAP: usize = 0x60;
+// dev_xtl_ep_pri.h and dev_xtl_ep_pcfg_gpu.h define the link register mirror.
+const GH100_PCIE_CONFIG_MIRROR: u64 = 0x92000;
+const GH100_LINK_CAPABILITIES: u64 = 0x6c;
+const GH100_LINK_CONTROL_STATUS: u64 = 0x70;
+// dev_vm.h defines 4096 notification entries per access counter buffer.
+const ACCESS_COUNTER_BUFFER_SIZE: u64 = INTR_BASE + 0x3110;
+const SECOND_ACCESS_COUNTER_BUFFER_SIZE: u64 = INTR_BASE + 0x3210;
+pub(crate) const ACCESS_COUNTER_ENTRIES: u32 = 4096;
 
 struct PciConfig {
     bytes: Vec<u8>,
@@ -242,18 +251,29 @@ impl PciConfig {
         config.writable[0x0c..0x0e].fill(0xff);
         config.writable[0x3c] = 0xff;
 
-        if rubin {
+        // NVIDIA's BIF HAL obtains the link rate for UVM registration.
+        let pcie_cap = match profile {
+            Profile::Nvidia(Model::Gb100 | Model::Gb110 | Model::Gr100) => Some(PCIE_CAP),
+            Profile::Nvidia(Model::Gh100 | Model::Gb202) => Some(GH100_PCIE_CAP),
+            _ => None,
+        };
+        if let Some(capability) = pcie_cap {
             config.bytes[6] |= 0x10; // PCI_STATUS_CAP_LIST.
-            config.bytes[0x34] = PCIE_CAP as u8;
-            // PCI Express capability for a version 2 endpoint.
-            config.bytes[PCIE_CAP..PCIE_CAP + 2].copy_from_slice(&[0x10, GR100_MSIX_CAP as u8]);
-            config.bytes[PCIE_CAP + 2] = 2;
+            config.bytes[0x34] = capability as u8;
+            config.bytes[capability] = 0x10; // PCI Express capability.
+            config.bytes[capability + 2] = 2; // Version 2 endpoint.
 
-            // The software endpoint uses one Gen1 lane.
-            config.bytes[PCIE_CAP + 0x0c] = 0x11; // Link Capabilities.
-            config.bytes[PCIE_CAP + 0x12] = 0x11; // Link Status.
-            config.bytes[PCIE_CAP + 0x2c] = 1 << 1; // Supported Link Speeds Vector.
-            config.add_msix(GR100_MSIX_CAP, 1, GR100_MSIX_TABLE, GR100_MSIX_PBA);
+            // Match the Gen1 link already reported by GSP-RM, with one lane.
+            const GEN1_X1: u8 = 0x11;
+            config.bytes[capability + 0x0c] = GEN1_X1; // Link Capabilities.
+            config.bytes[capability + 0x12] = GEN1_X1; // Link Status.
+            config.bytes[capability + 0x2c] = 1 << 1; // Supported Link Speeds.
+            if rubin {
+                config.bytes[capability + 1] = GR100_MSIX_CAP as u8;
+                config.add_msix(GR100_MSIX_CAP, 1, GR100_MSIX_TABLE, GR100_MSIX_PBA);
+            } else {
+                config.bytes[capability + 0x30] = 1; // Target Link Speed.
+            }
         }
 
         if matches!(profile, Profile::Ls10) {
@@ -593,8 +613,30 @@ impl ServerBackend for Device {
                     log::debug!("BAR2 read of {} bytes failed: {error}", data.len());
                 });
         }
-        // Dedicated FSP registers take precedence over the wide PRAMIN window.
+        // Dedicated BAR0 registers take precedence over the wide PRAMIN window.
         if region == 0 && data.len() == 4 && self.fsp.is_some() {
+            let pcie_register = offset.wrapping_sub(GH100_PCIE_CONFIG_MIRROR);
+            if matches!(self.profile, Profile::Nvidia(Model::Gh100 | Model::Gb202))
+                && matches!(
+                    pcie_register,
+                    GH100_LINK_CAPABILITIES | GH100_LINK_CONTROL_STATUS
+                )
+            {
+                return self.config.read(pcie_register, data);
+            }
+            if matches!(
+                (self.profile, offset),
+                (
+                    Profile::Nvidia(Model::Gh100 | Model::Gb202),
+                    ACCESS_COUNTER_BUFFER_SIZE
+                ) | (
+                    Profile::Nvidia(Model::Gb100 | Model::Gb110),
+                    ACCESS_COUNTER_BUFFER_SIZE | SECOND_ACCESS_COUNTER_BUFFER_SIZE
+                )
+            ) {
+                data.copy_from_slice(&ACCESS_COUNTER_ENTRIES.to_le_bytes());
+                return Ok(());
+            }
             if let Some(value) = self.software_interrupt.read(offset) {
                 data.copy_from_slice(&value.to_le_bytes());
                 return Ok(());

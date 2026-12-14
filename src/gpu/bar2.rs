@@ -38,7 +38,7 @@ pub(crate) struct Bar2 {
     fabric: Option<GpuEndpoint>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Address {
     Video(u64),
     Peer { id: u8, address: u64 },
@@ -60,7 +60,7 @@ impl Address {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct VirtualDirectory {
     address: Address,
     shift: u8,
@@ -147,6 +147,23 @@ impl Bar2 {
     pub(crate) fn write_root(&self, entry: u64) -> io::Result<()> {
         self.framebuffer
             .write_all_at(&entry.to_le_bytes(), self.model.usable_framebuffer_bytes())
+    }
+
+    pub(crate) fn directory_root_entry(
+        &self,
+        directory: VirtualDirectory,
+        dma: &DmaMappings,
+    ) -> io::Result<u64> {
+        self.read_entry(directory.address, dma)
+    }
+
+    pub(crate) fn write_directory_root_entry(
+        &self,
+        directory: VirtualDirectory,
+        entry: u64,
+        dma: &DmaMappings,
+    ) -> io::Result<()> {
+        self.write_accesses(vec![(directory.address, 8)], &entry.to_le_bytes(), dma)
     }
 
     pub(crate) fn read(&self, offset: u64, buffer: &mut [u8], dma: &DmaMappings) -> io::Result<()> {

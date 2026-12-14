@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use crate::dma::DmaMappings;
 use crate::fabric::GpuEndpoint;
-use crate::gpu::bar2::{Bar2, DIRECTORY_SHIFT, RPC_BAR_TYPE};
+use crate::gpu::bar2::{Bar2, VirtualDirectory, DIRECTORY_SHIFT, RPC_BAR_TYPE};
 use crate::gpu::Model;
 use crate::pci::PciIdentity;
 
@@ -49,6 +49,7 @@ const RPC_SIGNATURE: u32 = 0x4350_5256;
 const MAX_RPC_PAGES: usize = 16;
 const SET_GUEST_SYSTEM_INFO: u32 = 1;
 const FREE: u32 = 10;
+const DUP_OBJECT: u32 = 21;
 const UNLOADING_GUEST_DRIVER: u32 = 47;
 const GET_GSP_STATIC_INFO: u32 = 65;
 const UPDATE_BAR_PDE: u32 = 70;
@@ -312,14 +313,14 @@ impl Queues {
         slot: usize,
         command_read_index: usize,
         record: &[u8],
-        bar2_update: Option<(&Bar2, u64)>,
+        memory_update: Option<(&Bar2, MemoryUpdate)>,
     ) -> io::Result<usize> {
         if self.msgq.is_some() {
             return self.publish_msgq(
                 dma,
                 command_read_index as u32,
                 &msgq::rpc_frame(record),
-                bar2_update,
+                memory_update,
             );
         }
         let header = self.pages[self.status_page];
@@ -354,16 +355,12 @@ impl Queues {
         put_word(&mut tx, 24, RX_HEADER_OFFSET as u32);
         put_word(&mut tx, 28, PAGE as u32);
         put_word(&mut tx, RX_HEADER_OFFSET, command_read_index as u32);
-        let previous_root = if let Some((bar2, entry)) = bar2_update {
-            let previous = bar2.root()?;
-            bar2.write_root(entry)?;
-            Some((bar2, previous))
-        } else {
-            None
-        };
+        let rollback = memory_update
+            .map(|(bar2, update)| update.apply(bar2, dma).map(|previous| (bar2, previous)))
+            .transpose()?;
         if let Err(error) = dma.write_all(header, &tx) {
-            if let Some((bar2, previous)) = previous_root {
-                bar2.write_root(previous)?;
+            if let Some((bar2, previous)) = rollback {
+                previous.apply(bar2, dma)?;
             }
             return Err(error);
         }
@@ -374,7 +371,7 @@ impl Queues {
         dma: &DmaMappings,
         consumed: u32,
         record: &[u8],
-        bar2_update: Option<(&Bar2, u64)>,
+        memory_update: Option<(&Bar2, MemoryUpdate)>,
     ) -> io::Result<usize> {
         let registers = self.msgq.as_ref().unwrap();
         let entries = self.status_entries();
@@ -391,13 +388,35 @@ impl Queues {
             let slot = start.wrapping_add(i as u32) as usize % entries.len();
             dma.write_all(entries[slot], page)?;
         }
-        if let Some((bar2, entry)) = bar2_update {
-            bar2.write_root(entry)?;
+        if let Some((bar2, update)) = memory_update {
+            update.apply(bar2, dma)?;
         }
         let registers = self.msgq.as_mut().unwrap();
         registers.command_tail = consumed;
         registers.status_head = start.wrapping_add(pages as u32);
         Ok(registers.status_head as usize)
+    }
+}
+
+enum MemoryUpdate {
+    Bar2Root(u64),
+    DirectoryRoot(VirtualDirectory, u64),
+}
+
+impl MemoryUpdate {
+    fn apply(self, bar2: &Bar2, dma: &DmaMappings) -> io::Result<Self> {
+        match self {
+            Self::Bar2Root(entry) => {
+                let previous = bar2.root()?;
+                bar2.write_root(entry)?;
+                Ok(Self::Bar2Root(previous))
+            }
+            Self::DirectoryRoot(directory, entry) => {
+                let previous = bar2.directory_root_entry(directory, dma)?;
+                bar2.write_directory_root_entry(directory, entry, dma)?;
+                Ok(Self::DirectoryRoot(directory, previous))
+            }
+        }
     }
 }
 
@@ -675,17 +694,21 @@ impl Gsp {
             };
             let function = rpc.function();
             let rpc_sequence = word(&rpc.data, RPC_SEQUENCE);
+            let context_control = (function == GSP_RM_CONTROL && self.controls.has_uvm())
+                .then(|| rm_control::context_control_clients(&rpc))
+                .flatten();
             let client_handle = match function {
-                GSP_RM_ALLOC | GSP_RM_CONTROL | ALLOC_MEMORY | FREE => {
+                GSP_RM_ALLOC | GSP_RM_CONTROL | ALLOC_MEMORY | FREE | DUP_OBJECT => {
                     rpc.payload().get(..4).map(|handle| word(handle, 0))
                 }
                 _ => None,
             };
+            let client_handle = context_control.map(|(_, owner)| owner).or(client_handle);
             let previous_root =
                 client_handle.and_then(|handle| self.root_clients.get(&handle).cloned());
             let mut root_client = previous_root.clone();
             let mut controls = self.controls.clone();
-            let mut bar2_update = None;
+            let mut memory_update = None;
             let mut unload = false;
             let (reply, result) = match function {
                 SET_GUEST_SYSTEM_INFO => rpc.guest_system_info_reply(self.status_sequence),
@@ -706,12 +729,39 @@ impl Gsp {
                     let result = self.bar2_entry(rpc.payload(), dma);
                     let status = match result {
                         Ok(entry) => {
-                            bar2_update = Some((&self.bar2, entry));
+                            memory_update = Some((&self.bar2, MemoryUpdate::Bar2Root(entry)));
                             NV_OK
                         }
                         Err(status) => status,
                     };
                     (rpc.reply(&[], status, self.status_sequence), status)
+                }
+                GSP_RM_CONTROL if context_control.is_some() => {
+                    let (requester, _) = context_control.unwrap();
+                    rm_control::context_control_reply(
+                        &rpc,
+                        self.root_clients.get(&requester),
+                        root_client.as_mut(),
+                        self.status_sequence,
+                    )
+                }
+                GSP_RM_CONTROL
+                    if self.controls.has_uvm() && rm_control::is_page_directory_control(&rpc) =>
+                {
+                    let (reply, status, update) = rm_control::page_directory_reply(
+                        &rpc,
+                        &self.bar2,
+                        dma,
+                        &mut root_client,
+                        self.model,
+                        self.status_sequence,
+                    );
+                    if status == NV_OK {
+                        memory_update = update.map(|update| (&self.bar2, update));
+                    } else {
+                        root_client = previous_root.clone();
+                    }
+                    (reply, status)
                 }
                 GSP_RM_CONTROL => {
                     let Some(response) = rm_control::reply(
@@ -738,6 +788,7 @@ impl Gsp {
                     let Some((reply, status, client)) = rm_alloc::reply(
                         &rpc,
                         previous_root.clone(),
+                        &self.root_clients,
                         dma,
                         self.model,
                         self.status_sequence,
@@ -768,6 +819,14 @@ impl Gsp {
                         (reply, status)
                     }
                 }
+                DUP_OBJECT if self.controls.has_uvm() => rm_alloc::duplicate_object(
+                    &rpc,
+                    &mut root_client,
+                    rpc.payload()
+                        .get(12..16)
+                        .and_then(|handle| self.root_clients.get(&word(handle, 0))),
+                    self.status_sequence,
+                ),
                 FREE => rm_alloc::free(&rpc, &mut root_client, self.status_sequence),
                 UNLOADING_GUEST_DRIVER => {
                     let params = rpc.payload();
@@ -779,13 +838,14 @@ impl Gsp {
                         NV_ERR_NOT_SUPPORTED
                     } else {
                         unload = true;
-                        bar2_update = Some((&self.bar2, 0));
+                        memory_update = Some((&self.bar2, MemoryUpdate::Bar2Root(0)));
                         NV_OK
                     };
                     (rpc.reply(&[], status, self.status_sequence), status)
                 }
                 _ => {
                     log::debug!("GSP awaiting handler for RPC {function}, sequence {rpc_sequence}");
+
                     return Ok(());
                 }
             };
@@ -799,10 +859,17 @@ impl Gsp {
                 self.status_write_index,
                 next_command,
                 &reply,
-                bar2_update,
+                memory_update,
             )?;
             if let Some(handle) = client_handle.filter(|_| root_client != previous_root) {
                 if let Some(root) = root_client {
+                    if function == GSP_RM_CONTROL && self.controls.has_uvm() {
+                        for (&other, alias) in &mut self.root_clients {
+                            if other != handle {
+                                alias.update_vaspace_aliases(&root);
+                            }
+                        }
+                    }
                     self.root_clients.insert(handle, root);
                 } else {
                     self.root_clients.remove(&handle);

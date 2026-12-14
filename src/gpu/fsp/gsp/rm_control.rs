@@ -2,8 +2,11 @@
 
 use crate::dma::DmaMappings;
 use crate::fabric::GpuEndpoint;
+use crate::gpu::bar2::{Bar2, VirtualDirectory};
 use crate::gpu::Model;
-use crate::pci::{nvidia_bar_sizes, PciIdentity, NVIDIA_BAR0_SIZE, PCI_REVISION_ID};
+use crate::pci::{
+    nvidia_bar_sizes, PciIdentity, ACCESS_COUNTER_ENTRIES, NVIDIA_BAR0_SIZE, PCI_REVISION_ID,
+};
 
 use super::copy_channel;
 use super::global_va::{self, GlobalDirectory};
@@ -13,11 +16,13 @@ use super::rm_alloc::{
     PROMOTE_CONTEXT_PARAMS_SIZE, SUBCONTEXT_COUNT,
 };
 use super::{
-    double_word, put_word, word, Rpc, INTERNAL_CLIENT, INTERNAL_DEVICE, INTERNAL_SUBDEVICE,
-    NV_ERR_INVALID_ADDRESS, NV_ERR_INVALID_ARGUMENT, NV_ERR_INVALID_CLIENT, NV_ERR_INVALID_DATA,
-    NV_ERR_INVALID_OBJECT_HANDLE, NV_ERR_NOT_SUPPORTED, NV_OK, PAGE, RPC_SEQUENCE,
+    double_word, put_word, word, MemoryUpdate, Rpc, INTERNAL_CLIENT, INTERNAL_DEVICE,
+    INTERNAL_SUBDEVICE, NV_ERR_INVALID_ADDRESS, NV_ERR_INVALID_ARGUMENT, NV_ERR_INVALID_CLIENT,
+    NV_ERR_INVALID_DATA, NV_ERR_INVALID_OBJECT_HANDLE, NV_ERR_INVALID_STATE, NV_ERR_NOT_SUPPORTED,
+    NV_OK, PAGE, RPC_SEQUENCE,
 };
 
+const CE_GET_PHYSICAL_CAPS: u32 = 0x2080_2a07;
 const CE_GET_ALL_PHYSICAL_CAPS: u32 = 0x2080_2a0b;
 const CE_CAPS_TABLE_SIZE: usize = 64 * 2;
 const CE_ALL_CAPS_SIZE: usize = CE_CAPS_TABLE_SIZE + 8;
@@ -27,6 +32,7 @@ const CE_CAP_SYSMEM_READ: u8 = 1 << 2;
 const CE_CAP_SYSMEM_WRITE: u8 = 1 << 3;
 const CE_CAP_NVLINK_P2P: u8 = 1 << 4;
 const CE_CAP_SYSMEM: u8 = 1 << 5;
+const CE_CAP_P2P: u8 = 1 << 6;
 // R580 clock and performance queries in the 0x90 and 0xa0 categories
 // identified by ctrl2080base.h.
 const CLK_DOMAIN_SELECT: u32 = 0x2080_9001;
@@ -75,6 +81,8 @@ const GPU_LEGACY_FEATURE_QUERY: u32 = 0x2080_8159;
 const GPU_LEGACY_FEATURE_QUERY_SIZE: usize = 332;
 const GSP_GET_FEATURES: u32 = 0x2080_3601;
 const GSP_FEATURES_SIZE: usize = 72;
+// ctrl2080gsp.h defines bit 0 as the GSP's UVM capability.
+const GSP_FEATURE_UVM: u32 = 1;
 const GPU_GET_INFO_V2: u32 = 0x2080_0102;
 const BIOS_GET_INFO_V2: u32 = 0x2080_0810;
 const BIOS_INFO_V2_SIZE: usize = 4 + 15 * 8;
@@ -105,6 +113,12 @@ const FIFO_GET_DEVICE_INFO_TABLE: u32 = 0x2080_1112;
 const FIFO_GET_NUM_CHANNELS: u32 = 0x2080_0a61;
 const INTR_GET_KERNEL_TABLE: u32 = 0x2080_0a5c;
 const UVM_GET_ACCESS_COUNTER_BUFFER_ENABLED: u32 = 0x2080_0a0f;
+const UVM_REGISTER_ACCESS_COUNTER_BUFFER: u32 = 0x2080_0a1d;
+const UVM_UNREGISTER_ACCESS_COUNTER_BUFFER: u32 = 0x2080_0a1e;
+const UVM_REGISTER_ACCESS_COUNTER_BUFFER_SIZE: usize = 8 + 64 * size_of::<u64>();
+// dev_access_counter.h defines a 32-byte notification entry.
+const ACCESS_COUNTER_BYTES: usize = ACCESS_COUNTER_ENTRIES as usize * 32;
+const ACCESS_COUNTER_PAGES: usize = ACCESS_COUNTER_BYTES / PAGE;
 const MEMSYS_GET_STATIC_CONFIG: u32 = 0x2080_0a1c;
 const GET_PCIE_P2P_CAPS: u32 = 0x2080_0ab8;
 const BUS_GET_PCI_BAR_INFO: u32 = 0x2080_1803;
@@ -134,11 +148,16 @@ const USER_SHARED_DATA_SET_DATA_POLL: u32 = 0x2080_0aff;
 const MC_SERVICE_INTERRUPTS: u32 = 0x2080_1702;
 const EVENT_SET_NOTIFICATION: u32 = 0x2080_0301;
 const GMMU_GET_STATIC_INFO: u32 = 0x2080_0a59;
+const GMMU_REGISTER_FAULT_BUFFER: u32 = 0x2080_0a9b;
+const GMMU_UNREGISTER_FAULT_BUFFER: u32 = 0x2080_0a9c;
+const GMMU_REGISTER_SHADOW_FAULT_BUFFER: u32 = 0x2080_0a9d;
+const GMMU_UNREGISTER_SHADOW_FAULT_BUFFER: u32 = 0x2080_0a9e;
 const MEMSYS_L2_INVALIDATE_EVICT: u32 = 0x2080_0a6c;
 const BUS_FLUSH_WITH_SYSMEMBAR: u32 = 0x2080_0a70;
 const PERF_GPU_BOOST_SYNC_GET_INFO: u32 = 0x2080_0a80;
 const GR_GET_FECS_TRACE_HW_ENABLE: u32 = 0x2080_0a38;
 const CHANNEL_SCHEDULE: u32 = 0xa06f_0103;
+const CHANNEL_STOP: u32 = 0xa06f_0112;
 const GROUP_SCHEDULE: u32 = 0xa06c_0101;
 const GROUP_SET_TIMESLICE: u32 = 0xa06c_0103;
 const GROUP_GET_TIMESLICE: u32 = 0xa06c_0104;
@@ -169,8 +188,11 @@ const GR_TPC_COUNTS: usize = GR_TPC_MASKS + GR_STATIC_MAX_GPCS * 4;
 const GR_GET_GLOBAL_SM_ORDER: u32 = 0x2080_0a22;
 const GR_GET_CONTEXT_BUFFERS_INFO: u32 = 0x2080_0a32;
 const GPU_PROMOTE_CONTEXT: u32 = 0x2080_012b;
+const GPU_EVICT_CONTEXT: u32 = 0x2080_012c;
+const EVICT_CONTEXT_PARAMS_SIZE: usize = 20;
 const GR_CONTEXT_BUFFER_RECORD_SIZE: usize = 8;
 const GR_CONTEXT_MAIN: usize = 0;
+const GR_CONTEXT_PM: usize = 9;
 const GR_CONTEXT_PATCH: usize = 0x10;
 const GR_STATIC_SM_RECORD_SIZE: usize = 18;
 const GR_STATIC_LOCAL_SM_ID: usize = 4;
@@ -188,6 +210,10 @@ const CCU_GET_SAMPLE_INFO: u32 = 0x2080_0ab2;
 const CCU_MAP: u32 = 0x2080_0ab3;
 const CCU_UNMAP: u32 = 0x2080_0ab4;
 const GPU_GET_VMMU_SEGMENT_SIZE: u32 = 0x2080_017e;
+const LOG_OOB_XID: u32 = 0x2080_0a56;
+const OOB_XID_SIZE: usize = 92;
+const OOB_XID_LENGTH: usize = 88;
+const OOB_XID_MESSAGE_SIZE: usize = 81;
 const GMMU_COPY_RESERVED_GLOBAL_VA: u32 = 0x2080_0a9f;
 const VASPACE_COPY_RESERVED_PDES: u32 = 0x90f1_0106;
 
@@ -291,6 +317,12 @@ const NOTIFICATION_INFO_END: usize = 18;
 // ctrl2080internal.h defines two pairs of fault buffer and shadow metadata sizes.
 const GMMU_STATIC_INFO_SIZE: usize = 16;
 const NON_REPLAYABLE_FAULT_BUFFER_SIZE: usize = 8;
+// ctrl2080internal.h aligns the array of 256 replayable fault pages to eight bytes.
+const GMMU_FAULT_PAGE_OFFSET: usize = 16;
+const GMMU_REGISTER_FAULT_BUFFER_SIZE: usize = GMMU_FAULT_PAGE_OFFSET + 256 * size_of::<u64>();
+const GMMU_SHADOW_FAULT_BUFFER_TYPE: usize = GMMU_FAULT_PAGE_OFFSET + 3000 * size_of::<u64>();
+const GMMU_SHADOW_FAULT_BUFFER_SHARED_MEMORY: usize = GMMU_SHADOW_FAULT_BUFFER_TYPE + 8;
+const GMMU_REGISTER_SHADOW_FAULT_BUFFER_SIZE: usize = GMMU_SHADOW_FAULT_BUFFER_SHARED_MEMORY + 8;
 // ctrl2080internal.h defines one flag word with six valid action bits.
 const L2_INVALIDATE_EVICT_PARAMS_SIZE: usize = 4;
 const L2_INVALIDATE_EVICT_FLAGS: u32 = 0x3f;
@@ -337,11 +369,37 @@ pub(super) struct State {
     fla_binding: Option<(u64, u32)>,
     fabric_address: Option<u64>,
     global_directory: Option<GlobalDirectory>,
+    replayable_fault_page: Option<u64>,
+    shadow_fault_buffers: [Option<(u64, u64)>; 2],
+    access_counter_buffers: [Option<[u64; ACCESS_COUNTER_PAGES]>; 2],
 }
 
 impl State {
+    pub(super) fn has_uvm(&self) -> bool {
+        matches!(
+            self.model,
+            Model::Gh100 | Model::Gb100 | Model::Gb110 | Model::Gb202
+        ) && self.fabric_endpoint.is_none()
+    }
+
     fn has_nvlink_copy_engine(&self) -> bool {
         matches!(self.model, Model::Gb100 | Model::Gb110) && self.fabric_endpoint.is_some()
+    }
+
+    fn standalone_copy_capabilities(&self) -> u8 {
+        let mut capabilities = 0;
+        if self.model == Model::Gb202 || self.has_uvm() {
+            // CE4 transfers between framebuffer and guest system memory.
+            capabilities |= CE_CAP_SYSMEM | CE_CAP_SYSMEM_READ | CE_CAP_SYSMEM_WRITE;
+        }
+        if self.has_uvm() {
+            // The CE can also address peer mappings if provided by the topology.
+            capabilities |= CE_CAP_P2P;
+        }
+        if self.has_nvlink_copy_engine() {
+            capabilities |= CE_CAP_NVLINK_P2P;
+        }
+        capabilities
     }
 
     pub(super) fn active_peer_ids(&self) -> u32 {
@@ -366,6 +424,9 @@ impl State {
             fla_binding: None,
             fabric_address: None,
             global_directory: None,
+            replayable_fault_page: None,
+            shadow_fault_buffers: [None; 2],
+            access_counter_buffers: [None; 2],
         }
     }
 
@@ -430,6 +491,153 @@ pub(super) fn request_length(payload: &[u8]) -> Option<usize> {
     HEADER_SIZE.checked_add(word(header, PARAMS_SIZE) as usize)
 }
 
+// NV0080_CTRL_DMA_SET_PAGE_DIRECTORY and UNSET_PAGE_DIRECTORY.
+const SET_PAGE_DIRECTORY: u32 = 0x0080_1813;
+const UNSET_PAGE_DIRECTORY: u32 = 0x0080_1814;
+
+pub(super) fn is_page_directory_control(rpc: &Rpc) -> bool {
+    rpc.payload().get(..HEADER_SIZE).is_some_and(|header| {
+        matches!(
+            word(header, COMMAND),
+            SET_PAGE_DIRECTORY | UNSET_PAGE_DIRECTORY
+        )
+    })
+}
+
+pub(super) fn page_directory_reply(
+    rpc: &Rpc,
+    bar2: &Bar2,
+    dma: &DmaMappings,
+    root_client: &mut Option<RootClient>,
+    model: Model,
+    sequence: u32,
+) -> (Vec<u8>, u32, Option<MemoryUpdate>) {
+    let (header, params) = rpc.payload().split_at(HEADER_SIZE);
+    let set = word(header, COMMAND) == SET_PAGE_DIRECTORY;
+    let length = if set { 32 } else { 8 };
+    let result = (|| {
+        if params.len() != length
+            || word(header, PARAMS_SIZE) as usize != length
+            || word(header, RPC_FLAGS) & RPC_FLAGS_SERIALIZED != 0
+        {
+            return Err(NV_ERR_INVALID_DATA);
+        }
+        let root = root_client
+            .as_mut()
+            .filter(|root| root.handle == word(header, 0))
+            .ok_or(NV_ERR_INVALID_CLIENT)?;
+        if !set {
+            if word(params, 4) > 1 {
+                return Err(NV_ERR_INVALID_ARGUMENT);
+            }
+            root.replace_uvm_directory(word(header, 4), word(params, 0), None)?;
+            return Ok(None);
+        }
+
+        let address = double_word(params, 0);
+        let flags = word(params, 12);
+        let aperture = flags & 3;
+        if word(params, 8) != 2
+            || !matches!(aperture, 0..=2)
+            || flags & !7 != 1 << 3
+            || !address.is_multiple_of(PAGE as u64)
+            || word(params, 20) != 0
+            || word(params, 24) > 1
+        {
+            return Err(NV_ERR_INVALID_ARGUMENT);
+        }
+        if aperture == 0 {
+            Bar2::check_clear_range(model, address, 16).map_err(|_| NV_ERR_INVALID_ADDRESS)?;
+        } else {
+            dma.check_read(address, 16)
+                .map_err(|_| NV_ERR_INVALID_ADDRESS)?;
+            dma.check_write(address, 16)
+                .map_err(|_| NV_ERR_INVALID_ADDRESS)?;
+        }
+
+        let directory = VirtualDirectory::new(address, aperture != 0, 56);
+        let previous =
+            root.replace_uvm_directory(word(header, 4), word(params, 16), Some(directory))?;
+        // On Hopper and Blackwell, the RM-managed half of the VA space is
+        // the first entry of the top-level directory. Keep all lower-level
+        // tables and leave the UVM-owned entry untouched.
+        previous
+            .filter(|old| *old != directory)
+            .map(|old| {
+                bar2.directory_root_entry(old, dma)
+                    .map(|entry| MemoryUpdate::DirectoryRoot(directory, entry))
+            })
+            .transpose()
+            .map_err(|_| NV_ERR_INVALID_ADDRESS)
+    })();
+
+    let (status, update) = match result {
+        Ok(update) => (NV_OK, update),
+        Err(status) => (status, None),
+    };
+    let mut response = vec![0; HEADER_SIZE + length];
+    response[..32].copy_from_slice(&header[..32]);
+    put_word(&mut response, CONTROL_STATUS, status);
+    if status == NV_OK {
+        response[HEADER_SIZE..].copy_from_slice(params);
+    }
+    (rpc.reply(&response, NV_OK, sequence), status, update)
+}
+
+pub(super) fn context_control_clients(rpc: &Rpc) -> Option<(u32, u32)> {
+    let (header, params) = rpc.payload().split_at_checked(HEADER_SIZE)?;
+    let source = word(header, 0);
+    let length = match word(header, COMMAND) {
+        GPU_PROMOTE_CONTEXT => PROMOTE_CONTEXT_PARAMS_SIZE,
+        GPU_EVICT_CONTEXT => EVICT_CONTEXT_PARAMS_SIZE,
+        _ => return None,
+    };
+    if params.len() != length {
+        return None;
+    }
+    let channel_owner = word(params, 12);
+    (source != channel_owner).then_some((source, channel_owner))
+}
+
+pub(super) fn context_control_reply(
+    rpc: &Rpc,
+    requester: Option<&RootClient>,
+    channel_owner: Option<&mut RootClient>,
+    sequence: u32,
+) -> (Vec<u8>, u32) {
+    let (header, params) = rpc.payload().split_at(HEADER_SIZE);
+    let result = (|| {
+        if word(header, PARAMS_SIZE) as usize != params.len()
+            || word(header, RPC_FLAGS) & RPC_FLAGS_SERIALIZED != 0
+        {
+            return Err(NV_ERR_INVALID_DATA);
+        }
+        let requester = requester.ok_or(NV_ERR_INVALID_CLIENT)?;
+        if !requester.has_subdevice(word(header, 4)) {
+            return Err(NV_ERR_INVALID_OBJECT_HANDLE);
+        }
+        let generation = requester
+            .retained_channel_generation(word(params, 12), word(params, 16))
+            .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
+        let owner = channel_owner.ok_or(NV_ERR_INVALID_CLIENT)?;
+        match word(header, COMMAND) {
+            GPU_PROMOTE_CONTEXT => owner.bind_graphics_context(params, generation),
+            GPU_EVICT_CONTEXT if word(params, 4) == requester.handle => {
+                owner.evict_graphics_context(params, generation)
+            }
+            _ => Err(NV_ERR_INVALID_ARGUMENT),
+        }
+    })();
+    let status = result.err().unwrap_or(NV_OK);
+    if status != NV_OK {
+        log::debug!("GSP rejected UVM graphics context control, status {status:#x}");
+    }
+    let mut response = vec![0; HEADER_SIZE + params.len()];
+    response[..32].copy_from_slice(&header[..32]);
+    put_word(&mut response, CONTROL_STATUS, status);
+    (rpc.reply(&response, NV_OK, sequence), status)
+}
+
 pub(super) fn reply(
     rpc: &Rpc,
     pci: PciIdentity,
@@ -472,6 +680,7 @@ pub(super) fn reply(
         GPU_GET_INFO_V2 if state.model == Model::Gr100 => R620_GPU_INFO_V2_SIZE,
         GPU_GET_INFO_V2 if state.model.has_compute_channels() => GPU_INFO_V2_SIZE,
         BIOS_GET_INFO_V2 if state.model == Model::Gr100 => BIOS_INFO_V2_SIZE,
+        CE_GET_PHYSICAL_CAPS => 8,
         CE_GET_ALL_PHYSICAL_CAPS if state.model.has_compute_channels() => CE_ALL_CAPS_SIZE,
         GRMGR_GET_GR_FS_INFO if state.model.has_compute_channels() => GR_FS_INFO_SIZE,
         GRMGR_GET_SKYLINE_INFO if state.model == Model::Gr100 => GRMGR_SKYLINE_INFO_SIZE,
@@ -497,6 +706,8 @@ pub(super) fn reply(
         INTR_GET_KERNEL_TABLE => KERNEL_INTERRUPT_TABLE_SIZE,
         nvlink::GET_DEVICE_INFO if state.model == Model::Gr100 => 2136,
         UVM_GET_ACCESS_COUNTER_BUFFER_ENABLED if state.model == Model::Gr100 => 1,
+        UVM_REGISTER_ACCESS_COUNTER_BUFFER => UVM_REGISTER_ACCESS_COUNTER_BUFFER_SIZE,
+        UVM_UNREGISTER_ACCESS_COUNTER_BUFFER => size_of::<u32>(),
         MEMSYS_GET_STATIC_CONFIG => MEMSYS_STATIC_CONFIG_SIZE,
         BUS_GET_PCI_BAR_INFO => PCI_BAR_INFO_SIZE,
         BUS_GET_INFO_V2 if state.model.has_compute_channels() => BUS_INFO_V2_SIZE,
@@ -530,6 +741,7 @@ pub(super) fn reply(
         EVENT_SET_NOTIFICATION => EVENT_NOTIFICATION_PARAMS_SIZE,
         MC_SERVICE_INTERRUPTS if state.model.has_compute_channels() => 4,
         CHANNEL_SCHEDULE | GROUP_SCHEDULE => 3,
+        CHANNEL_STOP if state.has_uvm() => 1,
         GROUP_SET_TIMESLICE | GROUP_GET_TIMESLICE if state.model.has_compute_channels() => {
             size_of::<u64>()
         }
@@ -538,6 +750,10 @@ pub(super) fn reply(
         DEBUG_CLEAR_ALL_SM_ERROR_STATES if state.model.has_compute_channels() => 8,
         CHANNEL_WORK_SUBMIT_TOKEN => 4,
         GMMU_GET_STATIC_INFO => GMMU_STATIC_INFO_SIZE,
+        GMMU_REGISTER_FAULT_BUFFER => GMMU_REGISTER_FAULT_BUFFER_SIZE,
+        GMMU_UNREGISTER_FAULT_BUFFER => 0,
+        GMMU_REGISTER_SHADOW_FAULT_BUFFER => GMMU_REGISTER_SHADOW_FAULT_BUFFER_SIZE,
+        GMMU_UNREGISTER_SHADOW_FAULT_BUFFER => size_of::<u32>(),
         MEMSYS_L2_INVALIDATE_EVICT => L2_INVALIDATE_EVICT_PARAMS_SIZE,
         BUS_FLUSH_WITH_SYSMEMBAR | NVLINK_ENABLE_COMPUTE_PEER => 0,
         PERF_GPU_BOOST_SYNC_GET_INFO => GPU_BOOST_SYNC_INFO_SIZE,
@@ -546,6 +762,7 @@ pub(super) fn reply(
         CCU_MAP => CCU_MAP_SIZE,
         CCU_UNMAP => CCU_UNMAP_SIZE,
         GPU_GET_VMMU_SEGMENT_SIZE => VMMU_SEGMENT_SIZE_PARAMS_SIZE,
+        LOG_OOB_XID if state.has_uvm() => OOB_XID_SIZE,
         GMMU_COPY_RESERVED_GLOBAL_VA | VASPACE_COPY_RESERVED_PDES => global_va::PARAMS_SIZE,
         _ => {
             if let Some(size) = nvlink_size.or(graphics_query.map(|(size, _)| size)) {
@@ -603,7 +820,7 @@ pub(super) fn reply(
             Some(_) => NV_OK,
         }
     } else if matches!(command, CE_GET_PCE_MASK | CE_GET_LCE_SHIM_INFO)
-        && state.model == Model::Gr100
+        && state.model.has_compute_channels()
         && word(header, 0) != INTERNAL_CLIENT
     {
         match root_client
@@ -629,6 +846,8 @@ pub(super) fn reply(
             | GRMGR_GET_GR_FS_INFO
             | GPU_QUERY_ECC_STATUS
             | UVM_GET_ACCESS_COUNTER_BUFFER_ENABLED
+            | UVM_REGISTER_ACCESS_COUNTER_BUFFER
+            | UVM_UNREGISTER_ACCESS_COUNTER_BUFFER
             | CLK_DOMAIN_MASK
             | CLK_DOMAIN_DATA
             | CLK_DOMAIN_SELECT
@@ -658,6 +877,38 @@ pub(super) fn reply(
                 GRMGR_GET_GR_FS_INFO => {
                     let count = word(request_params, 0) & 0xffff;
                     if (1..=GR_FS_QUERY_COUNT as u32).contains(&count) {
+                        NV_OK
+                    } else {
+                        NV_ERR_INVALID_ARGUMENT
+                    }
+                }
+                UVM_REGISTER_ACCESS_COUNTER_BUFFER => {
+                    let index = word(request_params, 0) as usize;
+                    match state.access_counter_buffers.get_mut(index) {
+                        Some(slot) if word(request_params, 4) as usize == ACCESS_COUNTER_BYTES => {
+                            let pages =
+                                std::array::from_fn(|i| double_word(request_params, 8 + i * 8));
+                            if pages.iter().any(|&page| {
+                                !page.is_multiple_of(PAGE as u64)
+                                    || dma.check_write(page, PAGE).is_err()
+                            }) {
+                                NV_ERR_INVALID_ADDRESS
+                            } else if slot.is_some_and(|registered| registered != pages) {
+                                NV_ERR_INVALID_STATE
+                            } else {
+                                *slot = Some(pages);
+                                NV_OK
+                            }
+                        }
+                        _ => NV_ERR_INVALID_ARGUMENT,
+                    }
+                }
+                UVM_UNREGISTER_ACCESS_COUNTER_BUFFER => {
+                    if let Some(slot) = state
+                        .access_counter_buffers
+                        .get_mut(word(request_params, 0) as usize)
+                    {
+                        *slot = None;
                         NV_OK
                     } else {
                         NV_ERR_INVALID_ARGUMENT
@@ -743,19 +994,25 @@ pub(super) fn reply(
                 Some(_) => NV_OK,
             },
         }
-    } else if matches!(command, CHANNEL_SCHEDULE | CHANNEL_WORK_SUBMIT_TOKEN) {
+    } else if matches!(
+        command,
+        CHANNEL_SCHEDULE | CHANNEL_WORK_SUBMIT_TOKEN | CHANNEL_STOP
+    ) {
         let result = root_client
             .as_mut()
             .filter(|root| root.handle == word(header, 0))
             .ok_or(NV_ERR_INVALID_CLIENT)
             .and_then(|root| {
                 let channel = root.channel_mut(word(header, 4))?;
-                if command == CHANNEL_SCHEDULE {
-                    match request_params {
-                        [0, 0, 0] => channel.enabled = false,
-                        [1, 0, 0] if channel.object.is_some() => channel.enabled = true,
-                        _ => return Err(NV_ERR_INVALID_ARGUMENT),
+                match (command, request_params) {
+                    (CHANNEL_WORK_SUBMIT_TOKEN, _) => (),
+                    (CHANNEL_SCHEDULE, [0, 0, 0]) | (CHANNEL_STOP, [0 | 1]) => {
+                        channel.enabled = false
                     }
+                    (CHANNEL_SCHEDULE, [1, 0, 0]) if channel.object.is_some() => {
+                        channel.enabled = true
+                    }
+                    _ => return Err(NV_ERR_INVALID_ARGUMENT),
                 }
                 Ok(())
             });
@@ -879,6 +1136,16 @@ pub(super) fn reply(
                 root.set_group_fault_buffers(word(header, 4), request_params, dma, state.model)
             });
         result.err().unwrap_or(NV_OK)
+    } else if command == LOG_OOB_XID {
+        let length = word(request_params, OOB_XID_LENGTH) as usize;
+        if (word(header, 0), word(header, 4)) != (INTERNAL_CLIENT, INTERNAL_SUBDEVICE) {
+            NV_ERR_INVALID_OBJECT_HANDLE
+        } else if length >= OOB_XID_MESSAGE_SIZE || request_params[4 + length] != 0 {
+            NV_ERR_INVALID_ARGUMENT
+        } else {
+            log::debug!("Guest driver reported GPU Xid {}", word(request_params, 0));
+            NV_OK
+        }
     } else if command == VASPACE_COPY_RESERVED_PDES {
         let result = root_client
             .as_mut()
@@ -952,7 +1219,7 @@ pub(super) fn reply(
             FLA_BIND_INSTANCE_BLOCK => state.bind_fla(request_params, dma),
             NVLINK_FABRIC_ADDRESS => state.program_fabric_address(request_params),
             FIFO_GET_DEVICE_INFO_TABLE => fifo_device_info_status(word(request_params, 0)),
-            CE_GET_PCE_MASK
+            CE_GET_PCE_MASK | CE_GET_PHYSICAL_CAPS
                 if word(request_params, 0) != COPY_ENGINE_TYPE
                     && !(state.model.has_compute_channels()
                         && word(request_params, 0) == copy_channel::GRAPHICS_COPY_ENGINE_TYPE) =>
@@ -979,6 +1246,68 @@ pub(super) fn reply(
             }
             BUS_GET_INFO_V2 => bus_info_status(request_params),
             INIT_USER_SHARED_DATA => user_shared_data_status(request_params, dma),
+            GMMU_REGISTER_FAULT_BUFFER => {
+                let page = double_word(request_params, GMMU_FAULT_PAGE_OFFSET);
+                // CPU-RM allocates the single page advertised by GMMU_GET_STATIC_INFO.
+                if word(request_params, 8) != PAGE as u32 || !page.is_multiple_of(PAGE as u64) {
+                    NV_ERR_INVALID_ARGUMENT
+                } else if dma.check_write(page, PAGE).is_err() {
+                    NV_ERR_INVALID_ADDRESS
+                } else if state
+                    .replayable_fault_page
+                    .is_some_and(|registered| registered != page)
+                {
+                    NV_ERR_INVALID_STATE
+                } else {
+                    state.replayable_fault_page = Some(page);
+                    NV_OK
+                }
+            }
+            GMMU_UNREGISTER_FAULT_BUFFER => {
+                state.replayable_fault_page = None;
+                NV_OK
+            }
+            GMMU_REGISTER_SHADOW_FAULT_BUFFER => {
+                let queue = double_word(request_params, 0);
+                let page = double_word(request_params, GMMU_FAULT_PAGE_OFFSET);
+                let index = word(request_params, GMMU_SHADOW_FAULT_BUFFER_TYPE) as usize;
+                match state.shadow_fault_buffers.get_mut(index) {
+                    Some(_)
+                        if word(request_params, 8) != PAGE as u32
+                            || word(request_params, 12) != 0
+                            || double_word(
+                                request_params,
+                                GMMU_SHADOW_FAULT_BUFFER_SHARED_MEMORY,
+                            ) != 0
+                            || !page.is_multiple_of(PAGE as u64) =>
+                    {
+                        NV_ERR_INVALID_ARGUMENT
+                    }
+                    Some(_)
+                        if dma.check_write(queue, PAGE).is_err()
+                            || dma.check_write(page, PAGE).is_err() =>
+                    {
+                        NV_ERR_INVALID_ADDRESS
+                    }
+                    Some(slot) if slot.is_none_or(|registered| registered == (queue, page)) => {
+                        *slot = Some((queue, page));
+                        NV_OK
+                    }
+                    Some(_) => NV_ERR_INVALID_STATE,
+                    None => NV_ERR_INVALID_ARGUMENT,
+                }
+            }
+            GMMU_UNREGISTER_SHADOW_FAULT_BUFFER => {
+                if let Some(slot) = state
+                    .shadow_fault_buffers
+                    .get_mut(word(request_params, 0) as usize)
+                {
+                    *slot = None;
+                    NV_OK
+                } else {
+                    NV_ERR_INVALID_ARGUMENT
+                }
+            }
             CCU_MAP => ccu_map_status(request_params, &mut state.ccu_buffer, dma),
             CCU_UNMAP => match request_params {
                 [1, 0 | 1] => {
@@ -1092,7 +1421,8 @@ pub(super) fn reply(
                 }
             }
             GSP_GET_FEATURES => {
-                // The GPU uses the modeled GSP, with both optional features clear.
+                // The stock driver uses this bit to register the GPU with UVM.
+                put_word(params, 0, u32::from(state.has_uvm()) * GSP_FEATURE_UVM);
                 params[4..6].fill(1);
                 const VERSION: &[u8] =
                     concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION")).as_bytes();
@@ -1116,18 +1446,19 @@ pub(super) fn reply(
                     put_word(entry, 4, value);
                 }
             }
+            CE_GET_PHYSICAL_CAPS => {
+                let engine = word(request_params, 0);
+                put_word(params, 0, engine);
+                params[4] = if engine == copy_channel::GRAPHICS_COPY_ENGINE_TYPE {
+                    CE_CAP_GRCE
+                } else {
+                    state.standalone_copy_capabilities()
+                };
+            }
             CE_GET_ALL_PHYSICAL_CAPS => {
                 // Both entries are available, with CE0 sharing the graphics runlist.
                 params[GRAPHICS_COPY_ENGINE_INSTANCE as usize * 2] = CE_CAP_GRCE;
-                if state.model == Model::Gb202 {
-                    // The standalone copy engine can transfer between GPU VA
-                    // mappings in framebuffer and guest system memory.
-                    params[COPY_ENGINE_INSTANCE as usize * 2] =
-                        CE_CAP_SYSMEM | CE_CAP_SYSMEM_READ | CE_CAP_SYSMEM_WRITE;
-                }
-                if state.has_nvlink_copy_engine() {
-                    params[COPY_ENGINE_INSTANCE as usize * 2] |= CE_CAP_NVLINK_P2P;
-                }
+                params[COPY_ENGINE_INSTANCE as usize * 2] = state.standalone_copy_capabilities();
                 let present = u64::from(SCRUB_LCE_MASK | GRAPHICS_COPY_ENGINE_MASK);
                 params[CE_CAPS_TABLE_SIZE..].copy_from_slice(&present.to_le_bytes());
             }
@@ -1168,12 +1499,19 @@ pub(super) fn reply(
             GPU_PROMOTE_CONTEXT
             | GR_SET_CTXSW_PREEMPTION_MODE
             | CHANNEL_SCHEDULE
+            | CHANNEL_STOP
             | GROUP_SCHEDULE
             | GROUP_PREEMPT
             | DEBUG_SET_EXCEPTION_MASK
             | DEBUG_CLEAR_ALL_SM_ERROR_STATES
             | DEVICE_DISABLE_PERF_CUDA_LIMIT
             | DEVICE_SET_PERF_CUDA_LIMIT
+            | GMMU_REGISTER_FAULT_BUFFER
+            | GMMU_UNREGISTER_FAULT_BUFFER
+            | GMMU_REGISTER_SHADOW_FAULT_BUFFER
+            | GMMU_UNREGISTER_SHADOW_FAULT_BUFFER
+            | UVM_REGISTER_ACCESS_COUNTER_BUFFER
+            | UVM_UNREGISTER_ACCESS_COUNTER_BUFFER
             | MC_SERVICE_INTERRUPTS => params.copy_from_slice(request_params),
             GROUP_SET_TIMESLICE | GROUP_GET_TIMESLICE => {
                 params.copy_from_slice(&group_timeslice.to_le_bytes());
@@ -1299,6 +1637,7 @@ pub(super) fn reply(
             CCU_GET_SAMPLE_INFO => put_word(params, 0, CCU_SAMPLE_SIZE),
             CCU_MAP
             | CCU_UNMAP
+            | LOG_OOB_XID
             | GMMU_COPY_RESERVED_GLOBAL_VA
             | VASPACE_COPY_RESERVED_PDES
             | GROUP_PROMOTE_FAULT_METHOD_BUFFERS => {
@@ -1364,9 +1703,12 @@ pub(super) fn reply(
                 }
             }
             GR_GET_CONTEXT_BUFFERS_INFO if state.model.has_compute_channels() => {
-                // The stock driver allocates both mandatory GR0 context
-                // buffers. The virtual engine uses one page for each.
-                for index in [GR_CONTEXT_MAIN, GR_CONTEXT_PATCH] {
+                // Externally managed UVM contexts also preallocate the
+                // performance-monitor context-switch buffer.
+                for index in [GR_CONTEXT_MAIN, GR_CONTEXT_PATCH]
+                    .into_iter()
+                    .chain(state.has_uvm().then_some(GR_CONTEXT_PM))
+                {
                     let offset = index * GR_CONTEXT_BUFFER_RECORD_SIZE;
                     put_word(params, offset, PAGE as u32);
                     put_word(params, offset + 4, PAGE as u32);
@@ -2126,7 +2468,7 @@ mod tests {
     }
 
     #[test]
-    fn fifo_channel_counts_distinguish_the_graphics_and_copy_runlists() {
+    fn fifo_channel_counts_cover_the_graphics_and_copy_runlists() {
         let mut request = Rpc {
             data: vec![0; PAGE],
             length: 80,
@@ -2150,7 +2492,7 @@ mod tests {
         let (response, status) = reply_without_dma(&request, 17).unwrap();
         assert_eq!(status, 0);
         assert_eq!(word(&response, 120), 1);
-        assert_eq!(word(&response, 124), 8);
+        assert_eq!(word(&response, 124), 32);
 
         put_word(&mut request.data, 120, 2);
         let (response, status) = reply_without_dma(&request, 17).unwrap();
