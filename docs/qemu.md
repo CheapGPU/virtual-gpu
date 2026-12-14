@@ -1,6 +1,6 @@
 # Connect the device to QEMU
 
-Build `virtual-gpu` using the [local quick start](../README.md#run-locally).
+Build `virtual-gpu` using the [local quick start](testing.md#run-locally).
 Start one model process per QEMU connection with its own socket.
 
 ```sh
