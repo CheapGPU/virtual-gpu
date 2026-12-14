@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 
-use super::*;
+use super::{queue::GuestQueue, *};
 
 const NV01_ROOT: u32 = 0;
 const NV01_DEVICE_0: u32 = 0x80;
@@ -39,10 +39,7 @@ const SECOND_ALIAS: VaSpace = VaSpace {
 };
 
 struct DirectoryGuest {
-    file: File,
-    dma: DmaMappings,
-    gsp: Gsp,
-    sequence: u32,
+    queue: GuestQueue,
 }
 
 impl DirectoryGuest {
@@ -70,10 +67,7 @@ impl DirectoryGuest {
         }
         let gsp = boot_test_gsp(&args, &dma, PciIdentity::GB202).unwrap();
         let mut guest = Self {
-            file,
-            dma,
-            gsp,
-            sequence: 2,
+            queue: GuestQueue::new(file, dma, gsp),
         };
         for space in [ORIGINAL, ALIAS] {
             guest.allocate(space.client, 0, 0, NV01_ROOT, &[0; 120]);
@@ -102,63 +96,10 @@ impl DirectoryGuest {
             put_word(&mut request, 8, alias.handle);
             put_word(&mut request, 12, ORIGINAL.client);
             put_word(&mut request, 16, ORIGINAL.handle);
-            let reply = guest.submit(DUP_OBJECT, &request, &[]);
+            let reply = guest.queue.submit(DUP_OBJECT, &request, &[]);
             assert_eq!(word(&reply, RPC_OFFSET + RPC_HEADER_SIZE + 24), NV_OK);
         }
         guest
-    }
-
-    fn submit(&mut self, function: u32, payload: &[u8], allocation_params: &[u8]) -> [u8; PAGE] {
-        // Match the boot fixture's command order, including its noncontiguous pages.
-        let command_pages = [5, 4, 6];
-        let command_slot = self.sequence as usize % command_pages.len();
-        let next_command = ((command_slot + 1) % command_pages.len()) as u32;
-        // The first status slot holds INIT_DONE. Consume the previous record before each request.
-        let status_slot = (self.sequence - 1) % 2;
-
-        let mut request = rpc(function, self.sequence);
-        let body_offset = RPC_OFFSET + RPC_HEADER_SIZE;
-        let end = body_offset + payload.len();
-        request[body_offset..end].copy_from_slice(payload);
-        request[end..end + allocation_params.len()].copy_from_slice(allocation_params);
-        put_word(&mut request, 32, 0);
-        put_word(
-            &mut request,
-            RPC_OFFSET + 8,
-            (RPC_HEADER_SIZE + payload.len()) as u32,
-        );
-        put_word(&mut request, RPC_SEQUENCE, self.sequence);
-        let sum = checksum(&request[..end.next_multiple_of(8)]);
-        put_word(&mut request, 32, sum);
-        self.file
-            .write_all_at(&request, (command_pages[command_slot] * PAGE) as u64)
-            .unwrap();
-        self.file
-            .write_all_at(
-                &next_command.to_le_bytes(),
-                (COMMAND + TX_WRITE_INDEX) as u64,
-            )
-            .unwrap();
-        self.file
-            .write_all_at(
-                &status_slot.to_le_bytes(),
-                (COMMAND + RX_HEADER_OFFSET) as u64,
-            )
-            .unwrap();
-        self.gsp.service_commands(&self.dma).unwrap();
-
-        let mut reply = [0; PAGE];
-        self.file
-            .read_exact_at(
-                &mut reply,
-                (STATUS + (1 + status_slot as usize) * PAGE) as u64,
-            )
-            .unwrap();
-        assert_eq!(word(&reply, RPC_SEQUENCE), self.sequence);
-        assert_eq!(word(&reply, RPC_OFFSET + 12), function);
-        assert_eq!(word(&reply, RPC_RESULT), NV_OK);
-        self.sequence += 1;
-        reply
     }
 
     fn allocate(&mut self, client: u32, parent: u32, object: u32, class: u32, params: &[u8]) {
@@ -168,21 +109,8 @@ impl DirectoryGuest {
         put_word(&mut header, 8, object);
         put_word(&mut header, 12, class);
         put_word(&mut header, 20, params.len() as u32);
-        let reply = self.submit(GSP_RM_ALLOC, &header, params);
+        let reply = self.queue.submit(GSP_RM_ALLOC, &header, params);
         assert_eq!(word(&reply, RPC_OFFSET + RPC_HEADER_SIZE + 16), NV_OK);
-    }
-
-    fn control(&mut self, client: u32, object: u32, command: u32, params: &[u8]) -> u32 {
-        let mut body = vec![0; rm_control::HEADER_SIZE + params.len()];
-        put_word(&mut body, 0, client);
-        put_word(&mut body, 4, object);
-        put_word(&mut body, 8, command);
-        put_word(&mut body, 16, params.len() as u32);
-        body[rm_control::HEADER_SIZE..].copy_from_slice(params);
-        let reply = self.submit(GSP_RM_CONTROL, &body, &[]);
-        let header = &reply[RPC_OFFSET + RPC_HEADER_SIZE..];
-        assert_eq!(word(header, 8), command);
-        word(header, 12)
     }
 
     fn register_rm_directory(&mut self) {
@@ -195,7 +123,7 @@ impl DirectoryGuest {
         put_word(&mut params, 56, 4); // Coherent system memory.
         params[60] = 56; // Top-level directory shift.
         assert_eq!(
-            self.control(
+            self.queue.control(
                 ORIGINAL.client,
                 ORIGINAL.handle,
                 VASPACE_COPY_RESERVED_PDES,
@@ -211,18 +139,21 @@ impl DirectoryGuest {
         put_word(&mut params, 8, 2);
         put_word(&mut params, 12, (1 << 3) | 1); // External directory in system memory.
         put_word(&mut params, 16, space.handle);
-        self.control(space.client, space.device, SET_PAGE_DIRECTORY, &params)
+        self.queue
+            .control(space.client, space.device, SET_PAGE_DIRECTORY, &params)
     }
 
     fn unbind(&mut self, space: VaSpace) -> u32 {
         let mut params = [0; 8];
         put_word(&mut params, 0, space.handle);
-        self.control(space.client, space.device, UNSET_PAGE_DIRECTORY, &params)
+        self.queue
+            .control(space.client, space.device, UNSET_PAGE_DIRECTORY, &params)
     }
 
     fn directory_entries(&self, directory: usize) -> [u64; 2] {
         let mut bytes = [0; 16];
-        self.file
+        self.queue
+            .file
             .read_exact_at(&mut bytes, directory as u64)
             .unwrap();
         [double_word(&bytes, 0), double_word(&bytes, 8)]
