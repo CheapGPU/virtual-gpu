@@ -301,3 +301,52 @@ jobs:
             *) exit 2 ;;
           esac
           scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" "$@"
+
+  build-cuda-compatibility:
+    name: Build CUDA compatibility suite
+    needs: rust-quality
+    if: github.event_name == 'pull_request' && needs.rust-quality.outputs.docs-only != 'true'
+    # Use the same supported nvcc host toolchain as the upstream CUDA samples.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the ptx_tests Rust toolchain
+        run: rustup toolchain install nightly-2026-02-17 --profile minimal
+      - name: Build the compatibility bundle
+        run: scripts/build-cuda-compatibility-tests.sh build/cuda-compatibility.tar.gz
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: cuda-compatibility-suite
+          path: build/cuda-compatibility.tar.gz
+          if-no-files-found: error
+
+  cuda-compatibility:
+    name: CUDA compatibility (${{ matrix.model }})
+    needs: build-cuda-compatibility
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [gh100, gb202]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: cuda-compatibility-suite
+          path: build
+      - name: Install QEMU dependencies and enable KVM
+        run: sh .github/setup-qemu-runner.sh
+      - name: Build virtual GPU
+        run: scripts/build.sh
+      - name: Run CUDA compatibility probes
+        # Report gaps while the emulator's baseline is being established.
+        continue-on-error: true
+        env:
+          GPU_MODEL: ${{ matrix.model }}
+        run: |
+          scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" \
+            --cuda-compatibility-suite build/cuda-compatibility.tar.gz

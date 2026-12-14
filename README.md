@@ -124,6 +124,40 @@ bandwidth are informational.
 [cuda-samples]: https://github.com/NVIDIA/cuda-samples/tree/3f1c50965017932fc81e6d94a3fc9e04c105b312
 [nccl-tests]: https://github.com/NVIDIA/nccl-tests/tree/826b3e67e00e479cba37196806a5e310bf1adb20
 
+### Run the CUDA compatibility suite
+
+The pull request `CUDA compatibility` jobs run the same cases on H100 and RTX
+5090 with the stock NVIDIA driver and QEMU. The GitHub Actions summary lists
+pass, fail, skip, timeout, or execution error for every completed case. The
+compatibility jobs are advisory. The compatibility command returns nonzero if
+any case fails to pass or the guest cannot complete the suite.
+
+| Suite | What the selected upstream cases exercise |
+| --- | --- |
+| [NVIDIA CUDA Python 13.0.3][cuda-python] | Driver and Runtime APIs for memory, arrays, module loading, streams, memory-pool attributes, and CUDA graph operations |
+| [NVIDIA CCCL 3.0.1][cccl] | CUB warp and block scans, including aggregate results |
+| [ZLUDA ptx_tests][ptx-tests] | Carry, bit operations, conversion, and floating-point kernel results compared with the CPU reference |
+
+The PTX suite uses up to 1,024 deterministic inputs per case. Its input limit
+keeps the QEMU run bounded and leaves upstream PTX and result checks intact.
+CUDA Python and CUB run their upstream test assertions unchanged. These cases
+cover selected contracts and instruction families. The full upstream suites
+cover additional models, APIs, algorithms, and inputs.
+
+Build the bundle on Ubuntu 24.04 amd64 with GCC, CMake, Ninja, `m4`, `patch`,
+`python3-pip`, and Rustup. Run the archive with the same QEMU host setup as above.
+
+```sh
+rustup toolchain install nightly-2026-02-17 --profile minimal
+scripts/build-cuda-compatibility-tests.sh build/cuda-compatibility.tar.gz
+scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gh100 \
+  --cuda-compatibility-suite build/cuda-compatibility.tar.gz
+```
+
+[cuda-python]: https://github.com/NVIDIA/cuda-python/tree/v13.0.3/cuda_bindings/tests
+[cccl]: https://github.com/NVIDIA/cccl/tree/v3.0.1/cub/test
+[ptx-tests]: https://github.com/vosen/ptx_tests/tree/76d4dcef6a2e40fb3ab173c2ceda5f0098218f8b
+
 ## Use in GitHub Actions
 
 Use a runner with Rust, the host dependencies above, and read/write access
