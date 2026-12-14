@@ -37,6 +37,11 @@ const GP_ENTRY_LENGTH_MASK: usize = (1 << 21) - 1;
 const MAX_COPY_PUSHBUFFER_BYTES: usize = GP_ENTRY_LENGTH_MASK * size_of::<u32>();
 const MAX_COPY_BYTES_PER_PUSHBUFFER: usize = 16 * 1024 * 1024;
 const NOTIFIER_SIZE: u64 = 16;
+const NOTIFIER_STATUS_OFFSET: usize = 14;
+// nverror.h and cl2080_notification.h define the fault and engine IDs.
+const GR_EXCEPTION: u32 = 13;
+const PBDMA_ERROR: u32 = 32;
+const GRAPHICS_ENGINE: u16 = 1;
 const ADDRESS_SPACE_SYSTEM: u32 = 1;
 const ADDRESS_SPACE_FB: u32 = 2;
 
@@ -64,6 +69,7 @@ pub(super) struct GpfifoChannel {
     pub(super) object: Option<u32>,
     pub(super) paired_copy: Option<u32>,
     pub(super) enabled: bool,
+    error_notifier: Option<u64>,
     model: Model,
     scrub: bool,
     copy: CopyState,
@@ -102,7 +108,9 @@ impl GpfifoChannel {
         {
             return Err(NV_ERR_INVALID_ADDRESS);
         }
-        Self::parse_ring(handle, params, model, runlist)
+        let mut channel = Self::parse_ring(handle, params, model, runlist)?;
+        channel.error_notifier = Some(notifier);
+        Ok(channel)
     }
 
     pub(super) fn parse_initialization(
@@ -172,6 +180,7 @@ impl GpfifoChannel {
             object: None,
             paired_copy: None,
             enabled: false,
+            error_notifier: None,
             model,
             scrub: false,
             copy: CopyState::default(),
@@ -184,6 +193,31 @@ impl GpfifoChannel {
         // GB202 also sets the runlist-doorbell enable bit.
         let esched = u32::from(self.model == Model::Gb202) << 30;
         esched | (self.runlist << 16) | self.id
+    }
+
+    pub(super) fn report_error(&mut self, dma: &DmaMappings) -> io::Result<()> {
+        self.enabled = false;
+        let Some(address) = self.error_notifier else {
+            return Ok(());
+        };
+        let (fault, engine) = if self.runlist == super::rm_alloc::GRAPHICS_RUNLIST_ID {
+            (GR_EXCEPTION, GRAPHICS_ENGINE)
+        } else {
+            (PBDMA_ERROR, ENGINE_TYPE as u16)
+        };
+        let mut fields = [0; NOTIFIER_STATUS_OFFSET];
+        fields[..8].copy_from_slice(&gpu_time_ns().to_le_bytes());
+        fields[8..12].copy_from_slice(&fault.to_le_bytes());
+        fields[12..].copy_from_slice(&engine.to_le_bytes());
+
+        // NvNotification publishes its status last. NVIDIA's robust-channel
+        // handler uses 0xffff to mark the failed channel.
+        dma.check_write(address, NOTIFIER_SIZE as usize)?;
+        dma.write_all(address, &fields)?;
+        dma.write_all(
+            address + NOTIFIER_STATUS_OFFSET as u64,
+            &u16::MAX.to_le_bytes(),
+        )
     }
 
     pub(super) fn service(
@@ -1241,6 +1275,7 @@ fn framebuffer_descriptor(
 
 #[cfg(test)]
 mod tests {
+    use super::super::put_word;
     use std::fs::File;
 
     use rustix::fs::{memfd_create, MemfdFlags};
@@ -1294,6 +1329,52 @@ mod tests {
     }
 
     #[test]
+    fn failed_graphics_submission_marks_only_its_error_notifier() {
+        let file = File::from(memfd_create("channel-notifier", MemfdFlags::CLOEXEC).unwrap());
+        file.set_len(PAGE as u64).unwrap();
+        let address = PAGE as u64;
+        let mut dma = DmaMappings::default();
+        dma.map(
+            DmaMapFlags::READ | DmaMapFlags::WRITE,
+            0,
+            address,
+            PAGE as u64,
+            Some(file),
+        )
+        .unwrap();
+
+        let mut params = [0; PARAMS_SIZE];
+        put_word(&mut params, 16, 1);
+        put_word(&mut params, 20, 1 << 21);
+        for offset in [144, 168] {
+            put_word(&mut params, offset + 8, PAGE as u32);
+            put_word(&mut params, offset + 16, ADDRESS_SPACE_FB);
+        }
+        put_word(&mut params, 248, address as u32);
+        put_word(&mut params, 256, 32);
+        put_word(&mut params, 264, ADDRESS_SPACE_SYSTEM);
+        let mut channel = GpfifoChannel::parse(
+            3,
+            &params,
+            &dma,
+            Model::Gh100,
+            super::super::rm_alloc::GRAPHICS_RUNLIST_ID,
+        )
+        .unwrap();
+        channel.enabled = true;
+
+        channel.report_error(&dma).unwrap();
+
+        let mut entries = [0; 32];
+        dma.read_exact(address, &mut entries).unwrap();
+        assert!(!channel.enabled);
+        assert_eq!(word(&entries, 8), GR_EXCEPTION);
+        assert_eq!(entries[12..14], GRAPHICS_ENGINE.to_le_bytes());
+        assert_eq!(entries[14..16], u16::MAX.to_le_bytes());
+        assert_eq!(entries[16..], [0; 16]);
+    }
+
+    #[test]
     fn copies_from_framebuffer_to_guest_memory_before_releasing_the_semaphore() {
         let backing = 0x0020_0000u64;
         let system_address = 0x0040_0000u64;
@@ -1332,6 +1413,7 @@ mod tests {
             object: Some(2),
             paired_copy: Some(3),
             enabled: true,
+            error_notifier: None,
             model: Model::Gb110,
             scrub: false,
             copy: CopyState::default(),
@@ -1558,6 +1640,7 @@ mod tests {
             object: Some(2),
             paired_copy: None,
             enabled: true,
+            error_notifier: None,
             model,
             scrub: true,
             copy: CopyState::default(),

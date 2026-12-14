@@ -27,8 +27,24 @@ const CE_CAP_SYSMEM_READ: u8 = 1 << 2;
 const CE_CAP_SYSMEM_WRITE: u8 = 1 << 3;
 const CE_CAP_NVLINK_P2P: u8 = 1 << 4;
 const CE_CAP_SYSMEM: u8 = 1 << 5;
-// ctrl2080base.h assigns legacy nonprivileged clock controls to category 0x90.
+// R580 clock and performance queries in the 0x90 and 0xa0 categories
+// identified by ctrl2080base.h.
+const CLK_DOMAIN_SELECT: u32 = 0x2080_9001;
+const CLK_DOMAIN_MASK: u32 = 0x2080_9009;
 const CLK_LEGACY_REQUEST: u32 = 0x2080_9038;
+const CLK_DOMAIN_DATA: u32 = 0x2080_9064;
+const CLOCK_DOMAINS: u32 = 1 | 4;
+const CLOCK_DOMAIN_CAPACITY: usize = 32;
+const CLOCK_DOMAIN_ENTRY_SIZE: usize = 16;
+const CLK_DOMAIN_DATA_HEADER_SIZE: usize = 8;
+const CLK_DOMAIN_DATA_SIZE: usize =
+    CLK_DOMAIN_DATA_HEADER_SIZE + CLOCK_DOMAIN_CAPACITY * CLOCK_DOMAIN_ENTRY_SIZE;
+const PERF_CLOCK_INFO: u32 = 0x2080_a026;
+const PERF_CLOCK_INFO_HEADER_SIZE: usize = 20;
+const PERF_CLOCK_INFO_SIZE: usize =
+    PERF_CLOCK_INFO_HEADER_SIZE + CLOCK_DOMAIN_CAPACITY * CLOCK_DOMAIN_ENTRY_SIZE;
+const PERF_CLOCK_STATIC_LIMITS: u32 = 0x400;
+const PERF_CLOCK_CAPABILITIES: u32 = 0x2080_a084;
 const GRAPHICS_COPY_ENGINE_INSTANCE: u32 = 0;
 pub(super) const GRAPHICS_COPY_ENGINE_MASK: u32 = 1 << GRAPHICS_COPY_ENGINE_INSTANCE;
 const GRAPHICS_COPY_PCE_MASK: u32 = 1 << 1;
@@ -123,6 +139,7 @@ const GROUP_SET_TIMESLICE: u32 = 0xa06c_0103;
 const GROUP_GET_TIMESLICE: u32 = 0xa06c_0104;
 const GROUP_PREEMPT: u32 = 0xa06c_0105;
 const DEBUG_SET_EXCEPTION_MASK: u32 = 0x83de_0309;
+const DEBUG_CLEAR_ALL_SM_ERROR_STATES: u32 = 0x83de_0310;
 const GROUP_PREEMPT_PARAMS_SIZE: usize = 8;
 const GROUP_PREEMPT_MAX_TIMEOUT_US: u32 = 1_000_000;
 const CHANNEL_WORK_SUBMIT_TOKEN: u32 = 0xc36f_0301;
@@ -382,6 +399,22 @@ impl State {
     }
 }
 
+fn clock_query_status(params: &[u8], header_size: usize) -> u32 {
+    let count = word(params, header_size - 4) as usize;
+    if !(1..=CLOCK_DOMAIN_CAPACITY).contains(&count) {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    if params[header_size..]
+        .chunks_exact(CLOCK_DOMAIN_ENTRY_SIZE)
+        .take(count)
+        .all(|entry| matches!(word(entry, 0), 1 | 4))
+    {
+        NV_OK
+    } else {
+        NV_ERR_NOT_SUPPORTED
+    }
+}
+
 pub(super) fn reply(
     rpc: &Rpc,
     pci: PciIdentity,
@@ -425,6 +458,10 @@ pub(super) fn reply(
         GRMGR_GET_GR_FS_INFO if state.model.has_compute_channels() => GR_FS_INFO_SIZE,
         FB_GET_INFO_V2 if state.model.has_compute_channels() => FB_INFO_V2_SIZE,
         GPU_QUERY_ECC_STATUS if state.model.has_compute_channels() => GPU_ECC_STATUS_SIZE,
+        CLK_DOMAIN_MASK | CLK_DOMAIN_SELECT if state.model.has_compute_channels() => 8,
+        CLK_DOMAIN_DATA if state.model.has_compute_channels() => CLK_DOMAIN_DATA_SIZE,
+        PERF_CLOCK_INFO if state.model.has_compute_channels() => PERF_CLOCK_INFO_SIZE,
+        PERF_CLOCK_CAPABILITIES if state.model.has_compute_channels() => 4,
         CLK_LEGACY_REQUEST if state.model == Model::Gh100 => 4,
         GET_CHIP_INFO => CHIP_INFO_SIZE,
         GET_OEM_BOARD_INFO => 136,
@@ -468,6 +505,7 @@ pub(super) fn reply(
         }
         GROUP_PREEMPT if state.model.has_compute_channels() => GROUP_PREEMPT_PARAMS_SIZE,
         DEBUG_SET_EXCEPTION_MASK if state.model.has_compute_channels() => size_of::<u32>(),
+        DEBUG_CLEAR_ALL_SM_ERROR_STATES if state.model.has_compute_channels() => 8,
         CHANNEL_WORK_SUBMIT_TOKEN => 4,
         GMMU_GET_STATIC_INFO => GMMU_STATIC_INFO_SIZE,
         MEMSYS_L2_INVALIDATE_EVICT => L2_INVALIDATE_EVICT_PARAMS_SIZE,
@@ -542,7 +580,12 @@ pub(super) fn reply(
             | MC_SERVICE_INTERRUPTS
             | GRMGR_GET_GR_FS_INFO
             | GPU_QUERY_ECC_STATUS
+            | CLK_DOMAIN_MASK
+            | CLK_DOMAIN_DATA
+            | CLK_DOMAIN_SELECT
             | CLK_LEGACY_REQUEST
+            | PERF_CLOCK_INFO
+            | PERF_CLOCK_CAPABILITIES
             | BUS_GET_PCIE_SUPPORTED_GPU_ATOMICS
             | BUS_GET_C2C_INFO
     ) {
@@ -585,8 +628,13 @@ pub(super) fn reply(
                 }
                 // The model's framebuffer has no ECC controller.
                 GPU_QUERY_ECC_STATUS => NV_ERR_NOT_SUPPORTED,
+                CLK_DOMAIN_MASK | CLK_DOMAIN_SELECT | PERF_CLOCK_CAPABILITIES => NV_OK,
+                CLK_DOMAIN_DATA => clock_query_status(request_params, CLK_DOMAIN_DATA_HEADER_SIZE),
+                PERF_CLOCK_INFO if word(request_params, 0) == PERF_CLOCK_STATIC_LIMITS => {
+                    clock_query_status(request_params, PERF_CLOCK_INFO_HEADER_SIZE)
+                }
                 // The software GPU has no hardware clock controller.
-                CLK_LEGACY_REQUEST => NV_ERR_NOT_SUPPORTED,
+                CLK_LEGACY_REQUEST | PERF_CLOCK_INFO => NV_ERR_NOT_SUPPORTED,
                 PERF_BOOST_SET => {
                     let flags = word(request_params, 0);
                     let duration = word(request_params, 4);
@@ -697,6 +745,14 @@ pub(super) fn reply(
                 root.set_debug_exception_mask(word(header, 4), word(request_params, 0))
             });
         result.err().unwrap_or(NV_OK)
+    } else if command == DEBUG_CLEAR_ALL_SM_ERROR_STATES {
+        root_client
+            .as_ref()
+            .filter(|root| root.handle == word(header, 0))
+            .ok_or(NV_ERR_INVALID_CLIENT)
+            .and_then(|root| root.clear_sm_errors(word(header, 4), word(request_params, 0)))
+            .err()
+            .unwrap_or(NV_OK)
     } else if command == GROUP_PREEMPT {
         match root_client
             .as_ref()
@@ -920,6 +976,33 @@ pub(super) fn reply(
     if status == NV_OK {
         let params = &mut body[HEADER_SIZE..];
         match command {
+            // The fixed software model exposes no optional performance mode.
+            PERF_CLOCK_CAPABILITIES => {}
+            CLK_DOMAIN_MASK => put_word(params, 4, CLOCK_DOMAINS),
+            CLK_DOMAIN_SELECT => put_word(params, 0, CLOCK_DOMAINS),
+            CLK_DOMAIN_DATA => {
+                let count = word(request_params, CLK_DOMAIN_DATA_HEADER_SIZE - 4) as usize;
+                params[..CLK_DOMAIN_DATA_HEADER_SIZE]
+                    .copy_from_slice(&request_params[..CLK_DOMAIN_DATA_HEADER_SIZE]);
+                for index in 0..count {
+                    let offset = CLK_DOMAIN_DATA_HEADER_SIZE + index * CLOCK_DOMAIN_ENTRY_SIZE;
+                    let domain = word(request_params, offset);
+                    put_word(params, offset, domain);
+                    put_word(params, offset + 4, domain);
+                    put_word(params, offset + 12, 100);
+                }
+            }
+            PERF_CLOCK_INFO => {
+                // Preserve each domain ID. The rate fields stay zero because
+                // the software GPU has no physical clock frequency.
+                let count = word(request_params, PERF_CLOCK_INFO_HEADER_SIZE - 4) as usize;
+                params[..PERF_CLOCK_INFO_HEADER_SIZE]
+                    .copy_from_slice(&request_params[..PERF_CLOCK_INFO_HEADER_SIZE]);
+                for index in 0..count {
+                    let offset = PERF_CLOCK_INFO_HEADER_SIZE + index * CLOCK_DOMAIN_ENTRY_SIZE;
+                    put_word(params, offset, word(request_params, offset));
+                }
+            }
             BINAPI_GET_LICENSABLE_FEATURES => {
                 // Report the standalone PCI model's absence of vGPU features.
                 params.copy_from_slice(request_params);
@@ -1030,6 +1113,7 @@ pub(super) fn reply(
             | GROUP_SCHEDULE
             | GROUP_PREEMPT
             | DEBUG_SET_EXCEPTION_MASK
+            | DEBUG_CLEAR_ALL_SM_ERROR_STATES
             | DEVICE_DISABLE_PERF_CUDA_LIMIT
             | DEVICE_SET_PERF_CUDA_LIMIT
             | MC_SERVICE_INTERRUPTS => params.copy_from_slice(request_params),
