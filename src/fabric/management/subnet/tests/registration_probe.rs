@@ -4,6 +4,7 @@ use super::*;
 
 const MANAGER_LID: u16 = 0x21;
 const GPU_LID: u16 = 0x22;
+const GPU_PATH: [u8; 3] = [1, SWITCH_LINK, 2];
 
 fn set_smp(manager: &mut ManagementPort, mut packet: [u8; MAD_SIZE]) {
     packet[3] = 2;
@@ -13,11 +14,14 @@ fn set_smp(manager: &mut ManagementPort, mut packet: [u8; MAD_SIZE]) {
     assert_eq!(reply[5], 0);
 }
 
-fn set_forwarding(manager: &mut ManagementPort, path: &[u8], manager_port: u8, gpu_port: u8) {
-    let mut write = request(path, LINEAR_FORWARDING_TABLE, 0);
-    write[64..128].fill(NO_ROUTE);
-    write[64 + usize::from(MANAGER_LID)] = manager_port;
-    write[64 + usize::from(GPU_LID)] = gpu_port;
+fn set_forwarding(manager: &mut ManagementPort, path: &[u8], block: u32, entries: &[(u16, u8)]) {
+    let mut write = request(path, LINEAR_FORWARDING_TABLE, block);
+    let table = &mut write[64..128];
+    table.fill(NO_ROUTE);
+    for &(lid, port) in entries {
+        assert_eq!(usize::from(lid) / ATTRIBUTE_SIZE, block as usize);
+        table[usize::from(lid) % ATTRIBUTE_SIZE] = port;
+    }
     set_smp(manager, write);
 }
 
@@ -28,38 +32,56 @@ fn gsi_set(attribute: u16) -> [u8; MAD_SIZE] {
     packet
 }
 
-fn configure_probe_route(manager: &mut ManagementPort) {
-    manager.host(|port| port.lid = MANAGER_LID);
-    let mut activate = request(&[1], FABRIC_MANAGER_INFO, 0);
-    activate[64 + 7] = 1;
-    set_smp(manager, activate);
-
-    // CX7 is attached to switch 0. GPU 0 reaches switch 1 on link 0, port 2.
-    let mut port = request(&[1, SWITCH_LINK, 2], PORT_INFO, 0);
-    port[64 + 16..64 + 18].copy_from_slice(&GPU_LID.to_be_bytes());
-    port[64 + 18..64 + 20].copy_from_slice(&MANAGER_LID.to_be_bytes());
-    port[64 + 32] = 4;
-    set_smp(manager, port);
-    set_forwarding(manager, &[1], CX7_LINK, SWITCH_LINK);
-    set_forwarding(manager, &[1, SWITCH_LINK], SWITCH_LINK, 2);
-
-    let mut partition = gsi_set(GPU_UNICAST_REMAP);
-    partition[0x26..0x28].copy_from_slice(&DEFAULT_PKEY.to_be_bytes());
-    let reply = manager.gsi(GPU_LID, &partition).expect("route to GPU 0");
-    assert_eq!(reply[4..6], [0, 0]);
-}
-
-fn retries_registration_probe_and_routes_response(layout: Hgx) {
+fn probe_fabric(layout: Hgx) -> (Arc<HgxFabric>, ManagementPort) {
     let board = Arc::new(HgxFabric::new(layout));
     let mut manager = ManagementPort::Qm3 {
         subnet: Arc::new(Mutex::new(Qm3Subnet::new(Arc::clone(&board)))),
         index: 0,
     };
-    configure_probe_route(&mut manager);
+    manager.host(|port| port.lid = MANAGER_LID);
+    let mut activate = request(&[1], FABRIC_MANAGER_INFO, 0);
+    activate[64 + 7] = 1;
+    set_smp(&mut manager, activate);
 
-    let gpu = board.gpu(0);
+    // CX7 is attached to switch 0. GPU 0 reaches switch 1 on link 0, port 2.
+    let mut port = request(&GPU_PATH, PORT_INFO, 0);
+    port[64 + 16..64 + 18].copy_from_slice(&GPU_LID.to_be_bytes());
+    port[64 + 18..64 + 20].copy_from_slice(&MANAGER_LID.to_be_bytes());
+    port[64 + 32] = 4;
+    set_smp(&mut manager, port);
+    set_forwarding(
+        &mut manager,
+        &[1],
+        0,
+        &[(MANAGER_LID, CX7_LINK), (GPU_LID, SWITCH_LINK)],
+    );
+    set_forwarding(
+        &mut manager,
+        &[1, SWITCH_LINK],
+        0,
+        &[(MANAGER_LID, SWITCH_LINK), (GPU_LID, 2)],
+    );
+
+    let mut partition = gsi_set(GPU_UNICAST_REMAP);
+    partition[0x26..0x28].copy_from_slice(&DEFAULT_PKEY.to_be_bytes());
+    let reply = manager.gsi(GPU_LID, &partition).expect("route to GPU 0");
+    assert_eq!(reply[4..6], [0, 0]);
     board.switch(1).set_ready(true);
-    gpu.enable_links(1);
+    board.gpu(0).enable_links(1);
+    (board, manager)
+}
+
+fn probe_reply(probe: &[u8; MAD_SIZE]) -> [u8; MAD_SIZE] {
+    let mut reply = gsi_set(GPU_PROBE_RESPONSE);
+    reply[8..16].copy_from_slice(&probe[8..16]);
+    // The manager echoes the GPU GUID and request ID from the received probe.
+    reply[24 + 0x10..24 + 0x20].copy_from_slice(&probe[24 + 0x10..24 + 0x20]);
+    reply
+}
+
+fn retries_registration_probe_and_routes_response(layout: Hgx) {
+    let (board, mut manager) = probe_fabric(layout);
+    let gpu = board.gpu(0);
     let uuid = [0x6a; 16];
     assert!(gpu.start_probe(0x1234_0000, uuid, 0));
     let pending = gpu.pending_probe().expect("GPU registration is pending");
@@ -93,11 +115,8 @@ fn retries_registration_probe_and_routes_response(layout: Hgx) {
         .unwrap();
 
     let gpu_handle = 0x0123_4567_89ab_cdefu64;
-    let mut reply = gsi_set(GPU_PROBE_RESPONSE);
-    reply[8..16].copy_from_slice(&request_id.to_be_bytes());
+    let mut reply = probe_reply(retry);
     let payload = &mut reply[24..];
-    // The manager echoes the GPU GUID and request ID from the received probe.
-    payload[0x10..0x20].copy_from_slice(&retry[24 + 0x10..24 + 0x20]);
     payload[0x20..0x28].copy_from_slice(&gpu_handle.to_be_bytes());
     payload[0x44..0x48].copy_from_slice(&3u32.to_be_bytes()); // GPA in 4 GiB units.
     let ack = manager
@@ -128,4 +147,72 @@ fn b200_retries_registration_probe_and_routes_response() {
 #[test]
 fn b300_retries_registration_probe_and_routes_response() {
     retries_registration_probe_and_routes_response(Hgx::B300);
+}
+
+#[test]
+fn registration_response_reaches_the_gpu_at_its_assigned_anycast_lid() {
+    const ALID: u16 = 0x823;
+    const UNASSIGNED_ALID: u16 = 0x824;
+    const CLID: u16 = 0x1051;
+    const LFT_BLOCK: u32 = ALID as u32 / ATTRIBUTE_SIZE as u32;
+
+    for layout in [Hgx::B200, Hgx::B300] {
+        let (board, mut manager) = probe_fabric(layout);
+        // Both LFT entries lead to GPU 0. Only the registered ALID is usable there.
+        set_forwarding(
+            &mut manager,
+            &[1],
+            LFT_BLOCK,
+            &[(ALID, SWITCH_LINK), (UNASSIGNED_ALID, SWITCH_LINK)],
+        );
+        set_forwarding(
+            &mut manager,
+            &[1, SWITCH_LINK],
+            LFT_BLOCK,
+            &[(ALID, 2), (UNASSIGNED_ALID, 2)],
+        );
+        let mut node = request(&GPU_PATH, EXTENDED_NODE_INFO, 0);
+        node[64 + 13] = 1; // One active AnycastLID entry.
+        set_smp(&mut manager, node);
+        let mut anycast = request(&GPU_PATH, ANYCAST_LID_INFO, 0);
+        anycast[64..68].copy_from_slice(&u32::from(ALID).to_be_bytes());
+        set_smp(&mut manager, anycast);
+
+        let mut remap = gsi_set(GPU_UNICAST_REMAP);
+        remap[0x24] = 1; // One unicast remap entry.
+        remap[0x26..0x28].copy_from_slice(&DEFAULT_PKEY.to_be_bytes());
+        remap[0x28..0x2a].copy_from_slice(&CLID.to_be_bytes());
+        remap[0x2c..0x2e].copy_from_slice(&ALID.to_be_bytes());
+        let ack = manager.gsi(GPU_LID, &remap).expect("route to GPU 0");
+        assert_eq!(ack[4..6], [0, 0]);
+
+        let gpu = board.gpu(0);
+        assert!(gpu.start_probe(0x1234_0000, [0x6a; 16], 0));
+        let pending = gpu.pending_probe().expect("GPU registration is pending");
+        let mut probe = None;
+        manager
+            .deliver_probe(|lid, packet| {
+                assert_eq!(lid, GPU_LID);
+                probe = Some(*packet);
+                Ok(true)
+            })
+            .unwrap();
+        let response = probe_reply(&probe.expect("CX7 accepted the GPU probe"));
+
+        assert!(manager.gsi(UNASSIGNED_ALID, &response).is_none());
+        assert_eq!(gpu.pending_probe().as_ref(), Some(&pending));
+        assert!(gpu.take_probe_response().is_none());
+        assert!(gpu.nvle_lids().is_none());
+
+        let ack = manager
+            .gsi(ALID, &response)
+            .expect("route to the assigned ALID");
+        assert_eq!(ack[3..6], [0x81, 0, 0]);
+        let inband = gpu.take_probe_response().expect("response at GPU 0");
+        assert_eq!(inband[2..10], pending[2..10]);
+        assert_eq!(inband[28 + 87..28 + 91], u32::from(CLID).to_le_bytes());
+        assert_eq!(gpu.nvle_lids(), Some((u32::from(CLID), ALID)));
+        assert!(gpu.pending_probe().is_none());
+        assert!(board.gpu(1).nvle_lids().is_none());
+    }
 }
