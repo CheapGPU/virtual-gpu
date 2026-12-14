@@ -1297,10 +1297,12 @@ impl Lane {
             Instruction::FloatDivideRangeCheck(left, right, target) => {
                 let numerator = f32::from_bits(registers[usize::from(left)]);
                 let denominator = f32::from_bits(registers[usize::from(right)]);
-                // The generated division sequence refines a reciprocal in FP32.
-                // Exceptions and values outside its normal range use the kernel's
-                // own range reduction and special-value handling.
-                predicates[target] = !numerator.is_normal()
+                // The FMA correction is near one ulp of the numerator. Leave a
+                // full significand of exponent headroom so that correction can
+                // stay normal, even when the final quotient is already normal.
+                const MIN_NUMERATOR: f32 = f32::MIN_POSITIVE * (1 << f32::MANTISSA_DIGITS) as f32;
+                predicates[target] = !numerator.is_finite()
+                    || numerator.abs() < MIN_NUMERATOR
                     || !denominator.is_normal()
                     || !denominator.recip().is_normal()
                     || !(numerator / denominator).is_normal();
