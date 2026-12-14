@@ -11,7 +11,7 @@ mod cta;
 mod instruction;
 
 use cta::{Cta, Dispatch, WARP_THREADS};
-use instruction::{Addend, CompareSource, Decoded, Instruction};
+use instruction::{Decoded, Instruction, OperandSource, ScalarOperand};
 
 const INSTRUCTION_BYTES: u64 = 16;
 // Collective threads may poll a peer GPU until its independently scheduled
@@ -592,8 +592,8 @@ fn predicate_value(predicates: &[bool; 8], encoded: u8) -> bool {
     predicates[usize::from(encoded & 7)] ^ (encoded & 8 != 0)
 }
 
-impl Addend {
-    fn value(self, registers: &[u32; 256]) -> u32 {
+impl ScalarOperand {
+    fn value(self, registers: &[u32]) -> u32 {
         match self {
             Self::Immediate(value) => value,
             Self::Register(register) => registers[usize::from(register)],
@@ -706,7 +706,14 @@ impl Lane {
                 carry_in,
                 carry_out,
                 negated,
+                extended,
+                uniform: use_uniform,
             } => {
+                let (registers, predicates): (&mut [u32], _) = if use_uniform {
+                    (&mut uniform[..], &mut *uniform_predicates)
+                } else {
+                    (&mut registers[..], &mut *predicates)
+                };
                 let operands = [
                     registers[usize::from(left)],
                     right.value(registers),
@@ -714,11 +721,12 @@ impl Lane {
                 ];
                 let mut sum = 0u64;
                 for (index, word) in operands.into_iter().enumerate() {
-                    let value = u64::from(word);
-                    sum += if negated & (1 << index) != 0 {
-                        (1u64 << 32) - value
+                    sum += if negated & (1 << index) == 0 {
+                        u64::from(word)
                     } else {
-                        value
+                        // IADD3.X uses the complement. A preceding word supplies
+                        // the carry for multiword subtraction.
+                        u64::from(!word) + u64::from(!extended)
                     };
                 }
                 sum += carry_in
@@ -733,11 +741,18 @@ impl Lane {
                 dst,
                 left,
                 right,
+                negate_right,
                 carry_in,
                 carry_out,
             } => {
+                let right = u64::from(uniform[usize::from(right)]);
+                let right = if negate_right {
+                    (1u64 << 32) - right
+                } else {
+                    right
+                };
                 let value = u64::from(registers[usize::from(left)])
-                    + u64::from(uniform[usize::from(right)])
+                    + right
                     + u64::from(carry_in.is_some_and(|index| predicates[index]));
                 registers[usize::from(dst)] = value as u32;
                 predicates[carry_out] = value >> 32 != 0;
@@ -829,6 +844,22 @@ impl Lane {
                 let shift = if high_result { shift + 32 } else { shift };
                 uniform[usize::from(dst)] = (value >> shift) as u32;
             }
+            Instruction::UniformFunnelShiftLeft {
+                dst,
+                low,
+                high,
+                shift,
+                high_result,
+            } => {
+                let value = u64::from(uniform[usize::from(low)])
+                    | (u64::from(uniform[usize::from(high)]) << 32);
+                let shifted = value << shift;
+                uniform[usize::from(dst)] =
+                    (if high_result { shifted >> 32 } else { shifted }) as u32;
+            }
+            Instruction::UniformShiftRightSigned(dst, src, shift) => {
+                uniform[usize::from(dst)] = ((uniform[usize::from(src)] as i32) >> shift) as u32;
+            }
             Instruction::UniformAnd { dst, src, mask } => {
                 uniform[usize::from(dst)] = uniform[usize::from(src)] & mask
             }
@@ -875,15 +906,15 @@ impl Lane {
             Instruction::MultiplyAddCarry {
                 dst,
                 src,
-                immediate,
+                multiplier,
                 addend,
                 carry,
                 complement,
             } => {
-                let addend = registers[usize::from(addend)];
+                let addend = addend.value(registers);
                 let addend = if complement { !addend } else { addend };
                 registers[usize::from(dst)] = registers[usize::from(src)]
-                    .wrapping_mul(immediate)
+                    .wrapping_mul(multiplier.value(registers))
                     .wrapping_add(addend)
                     .wrapping_add(u32::from(predicates[carry]));
             }
@@ -908,17 +939,17 @@ impl Lane {
                 dst,
                 left,
                 right,
-                immediate,
+                source,
                 third,
                 truth,
                 predicate,
                 predicate_input,
             } => {
                 let a = registers[usize::from(left)];
-                let b = if immediate {
-                    right
-                } else {
-                    registers[right as usize]
+                let b = match source {
+                    OperandSource::Immediate => right,
+                    OperandSource::Register => registers[right as usize],
+                    OperandSource::Uniform => uniform[right as usize],
                 };
                 let c = registers[usize::from(third)];
                 let mut result = 0;
@@ -967,9 +998,9 @@ impl Lane {
             } => {
                 let left = registers[usize::from(left)];
                 let right = match source {
-                    CompareSource::Immediate => right,
-                    CompareSource::Register => registers[right as usize],
-                    CompareSource::Uniform => uniform[right as usize],
+                    OperandSource::Immediate => right,
+                    OperandSource::Register => registers[right as usize],
+                    OperandSource::Uniform => uniform[right as usize],
                 };
                 let order = if signed {
                     (left as i32).cmp(&(right as i32))
@@ -1167,8 +1198,17 @@ impl Lane {
                 let right = f32::from_bits(registers[usize::from(right)]);
                 registers[usize::from(dst)] = (left + right).to_bits();
             }
-            Instruction::IntToFloatUp(dst, src, signed) => {
-                let word = registers[usize::from(src)];
+            Instruction::IntToFloatUp {
+                dst,
+                src,
+                signed,
+                uniform: source_is_uniform,
+            } => {
+                let word = if source_is_uniform {
+                    uniform[usize::from(src)]
+                } else {
+                    registers[usize::from(src)]
+                };
                 let value = if signed {
                     f64::from(word as i32)
                 } else {
@@ -1359,7 +1399,7 @@ impl Lane {
                 offset,
             } => {
                 let address = global_address(registers, uniform, address, descriptor, offset, 8)?;
-                memory.add_video_u64(address, pair(registers, src)?)?;
+                memory.add_global_u64(address, pair(registers, src)?)?;
             }
             Instruction::Exit => return Ok(true),
         }
@@ -1380,6 +1420,34 @@ mod tests {
     use super::*;
     use crate::dma::DmaMappings;
     use crate::gpu::{bar2::Bar2, bar2::VirtualDirectory, Model};
+
+    #[test]
+    fn extended_add_propagates_the_carry_in_multiword_subtraction() {
+        let model = Model::Gh100;
+        let framebuffer = File::from(memfd_create("gpu-integer-add", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        // IADD3 R4, P0, R4, -R6, RZ followed by IADD3.X R5, R5, ~R7, RZ, P0, !PT.
+        let low = Instruction::decode(0x8000_0006_0404_7210, 0x07f1_e0ff).unwrap();
+        let high = Instruction::decode(0x8000_0007_0505_7210, 0x007f_e4ff).unwrap();
+
+        for minuend in [0x0000_0002_0000_0000u64, 0x0000_0002_0000_0003] {
+            let mut lane = Lane::default();
+            let mut writes = StagedWrites::default();
+            let subtrahend = 0x0000_0001_0000_0001;
+            set_pair(&mut lane.registers, 4, minuend).unwrap();
+            set_pair(&mut lane.registers, 6, subtrahend).unwrap();
+
+            lane.execute(low, (0, 0), &[], &memory, &mut writes, &mut [])
+                .unwrap();
+            lane.execute(high, (0, 0), &[], &memory, &mut writes, &mut [])
+                .unwrap();
+
+            assert_eq!(pair(&lane.registers, 4).unwrap(), minuend - subtrahend);
+        }
+    }
 
     #[test]
     fn an_instruction_skipped_by_one_warp_is_decoded_when_enabled() {

@@ -302,6 +302,11 @@ impl GpfifoChannel {
                     return Ok(false);
                 }
             }
+            // Poll at the acquire's position in the pushbuffer. A retry must
+            // keep that command pending and preserve preceding work.
+            if let Some(CopyCommand::Acquire(semaphore)) = push.commands.as_slice().first() {
+                semaphore.wait(bar2, directory, dma)?;
+            }
             if let Some(command) = push.commands.next() {
                 *budget -= 1;
                 push.compute = command.execute(bar2, directory, dma, self.model)?;
@@ -375,6 +380,19 @@ struct Semaphore {
 }
 
 impl Semaphore {
+    fn wait(self, bar2: &Bar2, directory: VirtualDirectory, dma: &DmaMappings) -> io::Result<()> {
+        let mut value = [0; 4];
+        bar2.read_virtual(directory, self.address, &mut value, dma)?;
+        if u32::from_le_bytes(value).wrapping_sub(self.payload) < (1 << 31) {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "GPU acquire is waiting",
+            ))
+        }
+    }
+
     fn release(self, timestamp: bool) -> io::Result<CopyCommand> {
         let width = if timestamp { 16 } else { 4 };
         if self.address == 0 || !self.address.is_multiple_of(width) {
@@ -513,8 +531,7 @@ impl CopyState {
             0x064 => self.host_semaphore.payload = value,
             0x068 if value == 0 => {}
             // The host class defines bit 12 as the optional TSG switch.
-            // A waiting circular acquire leaves this FIFO entry unconsumed.
-            0x06c if matches!(value, 0x0003 | 0x1003) && commands.is_empty() => {
+            0x06c if matches!(value, 0x0003 | 0x1003) => {
                 if self.host_semaphore.address == 0
                     || !self.host_semaphore.address.is_multiple_of(4)
                 {
@@ -545,7 +562,10 @@ impl CopyState {
             _ if Some(u32::from(self.subchannels[subchannel])) == compute_class => {
                 self.compute.method(method, value, commands)?;
             }
-            _ => return Err(invalid("Unsupported channel method")),
+            _ => {
+                log::debug!("Unsupported GPU channel method {method:#06x}={value:#010x} on subchannel {subchannel}");
+                return Err(invalid("Unsupported channel method"));
+            }
         }
         Ok(())
     }
@@ -866,17 +886,7 @@ impl CopyCommand {
                 bar2.check_virtual_read(directory, address, QMD_BYTES, dma)
             }
             Self::Acquire(semaphore) => {
-                bar2.check_virtual_read(directory, semaphore.address, 4, dma)?;
-                let mut value = [0; 4];
-                bar2.read_virtual(directory, semaphore.address, &mut value, dma)?;
-                if u32::from_le_bytes(value).wrapping_sub(semaphore.payload) < (1 << 31) {
-                    Ok(())
-                } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "GPU acquire is waiting",
-                    ))
-                }
+                bar2.check_virtual_read(directory, semaphore.address, 4, dma)
             }
             Self::Transfer {
                 source,
@@ -1375,7 +1385,7 @@ mod tests {
     }
 
     #[test]
-    fn copies_from_framebuffer_to_guest_memory_before_releasing_the_semaphore() {
+    fn retires_copy_and_semaphore_commands_in_pushbuffer_order() {
         let backing = 0x0020_0000u64;
         let system_address = 0x0040_0000u64;
         let framebuffer =
@@ -1423,6 +1433,8 @@ mod tests {
         let source = 0x7000u64;
         let destination = 0x0020_0000u64;
         let semaphore = 0x5000u64;
+        let acquire = semaphore + 4;
+        let completion = semaphore + 8;
         let fill = 0x7100u64;
         let pattern = 0x7856_3412u32;
         let mut program = Vec::new();
@@ -1443,6 +1455,12 @@ mod tests {
             (0x244, semaphore as u32),
             (0x248, 7),
             (0x300, 0x18a),
+            (0x05c, acquire as u32),
+            (0x064, 1),
+            (0x06c, 3),
+            (0x05c, completion as u32),
+            (0x064, 2),
+            (0x06c, 1),
         ] {
             let header = 0x2001_8000u32 | (method / 4);
             program.extend_from_slice(&header.to_le_bytes());
@@ -1478,9 +1496,14 @@ mod tests {
 
         bar2.write_framebuffer(root + 16, &(system_address | 5).to_le_bytes())
             .unwrap();
-        channel
-            .service(&bar2, directory, &dma, &mut None, &mut { usize::MAX })
-            .unwrap();
+        let mut pending = None;
+        assert_eq!(
+            channel
+                .service(&bar2, directory, &dma, &mut pending, &mut { usize::MAX })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
         dma.read_exact(system_address, &mut result).unwrap();
         assert_eq!(&result, b"copy");
         bar2.read_virtual(directory, semaphore, &mut result, &dma)
@@ -1491,6 +1514,23 @@ mod tests {
         assert_eq!(&filled[..4], &pattern.to_le_bytes());
         assert_eq!(&filled[4..8], &pattern.to_le_bytes());
         assert_eq!(filled[8..], [0; 4]);
+        bar2.read_virtual(directory, completion, &mut result, &dma)
+            .unwrap();
+        assert_eq!(result, [0; 4]);
+        assert_eq!(channel.get, 0);
+
+        bar2.write_virtual(directory, source, b"next", &dma)
+            .unwrap();
+        bar2.write_virtual(directory, acquire, &1u32.to_le_bytes(), &dma)
+            .unwrap();
+        assert!(channel
+            .service(&bar2, directory, &dma, &mut pending, &mut { usize::MAX })
+            .unwrap());
+        dma.read_exact(system_address, &mut result).unwrap();
+        assert_eq!(&result, b"copy");
+        bar2.read_virtual(directory, completion, &mut result, &dma)
+            .unwrap();
+        assert_eq!(result, 2u32.to_le_bytes());
         assert_eq!(channel.get, 1);
     }
 
