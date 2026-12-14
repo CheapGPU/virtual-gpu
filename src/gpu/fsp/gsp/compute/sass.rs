@@ -915,7 +915,7 @@ impl Lane {
                 uniform: both_uniform,
                 greater_or_equal,
             } => {
-                let right = uniform[usize::from(right)];
+                let right = right.value(uniform);
                 let (left, output) = if both_uniform {
                     (uniform[usize::from(left)], &mut *uniform_predicates)
                 } else {
@@ -927,8 +927,22 @@ impl Lane {
                     std::cmp::Ordering::Equal | std::cmp::Ordering::Greater => greater_or_equal,
                 };
             }
-            Instruction::CompareWideUnsigned { left, right } => {
-                predicates[0] = pair(registers, left)? >= pair(uniform, right)?;
+            Instruction::CompareWideUnsigned {
+                left,
+                right,
+                destination,
+                uniform: both_uniform,
+            } => {
+                let right = match right {
+                    ScalarOperand::Immediate(value) => u64::from(value),
+                    ScalarOperand::Register(register) => pair(uniform, register)?,
+                };
+                let (left, output) = if both_uniform {
+                    (pair(uniform, left)?, &mut *uniform_predicates)
+                } else {
+                    (pair(registers, left)?, &mut *predicates)
+                };
+                output[destination] = left >= right;
             }
             Instruction::UniformMultiplyAdd {
                 dst,
@@ -1984,6 +1998,43 @@ mod tests {
                         .unwrap();
                 }
                 assert_eq!(pair(&lane.uniform, 6).unwrap(), remaining);
+            }
+        }
+    }
+
+    #[test]
+    fn cub_setup_compares_unsigned_words_and_pairs_with_the_tile_size() {
+        let model = Model::Gb202;
+        let framebuffer = File::from(memfd_create("gpu-cub-compare", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+
+        // B200 and B300 compare the low word, then refine the predicate using the high word.
+        let low = Instruction::decode(0x0000_0200_0600_788c, 0x000f_c800_0bf0_6070).unwrap();
+        let high = Instruction::decode(0x0000_00ff_0700_728c, 0x000f_d200_0bf0_6100).unwrap();
+        // RTX 5090 compares the whole pair in one instruction.
+        let wide = Instruction::decode(0x0000_0200_0600_788c, 0x000f_d200_0bf1_6070).unwrap();
+
+        for value in [0, 0x1ff, 0x200, 0x201, 1 << 32, 1 << 63, u64::MAX] {
+            let mut lane = Lane::default();
+            let mut writes = StagedWrites::default();
+            set_pair(&mut lane.uniform, 6, value).unwrap();
+
+            let low_expected = value as u32 >= 0x200;
+            let expected = value >= 0x200;
+            for (instruction, expected, reset) in [
+                (low, low_expected, true),
+                (high, expected, false),
+                (wide, expected, true),
+            ] {
+                if reset {
+                    lane.uniform_predicates[0] = !expected;
+                }
+                lane.execute(instruction, (0, 0), &[], &memory, &mut writes, &mut [])
+                    .unwrap();
+                assert_eq!(lane.uniform_predicates[0], expected, "value {value:#x}");
             }
         }
     }
