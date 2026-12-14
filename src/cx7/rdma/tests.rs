@@ -188,19 +188,17 @@ impl ManagementQueue {
             .unwrap();
     }
 
-    fn ring_send_doorbell(&mut self, management: &mut ManagementPort) {
+    fn ring_send_doorbell(&mut self, management: &mut ManagementPort) -> io::Result<()> {
         let mut doorbell = [0; 8];
         doorbell[4..].copy_from_slice(&(self.qp << 8).to_be_bytes());
-        self.rdma
-            .doorbell(
-                u64::from(self.uar) * PAGE as u64 + 0x800,
-                &doorbell,
-                &self.dma,
-                &mut self.events,
-                &self.interrupts,
-                management,
-            )
-            .unwrap();
+        self.rdma.doorbell(
+            u64::from(self.uar) * PAGE as u64 + 0x800,
+            &doorbell,
+            &self.dma,
+            &mut self.events,
+            &self.interrupts,
+            management,
+        )
     }
 
     fn arm_completion_interrupt(&mut self) -> UnixStream {
@@ -360,7 +358,7 @@ fn smp_send_returns_switch_node_info_and_completes_once() {
     request[32..36].fill(0xff); // Permissive source and destination LIDs.
     request[129] = 1;
     guest.post_management_send(0, &request, (0xffff, 0)); // Permissive LID and QP0.
-    guest.ring_send_doorbell(&mut management);
+    guest.ring_send_doorbell(&mut management).unwrap();
 
     let received = guest.read::<RECEIVE_SIZE>(RECEIVE_BUFFERS);
     let reply = &received[GRH_SIZE..];
@@ -383,7 +381,7 @@ fn smp_send_returns_switch_node_info_and_completes_once() {
         .memory
         .write_all_at(&2u32.to_be_bytes(), CQ_DOORBELL_RECORD)
         .unwrap();
-    guest.ring_send_doorbell(&mut management);
+    guest.ring_send_doorbell(&mut management).unwrap();
     assert_eq!(guest.read::<{ 2 * CQE_SIZE }>(CQ_RING), completions);
     assert_eq!(
         guest.read::<RECEIVE_SIZE>(RECEIVE_BUFFERS + BUFFER_STRIDE),

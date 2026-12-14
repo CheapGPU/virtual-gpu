@@ -65,7 +65,7 @@ fn gsi_send_queries_qm3_gpu_and_posts_send_and_receive_completions() {
     guest.post_receives(1);
     let request = class_port_info_query(0x0123_4567_89ab_cdef);
     guest.post_management_send(0, &request, (GPU_LID, QP1));
-    guest.ring_send_doorbell(&mut management);
+    guest.ring_send_doorbell(&mut management).unwrap();
 
     assert_class_port_info_reply(&guest, 0, &request);
     guest.assert_management_cqes((GPU_LID, QP1), (0, 0), 0);
@@ -88,7 +88,7 @@ fn gsi_send_keeps_the_last_shared_cq_slot_for_send_completion() {
 
     let first = class_port_info_query(2);
     guest.post_management_send(0, &first, (GPU_LID, QP1));
-    guest.ring_send_doorbell(&mut management);
+    guest.ring_send_doorbell(&mut management).unwrap();
     assert_eq!(guest.read::<CQE_SIZE>(CQ_RING), unread_cqe);
     assert_eq!(guest.read::<RECEIVE_SIZE>(RECEIVE_BUFFERS), unread_packet);
     guest.assert_send_cqe(1, 0, 0);
@@ -103,11 +103,56 @@ fn gsi_send_keeps_the_last_shared_cq_slot_for_send_completion() {
         .unwrap();
     let next = class_port_info_query(3);
     guest.post_management_send(SEND_WQE_BLOCKS, &next, (GPU_LID, QP1));
-    guest.ring_send_doorbell(&mut management);
+    guest.ring_send_doorbell(&mut management).unwrap();
     assert_class_port_info_reply(&guest, 1, &next);
     guest.assert_management_cqes((GPU_LID, QP1), (1, SEND_WQE_BLOCKS), 1);
     assert_eq!(
         guest.read::<RECEIVE_SIZE>(RECEIVE_BUFFERS + 2 * BUFFER_STRIDE),
+        [0; RECEIVE_SIZE]
+    );
+}
+
+#[test]
+fn gsi_send_retries_the_same_work_request_after_the_guest_drains_a_full_cq() {
+    let mut management = qm3_management();
+    let mut guest = ManagementQueue::new(ManagementQp::GeneralServices);
+    guest.post_receives(RECEIVE_ENTRIES as u32);
+    for slot in 0..2 {
+        assert!(guest.deliver(GPU_LID, &class_port_info_query(slot + 1)));
+        guest.assert_receive_cqe(slot, (GPU_LID, QP1), slot as u16, 0);
+    }
+    let unread_cqes = guest.read::<{ 2 * CQE_SIZE }>(CQ_RING);
+    let next_receive = RECEIVE_BUFFERS + 2 * BUFFER_STRIDE;
+    let posted_buffer = [0xa5; RECEIVE_SIZE];
+    guest
+        .memory
+        .write_all_at(&posted_buffer, next_receive)
+        .unwrap();
+
+    let request = class_port_info_query(3);
+    guest.post_management_send(0, &request, (GPU_LID, QP1));
+    assert!(guest.ring_send_doorbell(&mut management).is_err());
+    assert_eq!(guest.read::<{ 2 * CQE_SIZE }>(CQ_RING), unread_cqes);
+    assert_eq!(guest.read::<RECEIVE_SIZE>(next_receive), posted_buffer);
+
+    guest
+        .memory
+        .write_all_at(&2u32.to_be_bytes(), CQ_DOORBELL_RECORD)
+        .unwrap();
+    // Retry the doorbell alone. The original send WQE is still posted.
+    guest.ring_send_doorbell(&mut management).unwrap();
+    assert_class_port_info_reply(&guest, 2, &request);
+    let completions = guest.assert_management_cqes((GPU_LID, QP1), (2, 0), 1);
+
+    // Reclaim space so an unintended replay could publish another reply.
+    guest
+        .memory
+        .write_all_at(&4u32.to_be_bytes(), CQ_DOORBELL_RECORD)
+        .unwrap();
+    guest.ring_send_doorbell(&mut management).unwrap();
+    assert_eq!(guest.read::<{ 2 * CQE_SIZE }>(CQ_RING), completions);
+    assert_eq!(
+        guest.read::<RECEIVE_SIZE>(RECEIVE_BUFFERS + 3 * BUFFER_STRIDE),
         [0; RECEIVE_SIZE]
     );
 }
