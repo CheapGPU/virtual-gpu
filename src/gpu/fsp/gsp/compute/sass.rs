@@ -4,6 +4,11 @@ use std::collections::BTreeMap;
 use std::io::{self, ErrorKind};
 use std::ops::Bound::{Excluded, Unbounded};
 
+use rustc_apfloat::{
+    ieee::{Half, Single},
+    Float, FloatConvert,
+};
+
 use super::super::{gpu_time_ns, invalid};
 use super::Memory;
 
@@ -11,7 +16,7 @@ mod cta;
 mod instruction;
 
 use cta::{Cta, Dispatch, WARP_THREADS};
-use instruction::{Decoded, Instruction, OperandSource, ScalarOperand};
+use instruction::{Decoded, FloatComparison, Instruction, OperandSource, ScalarOperand};
 
 const INSTRUCTION_BYTES: u64 = 16;
 // Collective threads may poll a peer GPU until its independently scheduled
@@ -27,6 +32,7 @@ const ENTRY_CACHE_INSTRUCTIONS: usize = 4096;
 const EXTERNAL_CACHE_INSTRUCTIONS: usize = 4096;
 const STAGING_PAGE_BYTES: usize = 4096;
 const WORDS_PER_PAGE: usize = STAGING_PAGE_BYTES / size_of::<u32>();
+const HALFWORDS_PER_PAGE: usize = STAGING_PAGE_BYTES / size_of::<u16>();
 // The largest observed stock initialization grid fills 256 MiB. Uniform
 // dirty words share a value per page, while mixed pages use at most 64 MiB.
 const MAX_STAGED_PAGES: usize = (256 * 1024 * 1024) / STAGING_PAGE_BYTES;
@@ -149,6 +155,7 @@ impl Grid {
                         Instruction::Branch(..)
                             | Instruction::JumpImmediate(_)
                             | Instruction::JumpRegister(_)
+                            | Instruction::ReturnRelative(..)
                     ) {
                         self.cta.invalidate_shared_pc(dispatch.warp);
                     }
@@ -319,10 +326,10 @@ impl Grid {
         }
 
         let start = start?;
-        let last = start.checked_add(length as u64 - 4)?;
+        let last = start.checked_add(length as u64 - 1)?;
         let (page, first_word) = StagedWrites::split(start);
         let (last_page, last_word) = StagedWrites::split(last);
-        // Staged words are forwarded without accessing their backing memory.
+        // Leave staged accesses to the per-lane load so it can forward stores.
         if length == width
             || page != last_page
             || self.writes.overlaps(page, first_word..=last_word)
@@ -425,7 +432,7 @@ enum DirtyWords {
 
 struct DirtyPage {
     words: DirtyWords,
-    dirty: [u64; WORDS_PER_PAGE / 64],
+    dirty: [u64; HALFWORDS_PER_PAGE / 64],
 }
 
 impl DirtyPage {
@@ -436,11 +443,16 @@ impl DirtyPage {
         }
     }
 
-    fn is_dirty(&self, index: usize) -> bool {
+    fn is_dirty_half(&self, index: usize) -> bool {
         self.dirty[index / 64] & (1 << (index % 64)) != 0
     }
 
-    fn first_dirty(&self) -> Option<usize> {
+    fn valid_halves(&self, word: usize) -> u8 {
+        let half = word * 2;
+        ((self.dirty[half / 64] >> (half % 64)) & 3) as u8
+    }
+
+    fn first_dirty_half(&self) -> Option<usize> {
         self.dirty.iter().enumerate().find_map(|(index, mask)| {
             (*mask != 0).then(|| index * 64 + mask.trailing_zeros() as usize)
         })
@@ -453,19 +465,32 @@ impl StagedWrites {
         (address - offset as u64, offset / size_of::<u32>())
     }
 
-    fn read(&self, address: u64) -> Option<u32> {
+    fn read(&self, address: u64) -> Option<(u32, u8)> {
         let (base, index) = Self::split(address);
         let page = self.pages.get(&base)?;
-        page.is_dirty(index).then(|| page.word(index))
+        let valid = page.valid_halves(index);
+        (valid != 0).then(|| (page.word(index), valid))
     }
 
     fn overlaps(&self, page: u64, mut words: std::ops::RangeInclusive<usize>) -> bool {
         self.pages
             .get(&page)
-            .is_some_and(|writes| words.any(|word| writes.is_dirty(word)))
+            .is_some_and(|writes| words.any(|word| writes.valid_halves(word) != 0))
     }
 
     fn stage(&mut self, address: u64, value: u32) -> io::Result<()> {
+        self.stage_word(address, value, 3)
+    }
+
+    fn stage_half(&mut self, address: u64, value: u16) -> io::Result<()> {
+        let high = address & 2 != 0;
+        let shift = if high { 16 } else { 0 };
+        let previous = self.read(address).map_or(0, |(word, _)| word);
+        let value = (previous & !(0xffff << shift)) | (u32::from(value) << shift);
+        self.stage_word(address, value, if high { 2 } else { 1 })
+    }
+
+    fn stage_word(&mut self, address: u64, value: u32, valid: u64) -> io::Result<()> {
         let (base, index) = Self::split(address);
         let page_limit = self.pages.len() >= MAX_STAGED_PAGES;
         let page = match self.pages.entry(base) {
@@ -476,7 +501,7 @@ impl StagedWrites {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 entry.insert(Box::new(DirtyPage {
                     words: DirtyWords::Uniform(value),
-                    dirty: [0; WORDS_PER_PAGE / 64],
+                    dirty: [0; HALFWORDS_PER_PAGE / 64],
                 }))
             }
         };
@@ -492,14 +517,15 @@ impl StagedWrites {
         if let DirtyWords::Mixed(words) = &mut page.words {
             words[index] = value;
         }
-        page.dirty[index / 64] |= 1 << (index % 64);
+        let half = index * 2;
+        page.dirty[half / 64] |= valid << (half % 64);
         Ok(())
     }
 
     fn validate(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
         while *budget != 0 {
             let (base, page, cursor) = match self.checked_through {
-                Some((base, cursor)) if cursor < WORDS_PER_PAGE => {
+                Some((base, cursor)) if cursor < HALFWORDS_PER_PAGE => {
                     (base, &self.pages[&base], cursor)
                 }
                 Some((base, _)) => {
@@ -516,17 +542,18 @@ impl StagedWrites {
                     (base, page, 0)
                 }
             };
-            let Some(start) = (cursor..WORDS_PER_PAGE).find(|&index| page.is_dirty(index)) else {
-                self.checked_through = Some((base, WORDS_PER_PAGE));
+            let Some(start) = (cursor..HALFWORDS_PER_PAGE).find(|&index| page.is_dirty_half(index))
+            else {
+                self.checked_through = Some((base, HALFWORDS_PER_PAGE));
                 continue;
             };
-            let words = (start..WORDS_PER_PAGE)
-                .take((*budget).min(WORDS_PER_PAGE - start))
-                .take_while(|&index| page.is_dirty(index))
+            let halves = (start..HALFWORDS_PER_PAGE)
+                .take(budget.saturating_mul(2))
+                .take_while(|&index| page.is_dirty_half(index))
                 .count();
-            memory.check_write(base + (start * 4) as u64, words * 4)?;
-            self.checked_through = Some((base, start + words));
-            *budget -= words;
+            memory.check_write(base + (start * 2) as u64, halves * 2)?;
+            self.checked_through = Some((base, start + halves));
+            *budget -= halves.div_ceil(2);
         }
         Ok(false)
     }
@@ -539,23 +566,25 @@ impl StagedWrites {
             };
             let base = *entry.key();
             let page = entry.get_mut();
-            let first = page.first_dirty().unwrap();
-            let end = first + (*budget).min(WORDS_PER_PAGE - first);
-            let mut length = 0;
-            for index in first..end {
-                if !page.is_dirty(index) {
-                    break;
-                }
-                bytes[length..length + 4].copy_from_slice(&page.word(index).to_le_bytes());
-                length += 4;
+            let first = page.first_dirty_half().unwrap();
+            let halves = (first..HALFWORDS_PER_PAGE)
+                .take(budget.saturating_mul(2))
+                .take_while(|&index| page.is_dirty_half(index))
+                .count();
+            let end = first + halves;
+            for (target, index) in bytes.chunks_exact_mut(4).zip(first / 2..end.div_ceil(2)) {
+                target.copy_from_slice(&page.word(index).to_le_bytes());
             }
-            memory.write(base + (first * 4) as u64, &bytes[..length])?;
-            let words = length / 4;
-            for index in first..first + words {
+            let leading = (first % 2) * 2;
+            memory.write(
+                base + (first * 2) as u64,
+                &bytes[leading..leading + halves * 2],
+            )?;
+            for index in first..end {
                 page.dirty[index / 64] &= !(1 << (index % 64));
             }
-            *budget -= words;
-            if page.first_dirty().is_none() {
+            *budget -= halves.div_ceil(2);
+            if page.first_dirty_half().is_none() {
                 entry.remove();
             }
         }
@@ -650,7 +679,7 @@ fn global_address(
 }
 
 fn valid_load_destination(dst: u8, width: usize) -> bool {
-    let words = width / 4;
+    let words = width.div_ceil(size_of::<u32>());
     let start = usize::from(dst);
     start.is_multiple_of(words) && start + words <= 256
 }
@@ -678,6 +707,14 @@ fn instruction_index(address: u64) -> io::Result<usize> {
 
 fn predicate_value(predicates: &[bool; 8], encoded: u8) -> bool {
     predicates[usize::from(encoded & 7)] ^ (encoded & 8 != 0)
+}
+
+fn flush_subnormal(value: f32, enabled: bool) -> f32 {
+    if enabled && value.is_subnormal() {
+        0.0_f32.copysign(value)
+    } else {
+        value
+    }
 }
 
 impl ScalarOperand {
@@ -1007,8 +1044,9 @@ impl Lane {
                 addend,
                 carry,
                 complement,
+                uniform_addend,
             } => {
-                let addend = addend.value(registers);
+                let addend = addend.value(if uniform_addend { uniform } else { registers });
                 let addend = if complement { !addend } else { addend };
                 registers[usize::from(dst)] = registers[usize::from(src)]
                     .wrapping_mul(multiplier.value(registers))
@@ -1235,13 +1273,23 @@ impl Lane {
                 let value = if complement { !value } else { value };
                 registers[usize::from(dst)] = value.wrapping_add(u32::from(predicates[carry]));
             }
-            Instruction::ShiftLeftHighRegister(dst, low, high, shift) => {
+            Instruction::ShiftLeftHighRegister {
+                dst,
+                low,
+                high,
+                shift,
+                wrap,
+            } => {
                 let value = u64::from(registers[usize::from(low)])
                     | (u64::from(registers[usize::from(high)]) << 32);
-                registers[usize::from(dst)] = (value
-                    .checked_shl(registers[usize::from(shift)])
-                    .unwrap_or(0)
-                    >> 32) as u32;
+                let shift = registers[usize::from(shift)];
+                let shift = if wrap { shift & 31 } else { shift };
+                registers[usize::from(dst)] = (value.checked_shl(shift).unwrap_or(0) >> 32) as u32;
+            }
+            Instruction::ShiftRightHighRegister(dst, src, shift) => {
+                registers[usize::from(dst)] = registers[usize::from(src)]
+                    .checked_shr(registers[usize::from(shift)])
+                    .unwrap_or(0);
             }
             Instruction::ShiftRightLowImmediate(dst, low, high, shift) => {
                 let value = u64::from(registers[usize::from(low)])
@@ -1290,10 +1338,85 @@ impl Lane {
             Instruction::Absolute(dst, src) => {
                 registers[usize::from(dst)] = (registers[usize::from(src)] as i32).unsigned_abs();
             }
-            Instruction::FloatAdd(dst, left, right) => {
-                let left = f32::from_bits(registers[usize::from(left)]);
-                let right = f32::from_bits(registers[usize::from(right)]);
-                registers[usize::from(dst)] = (left + right).to_bits();
+            Instruction::FloatAdd {
+                dst,
+                left,
+                right,
+                negate_left,
+                negate_right,
+                flush_subnormal: ftz,
+            } => {
+                let left = registers[usize::from(left)] ^ (u32::from(negate_left) << 31);
+                let right = registers[usize::from(right)] ^ (u32::from(negate_right) << 31);
+                let sum = flush_subnormal(f32::from_bits(left), ftz)
+                    + flush_subnormal(f32::from_bits(right), ftz);
+                registers[usize::from(dst)] = flush_subnormal(sum, ftz).to_bits();
+            }
+            Instruction::FloatMultiplyImmediate(dst, src, multiplier) => {
+                registers[usize::from(dst)] = (f32::from_bits(registers[usize::from(src)])
+                    * f32::from_bits(multiplier))
+                .to_bits();
+            }
+            Instruction::FloatMultiplyAdd {
+                dst,
+                left,
+                right,
+                addend,
+                negate_left,
+                rounding,
+            } => {
+                let left = registers[usize::from(left)] ^ (u32::from(negate_left) << 31);
+                let left = Single::from_bits(u128::from(left));
+                let right = Single::from_bits(u128::from(right.value(registers)));
+                let addend = Single::from_bits(u128::from(addend.value(registers)));
+                registers[usize::from(dst)] =
+                    left.mul_add_r(right, addend, rounding).value.to_bits() as u32;
+            }
+            Instruction::FloatCompare {
+                target,
+                left,
+                right,
+                comparison,
+                absolute_left,
+                flush_subnormal: ftz,
+            } => {
+                let left = flush_subnormal(f32::from_bits(registers[usize::from(left)]), ftz);
+                let left = if absolute_left { left.abs() } else { left };
+                let right = flush_subnormal(f32::from_bits(right.value(registers)), ftz);
+                // The supported condition codes accept unordered comparisons.
+                predicates[target] = left.is_nan()
+                    || right.is_nan()
+                    || match comparison {
+                        FloatComparison::Greater => left > right,
+                        FloatComparison::GreaterOrEqual => left >= right,
+                        FloatComparison::NotEqual => left != right,
+                    };
+            }
+            Instruction::FloatDivideRangeCheck(left, right, target) => {
+                let numerator = f32::from_bits(registers[usize::from(left)]);
+                let denominator = f32::from_bits(registers[usize::from(right)]);
+                // The FMA correction is near one ulp of the numerator. Leave a
+                // full significand of exponent headroom so that correction can
+                // stay normal, even when the final quotient is already normal.
+                const MIN_NUMERATOR: f32 = f32::MIN_POSITIVE * (1 << f32::MANTISSA_DIGITS) as f32;
+                predicates[target] = !numerator.is_finite()
+                    || numerator.abs() < MIN_NUMERATOR
+                    || !denominator.is_normal()
+                    || !denominator.recip().is_normal()
+                    || !(numerator / denominator).is_normal();
+            }
+            Instruction::PackFloatToHalf(dst, high, low) => {
+                let high = Single::from_bits(u128::from(registers[usize::from(high)]));
+                let low = Single::from_bits(u128::from(registers[usize::from(low)]));
+                let high: Half = high.convert(&mut false).value;
+                let low: Half = low.convert(&mut false).value;
+                registers[usize::from(dst)] =
+                    ((high.to_bits() as u32) << 16) | low.to_bits() as u32;
+            }
+            Instruction::HalfToFloat(dst, src) => {
+                let half = Half::from_bits(u128::from(registers[usize::from(src)] as u16));
+                let single: Single = half.convert(&mut false).value;
+                registers[usize::from(dst)] = single.to_bits() as u32;
             }
             Instruction::IntToFloatUp {
                 dst,
@@ -1330,6 +1453,16 @@ impl Lane {
                     .recip()
                     .to_bits();
             }
+            Instruction::SquareRoot(dst, src) => {
+                registers[usize::from(dst)] =
+                    f32::from_bits(registers[usize::from(src)]).sqrt().to_bits();
+            }
+            Instruction::ReciprocalSquareRoot(dst, src) => {
+                registers[usize::from(dst)] = f32::from_bits(src.value(registers))
+                    .sqrt()
+                    .recip()
+                    .to_bits();
+            }
             Instruction::MultiplyHigh(dst, left, right, addend, signed) => {
                 let left = registers[usize::from(left)];
                 let right = right.value(registers);
@@ -1346,9 +1479,15 @@ impl Lane {
             Instruction::Negate(dst, src) => {
                 registers[usize::from(dst)] = registers[usize::from(src)].wrapping_neg();
             }
-            Instruction::Permute(dst, left, right, selectors) => {
-                let value = u64::from(registers[usize::from(left)])
-                    | (u64::from(registers[usize::from(right)]) << 32);
+            Instruction::Permute {
+                dst,
+                low,
+                high,
+                selectors,
+            } => {
+                let value = u64::from(registers[usize::from(low)])
+                    | (u64::from(registers[usize::from(high)]) << 32);
+                let selectors = selectors.value(registers);
                 let bytes = std::array::from_fn(|index| {
                     let select = (selectors >> (index * 4)) & 15;
                     let byte = (value >> ((select & 7) * 8)) as u8;
@@ -1359,6 +1498,11 @@ impl Lane {
                     }
                 });
                 registers[usize::from(dst)] = u32::from_le_bytes(bytes);
+            }
+            Instruction::ExtractLowBits(dst, src, width) => {
+                let width = registers[usize::from(width)].min(32);
+                let mask = ((1u64 << width) - 1) as u32;
+                registers[usize::from(dst)] = registers[usize::from(src)] & mask;
             }
             Instruction::LoadShared {
                 dst,
@@ -1433,6 +1577,14 @@ impl Lane {
             Instruction::JumpRegister(source) => {
                 self.pc = instruction_index(pair(registers, source)?)?
             }
+            Instruction::ReturnRelative(source, delta) => {
+                let offset = instruction_index(pair(registers, source)?)?;
+                self.pc = self
+                    .pc
+                    .checked_add_signed(delta)
+                    .and_then(|base| base.checked_add(offset))
+                    .ok_or_else(|| invalid("Shader return target wraps"))?;
+            }
             Instruction::Branch(delta, condition) => {
                 if predicate_value(predicates, condition) {
                     self.pc = self
@@ -1450,24 +1602,48 @@ impl Lane {
             } => {
                 let address =
                     global_address(registers, uniform, address, descriptor, offset, width)?;
-                let words = width / 4;
-                let start = usize::from(dst);
                 if !valid_load_destination(dst, width) {
                     return Err(invalid("Invalid global load destination registers"));
                 }
-                let mut bytes = [0; MAX_GLOBAL_LOAD_BYTES];
-                let staged = std::array::from_fn::<_, 4, _>(|index| {
-                    (index < words)
-                        .then(|| writes.read(address + (index * 4) as u64))
-                        .flatten()
-                });
-                if staged[..words].iter().any(Option::is_none) {
-                    memory.read(address, &mut bytes[..width])?;
-                }
-                for (index, destination) in registers[start..start + words].iter_mut().enumerate() {
-                    *destination = staged[index].unwrap_or_else(|| {
-                        u32::from_le_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap())
+                let start = usize::from(dst);
+                if width == 2 {
+                    let half = ((address >> 1) & 1) as u32;
+                    registers[start] = match writes.read(address) {
+                        Some((word, valid)) if valid & (1 << half) != 0 => {
+                            (word >> (half * 16)) & 0xffff
+                        }
+                        _ => {
+                            let mut bytes = [0; 2];
+                            memory.read(address, &mut bytes)?;
+                            u32::from(u16::from_le_bytes(bytes))
+                        }
+                    };
+                } else {
+                    let words = width / 4;
+                    let mut bytes = [0; MAX_GLOBAL_LOAD_BYTES];
+                    let staged = std::array::from_fn::<_, 4, _>(|index| {
+                        (index < words)
+                            .then(|| writes.read(address + (index * 4) as u64))
+                            .flatten()
                     });
+                    if staged[..words]
+                        .iter()
+                        .any(|word| !matches!(word, Some((_, 3))))
+                    {
+                        memory.read(address, &mut bytes[..width])?;
+                    }
+                    for (index, destination) in
+                        registers[start..start + words].iter_mut().enumerate()
+                    {
+                        let input =
+                            u32::from_le_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap());
+                        *destination = match staged[index] {
+                            Some((word, 3)) => word,
+                            Some((word, 1)) => (input & 0xffff_0000) | (word & 0x0000_ffff),
+                            Some((word, 2)) => (input & 0x0000_ffff) | (word & 0xffff_0000),
+                            _ => input,
+                        };
+                    }
                 }
             }
             Instruction::StoreGlobal {
@@ -1480,13 +1656,17 @@ impl Lane {
             } => {
                 let address =
                     global_address(registers, uniform, address, descriptor, offset, width)?;
-                let words = width / 4;
                 let start = usize::from(src);
-                if !start.is_multiple_of(words) || start + words > registers.len() {
-                    return Err(invalid("Invalid global store source registers"));
-                }
-                for (index, value) in registers[start..start + words].iter().enumerate() {
-                    writes.stage(address + (index * 4) as u64, *value)?;
+                if width == 2 {
+                    writes.stage_half(address, registers[start] as u16)?;
+                } else {
+                    let words = width / 4;
+                    if !start.is_multiple_of(words) || start + words > registers.len() {
+                        return Err(invalid("Invalid global store source registers"));
+                    }
+                    for (index, value) in registers[start..start + words].iter().enumerate() {
+                        writes.stage(address + (index * 4) as u64, *value)?;
+                    }
                 }
             }
             Instruction::ReduceAdd64 {
@@ -1519,6 +1699,115 @@ mod tests {
     use crate::gpu::{bar2::Bar2, bar2::VirtualDirectory, Model};
 
     #[test]
+    fn wide_uniform_multiply_uses_zero_register_as_addend() {
+        let model = Model::Gh100;
+        let framebuffer =
+            File::from(memfd_create("gpu-uniform-multiply", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        // Hopper and Blackwell UIMAD.WIDE.U32 UR4, UR5, UR4, URZ.
+        for high in [0x002f_cc00_0f8e_003f, 0x002f_cc00_0f8e_00ff] {
+            let instruction = Instruction::decode(0x0000_0004_0504_72a5, high).unwrap();
+            let mut lane = Lane::default();
+            lane.uniform[4] = 0x1000_0001;
+            lane.uniform[5] = 0x10;
+
+            lane.execute(
+                instruction,
+                (0, 0),
+                &[],
+                &memory,
+                &mut StagedWrites::default(),
+                &mut [],
+            )
+            .unwrap();
+
+            assert_eq!(&lane.uniform[4..6], &[0x10, 1]);
+        }
+    }
+
+    #[test]
+    fn halfword_global_store_is_forwarded_and_publishes_only_its_bytes() {
+        let model = Model::Gh100;
+        let framebuffer = File::from(memfd_create("gpu-halfword", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+            .unwrap();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let address = 0x3000;
+        memory.write(address, &[0x11, 0x22, 0x33, 0x44]).unwrap();
+
+        let mut lane = Lane::default();
+        let mut writes = StagedWrites::default();
+        lane.registers[0] = 0xabcd;
+        set_pair(&mut lane.registers, 2, address + 2).unwrap();
+
+        // ST.E.U16 desc[UR4][R2.64], R0 and LD.E.U16 R6, desc[UR4][R2.64].
+        let store = Instruction::decode(0x0000_0000_0200_7985, 0x0c10_1504).unwrap();
+        let load = Instruction::decode(0x0000_0004_0206_7980, 0x0c10_1500).unwrap();
+        lane.execute(store, (0, 0), &[], &memory, &mut writes, &mut [])
+            .unwrap();
+        lane.execute(load, (0, 0), &[], &memory, &mut writes, &mut [])
+            .unwrap();
+        assert_eq!(lane.registers[6], 0xabcd);
+
+        // A full-word load merges the staged upper half with the original lower half.
+        let word_load = Instruction::decode(0x0000_0004_0206_7980, 0x0c10_1900).unwrap();
+        set_pair(&mut lane.registers, 2, address).unwrap();
+        lane.execute(word_load, (0, 0), &[], &memory, &mut writes, &mut [])
+            .unwrap();
+        assert_eq!(lane.registers[6], 0xabcd_2211);
+        let mut bytes = [0; 4];
+        memory.read(address, &mut bytes).unwrap();
+        assert_eq!(bytes, [0x11, 0x22, 0x33, 0x44]);
+
+        let mut grid = pending_load(&[address, address + 2], 2);
+        grid.writes = writes;
+        assert!(!grid.step(&memory, &mut 2).unwrap());
+        assert_eq!(grid.cta.lanes[0].registers[4], 0x2211);
+        assert_eq!(grid.cta.lanes[1].registers[4], 0xabcd);
+
+        let mut writes = grid.writes;
+        assert!(writes.validate(&memory, &mut 2).unwrap());
+        assert!(writes.publish(&memory, &mut 1).unwrap());
+        memory.read(address, &mut bytes).unwrap();
+        assert_eq!(bytes, [0x11, 0x22, 0xcd, 0xab]);
+    }
+
+    #[test]
+    fn fused_multiply_add_respects_directed_rounding() {
+        let model = Model::Gh100;
+        let framebuffer = File::from(memfd_create("gpu-fma", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let mut lane = Lane::default();
+        lane.registers[14] = 1.0_f32.to_bits();
+        lane.registers[12] = (f32::EPSILON / 2.0).to_bits();
+        lane.registers[11] = 1.0_f32.to_bits();
+
+        // FFMA with R14 * R12 + R11 produces exactly halfway between two floats.
+        for (mode, expected) in [(0x400b, 1.0), (0x800b, 1.0 + f32::EPSILON), (0xc00b, 1.0)] {
+            let instruction = Instruction::decode(0x0000_000c_0e03_7223, mode).unwrap();
+            lane.execute(
+                instruction,
+                (0, 0),
+                &[],
+                &memory,
+                &mut StagedWrites::default(),
+                &mut [],
+            )
+            .unwrap();
+            assert_eq!(lane.registers[3], expected.to_bits());
+        }
+    }
+
+    #[test]
     fn extended_add_propagates_the_carry_in_multiword_subtraction() {
         let model = Model::Gh100;
         let framebuffer = File::from(memfd_create("gpu-integer-add", MemfdFlags::CLOEXEC).unwrap());
@@ -1546,7 +1835,7 @@ mod tests {
         }
     }
 
-    fn pending_load(addresses: &[u64]) -> Grid {
+    fn pending_load(addresses: &[u64], width: usize) -> Grid {
         let mut grid = Grid::new(0, Vec::new(), 1, addresses.len() as u32, 0).unwrap();
         for (lane, &address) in grid.cta.lanes.iter_mut().zip(addresses) {
             set_pair(&mut lane.registers, 6, address).unwrap();
@@ -1559,7 +1848,7 @@ mod tests {
                 address: 6,
                 descriptor: 0,
                 offset: 0,
-                width: 4,
+                width,
             },
             predicate: 0,
             inverted: false,
@@ -1582,7 +1871,7 @@ mod tests {
             Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
         memory.write(0x3000, &[1, 0, 0, 0, 2, 0, 0, 0]).unwrap();
 
-        let mut grid = pending_load(&[0x3000, u64::MAX, 0x3004, 0x20_0000, 0x20_0004]);
+        let mut grid = pending_load(&[0x3000, u64::MAX, 0x3004, 0x20_0000, 0x20_0004], 4);
         grid.cta.lanes[1].predicates[0] = false;
         assert!(!grid.step(&memory, &mut 3).unwrap());
         assert_eq!(grid.cta.lanes[0].registers[4], 1);
@@ -1613,7 +1902,7 @@ mod tests {
         let memory =
             Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
 
-        let mut grid = pending_load(&[0xffc, 0x1000]);
+        let mut grid = pending_load(&[0xffc, 0x1000], 4);
         assert!(!grid.step(&memory, &mut 2).unwrap());
         assert_eq!(grid.cta.lanes[0].registers[4], 42);
         assert_eq!(grid.cta.lanes[1].registers[4], 43);
