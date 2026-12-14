@@ -57,41 +57,103 @@ def read_event(line, ranks_by_thread):
     return None
 
 
-def model_process(parent, binary):
+def acceptance_processes(parent, binary):
     pending = [parent]
+    processes = {}
     while pending:
         pid = pending.pop()
         proc = Path("/proc") / str(pid)
         try:
-            if (proc / "exe").readlink() == binary:
-                return proc
-            pending.extend(map(int, (proc / "task" / str(pid) / "children").read_text().split()))
+            executable = (proc / "exe").readlink()
+            if executable == binary:
+                processes["gpu"] = proc
+            elif executable.name == "qemu-system-x86_64":
+                processes["qemu"] = proc
+            else:
+                pending.extend(map(int, (proc / "task" / str(pid) / "children").read_text().split()))
         except OSError:
             continue
-    return None
+    return processes
 
 
-def sample_workers(probe, binary, started, destination):
+def thread_stats(proc, pattern):
+    threads = []
+    for task in (proc / "task").glob("[0-9]*"):
+        try:
+            name = (task / "comm").read_text().strip()
+            match = pattern.fullmatch(name)
+            if not match:
+                continue
+            state = (task / "stat").read_text().rsplit(")", 1)[1].split()[0]
+            cpu_ns, wait_ns, slices = map(int, (task / "schedstat").read_text().split())
+        except (OSError, IndexError, ValueError):
+            continue
+        item = {"tid": int(task.name), "state": state, "cpu_ns": cpu_ns,
+                "runqueue_wait_ns": wait_ns, "timeslices": slices}
+        if match.lastindex:
+            item["vcpu"] = int(match[1])
+        threads.append(item)
+    return threads
+
+
+def cgroup_cpu_stats(processes):
+    root = Path("/sys/fs/cgroup")
+    groups = {}
+    for role, proc in processes.items():
+        try:
+            membership = (proc / "cgroup").read_text().splitlines()
+        except OSError:
+            continue
+        relative = next((line[3:].lstrip("/") for line in membership if line.startswith("0::")), None)
+        if relative is None:
+            continue
+        path = root / relative
+        for depth, group in enumerate((path, *path.parents)):
+            groups.setdefault(group, {})[role] = depth
+            if group == root:
+                break
+    stats = []
+    for group, scopes in groups.items():
+        record = {"ancestor_depth": scopes}
+        for filename, keys in (
+            ("cpu.stat", {"usage_usec", "nr_periods", "nr_throttled", "throttled_usec"}),
+            ("cpu.stat.local", {"throttled_usec"}),
+        ):
+            if (group / filename).is_file():
+                raw = (group / filename).read_text().splitlines()
+                record[filename] = {key: int(value) for key, value in map(str.split, raw) if key in keys}
+        if (group / "cpu.max").is_file():
+            quota, period = (group / "cpu.max").read_text().split()
+            record["cpu.max"] = {"quota_usec": None if quota == "max" else int(quota),
+                                 "period_usec": int(period)}
+        if "cpu.stat" in record:
+            stats.append(record)
+    return stats
+
+
+def sample_host(probe, binary, started, destination, complete):
+    worker_pattern = re.compile(r"gpu-work")
+    vcpu_pattern = re.compile(r"CPU (\d+)/KVM")
+    schedstats = int(Path("/proc/sys/kernel/sched_schedstats").read_text())
     clock_ticks = os.sysconf("SC_CLK_TCK")
     with destination.open("w") as output:
         while probe.poll() is None:
-            proc = model_process(probe.pid, binary)
-            workers = []
-            if proc is not None:
-                for task in (proc / "task").glob("[0-9]*"):
-                    try:
-                        if (task / "comm").read_text().strip() != "gpu-work":
-                            continue
-                        fields = (task / "stat").read_text().rsplit(")", 1)[1].split()
-                        ticks = int(fields[11]) + int(fields[12])
-                        workers.append({"tid": int(task.name), "state": fields[0],
-                                        "cpu_seconds": round(ticks / clock_ticks, 3)})
-                    except (OSError, IndexError):
-                        continue
-            if workers:
-                output.write(json.dumps({"elapsed_seconds": round(time.monotonic() - started, 3),
-                                         "workers": workers}) + "\n")
+            processes = acceptance_processes(probe.pid, binary)
+            if processes:
+                workers = thread_stats(processes["gpu"], worker_pattern) if "gpu" in processes else []
+                vcpus = thread_stats(processes["qemu"], vcpu_pattern) if "qemu" in processes else []
+                with Path("/proc/stat").open() as proc_stat:
+                    cpu_fields = proc_stat.readline().split()
+                cgroups = cgroup_cpu_stats(processes)
+                output.write(json.dumps({
+                    "elapsed_seconds": round(time.monotonic() - started, 3),
+                    "workers": workers, "vcpus": vcpus, "cgroups": cgroups,
+                    "schedstats_enabled": schedstats, "runner_logical_cpus": len(os.sched_getaffinity(0)),
+                    "runner_steal_ticks": int(cpu_fields[8]), "clock_ticks_per_second": clock_ticks,
+                }) + "\n")
                 output.flush()
+                if len(workers) == 8 and len(vcpus) == 4 and cgroups:
+                    complete.set()
             try:
                 probe.wait(timeout=5)
             except subprocess.TimeoutExpired:
@@ -105,6 +167,7 @@ def main(directory):
     env = {**os.environ, "VIRTUAL_GPU_ACTION_INPUTS": json.dumps(INPUTS)}
     binary = Path("build/virtual-gpu").resolve(strict=True)
     ready = set()
+    sampled_host = threading.Event()
     ranks_by_thread = {}
     # Raw guest lines remain on the disposable runner. Artifacts contain only
     # fixed event labels and numeric fields, including on acceptance failures.
@@ -112,8 +175,8 @@ def main(directory):
         with subprocess.Popen([sys.executable, "scripts/action-test.py"], env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True, errors="replace") as probe:
-            workers = directory / "workers.jsonl"
-            sampler = threading.Thread(target=sample_workers, args=(probe, binary, started, workers))
+            host = directory / "host-scheduling.jsonl"
+            sampler = threading.Thread(target=sample_host, args=(probe, binary, started, host, sampled_host))
             sampler.start()
             for line in probe.stdout:
                 raw.write(line)
@@ -127,8 +190,8 @@ def main(directory):
             sampler.join()
         events.write(json.dumps({"event": "acceptance_exit", "code": result}) + "\n")
     print(f"Acceptance exit {result}. Captured communicator completion for {len(ready)}/8 ranks.")
-    if result == 0 and (ready != set(range(8)) or workers.stat().st_size == 0):
-        raise SystemExit("The passing run did not capture all rank completions and worker samples.")
+    if result == 0 and (ready != set(range(8)) or not sampled_host.is_set()):
+        raise SystemExit("The passing run is missing rank completions or complete host scheduling samples.")
     raise SystemExit(result)
 
 

@@ -39,15 +39,20 @@ jobs:
         run: python3 scripts/action-test.py --validate-only
       - name: Build virtual GPU
         run: scripts/build.sh
-      - name: Run eight-rank NCCL and sample device workers
+      - name: Run eight-rank NCCL and sample host scheduling
         id: diagnostics
-        run: python3 scripts/diagnose-b300-nccl.py "$RUNNER_TEMP/b300-nccl"
-      - name: Upload rank progress and worker samples
+        run: |
+          previous_schedstats=$(sysctl -n kernel.sched_schedstats)
+          # Enable runnable wait accounting for this diagnostic on the disposable runner.
+          sudo sysctl -q -w kernel.sched_schedstats=1
+          trap 'sudo sysctl -q -w "kernel.sched_schedstats=$previous_schedstats"' EXIT
+          python3 scripts/diagnose-b300-nccl.py "$RUNNER_TEMP/b300-nccl"
+      - name: Upload rank progress and host scheduling samples
         if: ${{ !cancelled() && steps.diagnostics.outcome != 'skipped' }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
           name: b300-nccl-diagnostics
           path: |
             ${{ runner.temp }}/b300-nccl/communicator.jsonl
-            ${{ runner.temp }}/b300-nccl/workers.jsonl
+            ${{ runner.temp }}/b300-nccl/host-scheduling.jsonl
           if-no-files-found: error

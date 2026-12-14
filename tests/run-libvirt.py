@@ -150,6 +150,8 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks):
         "qemu-system-x86_64",
         "-machine", machine,
         "-object", f"memory-backend-memfd,id=ram,size={memory},share=on",
+        # Name vCPU threads so the diagnostic can sample their Linux schedstat.
+        "-name", "debug-threads=on",
         "-cpu", cpu, "-smp", cpus, "-m", memory,
         "-nodefaults", "-display", "none", "-serial", "stdio",
         *system_disk,
