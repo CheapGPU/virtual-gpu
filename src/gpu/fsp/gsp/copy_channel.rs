@@ -972,6 +972,7 @@ impl ComputeState {
             0x02c0 if matches!(value, 0x02 | 0x03 | 0x0a) && self.pcas_qmd != 0 => {
                 commands.push(CopyCommand::ScheduleQmd(self.pcas_qmd));
             }
+            0x02c0 if value == 0x08 && self.pcas_qmd != 0 => {} // PREFETCH only.
             0x02e4 if value <= 0xff => {
                 self.shader_local_memory_size = set_high(self.shader_local_memory_size, value);
             }
@@ -1611,6 +1612,16 @@ mod tests {
             commands.as_slice(),
             [CopyCommand::ScheduleQmd(0x123400)]
         ));
+    }
+
+    #[test]
+    fn prefetch_does_not_schedule_a_qmd() {
+        let mut compute = ComputeState::default();
+        let mut commands = Vec::new();
+        assert!(compute.method(0x02c0, 0x08, &mut commands).is_err());
+        compute.method(0x02b4, 0x1234, &mut commands).unwrap();
+        compute.method(0x02c0, 0x08, &mut commands).unwrap();
+        assert!(commands.is_empty());
     }
 
     #[test]
