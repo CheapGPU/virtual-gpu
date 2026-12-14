@@ -2140,6 +2140,32 @@ mod tests {
     }
 
     #[test]
+    fn blackwell_iadd_immediate_wraps_without_changing_the_source() {
+        let model = Model::RTX_5090;
+        let framebuffer =
+            File::from(memfd_create("gpu-immediate-add", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        // IADD R8, R2, 0x100 from the native sm_120 CUB initialization kernel.
+        let add = Instruction::decode(0x0000_0100_0208_7835, 0x040f_e200_078e_0000).unwrap();
+        let mut lane = Lane::default();
+        lane.registers[2] = 0xffff_ff80;
+        lane.execute(
+            &add,
+            (0, 0),
+            &[],
+            &memory,
+            &mut StagedWrites::default(),
+            &mut [],
+        )
+        .unwrap();
+        assert_eq!(lane.registers[8], 0x80);
+        assert_eq!(lane.registers[2], 0xffff_ff80);
+    }
+
+    #[test]
     fn extended_add_propagates_the_carry_in_multiword_subtraction() {
         let model = Model::H100_SXM;
         let framebuffer = File::from(memfd_create("gpu-integer-add", MemfdFlags::CLOEXEC).unwrap());

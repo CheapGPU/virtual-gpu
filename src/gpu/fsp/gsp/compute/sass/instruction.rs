@@ -538,6 +538,7 @@ impl Instruction {
                 addend: mode as u8,
                 signed: mode & 0x200 != 0,
             },
+            0x7835 if mode == 0x078e_0000 => Self::AddImmediate(dst, src, operand),
             0x7235 if mode == 0x078e_0000 && operand < 256 => Self::Add3 {
                 dst,
                 left: src,
