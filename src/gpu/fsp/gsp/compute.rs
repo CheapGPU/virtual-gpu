@@ -287,6 +287,10 @@ impl Execution {
         Self::new(vec![Task::Schedule(address)])
     }
 
+    pub(super) fn decrementing(address: u64) -> Self {
+        Self::new(vec![Task::Decrement(address)])
+    }
+
     pub(super) fn inline(
         bar: &Bar2,
         directory: VirtualDirectory,

@@ -558,7 +558,8 @@ impl CopyState {
                 CopyCommand::InlineQmd { .. } => QMD_BYTES as u64,
                 CopyCommand::Acquire(_)
                 | CopyCommand::Release { .. }
-                | CopyCommand::ScheduleQmd(_) => 0,
+                | CopyCommand::ScheduleQmd(_)
+                | CopyCommand::DecrementQmdDependency(_) => 0,
             })
             .sum();
         if length > MAX_COPY_BYTES_PER_PUSHBUFFER as u64 {
@@ -972,6 +973,9 @@ impl ComputeState {
             0x02c0 if matches!(value, 0x02 | 0x03 | 0x0a) && self.pcas_qmd != 0 => {
                 commands.push(CopyCommand::ScheduleQmd(self.pcas_qmd));
             }
+            0x02c0 if value == 0x07 && self.pcas_qmd != 0 => {
+                commands.push(CopyCommand::DecrementQmdDependency(self.pcas_qmd));
+            }
             0x02c0 if value == 0x08 && self.pcas_qmd != 0 => {} // PREFETCH only.
             0x02e4 if value <= 0xff => {
                 self.shader_local_memory_size = set_high(self.shader_local_memory_size, value);
@@ -1065,6 +1069,7 @@ fn set_high(address: u64, value: u32) -> u64 {
 enum CopyCommand {
     Acquire(Semaphore),
     ScheduleQmd(u64),
+    DecrementQmdDependency(u64),
     Clear {
         offset: u64,
         length: usize,
@@ -1105,7 +1110,7 @@ impl CopyCommand {
         model: Model,
     ) -> io::Result<()> {
         match *self {
-            Self::ScheduleQmd(address) => {
+            Self::ScheduleQmd(address) | Self::DecrementQmdDependency(address) => {
                 bar2.check_virtual_read(directory, address, QMD_BYTES, dma)
             }
             Self::Acquire(semaphore) => {
@@ -1167,6 +1172,9 @@ impl CopyCommand {
         match self {
             Self::Acquire(_) => Ok(()),
             Self::ScheduleQmd(address) => return Ok(Some(Execution::scheduled(address))),
+            Self::DecrementQmdDependency(address) => {
+                return Ok(Some(Execution::decrementing(address)));
+            }
             Self::InlineQmd { destination, bytes } => {
                 return Execution::inline(bar2, directory, dma, destination, &bytes, model)
                     .map(Some);
@@ -1622,6 +1630,56 @@ mod tests {
         compute.method(0x02b4, 0x1234, &mut commands).unwrap();
         compute.method(0x02c0, 0x08, &mut commands).unwrap();
         assert!(commands.is_empty());
+    }
+
+    #[test]
+    fn pcas_decrement_completes_a_qmd_after_its_last_dependency() {
+        let backing = 0x20_0000;
+        let qmd_address = 0x3000;
+        let semaphore = 0x8000;
+        let model = Model::Gb110;
+        let file = File::from(memfd_create("pcas-decrement", MemfdFlags::CLOEXEC).unwrap());
+        file.set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE).unwrap();
+        let bar = Bar2::new(file, model);
+        let dma = DmaMappings::default();
+        let directory = VirtualDirectory::new(0x1000, false, 21);
+        bar.write_framebuffer(0x1000, &(backing | 1u64).to_le_bytes())
+            .unwrap();
+
+        let mut qmd = [0; QMD_BYTES];
+        put_word(&mut qmd, 0, (1 << 23) | 2); // Null grid with two dependencies.
+        put_word(&mut qmd, 40, 3); // Release a single word.
+        qmd[72] = 0x41;
+        put_word(&mut qmd, 80, semaphore);
+        put_word(&mut qmd, 88, 42);
+        bar.write_framebuffer(backing + qmd_address, &qmd).unwrap();
+
+        let mut queue = ComputeQueue::default();
+        assert!(Execution::scheduled(qmd_address)
+            .step(&bar, directory, &dma, model, &mut queue, &mut 32)
+            .unwrap());
+
+        let mut compute = ComputeState::default();
+        let mut commands = Vec::new();
+        compute
+            .method(0x02b4, (qmd_address >> 8) as u32, &mut commands)
+            .unwrap();
+        for expected in [0, 42] {
+            compute.method(0x02c0, 0x07, &mut commands).unwrap();
+            let command = commands.pop().unwrap();
+            command.validate(&bar, directory, &dma, model).unwrap();
+            let mut execution = command
+                .execute(&bar, directory, &dma, model)
+                .unwrap()
+                .unwrap();
+            assert!(execution
+                .step(&bar, directory, &dma, model, &mut queue, &mut 32)
+                .unwrap());
+            let mut value = [0; 4];
+            bar.read_framebuffer(backing + u64::from(semaphore), &mut value)
+                .unwrap();
+            assert_eq!(u32::from_le_bytes(value), expected);
+        }
     }
 
     #[test]
