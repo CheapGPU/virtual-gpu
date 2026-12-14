@@ -17,6 +17,7 @@ pub(super) struct Dispatch {
 
 #[derive(Default)]
 struct Reconvergence {
+    source: usize,
     target: usize,
     participating: u32,
     arrived: u32,
@@ -203,10 +204,20 @@ impl Cta {
         let warp = &mut self.warps[dispatch.warp];
         let point = &mut warp.reconvergence[id];
         if point.participating != 0 {
-            return Err(invalid("warp reconvergence point is already active"));
+            if point.source != dispatch.pc
+                || point.target != target
+                || point.participating & participating != 0
+            {
+                return Err(invalid("warp reconvergence point is already active"));
+            }
+            // Independently scheduled paths can enter the same BSSY in
+            // separate dispatches while earlier lanes are still inside it.
+            point.participating |= participating;
+            return Ok(());
         }
         warp.active_reconvergence |= 1 << id;
         *point = Reconvergence {
+            source: dispatch.pc,
             target,
             participating,
             arrived: 0,
@@ -219,6 +230,7 @@ impl Cta {
         let point = &mut warp.reconvergence[ALL_WARP_LANES];
         if point.participating == 0 {
             *point = Reconvergence {
+                source: pc,
                 target: pc,
                 participating: warp.live,
                 arrived: 0,
@@ -456,6 +468,34 @@ mod tests {
         let resumed = block.dispatch().unwrap();
         assert_eq!(resumed.pc, 4);
         assert_eq!(resumed.lanes, 5);
+    }
+
+    #[test]
+    fn divergent_dispatches_can_enter_the_same_reconvergence_point() {
+        let mut block = Cta::new(2, 0, 0);
+        let first = Dispatch {
+            warp: 0,
+            pc: 0,
+            lanes: 1,
+        };
+        let second = Dispatch { lanes: 2, ..first };
+        let begin = Decoded {
+            instruction: Instruction::BeginReconvergence { id: 0, offset: 3 },
+            predicate: super::super::TRUE_PREDICATE,
+            inverted: false,
+        };
+        block.open_reconvergence(first, begin).unwrap();
+        assert!(block.open_reconvergence(first, begin).is_err());
+        assert!(block
+            .open_reconvergence(Dispatch { pc: 1, ..second }, begin)
+            .is_err());
+        block.open_reconvergence(second, begin).unwrap();
+        block.lanes[0].pc = 4;
+        block.lanes[1].pc = 4;
+        block.synchronize_warp(0, 1, 0, 4).unwrap();
+        assert_eq!(block.dispatch().unwrap().lanes, 2);
+        block.synchronize_warp(0, 2, 0, 4).unwrap();
+        assert_eq!(block.dispatch().unwrap().lanes, 3);
     }
 
     #[test]
