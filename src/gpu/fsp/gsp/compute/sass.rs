@@ -1946,22 +1946,31 @@ mod tests {
     }
 
     #[test]
-    fn cub_immediate_min_max_respects_signedness() {
+    fn integer_min_max_respects_signedness_and_selection() {
         let model = Model::Gb100;
-        let framebuffer = File::from(memfd_create("gpu-cub-min-max", MemfdFlags::CLOEXEC).unwrap());
+        let framebuffer = File::from(memfd_create("gpu-min-max", MemfdFlags::CLOEXEC).unwrap());
         let bar = Bar2::new(framebuffer, model);
         let dma = DmaMappings::default();
         let memory =
             Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
 
-        // VIMNMX.S32 R7, R7, 3, !PT and VIMNMX.U32 R5, R0, 3, !PT.
+        // CUB uses immediate operands. NCCL Tests uses register operands to select both bounds.
         for (low, high, src, dst, expected) in [
             (0x0000_0003_0707_7848, 0x000f_ca00_07fe_0100, 7, 7, 3),
             (0x0000_0003_0005_7848, 0x000f_ca00_07fe_0000, 0, 5, u32::MAX),
+            (0x0000_0009_0200_7248, 0x0c4f_e400_03fe_0000, 2, 0, 3),
+            (
+                0x0000_0009_020b_7248,
+                0x000f_ca00_07fe_0000,
+                2,
+                11,
+                u32::MAX,
+            ),
         ] {
             let instruction = Instruction::decode(low, high).unwrap();
             let mut lane = Lane::default();
             lane.registers[src] = u32::MAX;
+            lane.registers[9] = 3;
             lane.execute(
                 instruction,
                 (0, 0),
