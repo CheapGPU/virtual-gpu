@@ -69,11 +69,14 @@ bandwidth are informational.
 
 ## Run the CUDA compatibility suite
 
-The pull request `CUDA compatibility` jobs run the same cases on H100, B200,
-B300, RTX 5090, and Rubin GR100 with the stock NVIDIA driver and QEMU.
-The GitHub Actions summary lists pass, fail, skip, timeout, or execution error for every completed
-case. The compatibility job and the local command fail if any case fails to
-pass or the guest cannot complete the suite.
+The `CUDA compatibility` jobs run the same cases on H100, B200, B300, RTX 5090,
+and Rubin GR100 with the stock NVIDIA driver and QEMU. They run on pull requests
+and their merge-queue candidates when the change affects more than documentation.
+The `CUDA compatibility required` check combines the bundle build and all five
+model results. Documentation-only changes pass the check without booting a guest.
+The GitHub Actions summary lists pass, fail, skip, timeout, or execution error
+for every completed case. Each model job and the local command fail if a case
+fails to pass or the guest cannot complete the suite.
 
 | Suite | What the selected upstream cases exercise |
 | --- | --- |
