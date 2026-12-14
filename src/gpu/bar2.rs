@@ -23,7 +23,7 @@ pub(crate) const DIRECTORY_SHIFT: u64 = 56;
 #[cfg(test)]
 const BAR1_DIRECTORY_BASE: u64 = DIRECTORY_BASE + PAGE;
 // GB100 dev_vm.h defines this offset in the virtual-function register window.
-const BAR1_DOORBELL: u64 = 0x0003_0090;
+const APERTURE_DOORBELL: u64 = 0x0003_0090;
 const MESSAGE_KIND: u64 = 0xf;
 pub(crate) const RPC_BAR_TYPE: u32 = 1;
 
@@ -154,16 +154,22 @@ impl Bar2 {
         self.read_virtual(self.bar2_directory()?, offset, buffer, dma)
     }
 
-    pub(crate) fn write(&self, offset: u64, buffer: &[u8], dma: &DmaMappings) -> io::Result<()> {
+    pub(crate) fn write(
+        &self,
+        offset: u64,
+        buffer: &[u8],
+        dma: &DmaMappings,
+    ) -> io::Result<Option<u32>> {
         Self::check_virtual_range(offset, buffer.len(), SIZE)?;
-        self.write_virtual(self.bar2_directory()?, offset, buffer, dma)
+        self.write_aperture(self.bar2_directory()?, offset, buffer, dma)
     }
 
     fn bar2_directory(&self) -> io::Result<VirtualDirectory> {
         Ok(VirtualDirectory {
             address: Self::directory(self.root()?, PAGE)?,
             shift: 47,
-            register_mappings: false,
+            // R620 maps GR100's usermode doorbell through BAR2.
+            register_mappings: self.model == Model::Gr100,
         })
     }
 
@@ -182,14 +188,18 @@ impl Bar2 {
         buffer: &[u8],
         dma: &DmaMappings,
     ) -> io::Result<Option<u32>> {
-        let accesses = self.accesses(
-            VirtualDirectory::bar1(self.model),
-            offset,
-            buffer.len(),
-            true,
-            dma,
-        )?;
-        if let [(Address::Register(BAR1_DOORBELL), 4)] = accesses.as_slice() {
+        self.write_aperture(VirtualDirectory::bar1(self.model), offset, buffer, dma)
+    }
+
+    fn write_aperture(
+        &self,
+        directory: VirtualDirectory,
+        offset: u64,
+        buffer: &[u8],
+        dma: &DmaMappings,
+    ) -> io::Result<Option<u32>> {
+        let accesses = self.accesses(directory, offset, buffer.len(), true, dma)?;
+        if let [(Address::Register(APERTURE_DOORBELL), 4)] = accesses.as_slice() {
             return Ok(Some(u32::from_le_bytes(buffer.try_into().unwrap())));
         }
         self.write_accesses(accesses, buffer, dma)?;
@@ -355,8 +365,10 @@ impl Bar2 {
                     |framebuffer, offset| framebuffer.read_exact_at(segment, offset),
                 )?,
                 Address::System(address) => dma.read_exact(address, segment)?,
-                Address::Register(BAR1_DOORBELL) if count == 4 => segment.fill(0),
-                Address::Register(_) => return Err(invalid("Unsupported BAR1 register read")),
+                Address::Register(APERTURE_DOORBELL) if count == 4 => segment.fill(0),
+                Address::Register(_) => {
+                    return Err(invalid("Unsupported GPU aperture register read"))
+                }
             }
             buffer = remainder;
         }
@@ -409,7 +421,7 @@ impl Bar2 {
             .iter()
             .any(|(address, _)| matches!(address, Address::Register(_)))
         {
-            return Err(invalid("Unsupported BAR1 register write"));
+            return Err(invalid("Unsupported GPU aperture register write"));
         }
         for (destination, count) in accesses {
             let (segment, remainder) = buffer.split_at(count);
@@ -662,6 +674,35 @@ mod tests {
         );
         bar2.read_framebuffer(0x30090, &mut bytes).unwrap();
         assert_eq!(bytes, [0; 4]);
+    }
+
+    #[test]
+    fn rubin_bar2_routes_the_mapped_user_doorbell() {
+        let framebuffer = File::from(memfd_create("rubin-bar2-test", MemfdFlags::CLOEXEC).unwrap());
+        framebuffer
+            .set_len(Model::Gr100.framebuffer_bytes())
+            .unwrap();
+        let aperture = Bar2::new(framebuffer, Model::Gr100);
+        let dma = DmaMappings::default();
+        aperture.write_root(0x1002).unwrap();
+        for (address, entry) in [
+            (0x1000, 0x2002u64),
+            (0x2000, 0x3002),
+            (0x3000, 0x4002),
+            (0x4008, 0x5002),
+            (0x5000, 0x30000 | (MESSAGE_KIND << 8) | 5),
+        ] {
+            aperture
+                .write_framebuffer(address, &entry.to_le_bytes())
+                .unwrap();
+        }
+
+        let token = 0x4001_0003u32;
+        assert_eq!(
+            aperture.write(0x90, &token.to_le_bytes(), &dma).unwrap(),
+            Some(token),
+        );
+        assert!(aperture.write(0x94, &token.to_le_bytes(), &dma).is_err());
     }
 
     #[test]
