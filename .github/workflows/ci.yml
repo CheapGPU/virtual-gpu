@@ -199,6 +199,8 @@ jobs:
           } >> "$GITHUB_ENV"
       - name: Test ${{ matrix.target.model }} with the stock driver
         if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.model != 'gb202'
+        env:
+          VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
         uses: ./
         with:
           model: ${{ matrix.target.model }}
@@ -215,6 +217,7 @@ jobs:
         id: gb202
         if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.model == 'gb202'
         env:
+          VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
           # The stock driver only reported a generic FSP boot error in #92.
           # Record the device model's boot milestones and error kinds.
           RUST_LOG: virtual_gpu::fsp_boot=debug
@@ -285,6 +288,14 @@ jobs:
           name: qemu-coverage-${{ matrix.target.model }}${{ matrix.driver_branch == '580' && '-r580' || '' }}
           path: build/qemu-coverage/
           if-no-files-found: error
+      - name: Upload stock-driver acceptance results
+        if: env.RUN_GPU_ACCEPTANCE == 'true'
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: acceptance-result-stock-${{ matrix.target.model }}-${{ matrix.target.nccl_ranks || 'default' }}-${{ matrix.driver_branch }}
+          path: build/acceptance.json
+          if-no-files-found: error
+          overwrite: true
 
   build-upstream-cuda-tests:
     name: Build upstream CUDA tests
@@ -339,6 +350,7 @@ jobs:
         run: scripts/build.sh
       - name: Run NVIDIA's upstream CUDA tests
         env:
+          VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
           GPU_MODEL: ${{ matrix.model }}
           DRIVER_BRANCH: ${{ matrix.driver_branch }}
         run: |
@@ -359,6 +371,13 @@ jobs:
             *) exit 2 ;;
           esac
           scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" --driver-branch "$DRIVER_BRANCH" "$@"
+      - name: Upload upstream CUDA acceptance results
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: acceptance-result-upstream-${{ matrix.model }}-${{ matrix.driver_branch }}
+          path: build/acceptance.json
+          if-no-files-found: error
+          overwrite: true
 
   build-ptx-tests:
     name: Build shared ptx_tests
@@ -483,11 +502,19 @@ jobs:
         run: scripts/build.sh
       - name: Run CUDA compatibility probes
         env:
+          VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
           GPU_MODEL: ${{ matrix.model }}
           DRIVER_BRANCH: ${{ matrix.driver_branch }}
         run: |
           scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" --driver-branch "$DRIVER_BRANCH" \
             --cuda-compatibility-suite build/cuda-compatibility.tar.gz
+      - name: Upload CUDA compatibility acceptance results
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: acceptance-result-compatibility-${{ matrix.model }}-${{ matrix.driver_branch }}
+          path: build/acceptance.json
+          if-no-files-found: error
+          overwrite: true
 
   cuda-compatibility-required:
     name: CUDA compatibility required
@@ -521,7 +548,7 @@ jobs:
               printf 'CUDA compatibility is out of scope for a documentation-only change.\n'
               ;;
             success/false/success/success/success/success/success/success/success)
-              printf 'The stock-driver, upstream CUDA, and CUDA compatibility matrices passed.\n'
+              printf 'The configured GPU jobs succeeded. Verifying the required scenario results next.\n'
               ;;
             *)
               printf 'GPU acceptance verification failed (scope=%s, docs-only=%s, stock=%s, upstream build=%s, upstream=%s, PTX build=%s, CUDA components=%s, compatibility bundle=%s, compatibility=%s).\n' \
@@ -529,3 +556,16 @@ jobs:
               exit 1
               ;;
           esac
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.rust-quality.outputs.docs-only != 'true'
+        with:
+          persist-credentials: false
+      - name: Download GPU acceptance results
+        if: needs.rust-quality.outputs.docs-only != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: acceptance-result-*
+          path: build/acceptance-results
+      - name: Require evidence for every supported acceptance scenario
+        if: needs.rust-quality.outputs.docs-only != 'true'
+        run: python3 tests/acceptance_matrix.py build/acceptance-results "$GITHUB_SHA"

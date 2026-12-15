@@ -1,0 +1,92 @@
+"""Model applicability and required acceptance evidence for GPU CI."""
+
+import argparse
+import json
+import pathlib
+from collections import Counter
+
+
+HGX_MODELS = {
+    "hgx-h100": (12, "6144M"),
+    "hgx-b200": (10, "8192M"),
+    "hgx-b300": (10, "8192M"),
+}
+STANDALONE_GPU_MODELS = (
+    "gb202", "gb100", "gb102", "gh100", "h100-pcie", "h200-sxm", "gr100",
+    "rtx-pro-6000-server", "rtx-pro-6000-workstation",
+)
+DRIVER_MODELS = (*STANDALONE_GPU_MODELS, "ls10", *HGX_MODELS, "cx7-bridge")
+DRIVER_BRANCHES = ("580", "620")
+NCCL_RANKS = (2, 4, 8)
+NESTED_CUDA_MODELS = ("gb202",)
+UPSTREAM_CUDA_TEST_MODELS = {
+    "deviceQuery": STANDALONE_GPU_MODELS,
+    "vectorAdd": STANDALONE_GPU_MODELS,
+    "all_reduce_perf": HGX_MODELS,
+}
+
+
+def driver_branches(model):
+    if model in ("gr100", "pci"):
+        return ("620",)
+    return DRIVER_BRANCHES
+
+
+def scenario(model, branch, profile="driver", *, ranks=None, upstream=(), compatibility=False):
+    return {
+        "model": model,
+        "driver_branch": branch,
+        "profile": profile,
+        "nccl_ranks": ranks if model in HGX_MODELS else None,
+        "upstream": sorted(upstream),
+        "cuda_compatibility": compatibility,
+    }
+
+
+def required_scenarios():
+    # These are the supported acceptance combinations. GitHub Actions schedules
+    # them independently, so a missing job cannot reduce the expected set.
+    for model in DRIVER_MODELS:
+        for branch in driver_branches(model):
+            if model in HGX_MODELS:
+                for ranks in NCCL_RANKS:
+                    yield scenario(model, branch, ranks=ranks)
+            else:
+                yield scenario(model, branch)
+            if model in NESTED_CUDA_MODELS:
+                yield scenario(model, branch, "vfio-passthrough")
+            upstream = [name for name, models in UPSTREAM_CUDA_TEST_MODELS.items() if model in models]
+            if upstream:
+                yield scenario(model, branch, ranks=2, upstream=upstream)
+            if model in STANDALONE_GPU_MODELS:
+                yield scenario(model, branch, compatibility=True)
+
+
+def verify_results(directory, revision):
+    expected = Counter(json.dumps(row, sort_keys=True) for row in required_scenarios())
+    actual = Counter()
+    for path in sorted(directory.glob("acceptance-result-*/acceptance.json")):
+        record = json.loads(path.read_text())
+        if record["revision"] != revision:
+            raise ValueError(f"{path}: expected results for {revision}, got {record['revision']}")
+        actual.update(json.dumps(row, sort_keys=True) for row in record["scenarios"])
+
+    missing = expected - actual
+    unexpected = actual - expected
+    if missing or unexpected:
+        details = [f"Missing acceptance: {row}" for row in sorted(missing.elements())]
+        details.extend(f"Unexpected or duplicate acceptance: {row}" for row in sorted(unexpected.elements()))
+        raise ValueError("\n".join(details))
+    return actual.total()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=pathlib.Path)
+    parser.add_argument("revision")
+    args = parser.parse_args()
+    try:
+        count = verify_results(args.directory, args.revision)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        parser.exit(1, f"{error}\n")
+    print(f"Verified all {count} required GPU acceptance scenarios.")

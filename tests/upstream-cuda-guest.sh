@@ -39,3 +39,4 @@ case "$test_name" in
         ;;
     *) exit 2 ;;
 esac
+printf 'UPSTREAM_CUDA_TEST_PASSED=%s\n' "$test_name"
