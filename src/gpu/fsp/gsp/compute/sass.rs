@@ -2095,6 +2095,7 @@ impl Lane {
 
 #[cfg(test)]
 mod tests {
+    mod control_flow;
     mod shared_memory;
 
     use std::fs::File;
@@ -2104,8 +2105,6 @@ mod tests {
     use super::*;
     use crate::dma::DmaMappings;
     use crate::gpu::{bar2::Bar2, bar2::VirtualDirectory, Model};
-
-    mod control_flow;
 
     impl Lane {
         fn execute_for_test(
