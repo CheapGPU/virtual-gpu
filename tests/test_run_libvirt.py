@@ -73,7 +73,8 @@ class TestActionInputs(unittest.TestCase):
             {"model": "hgx-h200", "nccl-ranks": "8", "driver-branch": "580"},
             {"model": "gh100", "driver-branch": "580", "mig": "true"},
             {"profile": "vfio-passthrough", "model": "gb202", "driver-branch": "580"},
-            {"profile": "driver-and-vfio", "model": "gb202", "driver-branch": "580"},
+            {"profile": "driver-and-vfio", "model": "gh100", "driver-branch": "580", "mig": "true"},
+            {"profile": "vfio-passthrough", "model": "gr100", "driver-branch": "620"},
             {"profile": "vfio-passthrough", "model": "pci", "vendor-id": "1002",
              "device-id": "73bF", "class-code": "030000"},
         ):
@@ -85,7 +86,12 @@ class TestActionInputs(unittest.TestCase):
         for inputs, message in (
             ({"model": "pci"}, "the driver profile requires a stock-driver device model"),
             ({"profile": ""}, "argument --profile: invalid choice"),
-            ({"profile": "driver-and-vfio", "model": "pci"}, "requires the gb202 model"),
+            ({"profile": "driver-and-vfio", "model": "pci"}, "requires a standalone CUDA GPU model"),
+            ({"profile": "vfio-passthrough", "model": "hgx-h100"}, "supports the driver profile"),
+            ({"profile": "vfio-passthrough", "model": "gh100", "mig": "true"},
+             "requires a direct driver test"),
+            ({"profile": "vfio-passthrough", "model": "gr100", "driver-branch": "580"},
+             "R580 requires an NVIDIA device"),
             ({"model": "gb202", "nccl-ranks": "4"}, "--nccl-ranks requires an HGX model"),
             ({"model": "gr100", "driver-branch": "580"}, "R580 requires an NVIDIA device"),
             ({"model": "gb202", "driver-branch": "595"}, "argument --driver-branch: invalid choice"),
@@ -99,11 +105,14 @@ class TestActionInputs(unittest.TestCase):
 
 
 class TestGuestResult(unittest.TestCase):
-    def test_nested_guest_requires_both_explicit_success_markers(self):
+    def test_nested_guest_requires_success_and_reattachment_results(self):
         outer = "GPU_VFIO_TEST_RESULT=0\r\n"
         inner = "[ 10.10] cloud-init[12]: GPU_NESTED_CUDA_RESULT=0\r\n"
-        runner.check_guest_result(outer + inner, nested_cuda=True)
+        released = "[ 10.20] cloud-init[12]: VFIO_NESTED_CUDA_RELEASED\r\n"
+        runner.check_guest_result(outer + inner + released, nested_cuda=True)
         runner.check_guest_result(outer, nested_cuda=False)
+        with self.assertRaisesRegex(RuntimeError, "did not confirm reattachment"):
+            runner.check_guest_result(outer + inner, nested_cuda=True)
 
         for captured in (
             "",
@@ -112,7 +121,7 @@ class TestGuestResult(unittest.TestCase):
         ):
             with self.subTest(captured=captured):
                 with self.assertRaisesRegex(RuntimeError, "nested CUDA guest did not report a passing result"):
-                    runner.check_guest_result(outer + captured, nested_cuda=True)
+                    runner.check_guest_result(outer + captured + released, nested_cuda=True)
         with self.assertRaisesRegex(RuntimeError, "^guest VM did not report a passing result$"):
             runner.check_guest_result("GPU_VFIO_TEST_RESULT=1\n" + inner, nested_cuda=True)
 
@@ -242,7 +251,27 @@ class TestFailureSummary(unittest.TestCase):
         self.assertIn("Guest exit code `1`", report)
 
 
-class TestGb202Acceptance(unittest.TestCase):
+class TestCombinedAcceptance(unittest.TestCase):
+    def test_mig_evidence_belongs_to_the_direct_driver_scenario(self):
+        args = Namespace(profile="driver-and-vfio", model="gh100", driver_branch="620",
+                         nccl_ranks=None, upstream_cuda_test=[], cuda_compatibility_suite=None, mig=True)
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(runner, "run") as run,
+              patch.object(runner, "publish_summary"),
+              contextlib.redirect_stdout(io.StringIO())):
+            results = runner.run_driver_and_vfio(
+                args, pathlib.Path("image"), pathlib.Path("device"),
+                ("10de", "2330", "030200"), pathlib.Path(tmp),
+            )
+        self.assertCountEqual(
+            [(call.args[5], call.kwargs["check_mig"]) for call in run.call_args_list],
+            [(True, True), (False, False)],
+        )
+        self.assertCountEqual(results, [
+            acceptance_matrix.scenario("gh100", "620", mig=True),
+            acceptance_matrix.scenario("gh100", "620", "vfio-passthrough"),
+        ])
+
     def test_both_scenarios_run_with_separate_guest_state_even_when_one_fails(self):
         ready = threading.Barrier(2, timeout=5)
         workdirs = {}
@@ -262,8 +291,8 @@ class TestGb202Acceptance(unittest.TestCase):
               contextlib.redirect_stdout(io.StringIO()) as output,
               contextlib.redirect_stderr(io.StringIO()),
               self.assertRaisesRegex(RuntimeError, "GB202 acceptance failed: driver")):
-            runner.run_gb202_acceptance(args, pathlib.Path("image"), pathlib.Path("device"),
-                                        ("10de", "2b85", "030000"), pathlib.Path(tmp))
+            runner.run_driver_and_vfio(args, pathlib.Path("image"), pathlib.Path("device"),
+                                       ("10de", "2b85", "030000"), pathlib.Path(tmp))
         self.assertNotEqual(workdirs[True], workdirs[False])
         self.assertIn("GB202 driver", output.getvalue())
         self.assertIn("GB202 vfio-passthrough", output.getvalue())
@@ -356,11 +385,15 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
 class TestAcceptanceMatrix(unittest.TestCase):
     def test_required_scenarios_account_for_model_profile_driver_and_rank(self):
         required = list(acceptance_matrix.required_scenarios())
-        nested = acceptance_matrix.scenario("gb202", "580", "vfio-passthrough")
+        nested = acceptance_matrix.scenario("gh100", "580", "vfio-passthrough")
         hgx = acceptance_matrix.scenario("hgx-b300", "620", ranks=8)
         upstream = acceptance_matrix.scenario("hgx-b300", "620", ranks=8, upstream=("all_reduce_perf",))
         mig = acceptance_matrix.scenario("gh100", "620", mig=True)
-        self.assertIn(nested, required)
+        self.assertEqual(
+            {(row["model"], row["driver_branch"]) for row in required if row["profile"] == "vfio-passthrough"},
+            {(model, branch) for model in acceptance_matrix.STANDALONE_GPU_MODELS
+             for branch in acceptance_matrix.driver_branches(model)},
+        )
         self.assertIn(hgx, required)
         for branch in ("580", "620"):
             for ranks in (2, 4, 8):

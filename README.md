@@ -62,8 +62,9 @@ Set `model` to an HGX entry in the support matrix. Set `nccl-ranks` to `2`,
 ### Test nested VFIO passthrough
 
 Use `profile: vfio-passthrough` to test Linux assigning a device from an outer
-VM to an inner VM. Choose `gb202` for the RTX 5090 driver and CUDA checks, or
-see the [configurable PCI example](docs/testing.md#test-a-configurable-pci-device-in-github-actions).
+VM to an inner VM. Choose a [standalone GPU](#standalone-gpus) for driver and
+CUDA checks, or see the
+[configurable PCI example](docs/testing.md#test-a-configurable-pci-device-in-github-actions).
 
 ```yaml
 - uses: CheapGPU/virtual-gpu@main
@@ -114,7 +115,7 @@ Use these models with `profile: vfio-passthrough`.
 
 | Model | Virtual hardware | Inner-guest checks |
 | --- | --- | --- |
-| `gb202` | RTX 5090 with emulated VT-d | BAR sizes and flags, stock NVIDIA driver, CUDA vector addition, and device-to-device copies |
+| [Standalone GPU models](#standalone-gpus) | Emulated GPU with VT-d | Stock NVIDIA driver, CUDA vector addition, and device-to-device copies. RTX 5090 also checks BAR sizes and flags. |
 | `pci` | Configurable PCI fixture | Selected vendor ID, device ID, and class code |
 
 See the [coverage notes](docs/support-matrix.md) for driver versions, shared
