@@ -1426,12 +1426,19 @@ impl Lane {
                 };
                 set_pair(registers, dst, left.wrapping_add(right))?;
             }
-            Instruction::SubtractUniformPair {
+            Instruction::AddUniformPair {
                 dst,
-                minuend,
-                subtrahend,
+                left,
+                right,
+                negate_left,
             } => {
-                let value = pair(uniform, minuend)?.wrapping_sub(pair(uniform, subtrahend)?);
+                let left = pair(uniform, left)?;
+                let left = if negate_left {
+                    left.wrapping_neg()
+                } else {
+                    left
+                };
+                let value = left.wrapping_add(pair(uniform, right)?);
                 set_pair(uniform, dst, value)?;
             }
             Instruction::ShiftLeftHigh {
@@ -1859,12 +1866,11 @@ impl Lane {
                 right,
                 condition,
             } => {
-                let source = if predicate_value(predicates, condition) {
-                    left
+                let value = if predicate_value(predicates, condition) {
+                    pair(registers, left)?
                 } else {
-                    right
+                    right.wide_value(registers, true)?
                 };
-                let value = pair(registers, source)?;
                 set_pair(registers, dst, value)?;
             }
             Instruction::SignedPairMinMax {
@@ -1872,9 +1878,10 @@ impl Lane {
                 left,
                 right,
                 selector,
+                uniform_right,
             } => {
                 let left = pair(registers, left)? as i64;
-                let right = pair(registers, right)? as i64;
+                let right = pair(if uniform_right { uniform } else { registers }, right)? as i64;
                 let value = if predicate_value(predicates, selector) {
                     left.min(right)
                 } else {
@@ -3070,6 +3077,54 @@ mod tests {
         assert_eq!(lane.registers[34], 0xffff_fffc);
         assert_eq!(lane.registers[19], 7);
         assert_eq!(lane.uniform[5], 3);
+    }
+
+    #[test]
+    fn rubin_nccl_integer_encodings_use_uniform_operands_and_full_pairs() {
+        let model = Model::Gr100;
+        let framebuffer = File::from(memfd_create("gpu-nccl-rubin", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let mut lane = Lane::default();
+        let mut writes = StagedWrites::default();
+
+        // Native NCCL Tests prepareInput2<int, ReduceSum> instructions.
+        let subtract = Instruction::decode(0x8000_0004_0000_0c35, 0x000f_e200_0f8e_0000).unwrap();
+        lane.registers[0] = 3;
+        set_pair(&mut lane.uniform, 4, 5).unwrap();
+        lane.execute_for_test(&subtract, &memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.registers[0], u32::MAX - 1);
+
+        let add = Instruction::decode(0x0000_0006_0404_7297, 0x004f_d000_0fff_e0ff).unwrap();
+        set_pair(&mut lane.uniform, 6, 0xffff_fffc).unwrap();
+        lane.execute_for_test(&add, &memory, &mut writes).unwrap();
+        assert_eq!(pair(&lane.uniform, 4).unwrap(), 0x1_0000_0001);
+
+        let minimum = Instruction::decode(0x0000_0006_0c04_7c17, 0x040f_e400_0bff_e600).unwrap();
+        set_pair(&mut lane.registers, 12, 0x1_0000_0000).unwrap();
+        set_pair(&mut lane.uniform, 6, u64::MAX - 1).unwrap();
+        lane.execute_for_test(&minimum, &memory, &mut writes)
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 4).unwrap(), u64::MAX - 1);
+
+        let subtract_pair =
+            Instruction::decode(0x8000_0006_ff04_7c35, 0x002f_e400_0f8e_0200).unwrap();
+        lane.execute_for_test(&subtract_pair, &memory, &mut writes)
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 4).unwrap(), 2);
+
+        let select = Instruction::decode(0x0000_0001_ff0e_7407, 0x000f_c800_0000_0000).unwrap();
+        lane.predicates[0] = false;
+        lane.execute_for_test(&select, &memory, &mut writes)
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 14).unwrap(), 1);
+        lane.predicates[0] = true;
+        lane.execute_for_test(&select, &memory, &mut writes)
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 14).unwrap(), 0);
     }
 
     #[test]

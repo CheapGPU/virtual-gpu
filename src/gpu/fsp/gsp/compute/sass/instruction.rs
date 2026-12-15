@@ -94,10 +94,11 @@ pub(super) enum Instruction {
         negate_left: bool,
         negate_right: bool,
     },
-    SubtractUniformPair {
+    AddUniformPair {
         dst: u8,
-        minuend: u8,
-        subtrahend: u8,
+        left: u8,
+        right: u8,
+        negate_left: bool,
     },
     ShiftLeftHigh {
         dst: u8,
@@ -347,7 +348,7 @@ pub(super) enum Instruction {
     SelectPair {
         dst: u8,
         left: u8,
-        right: u8,
+        right: ScalarOperand,
         condition: u8,
     },
     PredicatesToRegister(u8, u8, u8),
@@ -356,6 +357,7 @@ pub(super) enum Instruction {
         left: u8,
         right: u8,
         selector: u8,
+        uniform_right: bool,
     },
     IntegerMinMax {
         dst: u8,
@@ -698,12 +700,12 @@ impl Instruction {
                     carry_out: TRUE_PREDICATE,
                 }
             }
-            0x7c35 if mode == 0x0f8e_0000 && operand < 64 => Self::AddUniform {
+            0x7c35 if mode == 0x0f8e_0000 && operand & !0x8000_003f == 0 => Self::AddUniform {
                 dst,
                 left: src,
                 right: operand as u8,
                 negate_left: false,
-                negate_right: false,
+                negate_right: operand & 0x8000_0000 != 0,
                 carry_in: None,
                 carry_out: TRUE_PREDICATE,
             },
@@ -724,21 +726,21 @@ impl Instruction {
                     negate_right: opcode == 0x7235 && operand & 0x8000_0000 != 0,
                 }
             }
-            0x7c35 if mode == 0x0f8e_0200 && operand < 64 => Self::AddWide {
+            0x7c35 if mode == 0x0f8e_0200 && operand & !0x8000_003f == 0 => Self::AddWide {
                 dst,
                 left: src,
                 right: ScalarOperand::Register(operand as u8),
                 uniform_right: true,
                 negate_left: false,
-                negate_right: false,
+                negate_right: operand & 0x8000_0000 != 0,
             },
-            0x7297 if mode == 0x0fff_e1ff && dst < 64 && src < 64 && operand < 64 => {
-                // UIADD3.64 with a negated first source, URZ third source,
-                // and both carry outputs discarded.
-                Self::SubtractUniformPair {
+            0x7297 if mode & !0x100 == 0x0fff_e0ff && dst < 64 && src < 64 && operand < 64 => {
+                // UIADD3.64 with URZ as the third source and both carry outputs discarded.
+                Self::AddUniformPair {
                     dst,
-                    minuend: operand as u8,
-                    subtrahend: src,
+                    left: src,
+                    right: operand as u8,
+                    negate_left: mode & 0x100 != 0,
                 }
             }
             0x7819 if matches!(mode & !0xff, 0x0001_0200 | 0x0001_0e00) && operand < 64 => {
@@ -1436,19 +1438,31 @@ impl Instruction {
                     condition: ((mode >> 23) & 15) as u8,
                 }
             }
-            0x7607 if mode & !0x0780_0000 == 0 && operand < 256 => Self::SelectPair {
-                dst,
-                left: src,
-                right: operand as u8,
-                condition: ((mode >> 23) & 15) as u8,
-            },
+            0x7407 | 0x7607 if mode & !0x0780_0000 == 0 && (opcode == 0x7407 || operand < 256) => {
+                Self::SelectPair {
+                    dst,
+                    left: src,
+                    right: if opcode == 0x7407 {
+                        ScalarOperand::Immediate(operand)
+                    } else {
+                        ScalarOperand::Register(operand as u8)
+                    },
+                    condition: ((mode >> 23) & 15) as u8,
+                }
+            }
             // Rubin IMNMX.S64 with discarded predicate outputs and no second result.
-            0x7217 if mode & !0x0780_0000 == 0x007f_e600 && operand < 256 => {
+            0x7217 | 0x7c17
+                if match opcode {
+                    0x7c17 => mode & !0x0780_0000 == 0x087f_e600 && operand < 64,
+                    _ => mode & !0x0780_0000 == 0x007f_e600 && operand < 256,
+                } =>
+            {
                 Self::SignedPairMinMax {
                     dst,
                     left: src,
                     right: operand as u8,
                     selector: ((mode >> 23) & 15) as u8,
+                    uniform_right: opcode == 0x7c17,
                 }
             }
             0x7248 | 0x7848 | 0x7c48
