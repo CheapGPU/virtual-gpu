@@ -384,10 +384,10 @@ jobs:
           case "$GPU_MODEL" in
             gr100)
               chmod +x "$bin/gr100/deviceQuery" "$bin/gr100/vectorAdd"
-              set -- --upstream-cuda-test "$bin/gr100/deviceQuery" --upstream-cuda-test "$bin/gr100/vectorAdd"
+              set -- --profile driver-and-vfio --upstream-cuda-test "$bin/gr100/deviceQuery" --upstream-cuda-test "$bin/gr100/vectorAdd"
               ;;
             gh100|h100-pcie|h200-sxm|gb100|gb102|gb202|rtx-pro-6000-server|rtx-pro-6000-workstation)
-              set -- --upstream-cuda-test "$bin/deviceQuery" --upstream-cuda-test "$bin/vectorAdd"
+              set -- --profile driver-and-vfio --upstream-cuda-test "$bin/deviceQuery" --upstream-cuda-test "$bin/vectorAdd"
               ;;
             hgx-h100|hgx-h200|hgx-b200|hgx-b300)
               set -- --nccl-ranks 2 --upstream-cuda-test "$bin/all_reduce_perf"
@@ -531,7 +531,7 @@ jobs:
           DRIVER_BRANCH: ${{ matrix.driver_branch }}
         run: |
           scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" --driver-branch "$DRIVER_BRANCH" \
-            --cuda-compatibility-suite build/cuda-compatibility.tar.gz
+            --profile driver-and-vfio --cuda-compatibility-suite build/cuda-compatibility.tar.gz
       - name: Upload CUDA compatibility acceptance results
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:

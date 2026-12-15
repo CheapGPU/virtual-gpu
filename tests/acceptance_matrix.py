@@ -76,8 +76,12 @@ def required_scenarios():
             upstream = [name for name, models in UPSTREAM_CUDA_TEST_MODELS.items() if model in models]
             if upstream:
                 yield scenario(model, branch, ranks=2, upstream=upstream)
+                if model in NESTED_CUDA_PCI_IDS:
+                    yield scenario(model, branch, "vfio-passthrough", upstream=upstream)
             if model in STANDALONE_GPU_MODELS:
                 yield scenario(model, branch, compatibility=True)
+                if model in NESTED_CUDA_PCI_IDS:
+                    yield scenario(model, branch, "vfio-passthrough", compatibility=True)
 
 
 def verify_results(directory, revision):

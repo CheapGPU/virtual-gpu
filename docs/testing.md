@@ -79,8 +79,8 @@ summary, including when the coverage check fails below the minimum.
 
 ## Run NVIDIA's upstream CUDA tests
 
-Pull request and merge-queue CI run `deviceQuery` and `vectorAdd` on the GH100
-and GB202 boards in the support matrix, on B200 and B300, and on Rubin GR100.
+Pull request and merge-queue CI run `deviceQuery` and `vectorAdd` in both
+the direct VM and the nested VFIO guest for each standalone GPU.
 CI also runs the two-rank `all_reduce_perf` check on HGX H100, H200, B200, and B300.
 Each driver branch runs all applicable cases. Look for the `Upstream CUDA`
 checks on your pull request. Documentation-only changes skip these checks.
@@ -129,9 +129,10 @@ bandwidth are informational.
 
 ## Run the CUDA compatibility suite
 
-The `CUDA compatibility` jobs run the same cases on H100, B200, B300, and RTX 5090
-with both stock driver branches. They also run on Rubin GR100 with R620. They run on pull requests
-and their merge-queue candidates when the change affects more than documentation.
+The `CUDA compatibility` jobs run the same cases in the direct VM and the nested
+VFIO guest for each standalone GPU. They run on both stock driver branches,
+with R620 only for Rubin GR100, when a pull request or merge-queue candidate
+changes more than documentation.
 The `CUDA compatibility required` check combines the stock-driver, upstream CUDA,
 and CUDA compatibility results. Documentation-only changes pass the check without
 booting a guest.
@@ -220,6 +221,17 @@ per-guest timing for boot, driver setup, and CUDA checks.
 The nested check requires an explicit CUDA success result. If it fails, the
 summary reports the last observed guest phase, the libvirt domain state, and
 whether the nested guest recorded an exit code.
+
+Add the [upstream samples](#run-nvidias-upstream-cuda-tests) or the
+[compatibility suite](#run-the-cuda-compatibility-suite) to either profile.
+For example, run the built samples in both VMs on the RTX 5090 with R580.
+
+```sh
+scripts/smoke-test.sh --gpu-binary build/virtual-gpu --profile driver-and-vfio \
+  --model gb202 --driver-branch 580 \
+  --upstream-cuda-test "$PWD/build/upstream-cuda/deviceQuery" \
+  --upstream-cuda-test "$PWD/build/upstream-cuda/vectorAdd"
+```
 
 ## Test a configurable PCI device in GitHub Actions
 

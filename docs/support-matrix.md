@@ -37,8 +37,10 @@ vector addition, and two device-to-device copies inside the inner VM, then
 verifies that the outer VM can reattach the device.
 
 Pull request and merge-queue CI require distinct direct and nested results for
-each [standalone GPU](../README.md#standalone-gpus) on R580 and R620. GR100
-requires R620. To run the configurable PCI fixture in CI, dispatch the
+the stock-driver CUDA check, NVIDIA's `deviceQuery` and `vectorAdd` samples,
+and the CUDA compatibility suite. These checks apply to each
+[standalone GPU](../README.md#standalone-gpus) on R580 and R620. GR100 requires
+R620. To run the configurable PCI fixture in CI, dispatch the
 [CI workflow](../.github/workflows/ci.yml) with `vfio_passthrough` enabled.
 
 See the [GitHub Actions example](../README.md#test-nested-vfio-passthrough)

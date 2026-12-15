@@ -5,6 +5,9 @@ vendor=$1
 device=$2
 class=$3
 model=$4
+if [ "$model" != pci ]; then
+    nested_cuda_timeout=$5
+fi
 scratch=/var/lib/libvirt/images/virtual-gpu
 positive_logs=$scratch/guest.log
 guest_domain=virtual-gpu-inner
@@ -253,14 +256,19 @@ if [ "$model" != pci ]; then
     cuda_status=0
     if virsh start "$guest_domain"; then
         echo 'VFIO_NESTED_CUDA_STARTED'
-        wait_for_shutdown 900 cuda || cuda_status=$?
+        wait_for_shutdown "$nested_cuda_timeout" cuda || cuda_status=$?
     else
         echo 'VFIO_NESTED_CUDA_STATE=start failed'
         cuda_status=1
     fi
     if [ -f "$positive_logs" ]; then
         tr -d '\r' < "$positive_logs" > "$scratch/cuda-result.log"
-        cat "$scratch/cuda-result.log"
+        # Send the captured inner console once, outside cloud-init's log mirroring.
+        {
+            printf '\nVFIO_NESTED_CUDA_LOG_BEGIN\n'
+            cat "$scratch/cuda-result.log"
+            printf '\nVFIO_NESTED_CUDA_LOG_END\n'
+        } > /dev/ttyS0
     fi
     virsh undefine "$guest_domain"
     virsh nodedev-reattach "$node"
