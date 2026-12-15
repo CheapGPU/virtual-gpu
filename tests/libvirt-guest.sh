@@ -158,16 +158,34 @@ node_name() {
 
 wait_for_shutdown() {
     elapsed=0
-    while virsh domstate "$guest_domain" >/dev/null 2>&1; do
+    scenario=${2:-pci}
+    while state=$(LC_ALL=C virsh domstate "$guest_domain" --reason 2>/dev/null); do
+        if [ "$scenario" = cuda ]; then
+            case "$state" in
+                'shut off'|'shut off ('*)
+                    printf 'VFIO_NESTED_CUDA_STATE=%s\n' "$state"
+                    return 0
+                    ;;
+            esac
+        fi
         if [ "$elapsed" -ge "$1" ]; then
             echo "Guest did not power off" >&2
-            cat "$positive_logs" >&2 || true
+            if [ "$scenario" = cuda ]; then
+                echo 'VFIO_NESTED_CUDA_STATE=timed out'
+            else
+                cat "$positive_logs" >&2 || true
+            fi
             virsh destroy "$guest_domain" || true
             return 1
         fi
         elapsed=$((elapsed + 1))
         sleep 1
     done
+    if [ "$scenario" = cuda ]; then
+        echo 'VFIO_NESTED_CUDA_STATE=unavailable'
+        virsh destroy "$guest_domain" || true
+        return 1
+    fi
 }
 
 export LIBVIRT_DEFAULT_URI=qemu:///system
@@ -229,12 +247,25 @@ if [ "$profile" = gb202 ]; then
     original_driver=$(readlink "$isolated/driver" || true)
     virsh nodedev-detach "$node"
     test "$(basename "$(readlink "$isolated/driver")")" = vfio-pci
-    virsh create "$scratch/domain.xml"
-    wait_for_shutdown 900
-    tr -d '\r' < "$positive_logs" > "$scratch/cuda-result.log"
-    cat "$scratch/cuda-result.log"
+    # A transient domain disappears on exit. Keep this definition until the
+    # shutdown reason and final serial output have been collected.
+    virsh define "$scratch/domain.xml"
+    cuda_status=0
+    if virsh start "$guest_domain"; then
+        echo 'VFIO_NESTED_CUDA_STARTED'
+        wait_for_shutdown 900 cuda || cuda_status=$?
+    else
+        echo 'VFIO_NESTED_CUDA_STATE=start failed'
+        cuda_status=1
+    fi
+    if [ -f "$positive_logs" ]; then
+        tr -d '\r' < "$positive_logs" > "$scratch/cuda-result.log"
+        cat "$scratch/cuda-result.log"
+    fi
+    virsh undefine "$guest_domain"
     virsh nodedev-reattach "$node"
     test "$(readlink "$isolated/driver" || true)" = "$original_driver"
+    test "$cuda_status" -eq 0
     # The stock-driver script checks vector addition and both copies before
     # returning 0. Cloud-init can also prefix its output with timestamps.
     grep -Fxq 'GPU_NESTED_CUDA_RESULT=0' "$scratch/cuda-result.log"

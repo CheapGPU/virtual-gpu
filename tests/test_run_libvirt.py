@@ -92,6 +92,25 @@ class TestActionInputs(unittest.TestCase):
                 self.assertIn(message, result.stderr)
 
 
+class TestGuestResult(unittest.TestCase):
+    def test_nested_guest_requires_both_explicit_success_markers(self):
+        outer = "GPU_VFIO_TEST_RESULT=0\r\n"
+        inner = "[ 10.10] cloud-init[12]: GPU_NESTED_CUDA_RESULT=0\r\n"
+        runner.check_guest_result(outer + inner, nested_cuda=True)
+        runner.check_guest_result(outer, nested_cuda=False)
+
+        for captured in (
+            "",
+            "CUDA_RTX5090_VECTOR_ADD_READY\nGB202_GUEST_UPTIME cuda-end 19.20\n",
+            "[ 10.10] cloud-init[12]: GPU_NESTED_CUDA_RESULT=1\n",
+        ):
+            with self.subTest(captured=captured):
+                with self.assertRaisesRegex(RuntimeError, "nested CUDA guest did not report a passing result"):
+                    runner.check_guest_result(outer + captured, nested_cuda=True)
+        with self.assertRaisesRegex(RuntimeError, "^guest VM did not report a passing result$"):
+            runner.check_guest_result("GPU_VFIO_TEST_RESULT=1\n" + inner, nested_cuda=True)
+
+
 class TestFailureSummary(unittest.TestCase):
     def report(self, transcript, *, profile="driver", model="hgx-b200", error=None, upstream=()):
         error = error or RuntimeError("guest test failed")
@@ -172,6 +191,20 @@ class TestFailureSummary(unittest.TestCase):
         self.assertIn("Nested CUDA guest exit code `137`", report)
         self.assertIn("Guest exit code `unavailable`", report)
         self.assertIn("Host process timed out after 1800 seconds", report)
+
+    def test_missing_cuda_result_reports_the_inner_phase_and_shutdown_reason(self):
+        report = self.report(
+            "[ 40.10] cloud-init[12]: VFIO_TEST_CARD_SHARED_GROUP_REJECTED\n"
+            "[ 41.10] cloud-init[12]: VFIO_NESTED_CUDA_STARTED\n"
+            "GPU_VFIO_TEST_RESULT=1\n"
+            "[ 90.10] cloud-init[12]: VFIO_NESTED_CUDA_STATE=shut off (crashed)\n"
+            "[ 91.10] cloud-init[12]: [ 33.20] cloud-init[20]: GB202_GUEST_UPTIME packages-start 30.00\n",
+            profile="vfio-passthrough", model="gb202",
+        )
+        self.assertIn("Last stage **Nested CUDA guest booted and began NVIDIA package installation**", report)
+        self.assertIn("Nested CUDA domain state `shut off (crashed)`", report)
+        self.assertIn("Nested CUDA guest exit code `unavailable`", report)
+        self.assertIn("Guest exit code `1`", report)
 
 
 class TestGb202Acceptance(unittest.TestCase):
