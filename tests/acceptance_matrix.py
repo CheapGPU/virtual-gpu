@@ -85,7 +85,8 @@ def required_scenarios():
                 yield scenario(model, branch, "vfio-passthrough")
             upstream = [name for name, models in UPSTREAM_CUDA_TEST_MODELS.items() if model in models]
             if upstream:
-                yield scenario(model, branch, ranks=2, upstream=upstream)
+                for ranks in NCCL_RANKS if "all_reduce_perf" in upstream else (None,):
+                    yield scenario(model, branch, ranks=ranks, upstream=upstream)
             if model in STANDALONE_GPU_MODELS:
                 yield scenario(model, branch, compatibility=True)
 

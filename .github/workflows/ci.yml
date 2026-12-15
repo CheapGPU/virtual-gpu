@@ -346,23 +346,41 @@ jobs:
           if-no-files-found: error
 
   upstream-cuda:
-    name: Upstream CUDA (${{ matrix.model }}${{ matrix.driver_branch == '580' && ', R580' || '' }})
+    name: Upstream CUDA (${{ matrix.target.model }}${{ matrix.target.nccl_ranks && format(', {0} ranks', matrix.target.nccl_ranks) || '' }}${{ matrix.driver_branch == '580' && ', R580' || '' }})
     needs: build-upstream-cuda-tests
     runs-on: ubuntu-26.04
     # Allow 50 minutes for the guest and 10 for runner setup and the build.
-    timeout-minutes: 60
+    # Four- and eight-rank HGX guests have the same additional window as stock acceptance (#56).
+    timeout-minutes: ${{ matrix.target.nccl_ranks > 2 && 70 || 60 }}
     strategy:
       fail-fast: false
       matrix:
         driver_branch: ['620', '580']
-        model: [
-          gh100, h100-pcie, h200-sxm, gb100, gb102, gb202,
-          rtx-pro-6000-server, rtx-pro-6000-workstation, gr100,
-          hgx-h100, hgx-h200, hgx-b200, hgx-b300
-        ]
+        target:
+          - model: gh100
+          - model: h100-pcie
+          - model: h200-sxm
+          - model: gb100
+          - model: gb102
+          - model: gb202
+          - model: rtx-pro-6000-server
+          - model: rtx-pro-6000-workstation
+          - model: gr100
+          - { model: hgx-h100, nccl_ranks: 2 }
+          - { model: hgx-h100, nccl_ranks: 4 }
+          - { model: hgx-h100, nccl_ranks: 8 }
+          - { model: hgx-h200, nccl_ranks: 2 }
+          - { model: hgx-h200, nccl_ranks: 4 }
+          - { model: hgx-h200, nccl_ranks: 8 }
+          - { model: hgx-b200, nccl_ranks: 2 }
+          - { model: hgx-b200, nccl_ranks: 4 }
+          - { model: hgx-b200, nccl_ranks: 8 }
+          - { model: hgx-b300, nccl_ranks: 2 }
+          - { model: hgx-b300, nccl_ranks: 4 }
+          - { model: hgx-b300, nccl_ranks: 8 }
         exclude:
           - driver_branch: '580'
-            model: gr100
+            target: { model: gr100 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -378,8 +396,9 @@ jobs:
       - name: Run NVIDIA's upstream CUDA tests
         env:
           VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
-          GPU_MODEL: ${{ matrix.model }}
+          GPU_MODEL: ${{ matrix.target.model }}
           DRIVER_BRANCH: ${{ matrix.driver_branch }}
+          NCCL_RANKS: ${{ matrix.target.nccl_ranks }}
         run: |
           bin="$PWD/build/upstream-cuda"
           # Artifact extraction resets executable permissions.
@@ -393,7 +412,7 @@ jobs:
               set -- --upstream-cuda-test "$bin/deviceQuery" --upstream-cuda-test "$bin/vectorAdd"
               ;;
             hgx-h100|hgx-h200|hgx-b200|hgx-b300)
-              set -- --nccl-ranks 2 --upstream-cuda-test "$bin/all_reduce_perf"
+              set -- --nccl-ranks "$NCCL_RANKS" --upstream-cuda-test "$bin/all_reduce_perf"
               ;;
             *) exit 2 ;;
           esac
@@ -401,7 +420,7 @@ jobs:
       - name: Upload upstream CUDA acceptance results
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
-          name: acceptance-result-upstream-${{ matrix.model }}-${{ matrix.driver_branch }}
+          name: acceptance-result-upstream-${{ matrix.target.model }}-${{ matrix.target.nccl_ranks || 'default' }}-${{ matrix.driver_branch }}
           path: build/acceptance.json
           if-no-files-found: error
           overwrite: true

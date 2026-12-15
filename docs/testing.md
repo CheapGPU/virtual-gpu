@@ -81,7 +81,7 @@ summary, including when the coverage check fails below the minimum.
 
 Pull request and merge-queue CI run `deviceQuery` and `vectorAdd` on the GH100
 and GB202 boards in the support matrix, on B200 and B300, and on Rubin GR100.
-CI also runs the two-rank `all_reduce_perf` check on HGX H100, H200, B200, and B300.
+CI also runs `all_reduce_perf` at 2, 4, and 8 ranks on HGX H100, H200, B200, and B300.
 Each driver branch runs all applicable cases. Look for the `Upstream CUDA`
 checks on your pull request. Documentation-only changes skip these checks.
 
@@ -121,8 +121,9 @@ The harness uses each executable's exit status for its result. It also checks
 that `deviceQuery` reports one CUDA device with the expected model and compute
 capability. The software GPU reports 0 MHz for the GPU and memory clock
 attributes because it has no physical clocks. `all_reduce_perf` runs its
-correctness check on a 512-byte INT32 sum at the selected rank count. Timing and
-bandwidth are informational.
+correctness check on a 512-byte INT32 sum at the selected rank count. The runner
+requires a distinct GPU for each reported rank and zero incorrect values.
+Timing and bandwidth are informational.
 
 [cuda-samples]: https://github.com/NVIDIA/cuda-samples/tree/3f1c50965017932fc81e6d94a3fc9e04c105b312
 [nccl-tests]: https://github.com/NVIDIA/nccl-tests/tree/826b3e67e00e479cba37196806a5e310bf1adb20

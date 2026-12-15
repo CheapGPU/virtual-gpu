@@ -362,7 +362,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
                 print(device_transcript, end="", flush=True)
         transcript = console.read_text(errors="replace")
         check_guest_result(transcript, nested_cuda=nested_cuda)
-        check_upstream_results(transcript, [test.name for test in upstream_cuda_tests])
+        check_upstream_results(transcript, [test.name for test in upstream_cuda_tests], nccl_ranks)
         if model in STANDALONE_GPU_MODELS:
             check_standalone_cuda_results(transcript)
         if check_mig and not any(
@@ -442,10 +442,27 @@ def check_standalone_cuda_results(transcript):
         raise RuntimeError("guest did not verify CUDA vector addition and both device copies")
 
 
-def check_upstream_results(transcript, selected):
+def check_upstream_results(transcript, selected, nccl_ranks):
     passed = set(re.findall(r"\bUPSTREAM_CUDA_TEST_PASSED=([a-zA-Z_]+)$", transcript, re.MULTILINE))
     if passed != set(selected):
         raise RuntimeError(f"Expected passing upstream CUDA tests {sorted(selected)}, got {sorted(passed)}")
+    if "all_reduce_perf" not in selected:
+        return
+
+    # The pinned single-process nccl-tests prints one PCI address per rank.
+    ranks = re.findall(
+        r"#  Rank +(\d+) Group +\d+ Pid +\d+ on +\S+ device +\d+ \[([\da-f:]+)\]",
+        transcript,
+    )
+    if sorted(int(rank) for rank, _ in ranks) != list(range(nccl_ranks)) or (
+        len({address for _, address in ranks}) != nccl_ranks
+    ):
+        raise RuntimeError(f"Expected {nccl_ranks} all_reduce_perf ranks on distinct GPUs, got {ranks}")
+
+    checks = re.findall(r"# Out of bounds values +: (\d+) (\S+)$", transcript, re.MULTILINE)
+    if checks != [("0", "OK")]:
+        raise RuntimeError(f"Expected all_reduce_perf to verify zero incorrect values, got {checks}")
+    print(f"Verified upstream all_reduce_perf on {nccl_ranks} ranks with zero incorrect values.")
 
 
 def report_failure(console, args, error):
