@@ -1,0 +1,86 @@
+/* SPDX-License-Identifier: MIT */
+
+use super::*;
+
+const EXIT: (u64, u64) = (0x794d, 0x0380_0000);
+
+fn execute(code: &[(u64, u64)], threads: u32, setup: impl FnOnce(&mut Grid)) -> Grid {
+    let model = Model::RTX_5090;
+    let framebuffer = File::from(memfd_create("gpu-control-flow", MemfdFlags::CLOEXEC).unwrap());
+    framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+    let bar = Bar2::new(framebuffer, model);
+    bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+        .unwrap();
+    let dma = DmaMappings::default();
+    let memory = Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+    let program = 0x3000;
+    let mut bytes = Vec::new();
+    for (low, high) in code {
+        bytes.extend_from_slice(&low.to_le_bytes());
+        bytes.extend_from_slice(&high.to_le_bytes());
+    }
+    memory.write(program, &bytes).unwrap();
+
+    let mut grid = Grid::new(program, Vec::new(), 1, threads, 32).unwrap();
+    setup(&mut grid);
+    let mut budget = code.len() * threads as usize;
+    assert!(grid.step(&memory, &mut budget).unwrap());
+    grid
+}
+
+#[test]
+fn predicated_branch_and_relative_return_select_each_lanes_result() {
+    let code = [
+        (0x0000_0000_0008_7947, 0), // BRA P0, +2 instructions from the successor.
+        (0x0000_0011_0008_7802, 0xf00), // MOV R8, 0x11.
+        EXIT,
+        (0xffff_fffc_02fc_7950, 0x03c3_ffff), // RET.REL R2, -1 instruction from the successor.
+        EXIT,
+        EXIT,
+        (0x0000_0022_0008_7802, 0xf00), // MOV R8, 0x22.
+        EXIT,
+    ];
+    let grid = execute(&code, 2, |grid| {
+        grid.cta.lanes[1].predicates[0] = true;
+        // The return adds the byte address from R2:R3, equivalent to three instructions.
+        grid.cta.lanes[1].registers[2] = (3 * INSTRUCTION_BYTES) as u32;
+    });
+    assert_eq!(grid.cta.lanes[0].registers[8], 0x11);
+    assert_eq!(grid.cta.lanes[1].registers[8], 0x22);
+}
+
+#[test]
+fn block_barriers_make_the_writer_warps_shared_store_visible() {
+    const VALUE: u32 = 0xa1b2_c3d4;
+    for barrier in [
+        0x0040_0000_0000_7b1du64, // BAR.SYNC 1, whole CTA.
+        0x0040_0006_0000_791d,    // BAR.SYNC 1, R6 participants.
+    ] {
+        let code = [
+            (0x0000_0000_000c_7947, 0),     // BRA P0 to the barrier.
+            (0x0000_0001_0009_7802, 0xf00), // Work on the writer warp before its store.
+            (0x0000_0002_0009_7802, 0xf00),
+            (0x0000_1004_0200_1388, 0x800), // @P1 STS [R2+0x10], R4.
+            (barrier, 0x10000),
+            (0x0000_1000_0308_7984, 0x800), // LDS R8, [R3+0x10].
+            (0x7948, 0x0380_0000),          // WARPSYNC.
+            EXIT,
+        ];
+        let grid = execute(&code, 64, |grid| {
+            for lane in &mut grid.cta.lanes {
+                lane.registers[6] = 64;
+            }
+            grid.cta.lanes[0].predicates[1] = true;
+            grid.cta.lanes[0].registers[4] = VALUE;
+            for lane in &mut grid.cta.lanes[WARP_THREADS..] {
+                lane.predicates[0] = true;
+            }
+        });
+        for (thread, lane) in grid.cta.lanes.iter().enumerate() {
+            assert_eq!(
+                lane.registers[8], VALUE,
+                "barrier {barrier:#x}, thread {thread}"
+            );
+        }
+    }
+}

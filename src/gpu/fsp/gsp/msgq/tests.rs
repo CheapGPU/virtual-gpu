@@ -14,6 +14,7 @@ use crate::gpu::fsp::gsp::{
     STATUS_QUEUE_HEAD, STATUS_QUEUE_TAIL,
 };
 
+mod initialization;
 mod resource_lifecycle;
 
 const BASE: u64 = 0x1_0040_0000;
@@ -117,17 +118,16 @@ impl RubinGuest {
         let status_start = self.gsp.read(STATUS_QUEUE_HEAD).unwrap();
         self.ring_doorbell(head);
         assert_eq!(self.gsp.read(COMMAND_QUEUE_TAIL), Some(head));
-        assert_eq!(self.gsp.read(STATUS_QUEUE_HEAD), Some(status_start + 1));
+        let status_end = self.gsp.read(STATUS_QUEUE_HEAD).unwrap();
         let reply = read(
             &self.dma,
             self.gsp.queues.status_entries(),
             status_start,
-            status_start + 1,
+            status_end,
         )
         .unwrap();
-        assert!(self
-            .gsp
-            .write(STATUS_QUEUE_TAIL, status_start + 1, &self.dma));
+        assert_eq!(status_end.wrapping_sub(status_start) as usize, reply.pages);
+        assert!(self.gsp.write(STATUS_QUEUE_TAIL, status_end, &self.dma));
         reply
     }
 

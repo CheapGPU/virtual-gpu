@@ -2105,6 +2105,8 @@ mod tests {
     use crate::dma::DmaMappings;
     use crate::gpu::{bar2::Bar2, bar2::VirtualDirectory, Model};
 
+    mod control_flow;
+
     impl Lane {
         fn execute_for_test(
             &mut self,
