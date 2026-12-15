@@ -1,7 +1,8 @@
 #!/bin/sh
 set -eu
 
-case "$1" in
+model=$1
+case "$model" in
   gb202) expected='NVIDIA GeForce RTX 5090'; capability=12.0 ;;
   rtx-pro-6000-server) expected='NVIDIA RTX PRO 6000 Blackwell Server Edition'; capability=12.0 ;;
   rtx-pro-6000-workstation) expected='NVIDIA RTX PRO 6000 Blackwell Workstation Edition'; capability=12.0 ;;
@@ -17,10 +18,19 @@ esac
 export DEBIAN_FRONTEND=noninteractive
 . /root/nvidia-packages-guest.sh
 
+gb202_guest_uptime() {
+    if [ "$model" = gb202 ] && read -r uptime _ < /proc/uptime; then
+        printf 'GB202_GUEST_UPTIME %s %s\n' "$1" "$uptime"
+    fi
+}
+
+gb202_guest_uptime packages-start
 apt-get update -q
-install_nvidia_driver "$nvidia_module_flavor" \
+install_nvidia_driver_packages "$nvidia_module_flavor" \
     "nvidia-utils-$nvidia_driver_branch$nvidia_utils_suffix=$nvidia_package_version"
 
+gb202_guest_uptime driver-start
+load_nvidia_driver
 result=0
 devices=$(timeout 90 nvidia-smi -L) || result=$?
 printf '%s\n' "$devices"
@@ -44,12 +54,14 @@ if [ "$result" -ne 0 ] || ! lists_expected_device "$1"; then
     exit 1
 fi
 
+gb202_guest_uptime cuda-start
 result=0
 timeout --kill-after=5 90 python3 -u /root/nvidia-cuda-guest.py "$1" || result=$?
 if [ "$result" -ne 0 ]; then
     dmesg --color=never | tail -70
     exit "$result"
 fi
+gb202_guest_uptime cuda-end
 
 if [ "$1" = gr100 ]; then
     kernel_log=$(dmesg --color=never)

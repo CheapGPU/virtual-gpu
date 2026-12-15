@@ -186,6 +186,13 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu --profile vfio-passthrough 
   --vendor 1002 --device 73bf --class-code 030000
 ```
 
+Use `--profile driver-and-vfio --model gb202` to run the direct stock-driver
+and nested VFIO/CUDA tests in parallel on the same runner. The GitHub Action
+accepts the same profile. Each test has its own guest disks, sockets, and
+serial log. CI requires both to pass and reports their combined coverage.
+The run summary includes host elapsed times and each CUDA guest's time through
+boot, NVIDIA package installation, driver load and inventory, and CUDA checks.
+
 ## Test a configurable PCI device in GitHub Actions
 
 Use the `pci` model with the `vfio-passthrough` profile to set a custom PCI

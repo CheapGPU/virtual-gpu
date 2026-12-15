@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -51,8 +52,8 @@ def stop(process):
             process.wait()
 
 
-def start_device(stack, work, gpu_binary, sockets, arguments, stderr=None, env=None):
-    process = subprocess.Popen([gpu_binary, *arguments], cwd=work, stderr=stderr, env=env)
+def start_device(stack, work, gpu_binary, sockets, arguments, stderr=None, env=None, *, stdout=None):
+    process = subprocess.Popen([gpu_binary, *arguments], cwd=work, stdout=stdout, stderr=stderr, env=env)
     stack.callback(stop, process)
     deadline = time.monotonic() + 5
     while not all((work / socket).is_socket() for socket in sockets):
@@ -122,7 +123,7 @@ def qemu_timeout_seconds(*, driver, nested_cuda, extended_nccl, compatibility_su
 
 
 def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_cuda_tests=(),
-        cuda_compatibility_suite=None, *, driver_branch="620"):
+        cuda_compatibility_suite=None, *, driver_branch="620", output=None):
     hgx = HGX_MODELS.get(model)
     nested_cuda = not driver and model == "gb202"
     nvidia_packages = ("nvidia-packages-guest.sh",)
@@ -242,7 +243,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         for i, socket in enumerate(sockets, 1):
             if not hgx:
                 args = [socket, *identity] if model == "pci" else [f"--{model}", socket]
-                start_device(stack, work, gpu_binary, [socket], args)
+                start_device(stack, work, gpu_binary, [socket], args, stderr=output, stdout=output)
             bus = f"root{i}"
             qemu += ["-device", f"pcie-root-port,id={bus},chassis={i},slot={i}"]
             if i == 2 and not driver and not hgx:
@@ -256,12 +257,13 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         if not driver:
             qemu += ["-device", "e1000,bus=shared,addr=1.0"]
         console = work / "guest.log"
-        print(f"QEMU timeout: {timeout_seconds // 60} minutes", flush=True)
+        print(f"QEMU timeout: {timeout_seconds // 60} minutes", file=output, flush=True)
         try:
-            with subprocess.Popen(["tee", console], stdin=subprocess.PIPE) as serial:
+            with subprocess.Popen(["tee", console], stdin=subprocess.PIPE, stdout=output) as serial:
                 try:
                     subprocess.run(
-                        qemu, cwd=work, stdout=serial.stdin, timeout=timeout_seconds, check=True,
+                        qemu, cwd=work, stdout=serial.stdin, stderr=output,
+                        timeout=timeout_seconds, check=True,
                     )
                 finally:
                     serial.stdin.close()
@@ -307,6 +309,11 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
             print(f"{board} {nccl_ranks}-rank NCCL AllReduce recorded {total_bytes} NVLink write bytes")
 
 
+def guest_log_message(raw):
+    # The supplier's cloud-init can prefix the inner guest's cloud-init output.
+    return re.sub(r"^(?:\[\s*\d+\.\d+\]\s+cloud-init\[\d+\]:\s*)+", "", raw)
+
+
 def report_failure(console, args, error):
     prefix = args.model.replace("-", "_").upper()
     stages = {
@@ -348,8 +355,7 @@ def report_failure(console, args, error):
     if transcript is not None:
         stage = "Guest boot and setup" if transcript else "Launching QEMU"
         for raw in transcript.splitlines():
-            # Nested guests can add a second cloud-init timestamp.
-            line = re.sub(r"^(?:\[\s*\d+\.\d+\]\s+cloud-init\[\d+\]:\s*)+", "", raw)
+            line = guest_log_message(raw)
             if result := re.fullmatch(r"(GPU_(?:VFIO_TEST|NESTED_CUDA)_RESULT)=(\d{1,3})", line):
                 name, code = result.groups()
                 exit_codes[name] = int(code)
@@ -402,6 +408,35 @@ def publish_summary(report):
             print("Could not append the Actions summary.", file=sys.stderr)
 
 
+def report_gb202_timing(console, profile, elapsed):
+    try:
+        transcript = console.read_text(errors="replace")
+    except OSError:
+        transcript = ""
+    timestamps = {"boot": 0.0}
+    for raw in transcript.splitlines():
+        marker = re.fullmatch(
+            r"GB202_GUEST_UPTIME (packages-start|driver-start|cuda-start|cuda-end) (\d{1,9}\.\d{2})",
+            guest_log_message(raw),
+        )
+        if marker:
+            stage, seconds = marker.groups()
+            timestamps.setdefault(stage, float(seconds))
+    title = "direct stock-driver guest" if profile == "driver" else "nested CUDA guest"
+    details = [f"### GB202 {title}", "", f"Host elapsed time: {elapsed:.2f} s", ""]
+    for label, start, end in (
+        ("Guest boot to the driver setup script", "boot", "packages-start"),
+        ("APT update and NVIDIA package installation", "packages-start", "driver-start"),
+        ("Driver load and inventory", "driver-start", "cuda-start"),
+        ("CUDA checks", "cuda-start", "cuda-end"),
+    ):
+        duration = "unavailable"
+        if start in timestamps and end in timestamps and timestamps[end] >= timestamps[start]:
+            duration = f"{timestamps[end] - timestamps[start]:.2f} s"
+        details.append(f"- {label}: {duration}")
+    publish_summary("\n".join(details))
+
+
 def report_cuda_compatibility(console, model):
     try:
         transcript = console.read_text(errors="replace")
@@ -432,6 +467,59 @@ def report_cuda_compatibility(console, model):
     return complete and counts["pass"] == len(cases)
 
 
+def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
+    with tempfile.TemporaryDirectory(prefix="vm-", dir=scratch) as tmp:
+        work = pathlib.Path(tmp)
+        console = work / "guest.log"
+        start = time.monotonic()
+        try:
+            run(work, image, gpu_binary, identity, args.model, args.profile == "driver",
+                args.nccl_ranks or 2, args.upstream_cuda_test, args.cuda_compatibility_suite,
+                driver_branch=args.driver_branch, output=output)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            report_failure(console, args, error)
+            if args.cuda_compatibility_suite:
+                report_cuda_compatibility(console, args.model)
+            raise
+        finally:
+            if args.model == "gb202" and not (args.upstream_cuda_test or args.cuda_compatibility_suite):
+                report_gb202_timing(console, args.profile, time.monotonic() - start)
+        if args.cuda_compatibility_suite and not report_cuda_compatibility(console, args.model):
+            raise RuntimeError("guest VM did not report a passing CUDA compatibility suite")
+
+
+def run_gb202_acceptance(args, image, gpu_binary, identity, scratch):
+    profiles = ("driver", "vfio-passthrough")
+    start = time.monotonic()
+    failures = {}
+    # Both fixtures open the same verified backing image read-only. Each needs
+    # its own QEMU working directory (sockets, overlay, seed and serial log).
+    with (tempfile.TemporaryDirectory(prefix="gb202-", dir=scratch) as logs,
+          contextlib.ExitStack() as stack,
+          ThreadPoolExecutor(max_workers=len(profiles)) as executor):
+        pending = {}
+        for profile in profiles:
+            scenario = argparse.Namespace(**dict(vars(args), profile=profile))
+            path = pathlib.Path(logs) / f"{profile}.log"
+            output = stack.enter_context(path.open("w"))
+            future = executor.submit(run_scenario, scenario, image, gpu_binary, identity, scratch, output)
+            pending[future] = profile, path
+
+        for future in as_completed(pending):
+            profile, path = pending[future]
+            print(f"\n=== GB202 {profile} ===", flush=True)
+            with path.open(errors="replace") as log:
+                shutil.copyfileobj(log, sys.stdout)
+            sys.stdout.flush()
+            if error := future.exception():
+                failures[profile] = error
+                print(f"GB202 {profile} failed: {error}", file=sys.stderr)
+
+    publish_summary(f"GB202 parallel acceptance wall time: {time.monotonic() - start:.2f} s")
+    if failures:
+        raise RuntimeError(f"GB202 acceptance failed: {', '.join(failures)}") from next(iter(failures.values()))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--validate-only", action="store_true",
@@ -440,7 +528,7 @@ def main():
                         help="Ubuntu 26.04 minimal amd64 qcow2 image")
     parser.add_argument("--gpu-binary", type=pathlib.Path,
                         help="path to the virtual-gpu executable")
-    parser.add_argument("--profile", choices=("driver", "vfio-passthrough"), default="driver")
+    parser.add_argument("--profile", choices=("driver", "vfio-passthrough", "driver-and-vfio"), default="driver")
     parser.add_argument("--model", choices=(*DRIVER_MODELS, "pci"), default="gb202")
     parser.add_argument("--driver-branch", choices=("580", "620"), default="620",
                         help="stock NVIDIA driver branch (default: 620)")
@@ -457,6 +545,8 @@ def main():
     parser.add_argument("--class-code", type=lambda x: pci_hex(x, 6))
     args = parser.parse_args()
     driver = args.profile == "driver"
+    if args.profile == "driver-and-vfio" and args.model != "gb202":
+        parser.error("the driver-and-vfio profile requires the gb202 model")
     if driver and args.model == "pci":
         parser.error("the driver profile requires a stock-driver device model")
     if not driver and args.model not in ("gb202", "pci"):
@@ -494,18 +584,10 @@ def main():
     image = args.image.resolve(strict=True)
     gpu_binary = args.gpu_binary.resolve(strict=True)
     scratch = ROOT / ".work"
-    with tempfile.TemporaryDirectory(prefix="vm-", dir=scratch) as tmp:
-        work = pathlib.Path(tmp)
-        try:
-            run(work, image, gpu_binary, identity, args.model, driver, args.nccl_ranks or 2,
-                upstream_cuda_tests, args.cuda_compatibility_suite, driver_branch=args.driver_branch)
-        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-            report_failure(work / "guest.log", args, error)
-            if args.cuda_compatibility_suite:
-                report_cuda_compatibility(work / "guest.log", args.model)
-            raise
-        if args.cuda_compatibility_suite and not report_cuda_compatibility(work / "guest.log", args.model):
-            raise RuntimeError("guest VM did not report a passing CUDA compatibility suite")
+    if args.profile == "driver-and-vfio":
+        run_gb202_acceptance(args, image, gpu_binary, identity, scratch)
+    else:
+        run_scenario(args, image, gpu_binary, identity, scratch)
 
 
 if __name__ == "__main__":
