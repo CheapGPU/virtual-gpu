@@ -395,6 +395,8 @@ def main(model):
     try:
         vector_add(call, ptx)
         print(f"CUDA_{board}_VECTOR_ADD_READY")
+        vector_add(call, vector_add_ptx(arch, shared=True), shared=True)
+        print(f"CUDA_{board}_SHARED_MEMORY_READY")
         check_launch_coordinates(call, arch, board)
         copy_device_memory(call)
     finally:

@@ -19,7 +19,7 @@ fn uniform_wide_arithmetic_writes_both_words_and_propagates_carry() {
         (0, u32::MAX, 0x1234_5678_9abc_def0, 0x10),
     ];
     let grid = execute(&code, inputs.len() as u32, |grid| {
-        for (lane, &(left, right, addend, offset)) in grid.cta.lanes.iter_mut().zip(&inputs) {
+        for (lane, &(left, right, addend, offset)) in grid.ctas[0].lanes.iter_mut().zip(&inputs) {
             lane.registers[2] = left;
             lane.registers[4..6].copy_from_slice(&words(addend));
             lane.uniform[4] = right;
@@ -27,7 +27,7 @@ fn uniform_wide_arithmetic_writes_both_words_and_propagates_carry() {
         }
     });
 
-    for (lane, (left, right, addend, offset)) in grid.cta.lanes.iter().zip(inputs) {
+    for (lane, (left, right, addend, offset)) in grid.ctas[0].lanes.iter().zip(inputs) {
         let multiplied = (u64::from(left) * u64::from(right)).wrapping_add(addend);
         assert_eq!(lane.registers[8..10], words(multiplied));
         assert_eq!(
@@ -50,12 +50,12 @@ fn uniform_funnel_shifts_move_bits_between_the_two_words() {
             EXIT,
         ];
         let grid = execute(&code, inputs.len() as u32, |grid| {
-            for (lane, &input) in grid.cta.lanes.iter_mut().zip(&inputs) {
+            for (lane, &input) in grid.ctas[0].lanes.iter_mut().zip(&inputs) {
                 lane.uniform[2..4].copy_from_slice(&words(input));
             }
         });
 
-        for (lane, input) in grid.cta.lanes.iter().zip(inputs) {
+        for (lane, input) in grid.ctas[0].lanes.iter().zip(inputs) {
             assert_eq!(lane.uniform[8..10], words(input >> shift));
             assert_eq!(lane.uniform[10..12], words(input << shift));
         }
