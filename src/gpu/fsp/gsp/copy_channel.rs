@@ -24,6 +24,8 @@ pub(super) const ENGINE_TYPE: u32 = 13;
 pub(super) const GP100_UVM_SW: u32 = 0xc076;
 // NV2080_ENGINE_TYPE_COPY(0) for the GR0 runlist.
 pub(super) const GRAPHICS_COPY_ENGINE_TYPE: u32 = 9;
+// GB100 and GB110 reserve the first two local copy IDs for GR copy engines.
+const BLACKWELL_FIRST_ASYNC_ENGINE_TYPE: u32 = 11;
 pub(super) const RUNLIST_ID: u32 = 1;
 const BOOT_CHANNEL_COUNT: u32 = 8;
 // Stock libcuda opens several graphics channels for a single context.
@@ -62,6 +64,14 @@ pub(super) fn engine_type(params: &[u8]) -> u32 {
     word(params, 128 + channel_descriptor_shift(params))
 }
 
+pub(super) fn mig_copy_engine_type(model: Model) -> u32 {
+    match model {
+        Model::Gh100(_) => GRAPHICS_COPY_ENGINE_TYPE,
+        Model::Gb100 | Model::Gb110 => BLACKWELL_FIRST_ASYNC_ENGINE_TYPE,
+        _ => ENGINE_TYPE,
+    }
+}
+
 pub(super) fn channel_count(model: Model, runlist: u32) -> u32 {
     match runlist {
         // The driver allocates channels for both UVM and CUDA contexts.
@@ -88,6 +98,7 @@ pub(super) struct GpfifoChannel {
     error_notifier: Option<u64>,
     model: Model,
     scrub: bool,
+    pub(super) scrub_vaspace: Option<u32>,
     copy: CopyState,
     get: u32,
 }
@@ -98,13 +109,23 @@ impl GpfifoChannel {
         params: &[u8],
         dma: &DmaMappings,
         model: Model,
+        scrub_vaspace: Option<u32>,
     ) -> Result<Self, u32> {
-        if engine_type(params) != ENGINE_TYPE || word(params, 28) != 0 {
+        let mut channel = Self::parse(handle, params, dma, model, RUNLIST_ID)?;
+        channel.scrub_vaspace = scrub_vaspace;
+        if engine_type(params) != channel.scrub_engine_type() {
             return Err(NV_ERR_NOT_SUPPORTED);
         }
-        let mut channel = Self::parse(handle, params, dma, model, RUNLIST_ID)?;
         channel.scrub = true;
         Ok(channel)
+    }
+
+    pub(super) fn scrub_engine_type(&self) -> u32 {
+        if self.scrub_vaspace.is_some() {
+            mig_copy_engine_type(self.model)
+        } else {
+            ENGINE_TYPE
+        }
     }
 
     pub(super) fn parse(
@@ -205,6 +226,7 @@ impl GpfifoChannel {
             error_notifier: None,
             model,
             scrub: false,
+            scrub_vaspace: None,
             copy: CopyState::default(),
             get: 0,
         })
@@ -1978,6 +2000,7 @@ mod tests {
             error_notifier: None,
             model: Model::Gb110,
             scrub: false,
+            scrub_vaspace: None,
             copy: CopyState::default(),
             get: 0,
         };
@@ -2239,6 +2262,7 @@ mod tests {
             error_notifier: None,
             model,
             scrub: true,
+            scrub_vaspace: None,
             copy: CopyState::default(),
             get: 0,
         };

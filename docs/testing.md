@@ -24,6 +24,24 @@ The VM installs pinned packages from the Ubuntu Azure HTTPS archive. Pass
 requires. The GitHub Action builds the model from the same commit as the
 test and runs the same script.
 
+### Test Multi-Instance GPU (MIG)
+
+Pass `--mig` to exercise the stock driver's MIG lifecycle on standalone H100
+SXM, H100 PCIe, H200 SXM, B200, B300, and RTX PRO 6000 Blackwell Server and
+Workstation models with R580 or R620. Test GR100 with R620.
+
+```sh
+scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gh100 --driver-branch 620 --mig
+```
+
+The emulator provides one compute-only GPU instance with one compute instance
+using its available execution resources. The guest checks that CUDA enumerates
+the same MIG UUID as `nvidia-smi`, runs vector addition and device copies, then
+removes the instances and checks whole-device CUDA again. The Workstation
+fixture runs headless with no emulated display engine. The stock-driver CI jobs
+record the result for each applicable model and driver. Use `mig: 'true'` to run
+the same check from the GitHub Action.
+
 ### Check Rust coverage before pushing
 
 CI requires 76% Rust line coverage and 77% function coverage. The local pre-push

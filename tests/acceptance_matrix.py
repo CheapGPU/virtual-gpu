@@ -16,6 +16,10 @@ STANDALONE_GPU_MODELS = (
     "gb202", "gb100", "gb102", "gh100", "h100-pcie", "h200-sxm", "gr100",
     "rtx-pro-6000-server", "rtx-pro-6000-workstation",
 )
+MIG_MODELS = (
+    "gh100", "h100-pcie", "h200-sxm", "gb100", "gb102", "rtx-pro-6000-server",
+    "rtx-pro-6000-workstation", "gr100",
+)
 DRIVER_MODELS = (*STANDALONE_GPU_MODELS, "ls10", *HGX_MODELS, "cx7-bridge")
 DRIVER_BRANCHES = ("580", "620")
 NCCL_RANKS = (2, 4, 8)
@@ -33,7 +37,8 @@ def driver_branches(model):
     return DRIVER_BRANCHES
 
 
-def scenario(model, branch, profile="driver", *, ranks=None, upstream=(), compatibility=False):
+def scenario(model, branch, profile="driver", *, ranks=None, upstream=(), compatibility=False,
+             mig=False):
     return {
         "model": model,
         "driver_branch": branch,
@@ -41,6 +46,7 @@ def scenario(model, branch, profile="driver", *, ranks=None, upstream=(), compat
         "nccl_ranks": ranks if model in HGX_MODELS else None,
         "upstream": sorted(upstream),
         "cuda_compatibility": compatibility,
+        "mig": mig,
     }
 
 
@@ -53,7 +59,7 @@ def required_scenarios():
                 for ranks in NCCL_RANKS:
                     yield scenario(model, branch, ranks=ranks)
             else:
-                yield scenario(model, branch)
+                yield scenario(model, branch, mig=model in MIG_MODELS)
             if model in NESTED_CUDA_MODELS:
                 yield scenario(model, branch, "vfio-passthrough")
             upstream = [name for name, models in UPSTREAM_CUDA_TEST_MODELS.items() if model in models]

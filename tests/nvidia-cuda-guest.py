@@ -8,6 +8,7 @@ from contextlib import ExitStack
 from cuda_peer_cases import HGX_GPU_COUNT, PEER_COPY_LENGTHS, gpu_pci_address, peer_pairs
 from itertools import product
 from math import prod
+from uuid import UUID
 
 
 CUDA_MODELS = {
@@ -362,7 +363,7 @@ def check_peer_access(call, ptx, shared_ptx, model, gpu_count):
     print(f"{marker}_CUDA_PEER_VECTOR_ADD_READY")
     print(f"{marker}_CUDA_PEER_READY")
 
-def main(model):
+def main(model, mig_uuid=None):
     peer_devices = {
         "hgx-h100": "gh100",
         "hgx-h200": "h200-sxm",
@@ -393,6 +394,12 @@ def main(model):
         return
     device = c.c_int()
     call("cuDeviceGet", c.byref(device), 0)
+    if mig_uuid is not None:
+        cuda_uuid = (c.c_ubyte * 16)()
+        call("cuDeviceGetUuid_v2", c.byref(cuda_uuid), device)
+        actual = f"MIG-{UUID(bytes=bytes(cuda_uuid))}"
+        if actual != mig_uuid:
+            raise RuntimeError(f"Expected CUDA device {mig_uuid}, got {actual}")
     major, minor = c.c_int(), c.c_int()
     call("cuDeviceComputeCapability", c.byref(major), c.byref(minor), device)
     if (major.value, minor.value) != capability:
@@ -414,4 +421,4 @@ def main(model):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(*sys.argv[1:])
