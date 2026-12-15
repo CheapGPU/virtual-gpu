@@ -15,34 +15,18 @@ import tempfile
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import NamedTuple
 
-
-class FabricScenario(NamedTuple):
-    gpus: int
-    switches: int
-    memory: str
+from acceptance_matrix import (
+    DRIVER_BRANCHES, DRIVER_MODELS, FABRIC_MODELS, NCCL_RANKS, NESTED_CUDA_MODELS,
+    STANDALONE_GPU_MODELS, UPSTREAM_CUDA_TEST_MODELS, driver_branches,
+    scenario as acceptance_scenario,
+)
+from cuda_compatibility_cases import cases as compatibility_cases
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 UBUNTU_ARCHIVE = "https://azure.archive.ubuntu.com/ubuntu"
-FABRIC_MODELS = {
-    "hgx-h100": FabricScenario(8, 4, "6144M"),
-    "hgx-b200": FabricScenario(8, 2, "8192M"),
-    "hgx-b300": FabricScenario(8, 2, "8192M"),
-    # Two GR100 GSPs boot in one guest while Fabric Manager and NVLSM run.
-    "gr100-nvlink": FabricScenario(2, 2, "4096M"),
-}
-STANDALONE_GPU_MODELS = (
-    "gb202", "gb100", "gb102", "gh100", "h100-pcie", "h200-sxm", "gr100",
-    "rtx-pro-6000-server", "rtx-pro-6000-workstation",
-)
-DRIVER_MODELS = (*STANDALONE_GPU_MODELS, "ls10", *FABRIC_MODELS, "cx7-bridge")
-UPSTREAM_CUDA_TEST_MODELS = {
-    "deviceQuery": STANDALONE_GPU_MODELS,
-    "vectorAdd": STANDALONE_GPU_MODELS,
-    "all_reduce_perf": ("hgx-h100", "hgx-b200", "hgx-b300"),
-}
+CUDA_VECTOR_ADD_READY = re.compile(r"\bCUDA_[A-Za-z0-9_]+_VECTOR_ADD_READY$", re.MULTILINE)
 GB202_GUEST_UPTIME = re.compile(
     r"GB202_GUEST_UPTIME (packages-start|driver-start|cuda-start|cuda-end) (\d{1,9}\.\d{2})"
 )
@@ -143,7 +127,7 @@ def qemu_timeout_seconds(*, driver, nested_cuda, extended_nccl, compatibility_su
 def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_cuda_tests=(),
         cuda_compatibility_suite=None, *, driver_branch="620", output=None):
     fabric = FABRIC_MODELS.get(model)
-    nested_cuda = not driver and model == "gb202"
+    nested_cuda = not driver and model in NESTED_CUDA_MODELS
     nvidia_packages = ("nvidia-packages-guest.sh",)
     driver_and_cuda = (*nvidia_packages, "nvidia-cuda-guest.py")
     upstream_arguments = []
@@ -158,7 +142,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         suite = "cuda-compatibility.tar.gz"
         shutil.copy2(cuda_compatibility_suite, work / suite)
         seed_files += (suite,)
-        driver_and_cuda += ("cuda-compatibility-guest.py",)
+        driver_and_cuda += ("cuda-compatibility-guest.py", "cuda_compatibility_cases.py")
         upstream_arguments.append(suite)
     # Hosted four- and eight-rank runs reached the 10-minute deadline during
     # communicator initialization. Allow ten more minutes for NCCL and leave
@@ -293,6 +277,9 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
                 print(device_transcript, end="", flush=True)
         transcript = console.read_text(errors="replace")
         check_guest_result(transcript, nested_cuda=nested_cuda)
+        check_upstream_results(transcript, [test.name for test in upstream_cuda_tests])
+        if model in STANDALONE_GPU_MODELS:
+            check_standalone_cuda_results(transcript)
         if fabric:
             guest_copies = re.findall(
                 r"\bCUDA_PEER_COPY_VERIFIED_BYTES=(\d+)$", transcript, re.MULTILINE,
@@ -337,6 +324,18 @@ def check_guest_result(transcript, *, nested_cuda):
         raise RuntimeError("guest VM did not report a passing result")
     if nested_cuda and not any(guest_log_message(line) == "GPU_NESTED_CUDA_RESULT=0" for line in lines):
         raise RuntimeError("nested CUDA guest did not report a passing result")
+
+
+def check_standalone_cuda_results(transcript):
+    copies = set(re.findall(r"\bCUDA_DTO_D_VERIFIED_BYTES=(\d+)$", transcript, re.MULTILINE))
+    if not CUDA_VECTOR_ADD_READY.search(transcript) or copies != {"65536", "65532"}:
+        raise RuntimeError("guest did not verify CUDA vector addition and both device copies")
+
+
+def check_upstream_results(transcript, selected):
+    passed = set(re.findall(r"\bUPSTREAM_CUDA_TEST_PASSED=([a-zA-Z_]+)$", transcript, re.MULTILINE))
+    if passed != set(selected):
+        raise RuntimeError(f"Expected passing upstream CUDA tests {sorted(selected)}, got {sorted(passed)}")
 
 
 def report_failure(console, args, error):
@@ -400,7 +399,7 @@ def report_failure(console, args, error):
                 ):
                     nested_state = state[1]
                     continue
-            if re.fullmatch(r"CUDA_[A-Z0-9]+_VECTOR_ADD_READY", line):
+            if CUDA_VECTOR_ADD_READY.fullmatch(line):
                 stage = "CUDA vector addition verified"
             elif re.fullmatch(r"nvidia-smi -L exit status: \d{1,3}", line):
                 stage = "NVIDIA driver inventory"
@@ -489,12 +488,17 @@ def report_cuda_compatibility(console, model):
     )
     counts = Counter(status for _, _, status, _ in cases)
     statuses = ("pass", "fail", "skip", "timeout", "error")
-    complete = (bool(cases) and bool(completed)
-                and tuple(str(counts[key]) for key in statuses) == completed[-1]
-                and len({(family, name) for family, name, _, _ in cases}) == len(cases))
+    expected = {(family, name) for family, name, _ in compatibility_cases()}
+    reported = {(family, name) for family, name, _, _ in cases}
+    complete = (bool(expected) and reported == expected and len(reported) == len(cases)
+                and bool(completed) and tuple(str(counts[key]) for key in statuses) == completed[-1])
     details = [f"### CUDA compatibility ({model})", "",
                "Completed all cases." if complete else "The guest did not complete the suite.",
                ", ".join(f"{counts[key]} {key}" for key in statuses)]
+    for label, identities in (("Missing cases", expected - reported),
+                              ("Unexpected cases", reported - expected)):
+        if identities:
+            details.append(f"{label}: " + ", ".join(f"`{family}/{name}`" for family, name in sorted(identities)))
     if cases:
         details += ["", "| Family | Case | Result | Seconds |", "| --- | --- | --- | ---: |"]
         details += [f"| {family} | `{name}` | {status} | {seconds} |"
@@ -522,12 +526,18 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
                 report_gb202_timing(console, args.profile, time.monotonic() - start)
         if args.cuda_compatibility_suite and not report_cuda_compatibility(console, args.model):
             raise RuntimeError("guest VM did not report a passing CUDA compatibility suite")
+        return acceptance_scenario(
+            args.model, args.driver_branch, args.profile, ranks=args.nccl_ranks or 2,
+            upstream=[test.name for test in args.upstream_cuda_test],
+            compatibility=args.cuda_compatibility_suite is not None,
+        )
 
 
 def run_gb202_acceptance(args, image, gpu_binary, identity, scratch):
     profiles = ("driver", "vfio-passthrough")
     start = time.monotonic()
     failures = {}
+    completed = []
     # Both fixtures open the same verified backing image read-only. Each needs
     # its own QEMU working directory (sockets, overlay, seed and serial log).
     with (tempfile.TemporaryDirectory(prefix="gb202-", dir=scratch) as logs,
@@ -550,10 +560,13 @@ def run_gb202_acceptance(args, image, gpu_binary, identity, scratch):
             if error := future.exception():
                 failures[profile] = error
                 print(f"GB202 {profile} failed: {error}", file=sys.stderr)
+            else:
+                completed.append(future.result())
 
     publish_summary(f"GB202 parallel acceptance wall time: {time.monotonic() - start:.2f} s")
     if failures:
         raise RuntimeError(f"GB202 acceptance failed: {', '.join(failures)}") from next(iter(failures.values()))
+    return completed
 
 
 def main():
@@ -566,10 +579,10 @@ def main():
                         help="path to the virtual-gpu executable")
     parser.add_argument("--profile", choices=("driver", "vfio-passthrough", "driver-and-vfio"), default="driver")
     parser.add_argument("--model", choices=(*DRIVER_MODELS, "pci"), default="gb202")
-    parser.add_argument("--driver-branch", choices=("580", "620"), default="620",
+    parser.add_argument("--driver-branch", choices=DRIVER_BRANCHES, default="620",
                         help="stock NVIDIA driver branch (default: 620)")
     parser.add_argument(
-        "--nccl-ranks", type=int, choices=(2, 4, 8),
+        "--nccl-ranks", type=int, choices=NCCL_RANKS,
         help="NCCL ranks for a fabric guest (default: 2)",
     )
     parser.add_argument("--upstream-cuda-test", type=pathlib.Path, action="append", default=[],
@@ -581,13 +594,13 @@ def main():
     parser.add_argument("--class-code", type=lambda x: pci_hex(x, 6))
     args = parser.parse_args()
     driver = args.profile == "driver"
-    if args.profile == "driver-and-vfio" and args.model != "gb202":
+    if args.profile == "driver-and-vfio" and args.model not in NESTED_CUDA_MODELS:
         parser.error("the driver-and-vfio profile requires the gb202 model")
     if driver and args.model == "pci":
         parser.error("the driver profile requires a stock-driver device model")
-    if not driver and args.model not in ("gb202", "pci"):
+    if not driver and args.model not in (*NESTED_CUDA_MODELS, "pci"):
         parser.error(f"the {args.model} model supports the driver profile")
-    if args.driver_branch == "580" and args.model in ("gr100", "gr100-nvlink", "pci"):
+    if args.driver_branch not in driver_branches(args.model):
         parser.error("R580 requires an NVIDIA device or fabric test supported on that branch")
     if args.nccl_ranks is not None:
         fabric = FABRIC_MODELS.get(args.model)
@@ -625,9 +638,14 @@ def main():
     gpu_binary = args.gpu_binary.resolve(strict=True)
     scratch = ROOT / ".work"
     if args.profile == "driver-and-vfio":
-        run_gb202_acceptance(args, image, gpu_binary, identity, scratch)
+        results = run_gb202_acceptance(args, image, gpu_binary, identity, scratch)
     else:
-        run_scenario(args, image, gpu_binary, identity, scratch)
+        results = [run_scenario(args, image, gpu_binary, identity, scratch)]
+    if result_path := os.environ.get("VIRTUAL_GPU_ACCEPTANCE_RESULT"):
+        pathlib.Path(result_path).write_text(json.dumps({
+            "revision": os.environ["GITHUB_SHA"],
+            "scenarios": results,
+        }) + "\n")
 
 
 if __name__ == "__main__":
