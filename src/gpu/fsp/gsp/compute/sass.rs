@@ -1211,6 +1211,15 @@ fn predicate_value(predicates: &[bool; 8], encoded: u8) -> bool {
     predicates[usize::from(encoded & 7)] ^ (encoded & 8 != 0)
 }
 
+fn integer_addend(word: u32, negated: bool, extended: bool) -> u64 {
+    if negated {
+        // IADD3.X takes the complement and uses the carry from the preceding word.
+        u64::from(!word) + u64::from(!extended)
+    } else {
+        u64::from(word)
+    }
+}
+
 fn flush_subnormal(value: f32, enabled: bool) -> f32 {
     if enabled && value.is_subnormal() {
         0.0_f32.copysign(value)
@@ -1368,13 +1377,7 @@ impl Lane {
                 ];
                 let mut sum = 0u64;
                 for (index, word) in operands.into_iter().enumerate() {
-                    sum += if negated & (1 << index) == 0 {
-                        u64::from(word)
-                    } else {
-                        // IADD3.X uses the complement. A preceding word supplies
-                        // the carry for multiword subtraction.
-                        u64::from(!word) + u64::from(!extended)
-                    };
+                    sum += integer_addend(word, negated & (1 << index) != 0, extended);
                 }
                 sum += carry_in
                     .into_iter()
@@ -1388,20 +1391,14 @@ impl Lane {
                 dst,
                 left,
                 right,
+                negate_left,
                 negate_right,
                 carry_in,
                 carry_out,
             } => {
-                let right = uniform[usize::from(right)];
-                let right = if negate_right {
-                    // IADD3.X takes the complement and uses the carry from
-                    // the low word in place of the increment.
-                    u64::from(!right) + u64::from(carry_in.is_none())
-                } else {
-                    u64::from(right)
-                };
-                let value = u64::from(registers[usize::from(left)])
-                    + right
+                let extended = carry_in.is_some();
+                let value = integer_addend(registers[usize::from(left)], negate_left, extended)
+                    + integer_addend(uniform[usize::from(right)], negate_right, extended)
                     + u64::from(carry_in.is_some_and(|index| predicates[index]));
                 registers[usize::from(dst)] = value as u32;
                 predicates[carry_out] = value >> 32 != 0;
@@ -3053,6 +3050,26 @@ mod tests {
 
             assert_eq!(&lane.uniform[4..6], &[0x200, 1]);
         }
+    }
+
+    #[test]
+    fn uniform_iadd3_can_negate_the_lane_source() {
+        let model = Model::H100_SXM;
+        let framebuffer = File::from(memfd_create("gpu-uniform-add", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        // IADD3 R34, -R19, UR5, RZ from the native NCCL Tests sm_90 kernel.
+        let add = Instruction::decode(0x0000_0005_1322_7c10, 0x000f_e200_0fff_e1ff).unwrap();
+        let mut lane = Lane::default();
+        lane.registers[19] = 7;
+        lane.uniform[5] = 3;
+        lane.execute_for_test(&add, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[34], 0xffff_fffc);
+        assert_eq!(lane.registers[19], 7);
+        assert_eq!(lane.uniform[5], 3);
     }
 
     #[test]

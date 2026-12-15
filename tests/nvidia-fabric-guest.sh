@@ -98,7 +98,7 @@ while remaining=$((deadline - $(date +%s))) && [ "$remaining" -gt 0 ]; do
         timeout --verbose --kill-after=5 "$3" python3 -u /root/nvidia-nccl-guest.py "$model" "$gpu_count" "$2"
         printf '%s\n' NCCL_PROCESS_EXITED
         if [ "$#" -eq 4 ]; then
-            sh /root/upstream-cuda-guest.sh "$4" "$2"
+            sh /root/upstream-cuda-guest.sh "$4" "$2" "$3"
         fi
         exit 0
     fi

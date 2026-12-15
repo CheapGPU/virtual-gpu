@@ -81,6 +81,7 @@ pub(super) enum Instruction {
         dst: u8,
         left: u8,
         right: u8,
+        negate_left: bool,
         negate_right: bool,
         carry_in: Option<usize>,
         carry_out: usize,
@@ -675,11 +676,12 @@ impl Instruction {
                     uniform: true,
                 }
             }
-            0x7c10 if mode & !0x000e_0000 == 0x0ff1_e0ff && operand & !0x8000_003f == 0 => {
+            0x7c10 if mode & !0x000e_0100 == 0x0ff1_e0ff && operand & !0x8000_003f == 0 => {
                 Self::AddUniform {
                     dst,
                     left: src,
                     right: operand as u8,
+                    negate_left: mode & 0x100 != 0,
                     negate_right: operand & 0x8000_0000 != 0,
                     carry_in: None,
                     carry_out: ((mode >> 17) & 7) as usize,
@@ -690,6 +692,7 @@ impl Instruction {
                     dst,
                     left: src,
                     right: (operand & 0x3f) as u8,
+                    negate_left: false,
                     negate_right: operand & 0x8000_0000 != 0,
                     carry_in: Some(((mode >> 23) & 7) as usize),
                     carry_out: TRUE_PREDICATE,
@@ -699,6 +702,7 @@ impl Instruction {
                 dst,
                 left: src,
                 right: operand as u8,
+                negate_left: false,
                 negate_right: false,
                 carry_in: None,
                 carry_out: TRUE_PREDICATE,
@@ -992,6 +996,7 @@ impl Instruction {
                 dst,
                 left: src,
                 right: operand as u8,
+                negate_left: false,
                 negate_right: operand & 0x8000_0000 != 0,
                 carry_in: None,
                 carry_out: TRUE_PREDICATE,
