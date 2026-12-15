@@ -91,7 +91,6 @@ struct Memory<'a> {
     dma: &'a DmaMappings,
     sass_version: u8,
     layout: &'static QmdLayout,
-    local_loads: Option<(u64, &'a [u8])>,
 }
 
 impl<'a> Memory<'a> {
@@ -107,8 +106,8 @@ impl<'a> Memory<'a> {
         let (layout, sass_version) = match model {
             // Blackwell B's QMD SASS field uses an ISA identifier, and CUDA
             // 580 uses 0xa4 for this model's sm_120 code.
-            Model::Gb202 => (&QMD_5_0, 0xa4),
-            Model::Gh100 => (&QMD_4_0, major << 4 | minor),
+            Model::Gb202(_) => (&QMD_5_0, 0xa4),
+            Model::Gh100(_) => (&QMD_4_0, major << 4 | minor),
             Model::Gb100 | Model::Gb110 => (&QMD_4_1, major << 4 | minor),
             // R620 encodes the sm_107 ISA as 0xa5 in the QMD v4.1 SASS field.
             Model::Gr100 => (&QMD_4_1, 0xa5),
@@ -119,22 +118,10 @@ impl<'a> Memory<'a> {
             dma,
             sass_version,
             layout,
-            local_loads: None,
         })
     }
 
     fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
-        if let Some((start, loaded)) = self.local_loads {
-            if let Some(source) = address
-                .checked_sub(start)
-                .and_then(|offset| usize::try_from(offset).ok())
-                .and_then(|offset| loaded.get(offset..))
-                .and_then(|remaining| remaining.get(..bytes.len()))
-            {
-                bytes.copy_from_slice(source);
-                return Ok(());
-            }
-        }
         self.bar
             .read_virtual(self.directory, address, bytes, self.dma)
     }
@@ -498,7 +485,7 @@ mod tests {
 
     #[test]
     fn resumable_shader_validates_and_orders_stores_and_releases() {
-        for model in [Model::Gh100, Model::Gb110] {
+        for model in [Model::H100_SXM, Model::Gb110] {
             check_resumable_shader(model);
         }
     }

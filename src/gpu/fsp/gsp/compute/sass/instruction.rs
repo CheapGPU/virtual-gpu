@@ -205,6 +205,7 @@ pub(super) enum Instruction {
         offset: isize,
     },
     Reconverge(usize),
+    BreakReconvergence(usize),
     SynchronizeWarp,
     BeginCollective {
         mask: u8,
@@ -537,17 +538,39 @@ impl Instruction {
                 addend: mode as u8,
                 signed: mode & 0x200 != 0,
             },
-            0x7235 if mode == 0x078e_0000 && operand < 256 => Self::Add3 {
-                dst,
-                left: src,
-                right: ScalarOperand::Register(operand as u8),
-                third: ZERO_REGISTER,
-                carry_in: [15; 2],
-                carry_out: [TRUE_PREDICATE; 2],
-                negated: 0,
-                extended: false,
-                uniform: false,
-            },
+            // IADD and IADD.X have two operands and one carry destination.
+            0x7235 | 0x7835
+                if mode & !0x078e_0500 == 0 && (opcode == 0x7835 || operand & 0x7fff_ff00 == 0) =>
+            {
+                let extended = mode & 0x400 != 0;
+                Self::Add3 {
+                    dst,
+                    left: src,
+                    right: if opcode == 0x7835 {
+                        ScalarOperand::Immediate(operand)
+                    } else {
+                        ScalarOperand::Register(operand as u8)
+                    },
+                    third: ZERO_REGISTER,
+                    carry_in: [
+                        if extended {
+                            ((mode >> 23) & 15) as u8
+                        } else {
+                            15
+                        },
+                        15,
+                    ],
+                    carry_out: [((mode >> 17) & 7) as usize, TRUE_PREDICATE],
+                    negated: (((mode >> 8) & 1)
+                        | (if opcode == 0x7235 {
+                            (operand >> 30) & 2
+                        } else {
+                            0
+                        })) as u8,
+                    extended,
+                    uniform: false,
+                }
+            }
             0x7210 | 0x7810
                 if mode & !0x07ff_edff == 0 && (opcode == 0x7810 || operand & 0x7fff_ff00 == 0) =>
             {
@@ -951,8 +974,9 @@ impl Instruction {
             0x7950 if mode & !0x3ffff == 0x03c0_0000 && operand & 3 == 0 && dst & 3 == 0 => {
                 Self::ReturnRelative(src, branch_offset(dst, operand, mode))
             }
+            // Blackwell also encodes partial reconvergence with the RELIABLE modifier.
             0x7945
-                if matches!(mode, 0x0380_0000 | 0x0380_0200)
+                if matches!(mode, 0x0380_0000 | 0x0380_0100 | 0x0380_0200)
                     && dst < 16
                     && src == 0
                     && operand & 15 == 0 =>
@@ -963,12 +987,15 @@ impl Instruction {
                 }
             }
             0x7941
-                if matches!(mode, 0x0380_0000 | 0x0380_0200)
+                if matches!(mode, 0x0380_0000 | 0x0380_0100 | 0x0380_0200)
                     && dst < 16
                     && src == 0
                     && operand == 0 =>
             {
                 Self::Reconverge(usize::from(dst))
+            }
+            0x7942 if mode == 0x0380_0100 && dst < 16 && src == 0 && operand == 0 => {
+                Self::BreakReconvergence(usize::from(dst))
             }
             0x7348 if mode == 0x03c0_0000 && dst & 3 == 0 && operand & 3 == 0 => {
                 Self::BeginCollective {

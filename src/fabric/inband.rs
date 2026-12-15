@@ -404,6 +404,8 @@ mod tests {
     use rustix::fs::{memfd_create, MemfdFlags};
     use std::os::unix::fs::FileExt;
 
+    mod qm3_registration;
+
     #[test]
     fn routes_a_reply_only_to_the_current_gpu_probe() {
         let board = Arc::new(HgxFabric::default());

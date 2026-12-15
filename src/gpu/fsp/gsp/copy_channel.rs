@@ -64,11 +64,8 @@ pub(super) fn engine_type(params: &[u8], model: Model) -> u32 {
 
 pub(super) fn channel_count(model: Model, runlist: u32) -> u32 {
     match runlist {
-        super::rm_alloc::GRAPHICS_RUNLIST_ID if model.has_compute_channels() => {
-            COMPUTE_CHANNEL_COUNT
-        }
-        // The driver allocates copy channels for both UVM and CUDA contexts.
-        RUNLIST_ID if model.has_compute_channels() && model != Model::Gr100 => {
+        // The driver allocates channels for both UVM and CUDA contexts.
+        super::rm_alloc::GRAPHICS_RUNLIST_ID | RUNLIST_ID if model.has_compute_channels() => {
             COMPUTE_CHANNEL_COUNT
         }
         _ => BOOT_CHANNEL_COUNT,
@@ -216,7 +213,7 @@ impl GpfifoChannel {
     pub(super) fn token(self) -> u32 {
         // GB100 and GB110 use the GB100 kernel HAL token format.
         // GB202 and GR100 set the runlist-doorbell enable bit.
-        let esched = u32::from(matches!(self.model, Model::Gb202 | Model::Gr100)) << 30;
+        let esched = u32::from(matches!(self.model, Model::Gb202(_) | Model::Gr100)) << 30;
         esched | (self.runlist << 16) | self.id
     }
 
@@ -1383,16 +1380,16 @@ impl Transfer {
                 }
                 match method {
                     0x000 if value & 0xffff == model.copy_object_class() => object = true,
-                    0x260 if model == Model::Gh100 && value <= 2 => source_target = value,
-                    0x264 if value == 0 || (model == Model::Gh100 && value <= 2) => {
+                    0x260 if model.is_gh100() && value <= 2 => source_target = value,
+                    0x264 if value == 0 || (model.is_gh100() && value <= 2) => {
                         destination_target = value;
                     }
                     0x6fc | 0x700 | 0x704 if value == 0 => {}
                     0x708 if matches!(value, 4 | 5) => remap_zero = value == 4,
-                    0x400 if model == Model::Gh100 => {
+                    0x400 if model.is_gh100() => {
                         source = (source & u64::from(u32::MAX)) | (u64::from(value) << 32);
                     }
-                    0x404 if model == Model::Gh100 => {
+                    0x404 if model.is_gh100() => {
                         source = (source & !u64::from(u32::MAX)) | u64::from(value);
                         source_present = true;
                     }
@@ -1433,7 +1430,7 @@ impl Transfer {
                                 Operation::Clear(destination)
                             }
                             (mode, 0)
-                                if model == Model::Gh100
+                                if model.is_gh100()
                                     && mode == REMAP | DESTINATION_PHYSICAL
                                     && remap_zero =>
                             {
@@ -1442,7 +1439,7 @@ impl Transfer {
                                 Operation::Clear(destination)
                             }
                             (mode, _)
-                                if model == Model::Gh100
+                                if model.is_gh100()
                                     && mode == SOURCE_PHYSICAL | DESTINATION_PHYSICAL
                                     && source_present
                                     && (source_target == 0 || destination_target == 0)
@@ -1602,7 +1599,7 @@ mod tests {
 
     #[test]
     fn clears_only_the_requested_bytes_before_reporting_completion() {
-        for model in [Model::Gb202, Model::Gh100, Model::Gb100, Model::Gb110] {
+        for model in [Model::RTX_5090, Model::H100_SXM, Model::Gb100, Model::Gb110] {
             check_scrub(model);
         }
     }
@@ -1674,7 +1671,7 @@ mod tests {
             3,
             &params,
             &dma,
-            Model::Gh100,
+            Model::H100_SXM,
             super::super::rm_alloc::GRAPHICS_RUNLIST_ID,
         )
         .unwrap();
@@ -1703,7 +1700,7 @@ mod tests {
         let source_rows: Vec<u8> = (1..=56).collect();
         let cases: &[(Model, _, &[(usize, usize)])] = &[
             (
-                Model::Gh100,
+                Model::H100_SXM,
                 0,
                 &[
                     (1020, 4),
@@ -1715,7 +1712,7 @@ mod tests {
                 ],
             ),
             (
-                Model::Gb202,
+                Model::RTX_5090,
                 1,
                 &[
                     (1020, 4),
@@ -1729,7 +1726,7 @@ mod tests {
                 ],
             ),
             (
-                Model::Gb202,
+                Model::RTX_5090,
                 2,
                 &[
                     (1020, 4),

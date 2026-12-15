@@ -3,7 +3,7 @@
 use sha2::{Digest, Sha384};
 
 use crate::gpu::bar2::{bar1_directory_base, RESERVED_SIZE};
-use crate::gpu::Model;
+use crate::gpu::{Gb202Board, Gh100Board, Model};
 
 use super::{double_word, invalid, put_word, INTERNAL_CLIENT, INTERNAL_DEVICE, INTERNAL_SUBDEVICE};
 
@@ -54,10 +54,16 @@ impl StaticInfo {
         let mut gid = Sha384::new();
         // Preserve the GB202 UUID across repository and executable renames.
         let gid_prefix: &[u8] = match model {
-            Model::Gb202 => b"vfio-gpu:gb202:",
+            Model::Gb202(Gb202Board::Rtx5090) => b"vfio-gpu:gb202:",
+            Model::Gb202(Gb202Board::RtxPro6000Server) => b"virtual-gpu:rtx-pro-6000-server:",
+            Model::Gb202(Gb202Board::RtxPro6000Workstation) => {
+                b"virtual-gpu:rtx-pro-6000-workstation:"
+            }
             Model::Gb100 => b"virtual-gpu:gb100:",
             Model::Gb110 => b"virtual-gpu:gb102:",
-            Model::Gh100 => b"virtual-gpu:gh100:",
+            Model::Gh100(Gh100Board::H100Sxm) => b"virtual-gpu:gh100:",
+            Model::Gh100(Gh100Board::H100Pcie) => b"virtual-gpu:h100-pcie:",
+            Model::Gh100(Gh100Board::H200Sxm) => b"virtual-gpu:h200-sxm:",
             Model::Gr100 => b"virtual-gpu:gr100:",
         };
         gid.update(gid_prefix);

@@ -171,7 +171,7 @@ const fn nvidia_bars(framebuffer_bytes: u64) -> [Bar; 3] {
 
 const NVIDIA_BARS: [Bar; 3] = nvidia_bars(NVIDIA_FRAMEBUFFER_SIZE);
 const NVIDIA_B200_B300_BARS: [Bar; 3] = nvidia_bars(Model::Gb100.framebuffer_bytes());
-const NVIDIA_H100_BARS: [Bar; 3] = nvidia_bars(Model::Gh100.framebuffer_bytes());
+const NVIDIA_GH100_BARS: [Bar; 3] = nvidia_bars(Model::H100_SXM.framebuffer_bytes());
 
 pub(crate) fn nvidia_bar_sizes(model: Model) -> [u64; 3] {
     nvidia_bars(model.framebuffer_bytes()).map(|bar| bar.len)
@@ -187,7 +187,7 @@ impl Profile {
                 file_backed: true,
             }],
             Self::Nvidia(Model::Gb100 | Model::Gb110) => &NVIDIA_B200_B300_BARS,
-            Self::Nvidia(Model::Gh100 | Model::Gr100) => &NVIDIA_H100_BARS,
+            Self::Nvidia(Model::Gh100(_) | Model::Gr100) => &NVIDIA_GH100_BARS,
             Self::Nvidia(_) => &NVIDIA_BARS,
             Self::Cx7 => &[Bar {
                 index: 0,
@@ -254,7 +254,7 @@ impl PciConfig {
         // NVIDIA's BIF HAL obtains the link rate for UVM registration.
         let pcie_cap = match profile {
             Profile::Nvidia(Model::Gb100 | Model::Gb110 | Model::Gr100) => Some(PCIE_CAP),
-            Profile::Nvidia(Model::Gh100 | Model::Gb202) => Some(GH100_PCIE_CAP),
+            Profile::Nvidia(Model::Gh100(_) | Model::Gb202(_)) => Some(GH100_PCIE_CAP),
             _ => None,
         };
         if let Some(capability) = pcie_cap {
@@ -540,7 +540,7 @@ impl Device {
 
     fn pramin_framebuffer_offset(&self, offset: u64, len: usize) -> io::Result<Option<u64>> {
         let size = match self.profile {
-            Profile::Nvidia(Model::Gb202 | Model::Gh100) => PRAMIN_1_MIB_SIZE,
+            Profile::Nvidia(Model::Gb202(_) | Model::Gh100(_)) => PRAMIN_1_MIB_SIZE,
             _ => PRAMIN_SIZE,
         };
         if !(PRAMIN_START..PRAMIN_START + size).contains(&offset) {
@@ -616,18 +616,19 @@ impl ServerBackend for Device {
         // Dedicated BAR0 registers take precedence over the wide PRAMIN window.
         if region == 0 && data.len() == 4 && self.fsp.is_some() {
             let pcie_register = offset.wrapping_sub(GH100_PCIE_CONFIG_MIRROR);
-            if matches!(self.profile, Profile::Nvidia(Model::Gh100 | Model::Gb202))
-                && matches!(
-                    pcie_register,
-                    GH100_LINK_CAPABILITIES | GH100_LINK_CONTROL_STATUS
-                )
-            {
+            if matches!(
+                self.profile,
+                Profile::Nvidia(Model::Gh100(_) | Model::Gb202(_))
+            ) && matches!(
+                pcie_register,
+                GH100_LINK_CAPABILITIES | GH100_LINK_CONTROL_STATUS
+            ) {
                 return self.config.read(pcie_register, data);
             }
             if matches!(
                 (self.profile, offset),
                 (
-                    Profile::Nvidia(Model::Gh100 | Model::Gb202),
+                    Profile::Nvidia(Model::Gh100(_) | Model::Gb202(_)),
                     ACCESS_COUNTER_BUFFER_SIZE
                 ) | (
                     Profile::Nvidia(Model::Gb100 | Model::Gb110),
@@ -835,7 +836,7 @@ mod tests {
 
     #[test]
     fn nvidia_signals_the_armed_software_vector_and_clears_it_on_acknowledgement() {
-        check_software_interrupt(Model::Gb202, VFIO_PCI_INTX_IRQ_INDEX);
+        check_software_interrupt(Model::RTX_5090, VFIO_PCI_INTX_IRQ_INDEX);
         check_software_interrupt(Model::Gr100, VFIO_PCI_MSIX_IRQ_INDEX);
     }
 
@@ -940,7 +941,7 @@ mod tests {
 
     #[test]
     fn gb202_reset_clears_framebuffer_and_pramin_window() {
-        let mut device = Device::new(Profile::Nvidia(Model::Gb202), PciIdentity::GB202).unwrap();
+        let mut device = Device::new(Profile::Nvidia(Model::RTX_5090), PciIdentity::GB202).unwrap();
         let framebuffer = device.bars[1].as_ref().unwrap().try_clone().unwrap();
         framebuffer.write_all_at(b"VRAM", 0).unwrap();
         let mut data = [0; 4];
@@ -999,7 +1000,7 @@ mod tests {
 
     #[test]
     fn gb202_bar0_register_access_is_independent_of_pramin_selector() {
-        let mut device = Device::new(Profile::Nvidia(Model::Gb202), PciIdentity::GB202).unwrap();
+        let mut device = Device::new(Profile::Nvidia(Model::RTX_5090), PciIdentity::GB202).unwrap();
         // The first short read recorded in the nested VT-d run in #118.
         let register = 0x8a1d5c;
         let mut initial = [0; 4];
@@ -1016,9 +1017,35 @@ mod tests {
     }
 
     #[test]
+    fn nvidia_board_variants_expose_their_pci_identities() {
+        for (model, device, subsystem, class_code) in [
+            (Model::H100_SXM, 0x2330, 0x16c0, 0x030200u32),
+            (Model::H100_PCIE, 0x2331, 0x1626, 0x030200),
+            (Model::H200_SXM, 0x2335, 0x18be, 0x030200),
+            (Model::RTX_5090, 0x2b85, 0x2b85, 0x030000),
+            (Model::RTX_PRO_6000_SERVER, 0x2bb5, 0x204e, 0x030200),
+            (Model::RTX_PRO_6000_WORKSTATION, 0x2bb1, 0x204b, 0x030000),
+        ] {
+            let config = PciConfig::new(model.identity(), Profile::Nvidia(model));
+            let mut vendor_device = [0; 4];
+            let mut vendor_subsystem = [0; 4];
+            let mut class = [0; 3];
+            config.read(0x00, &mut vendor_device).unwrap();
+            config.read(0x2c, &mut vendor_subsystem).unwrap();
+            config.read(0x09, &mut class).unwrap();
+            assert_eq!(u32::from_le_bytes(vendor_device), (device << 16) | 0x10de);
+            assert_eq!(
+                u32::from_le_bytes(vendor_subsystem),
+                (subsystem << 16) | 0x10de
+            );
+            assert_eq!(class, class_code.to_le_bytes()[..3]);
+        }
+    }
+
+    #[test]
     fn gh100_pramin_stops_before_adjacent_bar0_registers() {
         let mut device =
-            Device::new(Profile::Nvidia(Model::Gh100), Model::Gh100.identity()).unwrap();
+            Device::new(Profile::Nvidia(Model::H100_SXM), Model::H100_SXM.identity()).unwrap();
         let framebuffer = device.bars[1].as_ref().unwrap().try_clone().unwrap();
         device.region_write(0, 0x7ffffc, b"LAST").unwrap();
         let mut data = [0; 4];

@@ -1,9 +1,8 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
+  # Main requires the merge queue, which validates the commit before it lands.
   merge_group:
     branches: [main]
   workflow_dispatch:
@@ -31,7 +30,7 @@ jobs:
       - name: Determine GPU acceptance scope
         id: scope
         env:
-          CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: |
           python3 - <<'PY'
           import os
@@ -123,7 +122,11 @@ jobs:
       # Collect the driver result for every model.
       fail-fast: false
       matrix:
-        model: [gb202, gb100, gb102, gh100, gr100, ls10, hgx-h100, hgx-b200, hgx-b300, cx7-bridge]
+        model: [
+          gb202, gb100, gb102, gh100, h100-pcie, h200-sxm, gr100,
+          rtx-pro-6000-server, rtx-pro-6000-workstation,
+          ls10, hgx-h100, hgx-b200, hgx-b300, cx7-bridge
+        ]
         nccl_ranks: ['']
         include:
           - model: gb202
@@ -250,12 +253,13 @@ jobs:
     name: Build upstream CUDA tests
     needs: rust-quality
     if: github.event_name == 'pull_request' && needs.rust-quality.outputs.docs-only != 'true'
-    # Both pinned CUDA toolkits support Ubuntu 24.04 and its GCC/glibc toolchain.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install the NVIDIA CUDA toolchain
+        run: sudo sh scripts/install-upstream-cuda-toolchain.sh
       - name: Build the NVIDIA test executables
         run: |
           scripts/build-upstream-cuda-tests.sh build/upstream-cuda
@@ -273,7 +277,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model: [gh100, gb100, gb102, gb202, gr100, hgx-h100, hgx-b200, hgx-b300]
+        model: [
+          gh100, h100-pcie, h200-sxm, gb100, gb102, gb202,
+          rtx-pro-6000-server, rtx-pro-6000-workstation, gr100,
+          hgx-h100, hgx-b200, hgx-b300
+        ]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -298,7 +306,7 @@ jobs:
               chmod +x "$bin/gr100/deviceQuery" "$bin/gr100/vectorAdd"
               set -- --upstream-cuda-test "$bin/gr100/deviceQuery" --upstream-cuda-test "$bin/gr100/vectorAdd"
               ;;
-            gh100|gb100|gb102|gb202)
+            gh100|h100-pcie|h200-sxm|gb100|gb102|gb202|rtx-pro-6000-server|rtx-pro-6000-workstation)
               set -- --upstream-cuda-test "$bin/deviceQuery" --upstream-cuda-test "$bin/vectorAdd"
               ;;
             hgx-h100|hgx-b200|hgx-b300)
@@ -309,22 +317,33 @@ jobs:
           scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" "$@"
 
   build-cuda-compatibility:
-    name: Build CUDA compatibility suite
+    name: Build CUDA compatibility suite (${{ matrix.target }})
     needs: rust-quality
-    if: github.event_name == 'pull_request' && needs.rust-quality.outputs.docs-only != 'true'
-    # Use the same supported nvcc host toolchain as the upstream CUDA samples.
-    runs-on: ubuntu-24.04
+    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.rust-quality.outputs.docs-only != 'true'
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [standard, gr100]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install the CUDA compatibility build dependencies
+        run: |
+          sudo sh scripts/install-upstream-cuda-toolchain.sh
+          # The CUB test targets link CUDA::nvrtc.
+          sudo apt-get install -qy --no-install-recommends cmake ninja-build m4 patch python3-pip \
+            cuda-nvrtc-13-5=13.5.79-1 cuda-nvrtc-dev-13-5=13.5.79-1
       - name: Install the ptx_tests Rust toolchain
         run: rustup toolchain install nightly-2026-02-17 --profile minimal
       - name: Build the compatibility bundle
-        run: scripts/build-cuda-compatibility-tests.sh build/cuda-compatibility.tar.gz
+        env:
+          CUDA_TARGET: ${{ matrix.target }}
+        run: scripts/build-cuda-compatibility-tests.sh build/cuda-compatibility.tar.gz "$CUDA_TARGET"
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
-          name: cuda-compatibility-suite
+          name: cuda-compatibility-suite-${{ matrix.target }}
           path: build/cuda-compatibility.tar.gz
           if-no-files-found: error
 
@@ -335,14 +354,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model: [gh100, gb100, gb102, gb202]
+        model: [gh100, gb100, gb102, gb202, gr100]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: cuda-compatibility-suite
+          name: cuda-compatibility-suite-${{ matrix.model == 'gr100' && 'gr100' || 'standard' }}
           path: build
       - name: Install QEMU dependencies and enable KVM
         run: sh .github/setup-qemu-runner.sh
@@ -354,3 +373,31 @@ jobs:
         run: |
           scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" \
             --cuda-compatibility-suite build/cuda-compatibility.tar.gz
+
+  cuda-compatibility-required:
+    name: CUDA compatibility required
+    needs: [rust-quality, build-cuda-compatibility, cuda-compatibility]
+    # Report a real result even when a dependency fails or the matrix is skipped.
+    if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Verify the compatibility result
+        env:
+          SCOPE_RESULT: ${{ needs.rust-quality.result }}
+          DOCS_ONLY: ${{ needs.rust-quality.outputs.docs-only }}
+          BUILD_RESULT: ${{ needs.build-cuda-compatibility.result }}
+          MATRIX_RESULT: ${{ needs.cuda-compatibility.result }}
+        run: |
+          case "$SCOPE_RESULT/$DOCS_ONLY/$BUILD_RESULT/$MATRIX_RESULT" in
+            success/true/skipped/skipped)
+              printf 'CUDA compatibility is out of scope for a documentation-only change.\n'
+              ;;
+            success/false/success/success)
+              printf 'The CUDA compatibility build and all model jobs passed.\n'
+              ;;
+            *)
+              printf 'CUDA compatibility verification failed (scope=%s, docs-only=%s, build=%s, matrix=%s).\n' \
+                "$SCOPE_RESULT" "$DOCS_ONLY" "$BUILD_RESULT" "$MATRIX_RESULT" >&2
+              exit 1
+              ;;
+          esac

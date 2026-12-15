@@ -354,7 +354,7 @@ impl Hgx {
     pub(crate) fn gpu_model(self) -> crate::gpu::Model {
         use crate::gpu::Model;
         match self {
-            Self::H100 => Model::Gh100,
+            Self::H100 => Model::H100_SXM,
             Self::B200 => Model::Gb100,
             Self::B300 => Model::Gb110,
         }
