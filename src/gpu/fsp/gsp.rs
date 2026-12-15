@@ -1166,6 +1166,8 @@ mod tests {
 
     use super::*;
 
+    pub(super) mod access_counters;
+
     const BASE: u64 = 0x1_0020_0000;
     const PAGES: usize = 10;
     const LIBOS: usize = 0;
