@@ -5,6 +5,9 @@ export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 . /root/nvidia-packages-guest.sh
 . /root/nccl-packages.sh
 model=$1
+nccl_ranks=$2
+nccl_seconds=$3
+shift 3
 gpu_count=${VIRTUAL_GPU_FABRIC_GPU_COUNT:?Expected the runner to supply the fabric GPU count}
 
 apt-get update -q
@@ -95,12 +98,13 @@ while remaining=$((deadline - $(date +%s))) && [ "$remaining" -gt 0 ]; do
         apt-get install -qy --no-install-recommends "$nccl_deb"
         rm "$nccl_deb"
         printf '%s\n' NCCL_PACKAGE_INSTALL_READY
-        timeout --verbose --kill-after=5 "$3" python3 -u /root/nvidia-nccl-guest.py "$model" "$gpu_count" "$2"
+        timeout --verbose --kill-after=5 "$nccl_seconds" python3 -u /root/nvidia-nccl-guest.py "$model" "$gpu_count" "$nccl_ranks"
         printf '%s\n' NCCL_PROCESS_EXITED
-        if [ "$#" -eq 4 ]; then
-            sh /root/upstream-cuda-guest.sh "$4" "$2" "$3"
-        fi
-        exit 0
+        result=0
+        for test_name; do
+            sh /root/upstream-cuda-guest.sh "$test_name" "$nccl_ranks" "$nccl_seconds" || result=$?
+        done
+        exit "$result"
     fi
     sleep 2
 done

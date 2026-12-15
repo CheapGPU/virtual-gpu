@@ -378,9 +378,12 @@ jobs:
           - { model: hgx-b300, nccl_ranks: 2 }
           - { model: hgx-b300, nccl_ranks: 4 }
           - { model: hgx-b300, nccl_ranks: 8 }
+          - { model: gr100-nvlink, nccl_ranks: 2 }
         exclude:
           - driver_branch: '580'
             target: { model: gr100 }
+          - driver_branch: '580'
+            target: { model: gr100-nvlink, nccl_ranks: 2 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -402,7 +405,8 @@ jobs:
         run: |
           bin="$PWD/build/upstream-cuda"
           # Artifact extraction resets executable permissions.
-          chmod +x "$bin/deviceQuery" "$bin/vectorAdd" "$bin/all_reduce_perf"
+          chmod +x "$bin/deviceQuery" "$bin/vectorAdd" "$bin/all_reduce_perf" \
+            "$bin/all_gather_perf" "$bin/reduce_scatter_perf"
           case "$GPU_MODEL" in
             gr100)
               chmod +x "$bin/gr100/deviceQuery" "$bin/gr100/vectorAdd"
@@ -411,8 +415,11 @@ jobs:
             gh100|h100-pcie|h200-sxm|gb100|gb102|gb202|rtx-pro-6000-server|rtx-pro-6000-workstation)
               set -- --upstream-cuda-test "$bin/deviceQuery" --upstream-cuda-test "$bin/vectorAdd"
               ;;
-            hgx-h100|hgx-h200|hgx-b200|hgx-b300)
-              set -- --nccl-ranks "$NCCL_RANKS" --upstream-cuda-test "$bin/all_reduce_perf"
+            hgx-h100|hgx-h200|hgx-b200|hgx-b300|gr100-nvlink)
+              set -- --nccl-ranks "$NCCL_RANKS" \
+                --upstream-cuda-test "$bin/all_reduce_perf" \
+                --upstream-cuda-test "$bin/all_gather_perf" \
+                --upstream-cuda-test "$bin/reduce_scatter_perf"
               ;;
             *) exit 2 ;;
           esac
