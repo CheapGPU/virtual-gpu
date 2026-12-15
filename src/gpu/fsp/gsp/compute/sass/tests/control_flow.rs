@@ -2,9 +2,9 @@
 
 use super::*;
 
-const EXIT: (u64, u64) = (0x794d, 0x0380_0000);
+pub(super) const EXIT: (u64, u64) = (0x794d, 0x0380_0000);
 
-fn execute(code: &[(u64, u64)], threads: u32, setup: impl FnOnce(&mut Grid)) -> Grid {
+pub(super) fn execute(code: &[(u64, u64)], threads: u32, setup: impl FnOnce(&mut Grid)) -> Grid {
     let model = Model::RTX_5090;
     let framebuffer = File::from(memfd_create("gpu-control-flow", MemfdFlags::CLOEXEC).unwrap());
     framebuffer.set_len(model.framebuffer_bytes()).unwrap();

@@ -151,3 +151,51 @@ impl ServerBackend for Backend<'_> {
             .request(|device| device.set_irqs(index, flags, start, count, fds))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+
+    use vfio_user::Client;
+
+    use super::*;
+    use crate::gpu::Model;
+    use crate::pci::BAR0_WINDOW_BASE_REGISTER;
+
+    #[test]
+    fn vfio_reset_clears_gpu_state_and_disconnect_stops_worker() {
+        let model = Model::RTX_5090;
+        let device = Device::new(Profile::Nvidia(model), model.identity()).unwrap();
+        std::fs::create_dir_all("build").unwrap();
+        let socket = PathBuf::from(format!("build/vfio-worker-{}.sock", std::process::id()));
+        let server = Server::new(&socket, true, device.irqs(), device.regions()).unwrap();
+        let (finished, result) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            finished.send(serve(server, device)).unwrap();
+        });
+
+        let mut client = Client::new(&socket).unwrap();
+        let mut selector = [0; 4];
+        client
+            .region_write(0, BAR0_WINDOW_BASE_REGISTER, &1u32.to_le_bytes())
+            .unwrap();
+        client
+            .region_read(0, BAR0_WINDOW_BASE_REGISTER, &mut selector)
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(selector), 1);
+
+        client.reset().unwrap();
+        client
+            .region_read(0, BAR0_WINDOW_BASE_REGISTER, &mut selector)
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(selector), 0);
+        drop(client);
+
+        result
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        worker.join().unwrap();
+    }
+}

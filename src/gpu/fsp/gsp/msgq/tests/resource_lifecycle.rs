@@ -2,7 +2,8 @@
 
 use crate::gpu::fsp::gsp::{
     copy_channel, global_va, ALLOC_MEMORY, FREE, NV_ERR_INSUFFICIENT_RESOURCES,
-    NV_ERR_INVALID_ADDRESS, NV_ERR_INVALID_OBJECT_HANDLE, NV_ERR_INVALID_STATE,
+    NV_ERR_INVALID_ADDRESS, NV_ERR_INVALID_ARGUMENT, NV_ERR_INVALID_OBJECT_HANDLE,
+    NV_ERR_INVALID_STATE, NV_ERR_NOT_SUPPORTED,
 };
 
 use super::*;
@@ -102,15 +103,7 @@ fn register_directory(guest: &mut RubinGuest, vaspace: u32) {
     put_word(&mut params, 56, 4); // Coherent system memory.
     params[60] = 56; // Top-level directory shift.
 
-    let mut body = [0; rm_control::HEADER_SIZE];
-    put_word(&mut body, 0, CLIENT);
-    put_word(&mut body, 4, vaspace);
-    put_word(&mut body, 8, VASPACE_COPY_RESERVED_PDES);
-    put_word(&mut body, 16, params.len() as u32);
-    let request = [&body[..], &params].concat();
-    let reply = guest.submit_rpc(GSP_RM_CONTROL, &request, &[]);
-    assert_eq!(word(&reply.payload, 16), NV_OK);
-    assert_eq!(word(&reply.payload, RPC_HEADER_SIZE + 12), NV_OK);
+    control(guest, vaspace, VASPACE_COPY_RESERVED_PDES, &params, NV_OK);
 }
 
 fn copy_channel_params(notifier: u64) -> Vec<u8> {
@@ -167,4 +160,192 @@ fn copy_channel_allocation_can_be_retried_and_its_slot_reused() {
     assert_eq!(free(&mut guest, channel), NV_OK);
     assert_eq!(guest.allocate(DEVICE, replacement, class, &params), NV_OK);
     assert_eq!(free(&mut guest, replacement), NV_OK);
+}
+
+fn control(
+    guest: &mut RubinGuest,
+    handle: u32,
+    command: u32,
+    params: &[u8],
+    expected_status: u32,
+) -> Packet {
+    let mut request = vec![0; rm_control::HEADER_SIZE];
+    put_word(&mut request, 0, CLIENT);
+    put_word(&mut request, 4, handle);
+    put_word(&mut request, 8, command);
+    put_word(&mut request, 16, params.len() as u32);
+    request.extend_from_slice(params);
+    let reply = guest.submit_rpc(GSP_RM_CONTROL, &request, &[]);
+    assert_eq!(word(&reply.payload, 16), NV_OK, "{command:#x}");
+    assert_eq!(
+        word(&reply.payload, RPC_HEADER_SIZE + 12),
+        expected_status,
+        "{command:#x}"
+    );
+    reply
+}
+
+#[test]
+fn channel_group_controls_set_timeslices_and_schedule_members() {
+    const KEPLER_CHANNEL_GROUP: u32 = 0xa06c;
+    const CHANNEL_SCHEDULE: u32 = 0xa06f_0103;
+    const CHANNEL_STOP: u32 = 0xa06f_0112;
+    const GROUP_SCHEDULE: u32 = 0xa06c_0101;
+    const GROUP_SET_TIMESLICE: u32 = 0xa06c_0103;
+    const GROUP_GET_TIMESLICE: u32 = 0xa06c_0104;
+    const GROUP_PREEMPT: u32 = 0xa06c_0105;
+    const GR_SET_CTXSW_PREEMPTION_MODE: u32 = 0x2080_1210;
+    const VASPACE: u32 = 0xc123_0030;
+    const COPY_GROUP: u32 = 0xc123_0031;
+    const GRAPHICS_GROUP: u32 = 0xc123_0032;
+    const CHANNELS: [u32; 2] = [0xc123_0033, 0xc123_0034];
+    const OBJECTS: [u32; 2] = [0xc123_0035, 0xc123_0036];
+
+    let model = Model::Gr100;
+    let mut guest = RubinGuest::boot();
+    guest.allocate_device();
+    map_data_pages(&mut guest);
+    assert_eq!(guest.allocate(DEVICE, SUBDEVICE, 0x2080, &[0; 4]), NV_OK);
+    assert_eq!(
+        guest.allocate(DEVICE, VASPACE, FERMI_VASPACE_A, &[0; 56]),
+        NV_OK
+    );
+    let mut group_params = [0; 32];
+    put_word(&mut group_params, 8, VASPACE);
+    for (group, engine) in [(COPY_GROUP, copy_channel::ENGINE_TYPE), (GRAPHICS_GROUP, 1)] {
+        put_word(&mut group_params, 12, engine);
+        assert_eq!(
+            guest.allocate(DEVICE, group, KEPLER_CHANNEL_GROUP, &group_params),
+            NV_OK
+        );
+    }
+
+    let timeslice = |guest: &mut RubinGuest, group, command, value: u64| {
+        let reply = control(guest, group, command, &value.to_le_bytes(), NV_OK);
+        let start = RPC_HEADER_SIZE + rm_control::HEADER_SIZE;
+        u64::from_le_bytes(reply.payload[start..start + 8].try_into().unwrap())
+    };
+    const DEFAULT_TIMESLICE: u64 = 1024;
+    const NEW_TIMESLICE: u64 = 0x1_0000_0401;
+    assert_eq!(
+        timeslice(&mut guest, COPY_GROUP, GROUP_GET_TIMESLICE, 0),
+        DEFAULT_TIMESLICE
+    );
+    assert_eq!(
+        timeslice(&mut guest, COPY_GROUP, GROUP_SET_TIMESLICE, NEW_TIMESLICE),
+        NEW_TIMESLICE
+    );
+    assert_eq!(
+        timeslice(&mut guest, COPY_GROUP, GROUP_GET_TIMESLICE, 0),
+        NEW_TIMESLICE
+    );
+    assert_eq!(
+        timeslice(&mut guest, GRAPHICS_GROUP, GROUP_GET_TIMESLICE, 0),
+        DEFAULT_TIMESLICE
+    );
+
+    control(
+        &mut guest,
+        COPY_GROUP,
+        GROUP_SCHEDULE,
+        &[1, 0, 0],
+        NV_ERR_INVALID_STATE,
+    );
+    for (index, channel) in CHANNELS.into_iter().enumerate() {
+        let mut params = copy_channel_params(DATA_ADDRESS + (PAGE + 32 * index) as u64);
+        put_word(&mut params, 20, (1 << 21) | ((index as u32) << 8));
+        assert_eq!(
+            guest.allocate(COPY_GROUP, channel, model.copy_channel_class(), &params),
+            NV_OK
+        );
+    }
+
+    let enabled = |guest: &RubinGuest| {
+        let root = &guest.gsp.root_clients[&CLIENT];
+        CHANNELS.map(|handle| {
+            root.fifo_channels()
+                .find(|fifo| fifo.handle == handle)
+                .unwrap()
+                .enabled
+        })
+    };
+    let mut object_params = [0; 8];
+    put_word(&mut object_params, 0, 1);
+    put_word(&mut object_params, 4, copy_channel::ENGINE_TYPE);
+    assert_eq!(
+        guest.allocate(
+            CHANNELS[0],
+            OBJECTS[0],
+            model.copy_object_class(),
+            &object_params
+        ),
+        NV_OK
+    );
+    control(
+        &mut guest,
+        COPY_GROUP,
+        GROUP_SCHEDULE,
+        &[1, 0, 0],
+        NV_ERR_INVALID_STATE,
+    );
+    assert_eq!(enabled(&guest), [false, false]);
+    assert_eq!(
+        guest.allocate(
+            CHANNELS[1],
+            OBJECTS[1],
+            model.copy_object_class(),
+            &object_params
+        ),
+        NV_OK
+    );
+
+    control(
+        &mut guest,
+        COPY_GROUP,
+        GROUP_SCHEDULE,
+        &[1, 1, 0],
+        NV_ERR_INVALID_ARGUMENT,
+    );
+    assert_eq!(enabled(&guest), [false, false]);
+    control(&mut guest, COPY_GROUP, GROUP_SCHEDULE, &[1, 0, 0], NV_OK);
+    assert_eq!(enabled(&guest), [true, true]);
+    control(&mut guest, CHANNELS[0], CHANNEL_STOP, &[1], NV_OK);
+    assert_eq!(enabled(&guest), [false, true]);
+    control(&mut guest, CHANNELS[0], CHANNEL_SCHEDULE, &[1, 0, 0], NV_OK);
+    assert_eq!(enabled(&guest), [true, true]);
+
+    let mut preempt = [0, 1, 0, 0, 0, 0, 0, 0];
+    put_word(&mut preempt, 4, 10_000);
+    control(&mut guest, COPY_GROUP, GROUP_PREEMPT, &preempt, NV_OK);
+    put_word(&mut preempt, 4, 1_000_001);
+    control(
+        &mut guest,
+        COPY_GROUP,
+        GROUP_PREEMPT,
+        &preempt,
+        NV_ERR_INVALID_ARGUMENT,
+    );
+    assert_eq!(enabled(&guest), [true, true]);
+    control(&mut guest, COPY_GROUP, GROUP_SCHEDULE, &[0, 0, 0], NV_OK);
+    assert_eq!(enabled(&guest), [false, false]);
+
+    let mut mode = [0; 32];
+    put_word(&mut mode, 0, 1); // Select compute preemption.
+    put_word(&mut mode, 4, GRAPHICS_GROUP);
+    put_word(&mut mode, 12, 2); // Instruction boundary.
+    control(
+        &mut guest,
+        SUBDEVICE,
+        GR_SET_CTXSW_PREEMPTION_MODE,
+        &mode,
+        NV_OK,
+    );
+    put_word(&mut mode, 12, 1);
+    control(
+        &mut guest,
+        SUBDEVICE,
+        GR_SET_CTXSW_PREEMPTION_MODE,
+        &mode,
+        NV_ERR_NOT_SUPPORTED,
+    );
 }
