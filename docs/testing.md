@@ -177,22 +177,22 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model hgx-b200 --nccl-ran
 
 ## Run nested VFIO passthrough
 
-Use the `vfio-passthrough` profile to assign a device to an inner VM. Select
-`gb202` to test the RTX 5090 driver and CUDA, or select `pci` to test a
-configurable PCI identity.
+Use the `vfio-passthrough` profile to assign a device to an inner VM. Select a
+[standalone GPU](../README.md#standalone-gpus) to test the stock NVIDIA driver
+and CUDA, or select `pci` to test a configurable PCI identity.
 
 ```sh
-scripts/smoke-test.sh --gpu-binary build/virtual-gpu --profile vfio-passthrough --model gb202
+scripts/smoke-test.sh --gpu-binary build/virtual-gpu --profile vfio-passthrough --model gh100
 scripts/smoke-test.sh --gpu-binary build/virtual-gpu --profile vfio-passthrough --model pci \
   --vendor 1002 --device 73bf --class-code 030000
 ```
 
-Use `--profile driver-and-vfio --model gb202` to run the direct stock-driver
-and nested VFIO/CUDA tests in parallel on the same runner. The GitHub Action
-accepts the same profile. Each test has its own guest disks, sockets, and
-serial log. CI requires both to pass and reports their combined coverage.
-The run summary includes host elapsed times and each CUDA guest's time through
-boot, NVIDIA package installation, driver load and inventory, and CUDA checks.
+Use `--profile driver-and-vfio` with a standalone GPU to run the direct
+stock-driver and nested VFIO/CUDA tests in parallel on the same runner. The
+GitHub Action accepts the same profile. Each test has its own guest disks,
+sockets, and serial log. CI verifies both profiles for each applicable driver
+branch. The RTX 5090 run summary also reports combined code coverage and
+per-guest timing for boot, driver setup, and CUDA checks.
 The nested check requires an explicit CUDA success result. If it fails, the
 summary reports the last observed guest phase, the libvirt domain state, and
 whether the nested guest recorded an exit code.

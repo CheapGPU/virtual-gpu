@@ -132,16 +132,25 @@ jobs:
         driver_branch: ['620', '580']
         target:
           - model: gb202
+            nested_cuda: true
             coverage_source: src/gpu/fsp/gsp/compute/sass.rs
             coverage_line_minimum: 45 # R580 and R620 each measured 46.53%.
           - model: gb100
+            nested_cuda: true
           - model: gb102
+            nested_cuda: true
           - model: gh100
+            nested_cuda: true
           - model: h100-pcie
+            nested_cuda: true
           - model: h200-sxm
+            nested_cuda: true
           - model: rtx-pro-6000-server
+            nested_cuda: true
           - model: rtx-pro-6000-workstation
+            nested_cuda: true
           - model: gr100
+            nested_cuda: true
           - model: ls10
             coverage_source: src/nvswitch.rs
             coverage_line_minimum: 65 # R580 and R620 each measured 71.89%.
@@ -166,7 +175,7 @@ jobs:
         exclude:
           # The Rubin GR100 fixture uses R620.
           - driver_branch: '580'
-            target: { model: gr100 }
+            target: { model: gr100, nested_cuda: true }
     # Allow 50 minutes for the direct guest and 10 for runner setup and reports.
     # Keep the existing GB202 budget while comparing the parallel tests,
     # including 12 minutes for the opt-in PCI guest. Four- and eight-rank
@@ -198,7 +207,7 @@ jobs:
             printf 'LLVM_PROFILE_FILE=%s/device-%%p%%c.profraw\n' "$profiles"
           } >> "$GITHUB_ENV"
       - name: Test ${{ matrix.target.model }} with the stock driver
-        if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.model != 'gb202'
+        if: env.RUN_GPU_ACCEPTANCE == 'true' && !matrix.target.nested_cuda
         env:
           VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
         uses: ./
@@ -213,18 +222,18 @@ jobs:
         with:
           profile: vfio-passthrough
           model: pci
-      - name: Test GB202 stock driver and nested VFIO/CUDA in parallel
-        id: gb202
-        if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.model == 'gb202'
+      - name: Test ${{ matrix.target.model }} with the stock driver and nested VFIO/CUDA in parallel
+        id: nested_cuda
+        if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.nested_cuda
         env:
           VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
           # The stock driver only reported a generic FSP boot error in #92.
           # Record the device model's boot milestones and error kinds.
-          RUST_LOG: virtual_gpu::fsp_boot=debug
+          RUST_LOG: ${{ matrix.target.model == 'gb202' && 'virtual_gpu::fsp_boot=debug' || '' }}
         uses: ./
         with:
           profile: driver-and-vfio
-          model: gb202
+          model: ${{ matrix.target.model }}
           driver-branch: ${{ matrix.driver_branch }}
       - name: Generate QEMU acceptance coverage
         if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.coverage_source
@@ -232,7 +241,7 @@ jobs:
         env:
           COVERAGE_MODEL: ${{ matrix.target.model }}
           DRIVER_BRANCH: ${{ matrix.driver_branch }}
-          COVERAGE_NESTED_GPU: ${{ steps.gb202.outcome == 'success' }}
+          COVERAGE_NESTED_GPU: ${{ steps.nested_cuda.outcome == 'success' }}
           COVERAGE_NESTED_PCI: ${{ steps.nested_pci.outcome == 'success' }}
         run: |
           shopt -s nullglob
@@ -249,7 +258,7 @@ jobs:
           object=(build/virtual-gpu "-instr-profile=$profile")
           scenarios="$COVERAGE_MODEL stock driver R$DRIVER_BRANCH"
           if [[ "$COVERAGE_NESTED_GPU" == true ]]; then
-            scenarios+=", GB202 nested VFIO and CUDA"
+            scenarios+=", $COVERAGE_MODEL nested VFIO and CUDA"
           fi
           if [[ "$COVERAGE_NESTED_PCI" == true ]]; then
             scenarios+=", configurable PCI nested VFIO"

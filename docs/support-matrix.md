@@ -25,13 +25,16 @@ and B300 tests.
 ## Nested VFIO passthrough
 
 The `vfio-passthrough` profile uses Linux VFIO and libvirt in an outer VM to
-assign a device to an inner VM. Both models check PCI identity and IRQ
-assignment in the inner guest, release and reattachment, and rejection of a
-shared IOMMU group. On changes that run GPU acceptance, CI tests GB202 with
-both driver branches on pull requests and in the `main` merge queue. The CI run for the merge-group
-commit contains its acceptance results and coverage reports. To run the
-configurable PCI fixture in CI, dispatch the [CI workflow](../.github/workflows/ci.yml)
-with `vfio_passthrough` enabled.
+assign a device to an inner VM. It checks PCI identity and IRQ assignment in
+the inner guest, release and reattachment, and rejection of a shared IOMMU
+group. For standalone GPUs it also checks NVIDIA driver enumeration, CUDA
+vector addition, and two device-to-device copies inside the inner VM, then
+verifies that the outer VM can reattach the device.
+
+Pull request and merge-queue CI require distinct direct and nested results for
+each [standalone GPU](../README.md#standalone-gpus) on R580 and R620. GR100
+requires R620. To run the configurable PCI fixture in CI, dispatch the
+[CI workflow](../.github/workflows/ci.yml) with `vfio_passthrough` enabled.
 
 See the [GitHub Actions example](../README.md#test-nested-vfio-passthrough)
 or [run the nested test locally](testing.md#run-nested-vfio-passthrough).
