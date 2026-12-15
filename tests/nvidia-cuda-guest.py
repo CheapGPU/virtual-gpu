@@ -4,6 +4,8 @@ import ctypes as c
 import json
 import sys
 from contextlib import ExitStack
+
+from cuda_peer_cases import HGX_GPU_COUNT, PEER_COPY_LENGTHS, gpu_pci_address, peer_pairs
 from itertools import product
 from math import prod
 
@@ -281,8 +283,8 @@ def copy_device_memory(call):
             print(f"CUDA_DTO_D_VERIFIED_BYTES={copied_bytes}")
 
 
-def copy_peer_memory(call, source_context, destination_context):
-    buffer_size = 64 * 1024
+def copy_peer_memory(call, source_context, destination_context, source_gpu, destination_gpu):
+    buffer_size = max(PEER_COPY_LENGTHS)
     size = c.c_size_t(buffer_size)
     data = c.c_ubyte * buffer_size
     source = data(*(i * 7 % 251 for i in range(buffer_size)))
@@ -302,7 +304,7 @@ def copy_peer_memory(call, source_context, destination_context):
         stream = c.c_void_p()
         call("cuStreamCreate", c.byref(stream), 0)
         resources.callback(call, "cuStreamDestroy_v2", stream)
-        for length in (buffer_size, buffer_size - 4):
+        for length in PEER_COPY_LENGTHS:
             call("cuMemcpyHtoD_v2", dst, guard, size)
             call(
                 "cuMemcpyPeerAsync", dst, destination_context, src, source_context,
@@ -313,44 +315,52 @@ def copy_peer_memory(call, source_context, destination_context):
             expected = bytes(source)[:length] + bytes(guard)[length:]
             if bytes(output) != expected:
                 raise RuntimeError(f"CUDA peer copy readback failed for {length} bytes")
-            print(f"CUDA_PEER_COPY_VERIFIED_BYTES={length}")
+            print(f"CUDA_PEER_COPY_SRC_GPU={source_gpu} CUDA_PEER_COPY_DST_GPU={destination_gpu} "
+                  f"CUDA_PEER_COPY_VERIFIED_BYTES={length}")
 
 
-def check_peer_access(call, ptx, shared_ptx, model):
+def check_peer_access(call, ptx, shared_ptx, model, gpu_count):
     marker = model.replace("-", "_").upper()
-    source, destination = c.c_int(), c.c_int()
-    call("cuDeviceGet", c.byref(source), 0)
-    call("cuDeviceGet", c.byref(destination), 1)
-    pci_addresses = []
-    for device in (source, destination):
-        pci_id = c.create_string_buffer(32)
-        call("cuDeviceGetPCIBusId", pci_id, len(pci_id), device)
-        pci_addresses.append(pci_id.value.decode("ascii"))
-    if pci_addresses[0] == pci_addresses[1]:
-        raise RuntimeError("Expected two distinct CUDA peer devices")
-    print(f"Checking CUDA peer reads from {pci_addresses[0]} on {pci_addresses[1]}")
-    can_access = c.c_int()
-    call("cuDeviceCanAccessPeer", c.byref(can_access), destination, source)
-    if can_access.value != 1:
-        raise RuntimeError("GPU 1 cannot access GPU 0 through CUDA peer memory")
-
     with ExitStack() as resources:
-        source_context = c.c_void_p()
-        call("cuCtxCreate_v2", c.byref(source_context), 0, source)
-        resources.callback(call, "cuCtxDestroy_v2", source_context)
-        local_context = c.c_void_p()
-        call("cuCtxCreate_v2", c.byref(local_context), 0, destination)
-        resources.callback(call, "cuCtxDestroy_v2", local_context)
-        call("cuCtxEnablePeerAccess", source_context, 0)
-        resources.callback(call, "cuCtxDisablePeerAccess", source_context)
-        resources.callback(call, "cuCtxSetCurrent", local_context)
-        vector_add(call, shared_ptx, shared=True)
-        print(f"{marker}_CUDA_SHARED_MEMORY_READY")
-        vector_add(call, ptx, source_context, local_context)
-        print(f"{marker}_CUDA_PEER_VECTOR_ADD_READY")
-        copy_peer_memory(call, source_context, local_context)
-    print(f"{marker}_CUDA_PEER_READY")
+        devices = []
+        contexts = []
+        for module in range(gpu_count):
+            pci_address = gpu_pci_address(module)
+            device = c.c_int()
+            call("cuDeviceGetByPCIBusId", c.byref(device), pci_address.encode("ascii"))
+            pci_id = c.create_string_buffer(32)
+            call("cuDeviceGetPCIBusId", pci_id, len(pci_id), device)
+            if pci_id.value.decode("ascii").lower() != pci_address or device.value in devices:
+                raise RuntimeError(f"Expected a distinct CUDA device at {pci_address}")
+            devices.append(device.value)
 
+            context = c.c_void_p()
+            call("cuCtxCreate_v2", c.byref(context), 0, device)
+            resources.callback(call, "cuCtxDestroy_v2", context)
+            contexts.append(context)
+
+        for source, destination in peer_pairs(gpu_count):
+            source_context = contexts[source]
+            destination_context = contexts[destination]
+            print(f"Checking CUDA peer reads from {gpu_pci_address(source)} on {gpu_pci_address(destination)}")
+            can_access = c.c_int()
+            call("cuDeviceCanAccessPeer", c.byref(can_access), devices[destination], devices[source])
+            if can_access.value != 1:
+                raise RuntimeError(f"GPU {destination} cannot access GPU {source} through CUDA peer memory")
+
+            call("cuCtxSetCurrent", destination_context)
+            call("cuCtxEnablePeerAccess", source_context, 0)
+            try:
+                vector_add(call, shared_ptx, shared=True)
+                vector_add(call, ptx, source_context, destination_context)
+                print(f"CUDA_PEER_READ_SRC_GPU={source} CUDA_PEER_READ_DST_GPU={destination}")
+                copy_peer_memory(call, source_context, destination_context, source, destination)
+            finally:
+                call("cuCtxSetCurrent", destination_context)
+                call("cuCtxDisablePeerAccess", source_context)
+    print(f"{marker}_CUDA_SHARED_MEMORY_READY")
+    print(f"{marker}_CUDA_PEER_VECTOR_ADD_READY")
+    print(f"{marker}_CUDA_PEER_READY")
 
 def main(model):
     peer_devices = {
@@ -375,11 +385,11 @@ def main(model):
     call("cuInit", 0)
     count = c.c_int()
     call("cuDeviceGetCount", c.byref(count))
-    expected_count = 8 if peer_test else 1
+    expected_count = HGX_GPU_COUNT if peer_test else 1
     if count.value != expected_count:
         raise RuntimeError(f"Expected {expected_count} CUDA devices, got {count.value}")
     if peer_test:
-        check_peer_access(call, ptx, vector_add_ptx(arch, shared=True), model)
+        check_peer_access(call, ptx, vector_add_ptx(arch, shared=True), model, expected_count)
         return
     device = c.c_int()
     call("cuDeviceGet", c.byref(device), 0)

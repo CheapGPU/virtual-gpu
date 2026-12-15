@@ -42,9 +42,11 @@ through `card12.sock` in the existing directory. Connect the eight GPUs
 first, followed by the four switches, using separate PCIe root ports
 as in the [VM test harness](../tests/run-libvirt.py).
 
-The CUDA test uses two registered GPUs. It verifies a kernel that exchanges
-data through block shared memory, reads a peer allocation over NVLink, and
-compares both asynchronous peer copies against the expected bytes.
+The CUDA test covers all eight registered GPUs. It tests each GPU as the
+source and destination of a peer transfer, including GPU 7 to GPU 0. For
+each pair it verifies shared-memory CUDA execution, a kernel that reads a
+peer allocation over NVLink, and both asynchronous peer copies. The runner
+checks the source, destination, and length in the device copy trace.
 
 The guest runs NCCL 2.32.7 AllReduce on two GPUs by default. Set
 `nccl-ranks` in the GitHub Action or `--nccl-ranks` in the smoke test to use
@@ -87,14 +89,15 @@ its Fabric Manager plugin. The test requires eight distinct GPUs of the
 selected type reporting fabric state `Completed` and status `Success` in
 `nvidia-smi`. Set `model` to `hgx-b200` or `hgx-b300` in the GitHub Action.
 
-Both tests enable CUDA peer access and run a kernel on GPU 1 that reads
-directly from a GPU 0 allocation. They check every element of the vector-add
-result in GPU 1 memory for two input patterns. NVLink peer reads use the
-registered fabric partition.
+Both tests cover all eight GPUs, with each GPU serving as the source and
+destination of a peer transfer. On each pair, a kernel on the destination
+reads the source allocation over the registered NVLink fabric and verifies
+every element of the vector-add result for two input patterns.
 
-Each test copies memory from GPU 0 into GPU 1 with `cuMemcpyPeerAsync` on a GPU 1
-stream. It compares every byte of the destination, including a guard after
-the shorter transfer, and checks the device model's copy-engine trace.
+Each pair also runs `cuMemcpyPeerAsync` on the destination stream. The
+test compares every destination byte, including a guard after the shorter
+transfer, and the runner checks the source, destination, and length against
+the device model's copy-engine trace.
 
 The guest runs NCCL 2.32.7 on two GPUs by default. Select four or eight ranks
 with the GitHub Action's `nccl-ranks` input or the smoke test's `--nccl-ranks`

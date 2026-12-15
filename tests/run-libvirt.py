@@ -22,6 +22,7 @@ from acceptance_matrix import (
     scenario as acceptance_scenario,
 )
 from cuda_compatibility_cases import cases as compatibility_cases
+from cuda_peer_cases import HGX_GPU_COUNT, PEER_COPY_LENGTHS, peer_pairs
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -218,7 +219,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
     hgx = HGX_MODELS.get(model)
     nested_cuda = not driver and model in NESTED_CUDA_MODELS
     nvidia_packages = ("nvidia-packages-guest.sh",)
-    driver_and_cuda = (*nvidia_packages, "nvidia-cuda-guest.py")
+    driver_and_cuda = (*nvidia_packages, "nvidia-cuda-guest.py", "cuda_peer_cases.py")
     upstream_arguments = []
     seed_files = ()
     if upstream_cuda_tests:
@@ -356,16 +357,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         if model in STANDALONE_GPU_MODELS:
             check_standalone_cuda_results(transcript)
         if hgx:
-            guest_copies = re.findall(
-                r"\bCUDA_PEER_COPY_VERIFIED_BYTES=(\d+)$", transcript, re.MULTILINE,
-            )
-            device_copies = re.findall(
-                r"\bNVLINK_COPY_BYTES=(\d+)$", device_transcript, re.MULTILINE,
-            )
-            if not guest_copies or guest_copies != device_copies:
-                raise RuntimeError(
-                    f"CUDA verified copies {guest_copies}, but the NVLink copy engine ran {device_copies}"
-                )
+            check_cuda_peer_results(transcript, device_transcript, HGX_GPU_COUNT)
             ranks = re.findall(
                 r"\bNCCL_ALLREDUCE_RANK_(\d+)_ELEMENTS=(\d+)$", transcript, re.MULTILINE,
             )
@@ -386,6 +378,31 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
                 raise RuntimeError(f"NCCL AllReduce recorded only {total_bytes} NVLink write bytes")
             board = model.replace("-", " ").upper()
             print(f"{board} {nccl_ranks}-rank NCCL AllReduce recorded {total_bytes} NVLink write bytes")
+
+
+def check_cuda_peer_results(guest_transcript, device_transcript, gpu_count):
+    pairs = peer_pairs(gpu_count)
+    expected_reads = Counter((str(source), str(destination)) for source, destination in pairs)
+    expected_copies = Counter(
+        (str(source), str(destination), str(length))
+        for source, destination in pairs
+        for length in PEER_COPY_LENGTHS
+    )
+    checks = (
+        ("CUDA peer reads", expected_reads, guest_transcript,
+         r"\bCUDA_PEER_READ_SRC_GPU=(\d+) CUDA_PEER_READ_DST_GPU=(\d+)$"),
+        ("CUDA peer copies", expected_copies, guest_transcript,
+         r"\bCUDA_PEER_COPY_SRC_GPU=(\d+) CUDA_PEER_COPY_DST_GPU=(\d+) CUDA_PEER_COPY_VERIFIED_BYTES=(\d+)$"),
+        ("NVLink device copies", expected_copies, device_transcript,
+         r"\bNVLINK_COPY_SRC_GPU=(\d+) NVLINK_COPY_DST_GPU=(\d+) NVLINK_COPY_BYTES=(\d+)$"),
+    )
+    for name, expected, transcript, pattern in checks:
+        actual = Counter(re.findall(pattern, transcript, re.MULTILINE))
+        if actual != expected:
+            missing = sorted((expected - actual).elements())
+            unexpected = sorted((actual - expected).elements())
+            raise RuntimeError(f"{name} mismatch: missing {missing}, unexpected or repeated {unexpected}")
+    print(f"Verified CUDA peer reads and NVLink copies for {len(pairs)} GPU pairs.")
 
 
 def guest_log_message(raw):
