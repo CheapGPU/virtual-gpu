@@ -7,7 +7,9 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from argparse import Namespace
 from unittest.mock import patch
 
 
@@ -65,6 +67,7 @@ class TestActionInputs(unittest.TestCase):
             {"model": "hgx-h100", "nccl-ranks": "8"},
             {"model": "hgx-h100", "nccl-ranks": "8", "driver-branch": "580"},
             {"profile": "vfio-passthrough", "model": "gb202", "driver-branch": "580"},
+            {"profile": "driver-and-vfio", "model": "gb202", "driver-branch": "580"},
             {"profile": "vfio-passthrough", "model": "pci", "vendor-id": "1002",
              "device-id": "73bF", "class-code": "030000"},
         ):
@@ -76,6 +79,7 @@ class TestActionInputs(unittest.TestCase):
         for inputs, message in (
             ({"model": "pci"}, "the driver profile requires a stock-driver device model"),
             ({"profile": ""}, "argument --profile: invalid choice"),
+            ({"profile": "driver-and-vfio", "model": "pci"}, "requires the gb202 model"),
             ({"model": "gb202", "nccl-ranks": "4"}, "--nccl-ranks requires an HGX model"),
             ({"model": "gr100", "driver-branch": "580"}, "R580 requires an NVIDIA device"),
             ({"model": "gb202", "driver-branch": "595"}, "argument --driver-branch: invalid choice"),
@@ -168,6 +172,49 @@ class TestFailureSummary(unittest.TestCase):
         self.assertIn("Nested CUDA guest exit code `137`", report)
         self.assertIn("Guest exit code `unavailable`", report)
         self.assertIn("Host process timed out after 1800 seconds", report)
+
+
+class TestGb202Acceptance(unittest.TestCase):
+    def test_both_scenarios_run_with_separate_guest_state_even_when_one_fails(self):
+        ready = threading.Barrier(2, timeout=5)
+        workdirs = {}
+
+        def run(work, _image, _binary, _identity, _model, driver, *_args, **_kwargs):
+            workdirs[driver] = work
+            (work / "guest.log").write_text("GPU_VFIO_TEST_RESULT=0\n")
+            ready.wait()
+            if driver:
+                raise RuntimeError("direct driver failed")
+
+        args = Namespace(profile="driver-and-vfio", model="gb202", driver_branch="580",
+                         nccl_ranks=None, upstream_cuda_test=[], cuda_compatibility_suite=None)
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(runner, "run", run),
+              patch.object(runner, "publish_summary") as summary,
+              contextlib.redirect_stdout(io.StringIO()) as output,
+              contextlib.redirect_stderr(io.StringIO()),
+              self.assertRaisesRegex(RuntimeError, "GB202 acceptance failed: driver")):
+            runner.run_gb202_acceptance(args, pathlib.Path("image"), pathlib.Path("device"),
+                                        ("10de", "2b85", "030000"), pathlib.Path(tmp))
+        self.assertNotEqual(workdirs[True], workdirs[False])
+        self.assertIn("GB202 driver", output.getvalue())
+        self.assertIn("GB202 vfio-passthrough", output.getvalue())
+        self.assertTrue(any("GB202 nested CUDA guest" in call.args[0] for call in summary.call_args_list))
+
+    def test_nested_timing_uses_inner_uptime_and_reports_unfinished_phases(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(runner, "publish_summary") as summary:
+            console = pathlib.Path(tmp) / "guest.log"
+            console.write_text(
+                "[ 256.00] cloud-init[22]: [ 120.00] cloud-init[65]: GB202_GUEST_UPTIME packages-start 120.00\n"
+                "[ 257.00] cloud-init[22]: [ 180.00] cloud-init[65]: GB202_GUEST_UPTIME driver-start 180.00\n"
+                "[ 258.00] cloud-init[22]: GB202_GUEST_UPTIME cuda-start 191.50\n"
+            )
+            runner.report_gb202_timing(console, "vfio-passthrough", 260.0)
+        report = summary.call_args.args[0]
+        self.assertIn("Guest boot to the driver setup script: 120.00 s", report)
+        self.assertIn("APT update and NVIDIA package installation: 60.00 s", report)
+        self.assertIn("Driver load and inventory: 11.50 s", report)
+        self.assertIn("CUDA checks: unavailable", report)
 
 
 class TestCudaCompatibilitySummary(unittest.TestCase):

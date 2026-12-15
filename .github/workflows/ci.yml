@@ -168,8 +168,9 @@ jobs:
           - driver_branch: '580'
             target: { model: gr100 }
     # Allow 50 minutes for the direct guest and 10 for runner setup and reports.
-    # GB202 adds a 20-minute nested CUDA guest and, on opt-in, a 12-minute
-    # nested PCI guest. Four- and eight-rank jobs add the 10 minutes from #56.
+    # Keep the existing GB202 budget while comparing the parallel tests,
+    # including 12 minutes for the opt-in PCI guest. Four- and eight-rank
+    # jobs add the 10 minutes from #56.
     timeout-minutes: >-
       ${{ matrix.target.model == 'gb202' && (
         github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough && 92 || 80
@@ -197,7 +198,7 @@ jobs:
             printf 'LLVM_PROFILE_FILE=%s/device-%%p%%c.profraw\n' "$profiles"
           } >> "$GITHUB_ENV"
       - name: Test ${{ matrix.target.model }} with the stock driver
-        if: env.RUN_GPU_ACCEPTANCE == 'true'
+        if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.model != 'gb202'
         uses: ./
         with:
           model: ${{ matrix.target.model }}
@@ -210,8 +211,8 @@ jobs:
         with:
           profile: vfio-passthrough
           model: pci
-      - name: Test GB202 VFIO assignment and CUDA in the inner guest
-        id: nested_gb202
+      - name: Test GB202 stock driver and nested VFIO/CUDA in parallel
+        id: gb202
         if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.model == 'gb202'
         env:
           # The stock driver only reported a generic FSP boot error in #92.
@@ -219,7 +220,7 @@ jobs:
           RUST_LOG: virtual_gpu::fsp_boot=debug
         uses: ./
         with:
-          profile: vfio-passthrough
+          profile: driver-and-vfio
           model: gb202
           driver-branch: ${{ matrix.driver_branch }}
       - name: Generate QEMU acceptance coverage
@@ -228,7 +229,7 @@ jobs:
         env:
           COVERAGE_MODEL: ${{ matrix.target.model }}
           DRIVER_BRANCH: ${{ matrix.driver_branch }}
-          COVERAGE_NESTED_GPU: ${{ steps.nested_gb202.outcome == 'success' }}
+          COVERAGE_NESTED_GPU: ${{ steps.gb202.outcome == 'success' }}
           COVERAGE_NESTED_PCI: ${{ steps.nested_pci.outcome == 'success' }}
         run: |
           shopt -s nullglob
