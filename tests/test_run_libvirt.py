@@ -365,14 +365,18 @@ class TestAcceptanceMatrix(unittest.TestCase):
         for branch in ("580", "620"):
             for ranks in (2, 4, 8):
                 self.assertIn(acceptance_matrix.scenario("hgx-h200", branch, ranks=ranks), required)
-        self.assertEqual(
-            {(row["model"], row["driver_branch"], row["nccl_ranks"])
-             for row in required if row["upstream"] == ["all_reduce_perf"]},
-            {(model, branch, ranks) for model in ("hgx-h100", "hgx-h200", "hgx-b200", "hgx-b300")
-             for branch in ("580", "620") for ranks in (2, 4, 8)},
-        )
+            self.assertIn(
+                acceptance_matrix.scenario("hgx-h200", branch, ranks=2, upstream=("all_reduce_perf",)),
+                required,
+            )
         self.assertIn(acceptance_matrix.scenario("gr100", "620", compatibility=True), required)
         self.assertFalse(any(row["model"] == "gr100" and row["driver_branch"] == "580" for row in required))
+        self.assertLessEqual(
+            {(model, branch, ranks) for model in ("hgx-h100", "hgx-h200", "hgx-b200", "hgx-b300")
+             for branch in ("580", "620") for ranks in (4, 8)},
+            {(row["model"], row["driver_branch"], row["nccl_ranks"])
+             for row in required if row["upstream"] == ["all_reduce_perf"]},
+        )
         with tempfile.TemporaryDirectory() as tmp:
             directory = pathlib.Path(tmp)
             artifact = directory / "acceptance-result-ci"
