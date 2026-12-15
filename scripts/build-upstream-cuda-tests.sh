@@ -2,7 +2,6 @@
 set -eu
 
 root=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
-. "$root/tests/nvidia-packages-guest.sh"
 output=${1:?usage: $0 OUTPUT_DIRECTORY [gr100]}
 model=${2:-}
 case "$model" in
@@ -45,6 +44,7 @@ if [ "$model" = gr100 ]; then
     exit 0
 fi
 
+. "$root/tests/nccl-packages.sh"
 nccl_tests="$work/nccl-tests"
 mkdir "$nccl_tests"
 # NCCL Tests v2.22.0.

@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 
-use super::FmcImage;
+use super::{FmcImage, GSP_ARGUMENTS_MSGQ_V2_SIZE};
 
-// Debug and production FMC digests and SEC1 keys from NVIDIA 620.70.10 GR100 bindata.
+// Debug and production FMC digests and SEC1 keys from NVIDIA 620.70.06 GR100 bindata.
 pub(super) const IMAGES: [FmcImage<97>; 2] = [
     FmcImage {
         digest: [
@@ -21,6 +21,7 @@ pub(super) const IMAGES: [FmcImage<97>; 2] = [
             0xf1, 0xb8, 0x04, 0xb0, 0x0e, 0x66, 0x37, 0x5f, 0xd4, 0x62, 0xa4, 0xe0, 0x1a,
         ],
         size: 203_336,
+        gsp_arguments_size: GSP_ARGUMENTS_MSGQ_V2_SIZE,
     },
     FmcImage {
         digest: [
@@ -39,5 +40,6 @@ pub(super) const IMAGES: [FmcImage<97>; 2] = [
             0x2a, 0x1f, 0xb3, 0x10, 0x69, 0x81, 0xb1, 0xae, 0x44, 0x7e, 0x40, 0xb9, 0xe3,
         ],
         size: 203_336,
+        gsp_arguments_size: GSP_ARGUMENTS_MSGQ_V2_SIZE,
     },
 ];

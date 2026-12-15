@@ -164,7 +164,7 @@ enum UvmReference {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct DeviceChannel {
     fifo: GpfifoChannel,
     address_space: u32,
@@ -316,6 +316,7 @@ impl Device {
             || self.uvm_references.contains_key(&handle)
             || self
                 .initialization_channel
+                .as_ref()
                 .is_some_and(|channel| channel.owns(handle))
             || self.channel_groups.contains_key(&handle)
             || self.channel_groups.values().any(|group| {
@@ -347,6 +348,7 @@ impl Device {
                 .is_some_and(|subdevice| subdevice.owns(handle))
             || self
                 .copy_channel
+                .as_ref()
                 .is_some_and(|channel| channel.handle == handle || channel.object == Some(handle))
     }
 }
@@ -493,6 +495,7 @@ impl RootClient {
         }
         if device
             .initialization_channel
+            .as_ref()
             .is_some_and(|channel| channel.fifo.handle == handle)
         {
             device.initialization_channel = None;
@@ -501,6 +504,7 @@ impl RootClient {
         if device.private_vaspaces.contains_key(&handle) {
             if device
                 .initialization_channel
+                .as_ref()
                 .is_some_and(|channel| channel.address_space == handle)
                 || device.channel_groups.values().any(|group| {
                     group.address_space == handle
@@ -1229,11 +1233,12 @@ fn retain_uvm_channel(
         .ok_or(NV_ERR_INVALID_CLIENT)?;
     let parent = word(header, PARENT);
     let group = referenced_group(device, parent, client, source)?;
-    let channel = group
+    let channel = &group
         .channels
         .get(&word(parameters, 4))
         .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?
         .fifo;
+    let (channel_handle, generation) = (channel.handle, channel.generation);
     device
         .uvm_references
         .try_reserve(1)
@@ -1243,8 +1248,8 @@ fn retain_uvm_channel(
         UvmReference::Channel {
             parent,
             client,
-            channel: channel.handle,
-            generation: channel.generation,
+            channel: channel_handle,
+            generation,
         },
     );
     Ok(root)
@@ -1343,6 +1348,7 @@ pub(super) fn reply(
     clients: &HashMap<u32, RootClient>,
     dma: &DmaMappings,
     model: Model,
+    r620: bool,
     status_sequence: u32,
 ) -> Option<(Vec<u8>, u32, Option<RootClient>)> {
     let Some((header, parameters)) = rpc.payload().split_at_checked(HEADER_SIZE) else {
@@ -1378,20 +1384,18 @@ pub(super) fn reply(
         NV20_SUBDEVICE_0 => SUBDEVICE_PARAMS_SIZE,
         NV40_I2C | NV04_DISPLAY_COMMON => 0,
         GT200_DEBUGGER if model.has_compute_channels() => DEBUGGER_PARAMS_SIZE,
-        NV_EVENT_BUFFER if model == Model::Gr100 => EVENT_BUFFER_PARAMS_SIZE,
-        VIDMEM_ACCESS_BIT_BUFFER if model == Model::Gr100 => VIDMEM_ACCESS_BIT_PARAMS_SIZE,
+        NV_EVENT_BUFFER if r620 => EVENT_BUFFER_PARAMS_SIZE,
+        VIDMEM_ACCESS_BIT_BUFFER if r620 => VIDMEM_ACCESS_BIT_PARAMS_SIZE,
         NV01_EVENT_KERNEL_CALLBACK_EX => EVENT_PARAMS_SIZE,
         NV01_EVENT_OS_EVENT if model.has_compute_channels() => EVENT_PARAMS_SIZE,
         FERMI_VASPACE_A => VASPACE_PARAMS_SIZE,
         copy_channel::GP100_UVM_SW => 0,
         UVM_CHANNEL_RETAINER => UVM_CHANNEL_RETAINER_PARAMS_SIZE,
-        FERMI_CONTEXT_SHARE_A if model == Model::Gr100 => 16,
+        FERMI_CONTEXT_SHARE_A if r620 => 16,
         FERMI_CONTEXT_SHARE_A if model.has_compute_channels() => CONTEXT_SHARE_PARAMS_SIZE,
-        KEPLER_CHANNEL_GROUP_A if model == Model::Gr100 => 32,
+        KEPLER_CHANNEL_GROUP_A if r620 => 32,
         KEPLER_CHANNEL_GROUP_A if model.has_compute_channels() => CHANNEL_GROUP_PARAMS_SIZE,
-        _ if is_channel_class || class == VOLTA_CHANNEL_GPFIFO_A => {
-            copy_channel::params_size(model)
-        }
+        _ if is_channel_class || class == VOLTA_CHANNEL_GPFIFO_A => copy_channel::params_size(r620),
         class if class == copy_object_class => copy_channel::COPY_OBJECT_PARAMS_SIZE,
         _ => {
             let sequence = word(&rpc.data, RPC_SEQUENCE);
@@ -1454,6 +1458,7 @@ pub(super) fn reply(
                 retain_uvm_channel(header, root_client, queue_parameters, clients)
             }
             _ if is_channel_class || class == VOLTA_CHANNEL_GPFIFO_A => {
+                let queue_parameters = &queue_parameters[..parameter_size];
                 if model.has_compute_channels()
                     && is_channel_class
                     && root_client
@@ -1466,7 +1471,7 @@ pub(super) fn reply(
                     allocate_group_channel(header, root_client, queue_parameters, dma, model)
                 } else if model.has_compute_channels()
                     && is_channel_class
-                    && copy_channel::engine_type(queue_parameters, model) == GRAPHICS_ENGINE_TYPE
+                    && copy_channel::engine_type(queue_parameters) == GRAPHICS_ENGINE_TYPE
                 {
                     allocate_initialization_channel(
                         header,
@@ -1657,6 +1662,7 @@ fn allocate_virtual_memory(
             .is_some_and(|subdevice| subdevice.owns(handle))
         || device
             .copy_channel
+            .as_ref()
             .is_some_and(|channel| channel.handle == handle || channel.object == Some(handle))
     {
         return Err(NV_ERR_INVALID_OBJECT_NEW);
@@ -1730,7 +1736,7 @@ fn allocate_copy_channel(
         .filter(|device| device.handle == word(header, PARENT))
         .ok_or(NV_ERR_INVALID_OBJECT_PARENT)?;
     if word(header, CLASS) != model.copy_channel_class()
-        || copy_channel::engine_type(params, model) != copy_channel::ENGINE_TYPE
+        || copy_channel::engine_type(params) != copy_channel::ENGINE_TYPE
     {
         return Err(NV_ERR_INVALID_CLASS);
     }
@@ -1786,6 +1792,7 @@ fn allocate_initialization_channel(
             .is_some_and(|subdevice| subdevice.owns(handle))
         || device
             .copy_channel
+            .as_ref()
             .is_some_and(|channel| channel.handle == handle || channel.object == Some(handle))
     {
         return Err(NV_ERR_INVALID_OBJECT_NEW);
@@ -1844,6 +1851,7 @@ fn allocate_graphics_object(
             .is_some_and(|subdevice| subdevice.owns(handle))
         || device
             .copy_channel
+            .as_ref()
             .is_some_and(|channel| channel.handle == handle || channel.object == Some(handle))
     {
         return Err(NV_ERR_INVALID_OBJECT_NEW);
@@ -1909,6 +1917,7 @@ fn allocate_copy_object(
         || device.owns_context_resource(handle)
         || device
             .copy_channel
+            .as_ref()
             .is_some_and(|channel| channel.handle == handle || channel.object == Some(handle))
         || device
             .subdevice
@@ -2017,6 +2026,7 @@ fn allocate_channel_group(
             .is_some_and(|subdevice| subdevice.owns(handle))
         || device
             .copy_channel
+            .as_ref()
             .is_some_and(|channel| channel.handle == handle || channel.object == Some(handle))
     {
         return Err(NV_ERR_INVALID_OBJECT_NEW);
@@ -2073,6 +2083,7 @@ fn allocate_group_channel(
             .is_some_and(|subdevice| subdevice.owns(handle))
         || device
             .copy_channel
+            .as_ref()
             .is_some_and(|fifo| fifo.handle == handle || fifo.object == Some(handle))
     {
         return Err(NV_ERR_INVALID_OBJECT_NEW);
@@ -2085,7 +2096,7 @@ fn allocate_group_channel(
         return Err(super::NV_ERR_NOT_SUPPORTED);
     }
     let subcontext = word(parameters, 24);
-    let engine = copy_channel::engine_type(parameters, model);
+    let engine = copy_channel::engine_type(parameters);
     let (runlist, address_space) = match group.engine {
         GRAPHICS_ENGINE_TYPE if matches!(engine, 0 | GRAPHICS_ENGINE_TYPE) => {
             let context = group
@@ -2163,6 +2174,7 @@ fn allocate_context_share(
             .is_some_and(|subdevice| subdevice.owns(handle))
         || device
             .copy_channel
+            .as_ref()
             .is_some_and(|channel| channel.handle == handle || channel.object == Some(handle))
     {
         return Err(NV_ERR_INVALID_OBJECT_NEW);
@@ -2220,6 +2232,7 @@ fn allocate_private_vaspace(
             .is_some_and(|subdevice| subdevice.owns(handle))
         || device
             .copy_channel
+            .as_ref()
             .is_some_and(|channel| channel.handle == handle || channel.object == Some(handle))
     {
         return Err(NV_ERR_INVALID_OBJECT_NEW);
@@ -2485,6 +2498,7 @@ mod tests {
             &HashMap::new(),
             &DmaMappings::default(),
             Model::RTX_5090,
+            false,
             sequence,
         )
     }
@@ -3045,6 +3059,36 @@ mod tests {
         assert_eq!(double_word(&response, offset + 8), GMMU_V3_VA_SIZE - 1);
         root = allocated;
 
+        put_word(&mut allocation.data, start + PARENT, 3);
+        put_word(&mut allocation.data, start + OBJECT, 6);
+        put_word(
+            &mut allocation.data,
+            start + CLASS,
+            VIDMEM_ACCESS_BIT_BUFFER,
+        );
+        put_word(
+            &mut allocation.data,
+            start + PARAMS_SIZE,
+            VIDMEM_ACCESS_BIT_PARAMS_SIZE as u32,
+        );
+        allocation.data[offset..].fill(0);
+        let (response, status, allocated) = reply(
+            &allocation,
+            root,
+            &HashMap::new(),
+            &DmaMappings::default(),
+            Model::RTX_5090,
+            true,
+            1,
+        )
+        .unwrap();
+        assert_eq!(status, NV_OK);
+        assert_eq!(
+            &response[offset..offset + VIDMEM_ACCESS_BIT_PARAMS_SIZE],
+            &[0; VIDMEM_ACCESS_BIT_PARAMS_SIZE]
+        );
+        root = allocated;
+
         let mut request = Rpc {
             data: vec![0; PAGE],
             length: 48,
@@ -3055,6 +3099,8 @@ mod tests {
         for (client, parent, object, expected) in [
             (5, 0, 4, NV_ERR_INVALID_CLIENT),
             (1, 3, 4, NV_ERR_INVALID_OBJECT_PARENT),
+            (1, 0, 6, NV_OK),
+            (1, 0, 6, NV_ERR_INVALID_OBJECT_HANDLE),
             (1, 0, 5, NV_OK),
             (1, 0, 5, NV_ERR_INVALID_OBJECT_HANDLE),
             (1, 0, 2, NV_OK),

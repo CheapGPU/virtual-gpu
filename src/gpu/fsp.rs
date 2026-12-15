@@ -31,6 +31,7 @@ const AUTO_INCREMENT_READ: u32 = 1 << 25;
 const MCTP_SINGLE_PACKET: u32 = 0xc000_0000;
 const MCTP_SEQUENCE_AND_TAG: u32 = 0x3700_0000;
 const MCTP_NVIDIA_PCI_HEADER: u32 = 0x10de7e;
+const MCTP_NVIDIA_IANA_HEADER: u32 = 0x0016_477f;
 const NVDM_CHAIN_OF_TRUST: u32 = 0x14;
 const NVDM_RESPONSE: u32 = 0x15;
 const FSP_OK: u32 = 0;
@@ -230,6 +231,14 @@ impl Mailbox {
 
         let words = (self.command_tail / word_size + 1) as usize;
         let packet = self.emem;
+        // Blackwell asks for the FSP DMEM log after an unsupported command.
+        // Firmware without DMEM logging consumes the request without replying.
+        if matches!(packet[..words], [transport, MCTP_NVIDIA_IANA_HEADER, 0x0601_8000, 0x0000_ff01]
+            if transport & MCTP_SINGLE_PACKET == MCTP_SINGLE_PACKET)
+        {
+            self.command_head = self.command_tail;
+            return;
+        }
         if let Some(response) = self.reply_to_packet(&packet[..words], dma) {
             self.emem[..response.len()].copy_from_slice(&response);
             self.command_head = self.command_tail;
@@ -244,6 +253,7 @@ impl Mailbox {
         if transport & MCTP_SINGLE_PACKET != MCTP_SINGLE_PACKET
             || message & 0x00ff_ffff != MCTP_NVIDIA_PCI_HEADER
         {
+            log::debug!("Unsupported FSP message header {transport:#010x} {message:#010x}");
             return None;
         }
 
@@ -264,6 +274,7 @@ impl Mailbox {
                     FSP_INVALID_STATE
                 })
         } else {
+            log::debug!("Unsupported FSP command {command:#04x}");
             FSP_NOT_SUPPORTED
         };
         Some([
@@ -337,11 +348,25 @@ mod tests {
     #[test]
     fn mailbox_reports_unsupported_capability_and_incomplete_boot() {
         let mut mailbox = mailbox();
+        let dma = DmaMappings::default();
         let boot_status = Model::RTX_5090.fsp_boot_status_register();
-        mailbox.write(boot_status, 0, &DmaMappings::default());
+        mailbox.write(boot_status, 0, &dma);
         assert_eq!(mailbox.read(boot_status), Some(0xff));
         send_command(&mut mailbox, 0xe2000000, 0x16);
         expect_response(&mut mailbox, 0x16, 0xa0);
+        mailbox.write(EMEM_CONTROL, AUTO_INCREMENT_WRITE, &dma);
+        for word in [
+            0xc100_0000,
+            MCTP_NVIDIA_IANA_HEADER,
+            0x0601_8000,
+            0x0000_ff01,
+        ] {
+            mailbox.write(EMEM_DATA, word, &dma);
+        }
+        mailbox.write(COMMAND_TAIL, 12, &dma);
+        mailbox.write(COMMAND_HEAD, 0, &dma);
+        assert_eq!(mailbox.read(COMMAND_HEAD), mailbox.read(COMMAND_TAIL));
+        assert_eq!(mailbox.read(MESSAGE_HEAD), mailbox.read(MESSAGE_TAIL));
         send_command(&mut mailbox, 0xe2000000, 0x14);
         expect_response(&mut mailbox, 0x14, 0x9e);
     }

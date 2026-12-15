@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 
+use std::collections::HashMap;
 use std::io;
+use std::sync::Arc;
 
 use crate::dma::DmaMappings;
 use crate::gpu::bar2::{Bar2, VirtualDirectory};
@@ -17,7 +19,11 @@ const GRID_CTA: u64 = 2;
 const GRID_GPC_CGA: u64 = 3;
 const MAX_CTA_THREADS: u32 = 1024;
 const MAX_DEPENDENT_GRIDS: usize = 32;
+// Eight-rank R620 NCCL initialization retains more than 32 independent
+// QMDs on one channel. This queue has a separate bound from chain depth.
+const MAX_PENDING_GRIDS: usize = 128;
 
+#[derive(Debug, PartialEq, Eq)]
 struct QmdLayout {
     version: u8,
     version_bits: usize,
@@ -28,6 +34,7 @@ struct QmdLayout {
     dependent_control: usize,
     dependent_stride: usize,
     dependent_address: usize,
+    self_copy_on_completion: Option<usize>,
     sass_version: usize,
     program: (usize, usize, u8),
     grid_dimensions: usize,
@@ -48,6 +55,7 @@ const QMD_4_1: QmdLayout = QmdLayout {
     dependent_control: 368,
     dependent_stride: 5,
     dependent_address: 448,
+    self_copy_on_completion: Some(378),
     sass_version: 536,
     program: (1216, 57, 0),
     grid_dimensions: 1024,
@@ -74,6 +82,7 @@ const QMD_5_0: QmdLayout = QmdLayout {
     dependent_control: 336,
     dependent_stride: 8,
     dependent_address: 384,
+    self_copy_on_completion: None,
     sass_version: 448,
     program: (1024, 53, 4),
     grid_dimensions: 1248,
@@ -147,6 +156,7 @@ impl<'a> Memory<'a> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct Qmd {
     data: [u8; QMD_BYTES],
     layout: &'static QmdLayout,
@@ -252,15 +262,15 @@ impl Qmd {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct WaitingGrid {
-    address: u64,
     remaining: u16,
+    qmd: Arc<Qmd>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct ComputeQueue {
-    waiting: [Option<WaitingGrid>; MAX_DEPENDENT_GRIDS],
+    waiting: HashMap<u64, WaitingGrid>,
 }
 
 enum Task {
@@ -274,17 +284,27 @@ struct Completion {
     stores_validated: bool,
     releases: [Option<(u64, u64, usize)>; 3],
     dependents: [Option<(u64, u64)>; 2],
+    self_copy: Option<(u64, WaitingGrid)>,
 }
 
 pub(super) struct Execution {
     tasks: Vec<Task>,
     active: Option<Completion>,
     remaining: usize,
+    scheduled_by_pcas: Vec<u64>,
 }
 
 impl Execution {
     pub(super) fn scheduled(address: u64) -> Self {
         Self::new(vec![Task::Schedule(address)])
+    }
+
+    pub(super) fn decrementing(address: u64, scheduled_by_pcas: &[u64]) -> Self {
+        let mut execution = Self::new(vec![Task::Decrement(address)]);
+        execution
+            .scheduled_by_pcas
+            .extend_from_slice(scheduled_by_pcas);
+        execution
     }
 
     pub(super) fn inline(
@@ -314,6 +334,7 @@ impl Execution {
             tasks,
             active: None,
             remaining: MAX_DEPENDENT_GRIDS,
+            scheduled_by_pcas: Vec::new(),
         }
     }
 
@@ -340,7 +361,7 @@ impl Execution {
                         return Ok(false);
                     }
                 }
-                self.complete(&memory)?;
+                self.complete(&memory, queue)?;
                 if *budget == 0 {
                     return Ok(self.tasks.is_empty());
                 }
@@ -355,16 +376,23 @@ impl Execution {
                 }
                 Task::Submit(address, qmd) => self.schedule(&memory, queue, address, *qmd)?,
                 Task::Decrement(address) => {
-                    let slot = queue
+                    let waiting = queue
                         .waiting
-                        .iter_mut()
-                        .find(|slot| slot.is_some_and(|waiting| waiting.address == address))
+                        .get_mut(&address)
                         .ok_or_else(|| invalid("QMD dependency was not scheduled"))?;
-                    let waiting = slot.as_mut().unwrap();
                     waiting.remaining -= 1;
                     if waiting.remaining == 0 {
-                        *slot = None;
-                        self.begin(&memory, queue, Qmd::read(&memory, address)?)?;
+                        let mut waiting = queue.waiting.remove(&address).unwrap();
+                        self.begin(&memory, queue, &waiting.qmd)?;
+                        let qmd = &waiting.qmd;
+                        if qmd
+                            .layout
+                            .self_copy_on_completion
+                            .is_some_and(|bit| qmd.bits(bit, 1) != 0)
+                        {
+                            waiting.remaining = qmd.bits(qmd.layout.grid_control, 16) as u16;
+                            self.active.as_mut().unwrap().self_copy = Some((address, waiting));
+                        }
                     }
                 }
             }
@@ -381,35 +409,27 @@ impl Execution {
     ) -> io::Result<()> {
         let pending = qmd.bits(qmd.layout.grid_control, 16) as u16;
         if qmd.grid_type() == GRID_NULL && pending != 0 {
-            let slot = queue
-                .waiting
-                .iter_mut()
-                .find(|slot| slot.is_some_and(|waiting| waiting.address == address));
-            if let Some(slot) = slot {
-                *slot = Some(WaitingGrid {
-                    address,
-                    remaining: pending,
-                });
-            } else {
-                let slot = queue
-                    .waiting
-                    .iter_mut()
-                    .find(|slot| slot.is_none())
-                    .ok_or_else(|| invalid("Too many pending grids"))?;
-                *slot = Some(WaitingGrid {
-                    address,
-                    remaining: pending,
-                });
+            if queue.waiting.len() >= MAX_PENDING_GRIDS && !queue.waiting.contains_key(&address) {
+                return Err(invalid("Too many pending grids"));
             }
+            // Scheduling captures the descriptor. The driver can reuse its
+            // storage while this grid is still waiting on its dependencies.
+            queue.waiting.insert(
+                address,
+                WaitingGrid {
+                    remaining: pending,
+                    qmd: Arc::new(qmd),
+                },
+            );
             return Ok(());
         }
         if pending != 0 {
             return Err(invalid("Unsupported compute grid dependencies"));
         }
-        self.begin(memory, queue, qmd)
+        self.begin(memory, queue, &qmd)
     }
 
-    fn begin(&mut self, memory: &Memory, queue: &ComputeQueue, qmd: Qmd) -> io::Result<()> {
+    fn begin(&mut self, memory: &Memory, queue: &ComputeQueue, qmd: &Qmd) -> io::Result<()> {
         // Bound the total work, including cycles in dependent QMDs.
         if self.remaining == 0 || qmd.bits(qmd.layout.wait_on_latch, 1) != 0 {
             return Err(invalid("Unsupported QMD dependency chain"));
@@ -430,13 +450,7 @@ impl Execution {
             if !matches!(action, 1 | 4) || address == 0 {
                 return Err(invalid("Unsupported QMD dependent action"));
             }
-            if action == 4
-                && !queue
-                    .waiting
-                    .iter()
-                    .flatten()
-                    .any(|waiting| waiting.address == address)
-            {
+            if action == 4 && !queue.waiting.contains_key(&address) {
                 return Err(invalid("QMD dependency was not scheduled"));
             }
             *slot = Some((action, address));
@@ -453,17 +467,27 @@ impl Execution {
             stores_validated: false,
             releases,
             dependents,
+            self_copy: None,
         });
         Ok(())
     }
 
-    fn complete(&mut self, memory: &Memory) -> io::Result<()> {
+    fn complete(&mut self, memory: &Memory, queue: &mut ComputeQueue) -> io::Result<()> {
         let active = self.active.take().unwrap();
         for (address, value, width) in active.releases.into_iter().flatten() {
             memory.write(address, &value.to_le_bytes()[..width])?;
         }
+        // A self-copy puts the NULL QMD back into its initial dependency state.
+        if let Some((address, waiting)) = active.self_copy {
+            queue.waiting.insert(address, waiting);
+        }
         // A dependent and its descendants retire before the next dependent.
         for (action, address) in active.dependents.into_iter().rev().flatten() {
+            // A dependent SCHEDULE and a PCAS in the same command group can
+            // request the same launch. The interpreter has already run the PCAS.
+            if action == 1 && self.scheduled_by_pcas.contains(&address) {
+                continue;
+            }
             self.tasks.push(if action == 1 {
                 Task::Schedule(address)
             } else {
@@ -482,6 +506,63 @@ mod tests {
 
     use super::super::put_word;
     use super::*;
+
+    #[test]
+    fn self_copy_rearms_a_null_qmd_and_coalesces_its_same_group_launch() {
+        let model = Model::Gb110;
+        let backing = 0x20_0000;
+        let framebuffer = File::from(memfd_create("gpu-qmd", MemfdFlags::CLOEXEC).unwrap());
+        framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let directory = VirtualDirectory::new(0x1000, false, 21);
+        bar.write_framebuffer(0x1000, &(backing | 1u64).to_le_bytes())
+            .unwrap();
+        let memory = Memory::new(&bar, directory, &dma, model).unwrap();
+        let null_qmd = |pending| {
+            let mut qmd = [0; QMD_BYTES];
+            put_word(&mut qmd, 0, (GRID_NULL as u32) << 23 | pending);
+            qmd[72] = QMD_4_1.version;
+            qmd
+        };
+
+        let mut gate = null_qmd(1);
+        gate[46] = 3; // Enable dependent SCHEDULE.
+        gate[47] = 4; // SELF_COPY_ON_COMPLETION.
+        put_word(&mut gate, 56, 0x3200 >> 8);
+        memory.write(0x3000, &gate).unwrap();
+
+        let mut target = null_qmd(0);
+        target[46] = 9; // Enable dependent DECREMENT_DEPENDENCE.
+        put_word(&mut target, 56, 0x3400 >> 8);
+        memory.write(0x3200, &target).unwrap();
+
+        let mut queue = ComputeQueue::default();
+        let mut execute = |mut work: Execution| {
+            assert!(work
+                .step(&bar, directory, &dma, model, &mut queue, &mut 32)
+                .unwrap());
+        };
+        execute(Execution::scheduled(0x3000));
+        for (payload, explicit_pcas) in [(1, true), (2, false), (3, true)] {
+            let mut signal = null_qmd(1);
+            put_word(&mut signal, 40, 3); // Release a single word.
+            put_word(&mut signal, 80, 0x7000);
+            put_word(&mut signal, 88, payload);
+            memory.write(0x3400, &signal).unwrap();
+
+            execute(Execution::scheduled(0x3400));
+            if explicit_pcas {
+                execute(Execution::scheduled(0x3200));
+                execute(Execution::decrementing(0x3000, &[0x3200]));
+            } else {
+                execute(Execution::decrementing(0x3000, &[]));
+            }
+            let mut bytes = [0; 4];
+            memory.read(0x7000, &mut bytes).unwrap();
+            assert_eq!(u32::from_le_bytes(bytes), payload);
+        }
+    }
 
     #[test]
     fn resumable_shader_validates_and_orders_stores_and_releases() {

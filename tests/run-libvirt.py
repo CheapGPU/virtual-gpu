@@ -62,9 +62,9 @@ def start_device(stack, work, gpu_binary, sockets, arguments, stderr=None, env=N
 
 
 def prepare_seed(work, script, arguments, extra_files=(), seed_files=(), *,
-                 name="seed.iso", result_marker="GPU_VFIO_TEST_RESULT"):
+                 name="seed.iso", result_marker="GPU_VFIO_TEST_RESULT", driver_branch="620"):
     script_path = f"/root/{script}"
-    command = shlex.join(["sh", script_path, *arguments])
+    command = shlex.join(["env", f"NVIDIA_DRIVER_BRANCH={driver_branch}", "sh", script_path, *arguments])
     mirror = [{"arches": ["default"], "uri": UBUNTU_ARCHIVE}]
     config = {
         "apt": {
@@ -96,14 +96,14 @@ def prepare_seed(work, script, arguments, extra_files=(), seed_files=(), *,
     )
 
 
-def prepare_disks(work, image, script, arguments, extra_files=(), seed_files=()):
+def prepare_disks(work, image, script, arguments, extra_files=(), seed_files=(), *, driver_branch="620"):
     subprocess.run(
         ["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2",
          "-b", image, "guest.qcow2", "8G"],
         cwd=work,
         check=True,
     )
-    prepare_seed(work, script, arguments, extra_files, seed_files)
+    prepare_seed(work, script, arguments, extra_files, seed_files, driver_branch=driver_branch)
 
 
 def qemu_timeout_seconds(*, driver, nested_cuda, extended_nccl, compatibility_suite):
@@ -122,7 +122,7 @@ def qemu_timeout_seconds(*, driver, nested_cuda, extended_nccl, compatibility_su
 
 
 def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_cuda_tests=(),
-        cuda_compatibility_suite=None):
+        cuda_compatibility_suite=None, *, driver_branch="620"):
     hgx = HGX_MODELS.get(model)
     nested_cuda = not driver and model == "gb202"
     nvidia_packages = ("nvidia-packages-guest.sh",)
@@ -152,34 +152,33 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         compatibility_suite=cuda_compatibility_suite is not None,
     )
     if hgx is not None:
-        extra_files = (*driver_and_cuda, "nvidia-nccl-guest.py", "install-nvlsm-guest.sh")
+        extra_files = (*driver_and_cuda, "nccl-packages.sh", "nvidia-nccl-guest.py", "install-nvlsm-guest.sh")
         nccl_seconds = 1200 if extended_nccl else 600
         prepare_disks(
             work, image, "nvidia-fabric-guest.sh",
             [model, str(nccl_ranks), str(nccl_seconds), *upstream_arguments], extra_files,
-            seed_files,
+            seed_files, driver_branch=driver_branch,
         )
     elif model == "cx7-bridge":
         prepare_disks(work, image, "cx7-bridge-guest.sh", [],
-                      (*nvidia_packages, "install-nvlsm-guest.sh"))
+                      (*nvidia_packages, "install-nvlsm-guest.sh"), driver_branch=driver_branch)
     elif model == "ls10":
-        prepare_disks(work, image, "nvidia-nvswitch-guest.sh", [], nvidia_packages)
+        prepare_disks(work, image, "nvidia-nvswitch-guest.sh", [], nvidia_packages,
+                      driver_branch=driver_branch)
     elif driver:
         prepare_disks(work, image, "nvidia-driver-guest.sh", [model, *upstream_arguments],
-                      driver_and_cuda, seed_files)
+                      driver_and_cuda, seed_files, driver_branch=driver_branch)
     else:
         if nested_cuda:
             prepare_seed(work, "nvidia-driver-guest.sh", [model], driver_and_cuda,
-                         name="inner-seed.iso", result_marker="GPU_NESTED_CUDA_RESULT")
+                         name="inner-seed.iso", result_marker="GPU_NESTED_CUDA_RESULT",
+                         driver_branch=driver_branch)
             seed_files = ("inner-seed.iso",)
         prepare_disks(work, image, "libvirt-guest.sh",
                       [*identity, "gb202" if nested_cuda else "generic"], seed_files=seed_files)
 
     # HGX boots eight separate GSP instances in the guest.
     memory = hgx[1] if hgx else "2048M"
-    if model == "gr100":
-        # R620 builds the open module with DKMS against the pinned guest kernel.
-        memory = "4096M"
     if nested_cuda:
         # Leave RAM for the supplier kernel and libvirt while VFIO pins the inner VM's RAM.
         memory = "3072M"
@@ -371,6 +370,8 @@ def report_failure(console, args, error):
         f"- Scenario `{args.profile}` with model `{args.model}`",
         f"- Last stage **{stage}**",
     ]
+    if args.model != "pci":
+        details.append(f"- NVIDIA driver R{args.driver_branch}")
     if args.model in HGX_MODELS:
         details.append(f"- NCCL ranks {args.nccl_ranks or 2}")
     if args.upstream_cuda_test:
@@ -441,6 +442,8 @@ def main():
                         help="path to the virtual-gpu executable")
     parser.add_argument("--profile", choices=("driver", "vfio-passthrough"), default="driver")
     parser.add_argument("--model", choices=(*DRIVER_MODELS, "pci"), default="gb202")
+    parser.add_argument("--driver-branch", choices=("580", "620"), default="620",
+                        help="stock NVIDIA driver branch (default: 620)")
     parser.add_argument(
         "--nccl-ranks", type=int, choices=(2, 4, 8),
         help="NCCL ranks for an HGX guest (default: 2)",
@@ -458,6 +461,8 @@ def main():
         parser.error("the driver profile requires a stock-driver device model")
     if not driver and args.model not in ("gb202", "pci"):
         parser.error(f"the {args.model} model supports the driver profile")
+    if args.driver_branch == "580" and args.model in ("gr100", "pci"):
+        parser.error("R580 requires an NVIDIA device or fabric test supported on that branch")
     if args.nccl_ranks is not None and args.model not in HGX_MODELS:
         parser.error("--nccl-ranks requires an HGX model")
     if args.model != "pci" and any((args.vendor, args.device, args.class_code)):
@@ -493,7 +498,7 @@ def main():
         work = pathlib.Path(tmp)
         try:
             run(work, image, gpu_binary, identity, args.model, driver, args.nccl_ranks or 2,
-                upstream_cuda_tests, args.cuda_compatibility_suite)
+                upstream_cuda_tests, args.cuda_compatibility_suite, driver_branch=args.driver_branch)
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             report_failure(work / "guest.log", args, error)
             if args.cuda_compatibility_suite:

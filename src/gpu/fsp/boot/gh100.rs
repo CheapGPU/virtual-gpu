@@ -1,10 +1,34 @@
 /* SPDX-License-Identifier: MIT */
 
-use super::FmcImage;
+use super::{FmcImage, GSP_ARGUMENTS_MSGQ_V1_SIZE, GSP_ARGUMENTS_MSGQ_V2_SIZE};
 
-// NVIDIA 580.196.07's non-confidential GH100 FMC bindata archives.
+// Non-confidential GH100 FMC bindata archives.
 // The COT v1 fields contain big-endian RSA-3072 moduli and signatures.
-pub(super) const IMAGES: [FmcImage<384>; 2] = [
+pub(super) const IMAGES: [FmcImage<384>; 4] = [
+    // NVIDIA 620.70.06, debug and production images.
+    FmcImage {
+        digest: [
+            0x82, 0xe5, 0x19, 0xbb, 0x60, 0xd1, 0x84, 0xb4, 0x46, 0xa1, 0x64, 0xd2, 0x4f, 0xc3,
+            0x52, 0x8b, 0xac, 0xa9, 0x00, 0x8a, 0x02, 0x9d, 0x6a, 0xbe, 0xdd, 0xac, 0x9f, 0xc7,
+            0xdd, 0x30, 0xa8, 0xe5, 0x5f, 0x38, 0xce, 0x69, 0xb2, 0xdf, 0x78, 0x9c, 0x5f, 0x05,
+            0x6c, 0x43, 0xaa, 0xe6, 0x79, 0x75,
+        ],
+        public_key: *include_bytes!("gh100-fmc-debug-rsa-modulus.bin"),
+        size: 165_448,
+        gsp_arguments_size: GSP_ARGUMENTS_MSGQ_V2_SIZE,
+    },
+    FmcImage {
+        digest: [
+            0x82, 0xe5, 0x19, 0xbb, 0x60, 0xd1, 0x84, 0xb4, 0x46, 0xa1, 0x64, 0xd2, 0x4f, 0xc3,
+            0x52, 0x8b, 0xac, 0xa9, 0x00, 0x8a, 0x02, 0x9d, 0x6a, 0xbe, 0xdd, 0xac, 0x9f, 0xc7,
+            0xdd, 0x30, 0xa8, 0xe5, 0x5f, 0x38, 0xce, 0x69, 0xb2, 0xdf, 0x78, 0x9c, 0x5f, 0x05,
+            0x6c, 0x43, 0xaa, 0xe6, 0x79, 0x75,
+        ],
+        public_key: *include_bytes!("gh100-fmc-prod-rsa-modulus.bin"),
+        size: 165_448,
+        gsp_arguments_size: GSP_ARGUMENTS_MSGQ_V2_SIZE,
+    },
+    // NVIDIA 580.196.07, debug and production images.
     FmcImage {
         digest: [
             0x8b, 0x5d, 0xa1, 0x48, 0x87, 0x04, 0x85, 0x27, 0x00, 0xe2, 0x86, 0xae, 0x42, 0x97,
@@ -14,6 +38,7 @@ pub(super) const IMAGES: [FmcImage<384>; 2] = [
         ],
         public_key: *include_bytes!("gh100-fmc-debug-rsa-modulus.bin"),
         size: 165_448,
+        gsp_arguments_size: GSP_ARGUMENTS_MSGQ_V1_SIZE,
     },
     FmcImage {
         digest: [
@@ -24,5 +49,6 @@ pub(super) const IMAGES: [FmcImage<384>; 2] = [
         ],
         public_key: *include_bytes!("gh100-fmc-prod-rsa-modulus.bin"),
         size: 165_448,
+        gsp_arguments_size: GSP_ARGUMENTS_MSGQ_V1_SIZE,
     },
 ];

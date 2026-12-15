@@ -17,7 +17,7 @@ mod gb100;
 mod gh100;
 mod gr100;
 
-// Packed NVDM_PAYLOAD_COT from NVIDIA 580.196.07's kern_fsp_cot_payload.h.
+// Packed NVDM_PAYLOAD_COT from NVIDIA's kern_fsp_cot_payload.h.
 const COT_SIZE: usize = 860;
 const FMC_ADDRESS_WORD: usize = 4 / size_of::<u32>();
 const FMC_DIGEST_WORD: usize = 36 / size_of::<u32>();
@@ -25,18 +25,61 @@ const FMC_PUBLIC_KEY_WORD: usize = 84 / size_of::<u32>();
 const FMC_SIGNATURE_WORD: usize = 468 / size_of::<u32>();
 const GSP_ADDRESS_WORD: usize = 852 / size_of::<u32>();
 // Native x86-64 GSP_FMC_BOOT_PARAMS from NVIDIA's gspifpub.h.
-const GSP_ARGUMENTS_SIZE: usize = 88;
+const GSP_ARGUMENTS_MSGQ_V1_SIZE: usize = 88;
+const GSP_ARGUMENTS_MSGQ_V2_SIZE: usize = 256;
 
 struct FmcImage<const K: usize> {
     digest: [u8; 48],
     public_key: [u8; K],
     size: usize,
+    gsp_arguments_size: usize,
 }
 
-// COT carries the image's digest and address. The GB202 debug- and
-// production-signed GSP-RM FMC bindata archives supply the image sizes and
-// trusted SEC1 public keys for this profile.
-const GB202_FMC_IMAGES: [FmcImage<97>; 2] = [
+// GB100, GB110 and GB202 trust the same FMC signing keys for both branches.
+const BLACKWELL_DEBUG_KEY: [u8; 97] = [
+    0x04, 0xd3, 0x0b, 0xd5, 0x4b, 0x30, 0xcc, 0x2c, 0x1f, 0x03, 0xb5, 0x44, 0xf6, 0x29, 0xe0, 0x2e,
+    0x80, 0x34, 0x08, 0x6a, 0xb8, 0x06, 0x02, 0xa9, 0xb2, 0x29, 0x8e, 0x99, 0x3d, 0x2b, 0x6a, 0xd6,
+    0xd1, 0xa1, 0x79, 0x97, 0xcc, 0xaf, 0xb0, 0xa9, 0x15, 0x29, 0x08, 0xd2, 0x61, 0xb0, 0x2d, 0x92,
+    0x4b, 0x7c, 0x8b, 0x1d, 0x39, 0x7c, 0xf9, 0x54, 0xbe, 0x9b, 0x96, 0xc9, 0xca, 0x08, 0xcf, 0xc7,
+    0xdc, 0x73, 0x0a, 0x3c, 0xf6, 0x61, 0xe0, 0xb5, 0x4c, 0xca, 0xdd, 0x1c, 0x14, 0x2a, 0x30, 0xc4,
+    0x46, 0x65, 0x2e, 0x8c, 0xf1, 0xb8, 0x04, 0xb0, 0x0e, 0x66, 0x37, 0x5f, 0xd4, 0x62, 0xa4, 0xe0,
+    0x1a,
+];
+const BLACKWELL_PRODUCTION_KEY: [u8; 97] = [
+    0x04, 0x8b, 0xf1, 0x18, 0xbb, 0xeb, 0x9c, 0x0f, 0x5e, 0xa6, 0xd4, 0xa4, 0x1d, 0x73, 0x19, 0xf5,
+    0x3d, 0x0c, 0xe2, 0xb9, 0x81, 0x74, 0x28, 0xa3, 0x0d, 0xe8, 0x8c, 0x99, 0x74, 0x05, 0xe2, 0xef,
+    0x00, 0x8a, 0x6a, 0xb4, 0xbf, 0x2e, 0xdf, 0x7c, 0xf3, 0x2e, 0x97, 0xea, 0x34, 0x99, 0x2b, 0x86,
+    0xaf, 0x9d, 0xf9, 0xa1, 0x48, 0x98, 0xa9, 0x89, 0x8b, 0x37, 0x40, 0x2e, 0xda, 0xc7, 0x04, 0x0b,
+    0x45, 0xa5, 0xfe, 0xde, 0xbb, 0xe8, 0x3b, 0x1a, 0x1c, 0x2d, 0xe1, 0xca, 0x6b, 0xab, 0xba, 0x01,
+    0x41, 0x17, 0x29, 0x34, 0x95, 0x03, 0xda, 0x52, 0xb7, 0x3a, 0x81, 0x90, 0x71, 0x70, 0xc0, 0xbb,
+    0x04,
+];
+
+const GB202_FMC_IMAGES: [FmcImage<97>; 4] = [
+    // NVIDIA 620.70.06, debug and production images.
+    FmcImage {
+        digest: [
+            0xfe, 0x58, 0x37, 0x7e, 0x12, 0x58, 0x0a, 0x82, 0x35, 0xb9, 0x4b, 0x6d, 0xec, 0x46,
+            0xd9, 0xa8, 0x3c, 0x4e, 0x8d, 0xcd, 0x0b, 0x90, 0xd3, 0x38, 0x49, 0x83, 0xa6, 0x2c,
+            0x48, 0xe6, 0x9f, 0x8d, 0x2f, 0x2f, 0x1b, 0xa4, 0x94, 0xb9, 0x26, 0xab, 0x8a, 0xa5,
+            0x2b, 0x4c, 0x29, 0xa0, 0xaa, 0xf4,
+        ],
+        public_key: BLACKWELL_DEBUG_KEY,
+        size: 287_304,
+        gsp_arguments_size: GSP_ARGUMENTS_MSGQ_V2_SIZE,
+    },
+    FmcImage {
+        digest: [
+            0xfe, 0x58, 0x37, 0x7e, 0x12, 0x58, 0x0a, 0x82, 0x35, 0xb9, 0x4b, 0x6d, 0xec, 0x46,
+            0xd9, 0xa8, 0x3c, 0x4e, 0x8d, 0xcd, 0x0b, 0x90, 0xd3, 0x38, 0x49, 0x83, 0xa6, 0x2c,
+            0x48, 0xe6, 0x9f, 0x8d, 0x2f, 0x2f, 0x1b, 0xa4, 0x94, 0xb9, 0x26, 0xab, 0x8a, 0xa5,
+            0x2b, 0x4c, 0x29, 0xa0, 0xaa, 0xf4,
+        ],
+        public_key: BLACKWELL_PRODUCTION_KEY,
+        size: 287_304,
+        gsp_arguments_size: GSP_ARGUMENTS_MSGQ_V2_SIZE,
+    },
+    // NVIDIA 580.196.07, debug and production images.
     FmcImage {
         digest: [
             0x65, 0xde, 0xa2, 0x91, 0x8c, 0xff, 0x68, 0x6b, 0x45, 0x5b, 0xf7, 0x6f, 0x25, 0xc5,
@@ -44,16 +87,9 @@ const GB202_FMC_IMAGES: [FmcImage<97>; 2] = [
             0x25, 0x21, 0x70, 0x69, 0x3a, 0xd2, 0x4b, 0xc5, 0xf4, 0xe6, 0xfe, 0x2f, 0x90, 0x99,
             0x17, 0x4a, 0xc1, 0x55, 0x57, 0xe7,
         ],
-        public_key: [
-            0x04, 0xd3, 0x0b, 0xd5, 0x4b, 0x30, 0xcc, 0x2c, 0x1f, 0x03, 0xb5, 0x44, 0xf6, 0x29,
-            0xe0, 0x2e, 0x80, 0x34, 0x08, 0x6a, 0xb8, 0x06, 0x02, 0xa9, 0xb2, 0x29, 0x8e, 0x99,
-            0x3d, 0x2b, 0x6a, 0xd6, 0xd1, 0xa1, 0x79, 0x97, 0xcc, 0xaf, 0xb0, 0xa9, 0x15, 0x29,
-            0x08, 0xd2, 0x61, 0xb0, 0x2d, 0x92, 0x4b, 0x7c, 0x8b, 0x1d, 0x39, 0x7c, 0xf9, 0x54,
-            0xbe, 0x9b, 0x96, 0xc9, 0xca, 0x08, 0xcf, 0xc7, 0xdc, 0x73, 0x0a, 0x3c, 0xf6, 0x61,
-            0xe0, 0xb5, 0x4c, 0xca, 0xdd, 0x1c, 0x14, 0x2a, 0x30, 0xc4, 0x46, 0x65, 0x2e, 0x8c,
-            0xf1, 0xb8, 0x04, 0xb0, 0x0e, 0x66, 0x37, 0x5f, 0xd4, 0x62, 0xa4, 0xe0, 0x1a,
-        ],
+        public_key: BLACKWELL_DEBUG_KEY,
         size: 215_624,
+        gsp_arguments_size: GSP_ARGUMENTS_MSGQ_V1_SIZE,
     },
     FmcImage {
         digest: [
@@ -62,16 +98,9 @@ const GB202_FMC_IMAGES: [FmcImage<97>; 2] = [
             0x9a, 0x08, 0x19, 0x27, 0x40, 0xe0, 0x13, 0x5e, 0x5d, 0x52, 0xdb, 0xf3, 0x70, 0xf9,
             0x53, 0x39, 0xf2, 0x03, 0x91, 0xff,
         ],
-        public_key: [
-            0x04, 0x8b, 0xf1, 0x18, 0xbb, 0xeb, 0x9c, 0x0f, 0x5e, 0xa6, 0xd4, 0xa4, 0x1d, 0x73,
-            0x19, 0xf5, 0x3d, 0x0c, 0xe2, 0xb9, 0x81, 0x74, 0x28, 0xa3, 0x0d, 0xe8, 0x8c, 0x99,
-            0x74, 0x05, 0xe2, 0xef, 0x00, 0x8a, 0x6a, 0xb4, 0xbf, 0x2e, 0xdf, 0x7c, 0xf3, 0x2e,
-            0x97, 0xea, 0x34, 0x99, 0x2b, 0x86, 0xaf, 0x9d, 0xf9, 0xa1, 0x48, 0x98, 0xa9, 0x89,
-            0x8b, 0x37, 0x40, 0x2e, 0xda, 0xc7, 0x04, 0x0b, 0x45, 0xa5, 0xfe, 0xde, 0xbb, 0xe8,
-            0x3b, 0x1a, 0x1c, 0x2d, 0xe1, 0xca, 0x6b, 0xab, 0xba, 0x01, 0x41, 0x17, 0x29, 0x34,
-            0x95, 0x03, 0xda, 0x52, 0xb7, 0x3a, 0x81, 0x90, 0x71, 0x70, 0xc0, 0xbb, 0x04,
-        ],
+        public_key: BLACKWELL_PRODUCTION_KEY,
         size: 215_624,
+        gsp_arguments_size: GSP_ARGUMENTS_MSGQ_V1_SIZE,
     },
 ];
 
@@ -91,27 +120,18 @@ pub(super) struct BootInputs {
 impl BootInputs {
     pub(super) fn read(model: Model, payload: &[u32], dma: &DmaMappings) -> io::Result<Self> {
         match model {
-            Model::Gb202(_) => CotRequest::decode(payload, 2)?.read_inputs(
-                dma,
-                &GB202_FMC_IMAGES,
-                verify_p384,
-                GSP_ARGUMENTS_SIZE,
-            ),
-            Model::Gb100 | Model::Gb110 => CotRequest::decode(payload, 2)?.read_inputs(
-                dma,
-                &gb100::IMAGES,
-                verify_p384,
-                GSP_ARGUMENTS_SIZE,
-            ),
-            Model::Gr100 => {
-                CotRequest::decode(payload, 2)?.read_inputs(dma, &gr100::IMAGES, verify_p384, 256)
+            Model::Gb202(_) => {
+                CotRequest::decode(payload, 2)?.read_inputs(dma, &GB202_FMC_IMAGES, verify_p384)
             }
-            Model::Gh100(_) => CotRequest::decode(payload, 1)?.read_inputs(
-                dma,
-                &gh100::IMAGES,
-                verify_rsa_pss,
-                GSP_ARGUMENTS_SIZE,
-            ),
+            Model::Gb100 | Model::Gb110 => {
+                CotRequest::decode(payload, 2)?.read_inputs(dma, &gb100::IMAGES, verify_p384)
+            }
+            Model::Gr100 => {
+                CotRequest::decode(payload, 2)?.read_inputs(dma, &gr100::IMAGES, verify_p384)
+            }
+            Model::Gh100(_) => {
+                CotRequest::decode(payload, 1)?.read_inputs(dma, &gh100::IMAGES, verify_rsa_pss)
+            }
         }
     }
 }
@@ -164,20 +184,26 @@ impl<const K: usize, const S: usize> CotRequest<K, S> {
         dma: &DmaMappings,
         images: &[FmcImage<K>],
         verify: impl FnOnce(&[u8; K], &[u8; S], &[u8; 48]) -> io::Result<()>,
-        gsp_arguments_size: usize,
     ) -> io::Result<BootInputs> {
-        let image = images
+        // R620 can sign the same FMC bytes with separate debug and production keys.
+        let mut matching_images = images
             .iter()
-            .find(|image| image.digest == self.fmc_digest)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::Unsupported, "Unrecognized FMC image digest")
-            })?;
-        if self.fmc_public_key != image.public_key {
+            .filter(|image| image.digest == self.fmc_digest)
+            .peekable();
+        if matching_images.peek().is_none() {
             return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "COT FMC public key does not match the image profile",
+                io::ErrorKind::Unsupported,
+                "Unrecognized FMC image digest",
             ));
         }
+        let image = matching_images
+            .find(|image| image.public_key == self.fmc_public_key)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "COT FMC public key does not match the image profile",
+                )
+            })?;
         let mut fmc = vec![0; image.size];
         dma.read_exact(self.fmc_address, &mut fmc)
             .map_err(|error| {
@@ -193,7 +219,7 @@ impl<const K: usize, const S: usize> CotRequest<K, S> {
         }
         verify(&image.public_key, &self.fmc_signature, &digest)?;
 
-        let mut gsp_arguments = vec![0; gsp_arguments_size];
+        let mut gsp_arguments = vec![0; image.gsp_arguments_size];
         dma.read_exact(self.gsp_address, &mut gsp_arguments)
             .map_err(|error| {
                 log::debug!(target: BOOT_LOG_TARGET, "FSP GSP boot arguments DMA read failed ({:?})", error.kind());
@@ -246,7 +272,7 @@ mod tests {
     use super::*;
 
     const FMC: &[u8] = b"synthetic FMC image";
-    const GSP_ARGS: [u8; GSP_ARGUMENTS_SIZE] = [0x37; GSP_ARGUMENTS_SIZE];
+    const GSP_ARGS: [u8; GSP_ARGUMENTS_MSGQ_V2_SIZE] = [0x37; GSP_ARGUMENTS_MSGQ_V2_SIZE];
     const FMC_ADDRESS: u64 = 0x1_0000_1000;
     const GSP_ADDRESS: u64 = 0x2_0000_1000;
 
@@ -273,6 +299,7 @@ mod tests {
             digest: Sha384::digest(FMC).into(),
             public_key,
             size: FMC.len(),
+            gsp_arguments_size: GSP_ARGUMENTS_MSGQ_V2_SIZE,
         };
         let mut bytes = [0; COT_SIZE];
         bytes[0..4].copy_from_slice(&0x035c_0002u32.to_le_bytes());
@@ -289,28 +316,50 @@ mod tests {
     }
 
     #[test]
-    fn reads_complete_boot_inputs_from_cot_addresses() {
-        let (request, image) = request();
+    fn reads_boot_inputs_with_either_pinned_signing_key() {
+        let (mut request, image) = request();
         let mut dma = DmaMappings::default();
         map(&mut dma, FMC_ADDRESS, FMC);
         map(&mut dma, GSP_ADDRESS, &GSP_ARGS);
-        let inputs = request
-            .read_inputs(&dma, &[image], verify_p384, GSP_ARGUMENTS_SIZE)
-            .unwrap();
-        assert_eq!(inputs.fmc, FMC);
-        assert_eq!(inputs.gsp_arguments, GSP_ARGS);
+        let (alternate_key, alternate_signature) = sign(0x42);
+        let alternate_image = FmcImage {
+            public_key: alternate_key,
+            ..image
+        };
+        let images = [image, alternate_image];
+        let first_signer = (request.fmc_public_key, request.fmc_signature);
+        for (public_key, signature) in [first_signer, (alternate_key, alternate_signature)] {
+            request.fmc_public_key = public_key;
+            request.fmc_signature = signature;
+            let inputs = request.read_inputs(&dma, &images, verify_p384).unwrap();
+            assert_eq!(inputs.fmc, FMC);
+            assert_eq!(inputs.gsp_arguments, GSP_ARGS);
+        }
+    }
+
+    #[test]
+    fn reads_only_the_arguments_for_the_authenticated_firmware_layout() {
+        let (request, mut image) = request();
+        image.gsp_arguments_size = GSP_ARGUMENTS_MSGQ_V1_SIZE;
+        let mut dma = DmaMappings::default();
+        map(&mut dma, FMC_ADDRESS, FMC);
+        map(
+            &mut dma,
+            GSP_ADDRESS,
+            &GSP_ARGS[..GSP_ARGUMENTS_MSGQ_V1_SIZE],
+        );
+        let inputs = request.read_inputs(&dma, &[image], verify_p384).unwrap();
+        assert_eq!(
+            inputs.gsp_arguments,
+            &GSP_ARGS[..GSP_ARGUMENTS_MSGQ_V1_SIZE]
+        );
     }
 
     #[test]
     fn rejects_unknown_digest_before_reading_guest_memory() {
         let (request, _) = request();
         let error = request
-            .read_inputs(
-                &DmaMappings::default(),
-                &GB202_FMC_IMAGES,
-                verify_p384,
-                GSP_ARGUMENTS_SIZE,
-            )
+            .read_inputs(&DmaMappings::default(), &GB202_FMC_IMAGES, verify_p384)
             .err()
             .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
@@ -322,15 +371,19 @@ mod tests {
         let images = [image];
         let mut dma = DmaMappings::default();
         let error = request
-            .read_inputs(&dma, &images, verify_p384, GSP_ARGUMENTS_SIZE)
+            .read_inputs(&dma, &images, verify_p384)
             .err()
             .unwrap();
         assert!(error.to_string().starts_with("FMC DMA read failed"));
 
         map(&mut dma, FMC_ADDRESS, FMC);
-        map(&mut dma, GSP_ADDRESS, &GSP_ARGS[..GSP_ARGUMENTS_SIZE - 1]);
+        map(
+            &mut dma,
+            GSP_ADDRESS,
+            &GSP_ARGS[..GSP_ARGUMENTS_MSGQ_V2_SIZE - 1],
+        );
         let error = request
-            .read_inputs(&dma, &images, verify_p384, GSP_ARGUMENTS_SIZE)
+            .read_inputs(&dma, &images, verify_p384)
             .err()
             .unwrap();
         assert!(error
@@ -344,7 +397,7 @@ mod tests {
         let mut dma = DmaMappings::default();
         map(&mut dma, FMC_ADDRESS, &[0; FMC.len()]);
         let error = request
-            .read_inputs(&dma, &[image], verify_p384, GSP_ARGUMENTS_SIZE)
+            .read_inputs(&dma, &[image], verify_p384)
             .err()
             .unwrap();
         assert_eq!(error.to_string(), "FMC image SHA-384 mismatch");
@@ -358,7 +411,7 @@ mod tests {
         map(&mut dma, FMC_ADDRESS, FMC);
         map(&mut dma, GSP_ADDRESS, &GSP_ARGS);
         let error = request
-            .read_inputs(&dma, &[image], verify_p384, GSP_ARGUMENTS_SIZE)
+            .read_inputs(&dma, &[image], verify_p384)
             .err()
             .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
@@ -376,7 +429,7 @@ mod tests {
         map(&mut dma, FMC_ADDRESS, FMC);
         map(&mut dma, GSP_ADDRESS, &GSP_ARGS);
         let error = request
-            .read_inputs(&dma, &[image], verify_p384, GSP_ARGUMENTS_SIZE)
+            .read_inputs(&dma, &[image], verify_p384)
             .err()
             .unwrap();
         assert_eq!(error.to_string(), "FMC signature verification failed");
@@ -384,7 +437,7 @@ mod tests {
 
     #[test]
     fn verifies_the_hopper_rsa_signature_and_rejects_corruption() {
-        // Public signature from the NVIDIA 580.196.07 debug-signed FMC bindata.
+        // Public signature from the NVIDIA 620.70.06 debug-signed FMC bindata.
         let image = &gh100::IMAGES[0];
         let mut signature = *include_bytes!("boot/gh100-fmc-debug-signature.bin");
         verify_rsa_pss(&image.public_key, &signature, &image.digest).unwrap();

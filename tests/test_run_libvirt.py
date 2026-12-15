@@ -63,6 +63,8 @@ class TestActionInputs(unittest.TestCase):
     def test_validation_accepts_modes_before_build(self):
         for inputs in (
             {"model": "hgx-h100", "nccl-ranks": "8"},
+            {"model": "hgx-h100", "nccl-ranks": "8", "driver-branch": "580"},
+            {"profile": "vfio-passthrough", "model": "gb202", "driver-branch": "580"},
             {"profile": "vfio-passthrough", "model": "pci", "vendor-id": "1002",
              "device-id": "73bF", "class-code": "030000"},
         ):
@@ -75,6 +77,8 @@ class TestActionInputs(unittest.TestCase):
             ({"model": "pci"}, "the driver profile requires a stock-driver device model"),
             ({"profile": ""}, "argument --profile: invalid choice"),
             ({"model": "gb202", "nccl-ranks": "4"}, "--nccl-ranks requires an HGX model"),
+            ({"model": "gr100", "driver-branch": "580"}, "R580 requires an NVIDIA device"),
+            ({"model": "gb202", "driver-branch": "595"}, "argument --driver-branch: invalid choice"),
             ({"profile": "vfio-passthrough", "model": "pci", "vendor-id": "100"},
              "argument --vendor: expected 4 hex digits"),
         ):
@@ -88,7 +92,7 @@ class TestFailureSummary(unittest.TestCase):
     def report(self, transcript, *, profile="driver", model="hgx-b200", error=None, upstream=()):
         error = error or RuntimeError("guest test failed")
 
-        def fail(work, *_):
+        def fail(work, *_args, **_kwargs):
             if transcript is not None:
                 (work / "guest.log").write_bytes(transcript.encode())
             raise error
@@ -184,6 +188,15 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
 
 
 class TestUpstreamCudaInputs(unittest.TestCase):
+    def test_builder_validates_target_independently_of_guest_driver_branch(self):
+        env = {name: value for name, value in os.environ.items() if name != "NVIDIA_DRIVER_BRANCH"}
+        result = subprocess.run(
+            [str(ROOT / "scripts/build-upstream-cuda-tests.sh"), "unused", "invalid"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("Unsupported CUDA sample target: invalid", result.stderr)
+
     def validate(self, model, profile, *names, suite=False):
         command = [sys.executable, str(ROOT / "tests/run-libvirt.py"), "--validate-only",
                    "--profile", profile, "--model", model]

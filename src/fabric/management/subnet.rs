@@ -3,9 +3,10 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use super::*;
-use crate::fabric::inband::PROBE_RESPONSE_SIZE;
+use crate::fabric::inband::{PROBE_RESPONSE_SIZE, PROBE_RETRY_DELAY};
 use crate::fabric::{GpuEndpoint, Hgx, HgxFabric, GPU_COUNT, GPU_LINKS, QM3_PORTS};
 use crate::gpu::Model;
 
@@ -155,7 +156,11 @@ impl Qm3Subnet {
             };
             let gpu = &mut self.gpus[index];
             let request_id = u64::from_le_bytes(inband[2..10].try_into().unwrap());
-            if gpu.sent_probe == Some(request_id) {
+            let now = Instant::now();
+            if gpu
+                .sent_probe
+                .is_some_and(|(sent_id, retry_at)| sent_id == request_id && now < retry_at)
+            {
                 continue;
             }
             let packet = gpu.probe_mad(request_id, &inband[28..], pkey);
@@ -163,7 +168,7 @@ impl Qm3Subnet {
                 break;
             }
             log::debug!("CX7 delivered Blackwell fabric probe from PLID {lid:#06x}");
-            gpu.sent_probe = Some(request_id);
+            gpu.sent_probe = Some((request_id, now + PROBE_RETRY_DELAY));
         }
         Ok(())
     }
@@ -280,7 +285,7 @@ struct GpuNode {
     ports: [Port; GPU_LINKS],
     anycast_lids: [u32; ANYCAST_LID_ENTRIES],
     anycast_lid_top: u8,
-    sent_probe: Option<u64>,
+    sent_probe: Option<(u64, Instant)>,
     partition: Option<u16>,
     remap: BTreeMap<(u8, u16), [u8; 10]>,
 }
@@ -374,7 +379,7 @@ impl GpuNode {
         let wide = |offset| u64::from_be_bytes(payload[offset..offset + 8].try_into().unwrap());
         let request_id = wide(0x18);
         let status = word(8);
-        if self.sent_probe != Some(request_id) || wide(0x10) != self.guid {
+        if self.sent_probe.map(|(id, _)| id) != Some(request_id) || wide(0x10) != self.guid {
             return false;
         }
         let lids = self.anycast_lid().and_then(|alid| {

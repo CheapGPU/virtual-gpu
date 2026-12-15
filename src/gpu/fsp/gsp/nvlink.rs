@@ -43,10 +43,19 @@ const CONNECTION_LINK: usize = 16;
 const CONNECTION_ACTIVE: usize = 39;
 const CLOCK_INFO_HEADER_SIZE: usize = 32;
 const CLOCK_INFO_LINK_SIZE: usize = 56;
+const R620_CLOCK_INFO_HEADER_SIZE: usize = 48;
+const R620_CLOCK_INFO_LINK_SIZE: usize = 60;
+const R620_PORT_EVENTS_SIZE: usize = 2080;
+const R620_LINK_MASK_SIZE: usize = 24;
+const R620_LINK_MASK_WORDS: u8 = 2;
+const R620_DEVICE_INFO_SIZE: usize = 2136;
+const R620_PRE_SETUP_PEER_SIZE: usize = 40;
+const R620_POST_TOPOLOGY_SIZE: usize = 32;
 // CPU-RM copies the GSP link state to ctrl2080nvlink.h's public status.
 const LINK_STATE_INIT: u32 = 0;
 const LINK_STATE_ACTIVE: u32 = 3;
 const ABI_MAX_LINKS: usize = 64;
+const R620_ABI_MAX_LINKS: usize = 128;
 const ABI_MAX_GPU_INSTANCES: usize = 32;
 const PEER_ID_MASK: u32 = 0xff;
 const NV_WARN_NOTHING_TO_DO: u32 = 0x0001_0006;
@@ -69,32 +78,42 @@ impl LinkState {
     }
 }
 
-pub(super) fn size(command: u32) -> Option<usize> {
+pub(super) fn size(command: u32, r620: bool) -> Option<usize> {
     match command {
         GET_MODULE_INFO | GET_POWER_STATE | ENABLE_NVLINK_PEER => Some(8),
         ALI_ENABLED => Some(1),
+        GET_PORT_EVENTS if r620 => Some(R620_PORT_EVENTS_SIZE),
         GET_PORT_EVENTS => Some(24 + 64 * 24),
+        PRE_SETUP_NVLINK_PEER if r620 => Some(R620_PRE_SETUP_PEER_SIZE),
         PRE_SETUP_NVLINK_PEER => Some(24),
         CORE_CALLBACK => Some(64),
         UPDATE_LINK_CONNECTION => Some(40),
+        POST_TOPOLOGY_LINKS if r620 => Some(R620_POST_TOPOLOGY_SIZE),
         POST_TOPOLOGY_LINKS => Some(8),
         REMOTE_LOCAL_SID => Some(32),
         ACTIVE_LINKS_PER_IOCTRL
         | TOTAL_LINKS_PER_IOCTRL
         | POST_SETUP_NVLINK_PEER
         | GET_MAX_HSHUBS_PER_SHIM => Some(4),
+        ARE_LINKS_TRAINED if r620 => Some(160),
         ARE_LINKS_TRAINED => Some(72),
         PROGRAM_LINK_SPEED => Some(12),
         PROGRAM_BUFFER_READY | UPDATE_PEER_LINK_MASK => Some(16),
         UPDATE_CONFIG => Some(1),
+        GET_DEVICE_INFO if r620 => Some(R620_DEVICE_INFO_SIZE),
         GET_DEVICE_INFO => Some(1056),
         GET_IOCTRL_INFO => Some(32),
+        GET_RX_LINK_MASK if r620 => Some(536),
         GET_RX_LINK_MASK => Some(264),
         GET_HSHUB_IDS_FOR_LINKS => Some(36),
+        GET_LINK_AND_CLOCK_INFO if r620 => {
+            Some(R620_CLOCK_INFO_HEADER_SIZE + R620_ABI_MAX_LINKS * R620_CLOCK_INFO_LINK_SIZE)
+        }
         GET_LINK_AND_CLOCK_INFO => {
             Some(CLOCK_INFO_HEADER_SIZE + ABI_MAX_LINKS * CLOCK_INFO_LINK_SIZE)
         }
         REMOVE_MAPPINGS | GET_NVLE_LIDS => Some(12),
+        SYNC_LINK_MASKS if r620 => Some(224),
         SYNC_LINK_MASKS => Some(176),
         ENABLE_LINKS | REPLAY_SUPPRESSED_ERRORS => Some(0),
         PROCESS_DISABLED_LINKS => Some(32),
@@ -121,13 +140,25 @@ pub(super) fn status(
             NV_ERR_INVALID_ARGUMENT
         }
         POST_SETUP_NVLINK_PEER if word(request, 0) & !PEER_ID_MASK != 0 => NV_ERR_INVALID_ARGUMENT,
-        PRE_SETUP_NVLINK_PEER if word(request, 0) >= 8 || request[16] > 1 || request[17] > 1 => {
-            NV_ERR_INVALID_ARGUMENT
-        }
-        PRE_SETUP_NVLINK_PEER if request[16] != 0 || request[17] == 0 => NV_ERR_NOT_SUPPORTED,
         PRE_SETUP_NVLINK_PEER => {
-            let peer_id = 1 << word(request, 0);
-            let links = double_word(request, 8);
+            let peer_index = word(request, 0);
+            let (links, flags) = if request.len() == R620_PRE_SETUP_PEER_SIZE {
+                if !(1..=R620_LINK_MASK_WORDS).contains(&request[8])
+                    || double_word(request, 24) != 0
+                {
+                    return NV_ERR_INVALID_ARGUMENT;
+                }
+                (double_word(request, 16), &request[32..34])
+            } else {
+                (double_word(request, 8), &request[16..18])
+            };
+            if peer_index >= 8 || flags.iter().any(|&flag| flag > 1) {
+                return NV_ERR_INVALID_ARGUMENT;
+            }
+            if flags != [0, 1] {
+                return NV_ERR_NOT_SUPPORTED;
+            }
+            let peer_id = 1 << peer_index;
             if state.peer_ids & peer_id != 0
                 && links != 0
                 && links & !u64::from(gpu.trained_links()) == 0
@@ -158,7 +189,16 @@ pub(super) fn status(
         {
             NV_ERR_INVALID_ARGUMENT
         }
-        GET_LINK_AND_CLOCK_INFO if request[8] > 1 || request[28] > 1 => NV_ERR_INVALID_ARGUMENT,
+        GET_LINK_AND_CLOCK_INFO => {
+            let r620 = request.len() == size(command, true).unwrap();
+            let mask_words = if r620 { R620_LINK_MASK_WORDS } else { 1 };
+            let instant = if r620 { 44 } else { 28 };
+            if request[8] > mask_words || request[instant] > 1 {
+                NV_ERR_INVALID_ARGUMENT
+            } else {
+                NV_OK
+            }
+        }
         UPDATE_PEER_LINK_MASK
             if word(request, 0) as usize >= ABI_MAX_GPU_INSTANCES
                 || double_word(request, 8) & !u64::from(GPU_LINK_MASK) != 0 =>
@@ -256,9 +296,15 @@ pub(super) fn encode(
         POST_TOPOLOGY_LINKS => {
             let enabled = word(request, 0);
             put_word(response, 0, enabled);
+            let initialized_mask = if response.len() == R620_POST_TOPOLOGY_SIZE {
+                response[8] = R620_LINK_MASK_WORDS;
+                16
+            } else {
+                4
+            };
             put_word(
                 response,
-                4,
+                initialized_mask,
                 enabled & gpu.trained_links() & state.connection_reports,
             );
         }
@@ -276,6 +322,9 @@ pub(super) fn encode(
             // The fixture does not emit port fault or hotplug events.
             response[..8].copy_from_slice(&request[..8]);
             response[8..16].copy_from_slice(&request[..8]);
+            if response.len() == R620_PORT_EVENTS_SIZE {
+                response[2076..2080].copy_from_slice(&request[2076..2080]);
+            }
         }
         ACTIVE_LINKS_PER_IOCTRL | TOTAL_LINKS_PER_IOCTRL => {
             put_word(response, 0, LINKS_PER_IOCTRL as u32);
@@ -308,9 +357,17 @@ pub(super) fn encode(
             put_word(response, 8, 0);
         }
         ARE_LINKS_TRAINED => {
-            response[..5].copy_from_slice(&request[..5]);
-            let links = gpu.trained_links() & word(request, 0);
-            for (link, is_active) in response[5..5 + GPU_LINKS].iter_mut().enumerate() {
+            let (active_offset, mask) = if response.len() == 160 {
+                (R620_LINK_MASK_SIZE + 1, word(request, 8))
+            } else {
+                (5, word(request, 0))
+            };
+            response[..active_offset].copy_from_slice(&request[..active_offset]);
+            let links = gpu.trained_links() & mask;
+            for (link, is_active) in response[active_offset..active_offset + GPU_LINKS]
+                .iter_mut()
+                .enumerate()
+            {
                 *is_active = u8::from(links & (1 << link) != 0);
             }
         }
@@ -318,10 +375,21 @@ pub(super) fn encode(
             put_word(response, 0, (1 << IOCTRL_COUNT) - 1);
             response[4] = IOCTRL_COUNT as u8;
             put_word(response, 8, IOCTRL_COUNT as u32);
-            put_word(response, 16, GPU_LINK_MASK);
-            put_word(response, 24, gpu.nvlink_version());
-            put_word(response, 28, GPU_LINKS as u32);
-            for (link, record) in response[32..]
+            let link_info = if response.len() == R620_DEVICE_INFO_SIZE {
+                response[16] = R620_LINK_MASK_WORDS;
+                put_word(response, 24, GPU_LINK_MASK);
+                put_word(response, 40, gpu.nvlink_version());
+                put_word(response, 44, GPU_LINKS as u32);
+                put_word(response, 48, LINKS_PER_IOCTRL as u32);
+                response[56] = R620_LINK_MASK_WORDS;
+                88
+            } else {
+                put_word(response, 16, GPU_LINK_MASK);
+                put_word(response, 24, gpu.nvlink_version());
+                put_word(response, 28, GPU_LINKS as u32);
+                32
+            };
+            for (link, record) in response[link_info..]
                 .chunks_exact_mut(16)
                 .take(GPU_LINKS)
                 .enumerate()
@@ -341,6 +409,20 @@ pub(super) fn encode(
             put_word(response, 8, (1 << LINKS_PER_IOCTRL) - 1);
             put_word(response, 12, ioctrl * LINKS_PER_IOCTRL as u32);
             put_word(response, 24, gpu.nvlink_version());
+        }
+        SYNC_LINK_MASKS if response.len() == 224 => {
+            // R620 carries two u64 words per mask and places the legacy initialized
+            // link mask after the new initializedLinks field.
+            response[..128].copy_from_slice(&request[..128]);
+            let links = gpu.trained_links();
+            put_word(response, 128, state.disabled);
+            put_word(response, 144, state.disabled);
+            put_word(response, 200, links);
+            put_word(response, 216, links);
+            for offset in [136, 168, 192] {
+                response[offset] = 2;
+            }
+            response[220] = 1;
         }
         SYNC_LINK_MASKS => {
             // Preserve the input fields through bridgedLinkMasks.
@@ -371,8 +453,15 @@ pub(super) fn encode(
         REPLAY_SUPPRESSED_ERRORS => {}
         GET_RX_LINK_MASK => {
             let links = gpu.trained_links();
-            put_word(response, 0, links);
-            for (link, lane_status) in response[8..]
+            let lane_offset = if response.len() == 536 {
+                response[0] = R620_LINK_MASK_WORDS;
+                put_word(response, 8, links);
+                R620_LINK_MASK_SIZE
+            } else {
+                put_word(response, 0, links);
+                8
+            };
+            for (link, lane_status) in response[lane_offset..]
                 .chunks_exact_mut(4)
                 .take(GPU_LINKS)
                 .enumerate()
@@ -388,12 +477,17 @@ pub(super) fn encode(
         }
         GET_MAX_HSHUBS_PER_SHIM => put_word(response, 0, 1),
         GET_LINK_AND_CLOCK_INFO => {
-            response[..24].copy_from_slice(&request[..24]);
-            response[28] = request[28];
-            let links = word(request, if request[8] == 1 { 16 } else { 0 });
+            let (header, record_size, enabled) = if response.len() == size(command, true).unwrap() {
+                (R620_CLOCK_INFO_HEADER_SIZE, R620_CLOCK_INFO_LINK_SIZE, 32)
+            } else {
+                (CLOCK_INFO_HEADER_SIZE, CLOCK_INFO_LINK_SIZE, 24)
+            };
+            response[..enabled].copy_from_slice(&request[..enabled]);
+            response[header - 4] = request[header - 4];
+            let links = word(request, if request[8] != 0 { 16 } else { 0 });
             let trained = gpu.trained_links();
-            for (link, record) in response[CLOCK_INFO_HEADER_SIZE..]
-                .chunks_exact_mut(CLOCK_INFO_LINK_SIZE)
+            for (link, record) in response[header..]
+                .chunks_exact_mut(record_size)
                 .take(GPU_LINKS)
                 .enumerate()
             {
@@ -438,7 +532,7 @@ mod tests {
         let switch = fabric.switch(1);
         gpu.enable_links(1);
 
-        let size = size(GET_LINK_AND_CLOCK_INFO).unwrap();
+        let size = size(GET_LINK_AND_CLOCK_INFO, false).unwrap();
         let mut request = vec![0; size];
         put_word(&mut request, 0, 1);
         request[28] = 1;

@@ -114,7 +114,7 @@ fn register_directory(guest: &mut RubinGuest, vaspace: u32) {
 }
 
 fn copy_channel_params(notifier: u64) -> Vec<u8> {
-    let mut params = vec![0; copy_channel::params_size(Model::Gr100)];
+    let mut params = vec![0; copy_channel::params_size(true)];
     params[8..16].copy_from_slice(&0x1000u64.to_le_bytes()); // GPFIFO virtual address.
     put_word(&mut params, 16, 2);
     put_word(&mut params, 20, 1 << 21); // Fixed USERD page and index.

@@ -134,13 +134,13 @@ struct Queues {
 }
 
 impl Queues {
-    fn read(args: &[u8], dma: &DmaMappings, model: Model) -> io::Result<Self> {
+    fn read(args: &[u8], dma: &DmaMappings) -> io::Result<Self> {
         // Boot and queue wire layouts from the corresponding driver's gspifpub.h
         // and gsp_init_args.h. Both carry a LibOS system-memory RMARGS entry.
-        let rubin = model == Model::Gr100;
-        let (boot, target, libos_address, rm_init_args_size) = if rubin {
+        let msgq_v2 = args.len() == 256;
+        let (boot, target, libos_address, rm_init_args_size) = if msgq_v2 {
             if args.len() != 256 || &args[..4] != b"FMC " {
-                return Err(invalid("Invalid GR100 FMC boot arguments"));
+                return Err(invalid("Invalid R620 FMC boot arguments"));
             }
             (92, 128, 136, 200)
         } else {
@@ -176,12 +176,12 @@ impl Queues {
         // MESSAGE_QUEUE_INIT_ARGUMENTS and bInPMTransition from gsp_init_args.h.
         let mut queue_args = vec![0; rm_init_args_size];
         dma.read_exact(double_word(rm_args, 8), &mut queue_args)?;
-        let (table, count, command, status) = if rubin {
+        let (table, count, command, status) = if msgq_v2 {
             if &queue_args[..4] != b"GSP "
                 || double_word(&queue_args, 8) & 1 != 0
                 || double_word(&queue_args, 16) & 1 != 0
             {
-                return Err(invalid("Invalid GR100 cold boot queue arguments"));
+                return Err(invalid("Invalid R620 cold boot queue arguments"));
             }
             (
                 double_word(&queue_args, 24),
@@ -229,7 +229,7 @@ impl Queues {
             pages,
             command_page: command as usize / PAGE,
             status_page: status as usize / PAGE,
-            msgq: rubin.then(msgq::Registers::default),
+            msgq: msgq_v2.then(msgq::Registers::default),
         })
     }
 
@@ -456,7 +456,7 @@ impl Gsp {
         pci_identity: PciIdentity,
         bar2: Bar2,
     ) -> io::Result<Self> {
-        let mut queues = Queues::read(args, dma, model)?;
+        let mut queues = Queues::read(args, dma)?;
         let (consumed_commands, static_info, status_write_index) = if queues.msgq.is_some() {
             msgq::initialize(
                 dma,
@@ -496,7 +496,7 @@ impl Gsp {
             pci_identity,
             bar2,
             root_clients: HashMap::new(),
-            controls: rm_control::State::new(model),
+            controls: rm_control::State::with_wire_layout(model, args.len() == 256),
             command_read_index: consumed_commands,
             command_sequence: 2,
             status_write_index,
@@ -722,7 +722,7 @@ impl Gsp {
                     (rpc.reply(body, result, self.status_sequence), result)
                 }
                 INIT_GSP_TRACE_CRASH_BUFFER => {
-                    let result = rpc.trace_crash_buffer_status(dma, self.model);
+                    let result = rpc.trace_crash_buffer_status(dma, self.queues.msgq.is_some());
                     (rpc.reply(&[], result, self.status_sequence), result)
                 }
                 UPDATE_BAR_PDE => {
@@ -777,7 +777,7 @@ impl Gsp {
                     };
                     response
                 }
-                ALLOC_MEMORY if self.model == Model::Gr100 => rm_alloc::register_memory(
+                ALLOC_MEMORY if self.queues.msgq.is_some() => rm_alloc::register_memory(
                     &rpc,
                     &mut root_client,
                     dma,
@@ -791,6 +791,7 @@ impl Gsp {
                         &self.root_clients,
                         dma,
                         self.model,
+                        self.queues.msgq.is_some(),
                         self.status_sequence,
                     ) else {
                         return Ok(());
@@ -909,7 +910,8 @@ impl Gsp {
             );
             if unload {
                 self.root_clients.clear();
-                self.controls = rm_control::State::new(self.model);
+                self.controls =
+                    rm_control::State::with_wire_layout(self.model, self.queues.msgq.is_some());
                 self.running = false;
                 return Ok(());
             }
@@ -920,7 +922,7 @@ impl Gsp {
     fn service_gmc_command(&mut self, dma: &DmaMappings, packet: msgq::Packet) -> io::Result<()> {
         let request = &packet.payload[..packet.length];
         let (command, body) = msgq::gmc_request(request)?;
-        log::debug!("GR100 GMCAPI command {command:#x}, {} bytes", body.len());
+        log::debug!("GMCAPI command {command:#x}, {} bytes", body.len());
         let next = (self.command_read_index as u32).wrapping_add(packet.pages as u32);
         if command == msgq::GSP_SUSPEND {
             if body.len() != size_of::<u64>() || double_word(body, 0) & !msgq::GSP_UNLOAD_FLAGS != 0
@@ -931,7 +933,7 @@ impl Gsp {
             self.command_read_index = next as usize;
             self.root_clients.clear();
             self.scheduled.clear();
-            self.controls = rm_control::State::new(self.model);
+            self.controls = rm_control::State::with_wire_layout(self.model, true);
             self.running = false;
             return Ok(());
         }
@@ -978,13 +980,19 @@ impl Gsp {
         put_word(&mut event, payload, packet.len() as u32);
         event[payload + 4..payload + 4 + packet.len()].copy_from_slice(packet);
         prepare_status_record(&mut event, length, self.status_sequence);
-        self.status_write_index = self.queues.publish_status(
-            dma,
-            self.status_write_index,
-            self.command_read_index,
-            &event,
-            None,
-        )?;
+        self.status_write_index = if self.queues.msgq.is_some() {
+            let frame = msgq::rpc_frame(&event);
+            self.queues
+                .publish_msgq(dma, self.command_read_index as u32, &frame, None)?
+        } else {
+            self.queues.publish_status(
+                dma,
+                self.status_write_index,
+                self.command_read_index,
+                &event,
+                None,
+            )?
+        };
         self.status_sequence = self.status_sequence.wrapping_add(1);
         self.pending_inband = None;
         log::debug!(
@@ -1057,9 +1065,9 @@ impl Rpc {
         (self.reply(body, status, status_sequence), status)
     }
 
-    fn trace_crash_buffer_status(&self, dma: &DmaMappings, model: Model) -> u32 {
+    fn trace_crash_buffer_status(&self, dma: &DmaMappings, r620: bool) -> u32 {
         let payload = self.payload();
-        let (size, buffers) = if model == Model::Gr100 {
+        let (size, buffers) = if r620 {
             (32, 2)
         } else {
             (TRACE_CRASH_BUFFER_REQUEST_SIZE, 1)
@@ -1720,7 +1728,7 @@ mod tests {
             Some(file.try_clone().unwrap()),
         )
         .unwrap();
-        let mut queues = Queues::read(&args, &dma, Model::RTX_5090).unwrap();
+        let mut queues = Queues::read(&args, &dma).unwrap();
         queues
             .pages
             .extend([BASE + offset, BASE + offset + PAGE as u64]);

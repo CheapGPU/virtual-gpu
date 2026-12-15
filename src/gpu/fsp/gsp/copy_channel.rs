@@ -50,16 +50,16 @@ const ADDRESS_SPACE_SYSTEM: u32 = 1;
 const ADDRESS_SPACE_FB: u32 = 2;
 
 // R620 adds hHandleVASpace and alignment padding before the u64 userdOffset array.
-fn channel_descriptor_shift(model: Model) -> usize {
-    usize::from(model == Model::Gr100) * 8
+fn channel_descriptor_shift(params: &[u8]) -> usize {
+    params.len() - PARAMS_SIZE
 }
 
-pub(super) fn params_size(model: Model) -> usize {
-    PARAMS_SIZE + channel_descriptor_shift(model)
+pub(super) fn params_size(r620: bool) -> usize {
+    PARAMS_SIZE + usize::from(r620) * 8
 }
 
-pub(super) fn engine_type(params: &[u8], model: Model) -> u32 {
-    word(params, 128 + channel_descriptor_shift(model))
+pub(super) fn engine_type(params: &[u8]) -> u32 {
+    word(params, 128 + channel_descriptor_shift(params))
 }
 
 pub(super) fn channel_count(model: Model, runlist: u32) -> u32 {
@@ -72,7 +72,7 @@ pub(super) fn channel_count(model: Model, runlist: u32) -> u32 {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct GpfifoChannel {
     pub(super) handle: u32,
     pub(super) generation: u64,
@@ -99,7 +99,7 @@ impl GpfifoChannel {
         dma: &DmaMappings,
         model: Model,
     ) -> Result<Self, u32> {
-        if engine_type(params, model) != ENGINE_TYPE || word(params, 28) != 0 {
+        if engine_type(params) != ENGINE_TYPE || word(params, 28) != 0 {
             return Err(NV_ERR_NOT_SUPPORTED);
         }
         let mut channel = Self::parse(handle, params, dma, model, RUNLIST_ID)?;
@@ -114,7 +114,7 @@ impl GpfifoChannel {
         model: Model,
         runlist: u32,
     ) -> Result<Self, u32> {
-        let descriptor = 248 + channel_descriptor_shift(model);
+        let descriptor = 248 + channel_descriptor_shift(params);
         let notifier = double_word(params, descriptor);
         if word(params, descriptor + 16) != ADDRESS_SPACE_SYSTEM
             || double_word(params, descriptor + 8) < 2 * NOTIFIER_SIZE
@@ -138,7 +138,7 @@ impl GpfifoChannel {
     ) -> Result<Self, u32> {
         // The stock graphics initialization channel deliberately has no
         // command ring address, subcontext, or error notifier descriptor.
-        let shift = channel_descriptor_shift(model);
+        let shift = channel_descriptor_shift(params);
         if double_word(params, 8) != 0
             || word(params, 24) != 0
             || params[248 + shift..272 + shift]
@@ -183,7 +183,7 @@ impl GpfifoChannel {
         {
             return Err(NV_ERR_INVALID_ARGUMENT);
         }
-        let shift = channel_descriptor_shift(model);
+        let shift = channel_descriptor_shift(params);
         let instance = framebuffer_descriptor(params, 144 + shift, PAGE as u64, model)?;
         let userd = framebuffer_descriptor(params, 168 + shift, USERD_SIZE, model)?;
         if !instance.is_multiple_of(PAGE as u64) || !userd.is_multiple_of(USERD_SIZE) {
@@ -210,7 +210,7 @@ impl GpfifoChannel {
         })
     }
 
-    pub(super) fn token(self) -> u32 {
+    pub(super) fn token(&self) -> u32 {
         // GB100 and GB110 use the GB100 kernel HAL token format.
         // GB202 and GR100 set the runlist-doorbell enable bit.
         let esched = u32::from(matches!(self.model, Model::Gb202(_) | Model::Gr100)) << 30;
@@ -331,7 +331,13 @@ impl GpfifoChannel {
             }
             if let Some(command) = push.commands.next() {
                 *budget -= 1;
-                push.compute = command.execute(bar2, directory, dma, self.model)?;
+                match &command {
+                    CopyCommand::ScheduleQmd(address) => push.scheduled_by_pcas.push(*address),
+                    CopyCommand::DecrementQmdDependency(_) => (),
+                    _ => push.scheduled_by_pcas.clear(),
+                }
+                push.compute =
+                    command.execute(bar2, directory, dma, self.model, &push.scheduled_by_pcas)?;
             } else {
                 let next = (self.get + 1) & (self.entries - 1);
                 bar2.write_framebuffer(self.userd + USERD_GP_GET, &next.to_le_bytes())?;
@@ -341,7 +347,7 @@ impl GpfifoChannel {
                     self.id,
                     self.get
                 );
-                self.copy = push.state;
+                std::mem::swap(&mut self.copy, &mut push.state);
                 self.get = next;
                 *work = None;
             }
@@ -361,7 +367,7 @@ impl GpfifoChannel {
         let low = word(&entry, 0);
         let high = word(&entry, 4);
         let bytes = ((high >> 10) as usize & GP_ENTRY_LENGTH_MASK) * size_of::<u32>();
-        let mut state = self.copy;
+        let mut state = self.copy.clone();
         if bytes == 0 {
             // clc96f.h defines NOP and SET_PB_SEGMENT_EXTENDED_BASE control entries.
             match high {
@@ -373,6 +379,7 @@ impl GpfifoChannel {
                 state,
                 commands: Vec::new().into_iter(),
                 compute: None,
+                scheduled_by_pcas: Vec::new(),
             });
         }
         // A subroutine entry also supplies a bounded fetch address and length.
@@ -404,6 +411,7 @@ impl GpfifoChannel {
             state,
             commands: commands.into_iter(),
             compute: None,
+            scheduled_by_pcas: Vec::new(),
         })
     }
 }
@@ -412,6 +420,8 @@ pub(super) struct PushWork {
     state: CopyState,
     commands: std::vec::IntoIter<CopyCommand>,
     compute: Option<Execution>,
+    // A group is confined to consecutive PCAS commands in this pushbuffer.
+    scheduled_by_pcas: Vec<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -446,7 +456,7 @@ impl Semaphore {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct CopyState {
     subchannels: [u16; 8],
     source: u64,
@@ -558,7 +568,8 @@ impl CopyState {
                 CopyCommand::InlineQmd { .. } => QMD_BYTES as u64,
                 CopyCommand::Acquire(_)
                 | CopyCommand::Release { .. }
-                | CopyCommand::ScheduleQmd(_) => 0,
+                | CopyCommand::ScheduleQmd(_)
+                | CopyCommand::DecrementQmdDependency(_) => 0,
             })
             .sum();
         if length > MAX_COPY_BYTES_PER_PUSHBUFFER as u64 {
@@ -839,7 +850,7 @@ struct TexturePool {
 }
 
 // The channel retains the compute initialization state sent by libcuda.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ComputeState {
     shared_memory_window: u64,
     pcas_qmd: u64,
@@ -966,9 +977,16 @@ impl ComputeState {
             }
             0x02a4 => self.shared_memory_window = set_low(self.shared_memory_window, value),
             0x02b4 => self.pcas_qmd = u64::from(value) << 8,
-            0x02c0 if matches!(value, 2 | 0x0a) && self.pcas_qmd != 0 => {
+            // SEND_SIGNALING_PCAS2_B. The software scheduler reads the QMD
+            // from coherent memory, so invalidate, prefetch and copy need no
+            // separate cache operation before scheduling.
+            0x02c0 if matches!(value, 0x02 | 0x03 | 0x0a) && self.pcas_qmd != 0 => {
                 commands.push(CopyCommand::ScheduleQmd(self.pcas_qmd));
             }
+            0x02c0 if value == 0x07 && self.pcas_qmd != 0 => {
+                commands.push(CopyCommand::DecrementQmdDependency(self.pcas_qmd));
+            }
+            0x02c0 if value == 0x08 && self.pcas_qmd != 0 => {} // PREFETCH only.
             0x02e4 if value <= 0xff => {
                 self.shader_local_memory_size = set_high(self.shader_local_memory_size, value);
             }
@@ -1061,6 +1079,7 @@ fn set_high(address: u64, value: u32) -> u64 {
 enum CopyCommand {
     Acquire(Semaphore),
     ScheduleQmd(u64),
+    DecrementQmdDependency(u64),
     Clear {
         offset: u64,
         length: usize,
@@ -1101,7 +1120,7 @@ impl CopyCommand {
         model: Model,
     ) -> io::Result<()> {
         match *self {
-            Self::ScheduleQmd(address) => {
+            Self::ScheduleQmd(address) | Self::DecrementQmdDependency(address) => {
                 bar2.check_virtual_read(directory, address, QMD_BYTES, dma)
             }
             Self::Acquire(semaphore) => {
@@ -1159,10 +1178,14 @@ impl CopyCommand {
         directory: VirtualDirectory,
         dma: &DmaMappings,
         model: Model,
+        scheduled_by_pcas: &[u64],
     ) -> io::Result<Option<Execution>> {
         match self {
             Self::Acquire(_) => Ok(()),
             Self::ScheduleQmd(address) => return Ok(Some(Execution::scheduled(address))),
+            Self::DecrementQmdDependency(address) => {
+                return Ok(Some(Execution::decrementing(address, scheduled_by_pcas)));
+            }
             Self::InlineQmd { destination, bytes } => {
                 return Execution::inline(bar2, directory, dma, destination, &bytes, model)
                     .map(Some);
@@ -1598,6 +1621,84 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalidate_copy_schedule_submits_the_selected_qmd() {
+        let mut compute = ComputeState::default();
+        let mut commands = Vec::new();
+        assert!(compute.method(0x02c0, 0x03, &mut commands).is_err());
+        compute.method(0x02b4, 0x1234, &mut commands).unwrap();
+        compute.method(0x02c0, 0x03, &mut commands).unwrap();
+        assert!(matches!(
+            commands.as_slice(),
+            [CopyCommand::ScheduleQmd(0x123400)]
+        ));
+    }
+
+    #[test]
+    fn prefetch_does_not_schedule_a_qmd() {
+        let mut compute = ComputeState::default();
+        let mut commands = Vec::new();
+        assert!(compute.method(0x02c0, 0x08, &mut commands).is_err());
+        compute.method(0x02b4, 0x1234, &mut commands).unwrap();
+        compute.method(0x02c0, 0x08, &mut commands).unwrap();
+        assert!(commands.is_empty());
+    }
+
+    #[test]
+    fn pcas_decrement_completes_the_selected_qmd_in_a_large_pending_queue() {
+        let backing = 0x20_0000;
+        let first_qmd = 0x3000;
+        let qmd_address = first_qmd + 63 * 0x200;
+        let semaphore = 0xc000;
+        let model = Model::Gb110;
+        let file = File::from(memfd_create("pcas-decrement", MemfdFlags::CLOEXEC).unwrap());
+        file.set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE).unwrap();
+        let bar = Bar2::new(file, model);
+        let dma = DmaMappings::default();
+        let directory = VirtualDirectory::new(0x1000, false, 21);
+        bar.write_framebuffer(0x1000, &(backing | 1u64).to_le_bytes())
+            .unwrap();
+
+        let mut qmd = [0; QMD_BYTES];
+        put_word(&mut qmd, 0, (1 << 23) | 2); // Null grid with two dependencies.
+        put_word(&mut qmd, 40, 3); // Release a single word.
+        qmd[72] = 0x41;
+        put_word(&mut qmd, 80, semaphore);
+        put_word(&mut qmd, 88, 42);
+
+        let mut queue = ComputeQueue::default();
+        for address in (first_qmd..=qmd_address).step_by(0x200) {
+            bar.write_framebuffer(backing + address, &qmd).unwrap();
+            assert!(Execution::scheduled(address)
+                .step(&bar, directory, &dma, model, &mut queue, &mut 32)
+                .unwrap());
+        }
+        bar.write_framebuffer(backing + qmd_address, &[0; QMD_BYTES])
+            .unwrap();
+
+        let mut compute = ComputeState::default();
+        let mut commands = Vec::new();
+        compute
+            .method(0x02b4, (qmd_address >> 8) as u32, &mut commands)
+            .unwrap();
+        for expected in [0, 42] {
+            compute.method(0x02c0, 0x07, &mut commands).unwrap();
+            let command = commands.pop().unwrap();
+            command.validate(&bar, directory, &dma, model).unwrap();
+            let mut execution = command
+                .execute(&bar, directory, &dma, model, &[])
+                .unwrap()
+                .unwrap();
+            assert!(execution
+                .step(&bar, directory, &dma, model, &mut queue, &mut 32)
+                .unwrap());
+            let mut value = [0; 4];
+            bar.read_framebuffer(backing + u64::from(semaphore), &mut value)
+                .unwrap();
+            assert_eq!(u32::from_le_bytes(value), expected);
+        }
+    }
+
+    #[test]
     fn clears_only_the_requested_bytes_before_reporting_completion() {
         for model in [Model::RTX_5090, Model::H100_SXM, Model::Gb100, Model::Gb110] {
             check_scrub(model);
@@ -1758,7 +1859,7 @@ mod tests {
                     command.validate(&bar2, directory, &dma, model)?;
                 }
                 for command in commands {
-                    command.execute(&bar2, directory, &dma, model)?;
+                    command.execute(&bar2, directory, &dma, model, &[])?;
                 }
                 Ok(())
             };
@@ -2027,7 +2128,7 @@ mod tests {
         for command in commands {
             command.validate(&bar2, directory, &dma, model).unwrap();
             command
-                .execute(&bar2, directory, &dma, Model::Gb110)
+                .execute(&bar2, directory, &dma, Model::Gb110, &[])
                 .unwrap();
         }
         let mut output = [0; 9];
