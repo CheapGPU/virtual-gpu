@@ -1156,6 +1156,8 @@ mod tests {
     mod queue;
     mod uvm_directory;
 
+    pub(super) mod clock_controls;
+
     use std::fs::File;
     use std::os::unix::fs::FileExt;
 

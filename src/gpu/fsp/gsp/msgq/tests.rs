@@ -222,6 +222,21 @@ fn gr100_init_preserves_system_info_until_the_guest_provides_enough_reply_space(
 }
 
 #[test]
+fn gr100_clock_controls_validate_domains_and_boost() {
+    let mut guest = RubinGuest::boot();
+
+    crate::gpu::fsp::gsp::tests::clock_controls::verify_clock_controls(|function, body| {
+        let sequence = guest.gsp.read(COMMAND_QUEUE_TAIL).unwrap();
+        let reply = guest.submit_with_reply(&rpc_record(function, sequence, body));
+        assert_eq!(reply.kind, RM_RPC);
+        assert_eq!(word(&reply.payload, 12), function);
+        assert_eq!(word(&reply.payload, 16), NV_OK);
+        assert_eq!(word(&reply.payload, RPC_SEQUENCE - RPC_OFFSET), sequence);
+        reply.payload[RPC_HEADER_SIZE..reply.length].to_vec()
+    });
+}
+
+#[test]
 fn gr100_suspend_consumes_the_command_and_stops_servicing_the_ring() {
     let mut guest = RubinGuest::boot();
     let init = gmc_record(GSP_INIT, 1, PAGE as u32, &[]);
