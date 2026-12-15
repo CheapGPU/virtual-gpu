@@ -271,7 +271,7 @@ impl Qm3Subnet {
                     == (CHASSIS_INFO, 0, false) =>
             {
                 let serial = match self.board.layout {
-                    Hgx::H100 => unreachable!("HGX H100 has no QM3 subnet"),
+                    Hgx::H100 | Hgx::H200 => unreachable!("Hopper HGX has no QM3 subnet"),
                     Hgx::B200 => b"VIRTUALGPU-B200",
                     Hgx::B300 => b"VIRTUALGPU-B300",
                 };

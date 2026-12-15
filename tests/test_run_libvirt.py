@@ -12,6 +12,9 @@ import unittest
 from argparse import Namespace
 from unittest.mock import patch
 
+import acceptance_matrix
+from cuda_compatibility_cases import cases as compatibility_cases
+
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("run_libvirt", ROOT / "tests/run-libvirt.py")
@@ -66,6 +69,8 @@ class TestActionInputs(unittest.TestCase):
         for inputs in (
             {"model": "hgx-h100", "nccl-ranks": "8"},
             {"model": "hgx-h100", "nccl-ranks": "8", "driver-branch": "580"},
+            {"model": "hgx-h200", "nccl-ranks": "4", "driver-branch": "620"},
+            {"model": "hgx-h200", "nccl-ranks": "8", "driver-branch": "580"},
             {"profile": "vfio-passthrough", "model": "gb202", "driver-branch": "580"},
             {"profile": "driver-and-vfio", "model": "gb202", "driver-branch": "580"},
             {"profile": "vfio-passthrough", "model": "pci", "vendor-id": "1002",
@@ -251,20 +256,89 @@ class TestGb202Acceptance(unittest.TestCase):
 
 
 class TestCudaCompatibilitySummary(unittest.TestCase):
-    def test_reports_each_case_and_rejects_incomplete_or_nonpassing_results(self):
-        case = "[   10.0] cloud-init[20]: CUDA_COMPAT_RESULT\tptx\taddc_cc_u32\t{}\t3.1\r\n"
-        completion = "CUDA_COMPAT_COMPLETE\tpass={}\tfail=0\tskip={}\ttimeout=0\terror=0\r\n"
-        for transcript, passed, message in (
-            (case.format("pass") + completion.format(1, 0), True, "Completed all cases."),
-            (case.format("skip") + completion.format(0, 1), False, "| `addc_cc_u32` | skip |"),
-            (case.format("pass") + completion.format(2, 0), False, "did not complete the suite"),
+    def test_requires_the_exact_case_roster_and_passing_results(self):
+        def transcript(cases, *, failed=None, omit_footer=False):
+            lines = []
+            for family, name in cases:
+                status = "skip" if name == failed else "pass"
+                lines.append(f"CUDA_COMPAT_RESULT\t{family}\t{name}\t{status}\t3.1")
+            if not omit_footer:
+                skips = int(failed is not None)
+                lines.append(f"CUDA_COMPAT_COMPLETE\tpass={len(cases) - skips}\tfail=0"
+                             f"\tskip={skips}\ttimeout=0\terror=0")
+            return "\r\n".join(lines) + "\r\n"
+
+        required = [(family, name) for family, name, _ in compatibility_cases()]
+        first_name = required[0][1]
+        for name, log, passed, message in (
+            ("complete", transcript(required), True, "Completed all cases."),
+            ("skip", transcript(required, failed=first_name), False, "| skip |"),
+            ("missing", transcript(required[1:]), False, f"driver/{first_name}"),
+            ("substituted", transcript([("driver", "unrelated"), *required[1:]]),
+             False, "Unexpected cases"),
+            ("missing footer", transcript(required, omit_footer=True), False, "did not complete the suite"),
         ):
-            with self.subTest(transcript=transcript), tempfile.TemporaryDirectory() as tmp:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
                 console = pathlib.Path(tmp) / "guest.log"
-                console.write_bytes(transcript.encode())
+                console.write_bytes(log.encode())
                 with patch.object(runner, "publish_summary") as summary:
                     self.assertEqual(runner.report_cuda_compatibility(console, "gh100"), passed)
                 self.assertIn(message, summary.call_args.args[0])
+
+    def test_standalone_cuda_accepts_the_h100_pcie_result_marker(self):
+        log = (
+            "[ 44.227617] cloud-init[210]: CUDA_H100PCIe_VECTOR_ADD_READY\n"
+            "[ 44.290990] cloud-init[210]: CUDA_DTO_D_VERIFIED_BYTES=65536\n"
+            "[ 44.347493] cloud-init[210]: CUDA_DTO_D_VERIFIED_BYTES=65532\n"
+        )
+        runner.check_standalone_cuda_results(log)
+        for missing in ("CUDA_H100PCIe_VECTOR_ADD_READY", "CUDA_DTO_D_VERIFIED_BYTES=65532"):
+            with self.subTest(missing=missing), self.assertRaisesRegex(RuntimeError, "guest did not verify CUDA"):
+                runner.check_standalone_cuda_results(log.replace(missing, ""))
+
+    def test_upstream_start_does_not_satisfy_a_required_result(self):
+        selected = ["deviceQuery", "vectorAdd"]
+        log = "UPSTREAM_CUDA_TEST_PASSED=deviceQuery\nUPSTREAM_CUDA_TEST_START=vectorAdd\n"
+        with self.assertRaisesRegex(RuntimeError, "vectorAdd"):
+            runner.check_upstream_results(log, selected)
+        runner.check_upstream_results(log + "UPSTREAM_CUDA_TEST_PASSED=vectorAdd\n", selected)
+
+
+class TestAcceptanceMatrix(unittest.TestCase):
+    def test_required_scenarios_account_for_model_profile_driver_and_rank(self):
+        required = list(acceptance_matrix.required_scenarios())
+        nested = acceptance_matrix.scenario("gb202", "580", "vfio-passthrough")
+        hgx = acceptance_matrix.scenario("hgx-b300", "620", ranks=8)
+        self.assertIn(nested, required)
+        self.assertIn(hgx, required)
+        for branch in ("580", "620"):
+            for ranks in (2, 4, 8):
+                self.assertIn(acceptance_matrix.scenario("hgx-h200", branch, ranks=ranks), required)
+            self.assertIn(
+                acceptance_matrix.scenario("hgx-h200", branch, ranks=2, upstream=("all_reduce_perf",)),
+                required,
+            )
+        self.assertIn(acceptance_matrix.scenario("gr100", "620", compatibility=True), required)
+        self.assertFalse(any(row["model"] == "gr100" and row["driver_branch"] == "580" for row in required))
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = pathlib.Path(tmp)
+            artifact = directory / "acceptance-result-ci"
+            artifact.mkdir()
+            result = artifact / "acceptance.json"
+
+            def verify(rows, revision="candidate"):
+                result.write_text(json.dumps({"revision": revision, "scenarios": rows}))
+                return acceptance_matrix.verify_results(directory, "candidate")
+
+            self.assertEqual(verify(required), len(required))
+            with self.assertRaisesRegex(ValueError, "Missing acceptance:.*vfio-passthrough"):
+                verify([row for row in required if row != nested])
+            with self.assertRaisesRegex(ValueError, "Missing acceptance:.*nccl_ranks"):
+                verify([row for row in required if row != hgx] + [dict(hgx, nccl_ranks=2)])
+            with self.assertRaisesRegex(ValueError, "Unexpected or duplicate acceptance"):
+                verify([*required, nested])
+            with self.assertRaisesRegex(ValueError, "expected results for candidate"):
+                verify(required, revision="older")
 
 
 class TestUpstreamCudaInputs(unittest.TestCase):
@@ -292,6 +366,7 @@ class TestUpstreamCudaInputs(unittest.TestCase):
             ("vectorAdd", "driver", "gr100", 0),
             ("vectorAdd", "driver", "gb202", 0),
             ("all_reduce_perf", "driver", "hgx-h100", 0),
+            ("all_reduce_perf", "driver", "hgx-h200", 0),
             ("all_reduce_perf", "driver", "gb202", 2),
             ("deviceQuery", "vfio-passthrough", "gb202", 2),
             ("device-query", "driver", "gh100", 2),
