@@ -898,6 +898,7 @@ impl Gsp {
                 }
                 if unload {
                     endpoint.enable_links(0);
+                    endpoint.set_traffic_links(None);
                 }
                 if let Some(bw_mode) = self.controls.probe_to_start {
                     if endpoint.start_probe(

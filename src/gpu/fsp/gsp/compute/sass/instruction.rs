@@ -50,6 +50,7 @@ pub(super) enum Instruction {
         axis: u8,
     },
     Move(u8, u8),
+    MovePair(u8, u8),
     MoveUniform(u8, u8),
     MultiplyAdd {
         dst: u8,
@@ -85,10 +86,13 @@ pub(super) enum Instruction {
         carry_in: Option<usize>,
         carry_out: usize,
     },
-    AddWideUniform {
+    AddWide {
         dst: u8,
         left: u8,
-        right: u8,
+        right: ScalarOperand,
+        uniform_right: bool,
+        negate_left: bool,
+        negate_right: bool,
     },
     SubtractUniformPair {
         dst: u8,
@@ -285,6 +289,7 @@ pub(super) enum Instruction {
         combine: u32,
         input: u8,
         extended: Option<u8>,
+        wide: bool,
     },
     MoveImmediate(u8, u32),
     MoveFromUniform(u8, u8),
@@ -339,7 +344,19 @@ pub(super) enum Instruction {
         right: ScalarOperand,
         condition: u8,
     },
+    SelectPair {
+        dst: u8,
+        left: u8,
+        right: u8,
+        condition: u8,
+    },
     PredicatesToRegister(u8, u8, u8),
+    SignedPairMinMax {
+        dst: u8,
+        left: u8,
+        right: u8,
+        selector: u8,
+    },
     IntegerMinMax {
         dst: u8,
         left: u8,
@@ -681,10 +698,38 @@ impl Instruction {
                     carry_out: TRUE_PREDICATE,
                 }
             }
-            0x7c35 if mode == 0x0f8e_0200 && operand < 64 => Self::AddWideUniform {
+            0x7c35 if mode == 0x0f8e_0000 && operand < 64 => Self::AddUniform {
                 dst,
                 left: src,
                 right: operand as u8,
+                negate_right: false,
+                carry_in: None,
+                carry_out: TRUE_PREDICATE,
+            },
+            0x7235 | 0x7835
+                if mode & !0x100 == 0x078e_0200
+                    && (opcode == 0x7835 || operand & !0x8000_00ff == 0) =>
+            {
+                Self::AddWide {
+                    dst,
+                    left: src,
+                    right: if opcode == 0x7835 {
+                        ScalarOperand::Immediate(operand)
+                    } else {
+                        ScalarOperand::Register(operand as u8)
+                    },
+                    uniform_right: false,
+                    negate_left: mode & 0x100 != 0,
+                    negate_right: opcode == 0x7235 && operand & 0x8000_0000 != 0,
+                }
+            }
+            0x7c35 if mode == 0x0f8e_0200 && operand < 64 => Self::AddWide {
+                dst,
+                left: src,
+                right: ScalarOperand::Register(operand as u8),
+                uniform_right: true,
+                negate_left: false,
+                negate_right: false,
             },
             0x7297 if mode == 0x0fff_e1ff && dst < 64 && src < 64 && operand < 64 => {
                 // UIADD3.64 with a negated first source, URZ third source,
@@ -1138,7 +1183,8 @@ impl Instruction {
                     && (opcode != 0x7c0c || operand < 64)
                     && (mode >> 20) & 7 == 7
                     && (mode >> 10) & 3 != 3
-                    && mode & !0x07fe_7ff0 == if opcode == 0x7c0c { 0x0800_0000 } else { 0 } =>
+                    && mode & !0x07ff_7ff0 == if opcode == 0x7c0c { 0x0800_0000 } else { 0 }
+                    && (mode & 0x1_0000 == 0 || (opcode != 0x7c0c && mode & 0x100 == 0)) =>
             {
                 Self::Compare {
                     left: src,
@@ -1155,6 +1201,7 @@ impl Instruction {
                     combine: (mode >> 10) & 3,
                     input: ((mode >> 23) & 15) as u8,
                     extended: (mode & 0x100 != 0).then_some(((mode >> 4) & 15) as u8),
+                    wide: mode & 0x1_0000 != 0,
                 }
             }
             0x728c | 0x788c
@@ -1185,10 +1232,14 @@ impl Instruction {
                     combine: 0,
                     input: TRUE_PREDICATE as u8,
                     extended: None,
+                    wide: false,
                 }
             }
             0x7802 if mode == 0xf00 && src == 0 => Self::MoveImmediate(dst, operand),
             0x7202 if mode == 0xf00 && src == 0 && operand < 256 => Self::Move(dst, operand as u8),
+            0x7202 if mode == 0x1_0f00 && src == 0 && operand < 256 => {
+                Self::MovePair(dst, operand as u8)
+            }
             0x7c02 if mode == 0x0800_0f00 && src == 0 && operand < 64 => {
                 Self::MoveFromUniform(dst, operand as u8)
             }
@@ -1382,6 +1433,21 @@ impl Instruction {
                     left: src,
                     right,
                     condition: ((mode >> 23) & 15) as u8,
+                }
+            }
+            0x7607 if mode & !0x0780_0000 == 0 && operand < 256 => Self::SelectPair {
+                dst,
+                left: src,
+                right: operand as u8,
+                condition: ((mode >> 23) & 15) as u8,
+            },
+            // Rubin IMNMX.S64 with discarded predicate outputs and no second result.
+            0x7217 if mode & !0x0780_0000 == 0x007f_e600 && operand < 256 => {
+                Self::SignedPairMinMax {
+                    dst,
+                    left: src,
+                    right: operand as u8,
+                    selector: ((mode >> 23) & 15) as u8,
                 }
             }
             0x7248 | 0x7848 | 0x7c48

@@ -17,12 +17,12 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from acceptance_matrix import (
-    DRIVER_BRANCHES, DRIVER_MODELS, HGX_MODELS, MIG_MODELS, NCCL_RANKS, NESTED_CUDA_PCI_IDS,
+    DRIVER_BRANCHES, DRIVER_MODELS, FABRIC_MODELS, MIG_MODELS, NCCL_RANKS, NESTED_CUDA_PCI_IDS,
     STANDALONE_GPU_MODELS, UPSTREAM_CUDA_TEST_MODELS, driver_branches,
     scenario as acceptance_scenario,
 )
 from cuda_compatibility_cases import cases as compatibility_cases
-from cuda_peer_cases import HGX_GPU_COUNT, PEER_COPY_LENGTHS, peer_pairs
+from cuda_peer_cases import PEER_COPY_LENGTHS, peer_pairs
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -66,9 +66,12 @@ def start_device(stack, work, gpu_binary, sockets, arguments, stderr=None, env=N
 
 
 def prepare_seed(work, script, arguments, extra_files=(), seed_files=(), *,
-                 name="seed.iso", result_marker="GPU_VFIO_TEST_RESULT", driver_branch="620"):
+                 name="seed.iso", result_marker="GPU_VFIO_TEST_RESULT", driver_branch="620",
+                 guest_env=()):
     script_path = f"/root/{script}"
-    command = shlex.join(["env", f"NVIDIA_DRIVER_BRANCH={driver_branch}", "sh", script_path, *arguments])
+    command = shlex.join([
+        "env", f"NVIDIA_DRIVER_BRANCH={driver_branch}", *guest_env, "sh", script_path, *arguments,
+    ])
     mirror = [{"arches": ["default"], "uri": UBUNTU_ARCHIVE}]
     config = {
         "apt": {
@@ -100,14 +103,16 @@ def prepare_seed(work, script, arguments, extra_files=(), seed_files=(), *,
     )
 
 
-def prepare_disks(work, image, script, arguments, extra_files=(), seed_files=(), *, driver_branch="620"):
+def prepare_disks(work, image, script, arguments, extra_files=(), seed_files=(), *,
+                  driver_branch="620", guest_env=()):
     subprocess.run(
         ["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2",
          "-b", image, "guest.qcow2", "8G"],
         cwd=work,
         check=True,
     )
-    prepare_seed(work, script, arguments, extra_files, seed_files, driver_branch=driver_branch)
+    prepare_seed(work, script, arguments, extra_files, seed_files,
+                 driver_branch=driver_branch, guest_env=guest_env)
 
 
 def qemu_timeout_seconds(*, driver, nested_cuda, extended_nccl, compatibility_suite):
@@ -216,7 +221,7 @@ def run_cx7_pair(work, image, gpu_binary, driver_branch, output, timeout):
 
 def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_cuda_tests=(),
         cuda_compatibility_suite=None, *, driver_branch="620", check_mig=False, output=None):
-    hgx = HGX_MODELS.get(model)
+    fabric = FABRIC_MODELS.get(model)
     nested_cuda = not driver and model in NESTED_CUDA_PCI_IDS
     nvidia_packages = ("nvidia-packages-guest.sh",)
     driver_and_cuda = (*nvidia_packages, "nvidia-cuda-guest.py", "cuda_peer_cases.py")
@@ -240,20 +245,21 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
     # Hosted four- and eight-rank runs reached the 10-minute deadline during
     # communicator initialization. Allow ten more minutes for NCCL and leave
     # the existing time for VM setup and shutdown (#56).
-    extended_nccl = hgx is not None and nccl_ranks > 2
+    extended_nccl = fabric is not None and nccl_ranks > 2
     timeout_seconds = qemu_timeout_seconds(
         driver=driver,
         nested_cuda=nested_cuda,
         extended_nccl=extended_nccl,
         compatibility_suite=cuda_compatibility_suite is not None,
     )
-    if hgx is not None:
+    if fabric is not None:
         extra_files = (*driver_and_cuda, "nccl-packages.sh", "nvidia-nccl-guest.py", "install-nvlsm-guest.sh")
         nccl_seconds = 1200 if extended_nccl else 600
         prepare_disks(
             work, image, "nvidia-fabric-guest.sh",
             [model, str(nccl_ranks), str(nccl_seconds), *upstream_arguments], extra_files,
             seed_files, driver_branch=driver_branch,
+            guest_env=(f"VIRTUAL_GPU_FABRIC_GPU_COUNT={fabric.gpus}",),
         )
     elif model == "cx7-bridge":
         prepare_disks(work, image, "cx7-bridge-guest.sh", [],
@@ -273,15 +279,15 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         prepare_disks(work, image, "libvirt-guest.sh",
                       [*identity, model], seed_files=seed_files)
 
-    # HGX boots eight separate GSP instances in the guest.
-    memory = hgx[1] if hgx else "2048M"
+    # Each GPU in a fabric guest boots a separate GSP instance.
+    memory = fabric.memory if fabric else "2048M"
     if nested_cuda:
         # Leave RAM for the supplier kernel and libvirt while VFIO pins the inner VM's RAM.
         memory = "3072M"
-    cpus = "4" if hgx else "2"
-    # Use wider Linux memset stores when the HGX driver fills GPU page tables
+    cpus = "4" if fabric else "2"
+    # Use wider Linux memset stores when the fabric guest fills GPU page tables
     # through trapped BAR writes. AMD Linux also derives FSRS from FSRM.
-    cpu = "host,fsrm=off,fsrs=off" if hgx else "host"
+    cpu = "host,fsrm=off,fsrs=off" if fabric else "host"
     system_disk = None
     if nested_cuda:
         # SeaBIOS can pick the read-only inner image instead of the supplier disk.
@@ -308,9 +314,9 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         ]
 
     with contextlib.ExitStack() as stack:
-        count = hgx[0] if hgx else 1 if driver else 2
+        count = fabric.gpus + fabric.switches if fabric else 1 if driver else 2
         sockets = [f"card{i}.sock" for i in range(1, count + 1)]
-        if hgx:
+        if fabric:
             device_console = work / "nvlink-copy.log"
             device_stderr = stack.enter_context(device_console.open("w"))
             env = dict(os.environ)
@@ -325,12 +331,12 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
                 stderr=device_stderr, env=env,
             )
         for i, socket in enumerate(sockets, 1):
-            if not hgx:
+            if not fabric:
                 args = [socket, *identity] if model == "pci" else [f"--{model}", socket]
                 start_device(stack, work, gpu_binary, [socket], args, stderr=output, stdout=output)
             bus = f"root{i}"
             qemu += ["-device", f"pcie-root-port,id={bus},chassis={i},slot={i}"]
-            if i == 2 and not driver and not hgx:
+            if i == 2 and not driver and not fabric:
                 # Conventional PCI aliases the card and NIC into the same group.
                 qemu += ["-device", f"pcie-pci-bridge,bus={bus},id=shared"]
                 bus = "shared"
@@ -351,7 +357,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
                 if serial.wait():
                     raise subprocess.CalledProcessError(serial.returncode, serial.args)
         finally:
-            if hgx:
+            if fabric:
                 device_transcript = device_console.read_text(errors="replace")
                 print(device_transcript, end="", flush=True)
         transcript = console.read_text(errors="replace")
@@ -364,8 +370,8 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
             for line in transcript.splitlines()
         ):
             raise RuntimeError("guest did not verify the MIG lifecycle")
-        if hgx:
-            check_cuda_peer_results(transcript, device_transcript, HGX_GPU_COUNT)
+        if fabric:
+            check_cuda_peer_results(transcript, device_transcript, fabric.gpus)
             ranks = re.findall(
                 r"\bNCCL_ALLREDUCE_RANK_(\d+)_ELEMENTS=(\d+)$", transcript, re.MULTILINE,
             )
@@ -537,7 +543,7 @@ def report_failure(console, args, error):
     ]
     if args.model != "pci":
         details.append(f"- NVIDIA driver R{args.driver_branch}")
-    if args.model in HGX_MODELS:
+    if args.model in FABRIC_MODELS:
         details.append(f"- NCCL ranks {args.nccl_ranks or 2}")
     if args.upstream_cuda_test:
         names = ", ".join(f"`{test.name}`" for test in args.upstream_cuda_test)
@@ -720,7 +726,7 @@ def main():
                         help="stock NVIDIA driver branch (default: 620)")
     parser.add_argument(
         "--nccl-ranks", type=int, choices=NCCL_RANKS,
-        help="NCCL ranks for an HGX guest (default: 2)",
+        help="NCCL ranks for a fabric guest (default: 2)",
     )
     parser.add_argument("--upstream-cuda-test", type=pathlib.Path, action="append", default=[],
                         help="path to a built deviceQuery, vectorAdd, or all_reduce_perf (repeatable)")
@@ -741,8 +747,12 @@ def main():
         parser.error(f"the {args.model} model supports the driver profile")
     if args.driver_branch not in driver_branches(args.model):
         parser.error("R580 requires an NVIDIA device or fabric test supported on that branch")
-    if args.nccl_ranks is not None and args.model not in HGX_MODELS:
-        parser.error("--nccl-ranks requires an HGX model")
+    if args.nccl_ranks is not None:
+        fabric = FABRIC_MODELS.get(args.model)
+        if fabric is None:
+            parser.error("--nccl-ranks requires a fabric model")
+        if args.nccl_ranks > fabric.gpus:
+            parser.error(f"the {args.model} model supports at most {fabric.gpus} NCCL ranks")
     if args.model != "pci" and any((args.vendor, args.device, args.class_code)):
         parser.error(f"the {args.model} model supplies its own PCI identity")
     upstream_cuda_tests = args.upstream_cuda_test
