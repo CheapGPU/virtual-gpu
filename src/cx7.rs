@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,13 @@ const FW_REVISION: u32 = 28 | (1 << 16);
 #[derive(Default)]
 pub(crate) struct Cx7 {
     registers: Arc<Mutex<Registers>>,
+    peer: Option<Peer>,
+}
+
+struct Peer {
+    // The peer can close its vfio-user connection while this endpoint remains open.
+    registers: Weak<Mutex<Registers>>,
+    local_first: bool,
 }
 
 struct Registers {
@@ -62,6 +69,22 @@ impl Cx7 {
         device: 0x1021,
         class: 0x020700, // InfiniBand controller.
     };
+
+    pub(crate) fn pair() -> [Self; 2] {
+        let endpoints: [_; 2] = std::array::from_fn(|index| {
+            Arc::new(Mutex::new(Registers {
+                firmware: command::Firmware::data_port(index as u8),
+                ..Registers::default()
+            }))
+        });
+        std::array::from_fn(|index| Self {
+            registers: Arc::clone(&endpoints[index]),
+            peer: Some(Peer {
+                registers: Arc::downgrade(&endpoints[1 - index]),
+                local_first: index == 0,
+            }),
+        })
+    }
 
     pub(crate) fn connect_management(
         &mut self,
@@ -96,7 +119,29 @@ impl Cx7 {
     }
 
     pub(crate) fn write(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
-        self.registers.lock().unwrap().write(offset, data)
+        let peer = self
+            .peer
+            .as_ref()
+            .filter(|_| data.len() == 8)
+            .and_then(|peer| {
+                peer.registers
+                    .upgrade()
+                    .map(|registers| (peer.local_first, registers))
+            });
+        let Some((local_first, peer)) = peer else {
+            return self.registers.lock().unwrap().write(offset, data, None);
+        };
+        // Pair doorbells can run simultaneously on the two vfio-user threads.
+        // Take both locks in endpoint order before any peer DMA or CQ update.
+        if local_first {
+            let mut local = self.registers.lock().unwrap();
+            let mut remote = peer.lock().unwrap();
+            local.write(offset, data, Some(&mut remote))
+        } else {
+            let mut remote = peer.lock().unwrap();
+            let mut local = self.registers.lock().unwrap();
+            local.write(offset, data, Some(&mut remote))
+        }
     }
 
     pub(crate) fn dma_map(
@@ -170,11 +215,11 @@ impl Registers {
         }
     }
 
-    fn write(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+    fn write(&mut self, offset: u64, data: &[u8], peer: Option<&mut Self>) -> io::Result<()> {
         if data.len() == 8 {
             return self
                 .firmware
-                .ring_uar(offset, data, &self.dma, &self.interrupts);
+                .ring_uar(offset, data, &self.dma, &self.interrupts, peer);
         }
         let Ok(bytes) = data.try_into() else {
             return Ok(());

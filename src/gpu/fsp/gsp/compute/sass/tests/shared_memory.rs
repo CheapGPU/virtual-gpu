@@ -56,10 +56,12 @@ fn shared_memory_instructions_preserve_width_and_addressing() {
             }
             memory.write(program, &code).unwrap();
 
-            let mut grid = Grid::new(program, Vec::new(), [1; 3], [2, 1, 1], 96).unwrap();
-            grid.cta.shared.fill(sentinel_byte);
+            let mut grid = Grid::new(program, Vec::new(), [1; 3], [2, 1, 1], 96, [1; 3]).unwrap();
+            grid.ctas[0].shared.fill(sentinel_byte);
             let mut expected_shared = [sentinel_byte; 96];
-            for ((lane, target), registers) in grid.cta.lanes.iter_mut().zip(targets).zip(values) {
+            for ((lane, target), registers) in
+                grid.ctas[0].lanes.iter_mut().zip(targets).zip(values)
+            {
                 lane.registers[2] = (target - store_bias) as u32;
                 lane.registers[3] = (target - load_bias) as u32;
                 lane.registers[4..8].copy_from_slice(&registers);
@@ -73,13 +75,13 @@ fn shared_memory_instructions_preserve_width_and_addressing() {
             // or width cannot hide an incorrect write.
             assert!(!grid.step(&memory, &mut 2).unwrap());
             assert_eq!(
-                grid.cta.shared, expected_shared,
+                grid.ctas[0].shared, expected_shared,
                 "store form {form}, width {width}"
             );
 
             assert!(!grid.step(&memory, &mut 2).unwrap());
             let words = width.div_ceil(size_of::<u32>());
-            for (thread, (lane, stored)) in grid.cta.lanes.iter().zip(values).enumerate() {
+            for (thread, (lane, stored)) in grid.ctas[0].lanes.iter().zip(values).enumerate() {
                 let mut expected = [sentinel_register; 5];
                 expected[..words].copy_from_slice(&stored[..words]);
                 expected[0] &= first_word_mask;

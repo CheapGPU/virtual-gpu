@@ -46,6 +46,7 @@ fn guest_fault_buffer_updates_preserve_existing_slots_on_rejection() {
             &allocation_header(OWNER, DEVICE, GROUP),
             Some(client_with_device(OWNER, DEVICE)),
             &group_params,
+            None,
             1,
         )
         .unwrap(),

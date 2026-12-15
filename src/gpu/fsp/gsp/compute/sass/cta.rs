@@ -40,6 +40,23 @@ struct Warp {
     active_reconvergence: u32,
     reconvergence: [Reconvergence; BARRIERS + 1],
     collective: Option<Box<WarpCollective>>,
+    cluster_arriving: u32,
+    cluster_waiting: u32,
+    cluster_wait_ready: u32,
+}
+
+impl Warp {
+    fn release_cluster_lanes(&mut self) {
+        if self.cluster_arriving != 0 && self.cluster_arriving == self.live {
+            self.ready |= std::mem::take(&mut self.cluster_arriving);
+            self.shared_pc = false;
+        }
+        if self.cluster_waiting != 0 && self.cluster_wait_ready == self.live {
+            self.ready |= std::mem::take(&mut self.cluster_waiting);
+            self.cluster_wait_ready = 0;
+            self.shared_pc = false;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -52,6 +69,7 @@ struct Barrier {
 pub(super) struct Cta {
     pub lanes: Vec<Lane>,
     pub shared: Vec<u8>,
+    pub coordinates: [u32; 3],
     warps: Vec<Warp>,
     barriers: [Barrier; BARRIERS],
     live: u32,
@@ -69,6 +87,7 @@ impl Cta {
             .take(threads as usize)
             .collect(),
             shared: vec![0; shared_bytes],
+            coordinates: [0; 3],
             warps: (0..threads.div_ceil(WARP_THREADS as u32))
                 .map(|index| {
                     let count = (threads - index * WARP_THREADS as u32).min(WARP_THREADS as u32);
@@ -116,6 +135,34 @@ impl Cta {
 
     pub fn is_done(&self) -> bool {
         self.live == 0
+    }
+
+    pub fn has_runnable_lanes(&self) -> bool {
+        self.warps.iter().any(|warp| warp.ready != 0)
+    }
+
+    pub fn arrive_cluster(&mut self, warp: usize, bit: u32) {
+        let warp = &mut self.warps[warp];
+        warp.ready &= !bit;
+        warp.cluster_arriving |= bit;
+        warp.release_cluster_lanes();
+    }
+
+    pub fn wait_cluster(&mut self, warp: usize, bit: u32, complete: bool) {
+        let warp = &mut self.warps[warp];
+        warp.ready &= !bit;
+        warp.cluster_waiting |= bit;
+        if complete {
+            warp.cluster_wait_ready |= bit;
+        }
+        warp.release_cluster_lanes();
+    }
+
+    pub fn complete_cluster_barrier(&mut self) {
+        for warp in &mut self.warps {
+            warp.cluster_wait_ready = warp.cluster_waiting;
+            warp.release_cluster_lanes();
+        }
     }
 
     pub fn dispatch(&mut self) -> io::Result<Dispatch> {
@@ -405,6 +452,7 @@ impl Cta {
         }
         warp.ready &= !bit;
         warp.live &= !bit;
+        warp.release_cluster_lanes();
         let mut reconvergence = warp.active_reconvergence;
         while reconvergence != 0 {
             let id = reconvergence.trailing_zeros() as usize;

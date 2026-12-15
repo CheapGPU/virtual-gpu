@@ -52,6 +52,7 @@ def cases():
         for name in tests:
             yield family, name, [sys.executable, "-m", "pytest", "-q", "-rs",
                                  "--junitxml=result.xml", f"bindings-tests/{file}::{name}"]
+    yield "runtime", "thread_block_clusters", ["bin/cuda_clusters"]
     for binary, tests in CUB_CASES.items():
         for name in tests:
             yield "cub", name, [f"bin/{binary}", "--reporter", "xml::out=result.xml", f"*{name}*"]

@@ -26,6 +26,11 @@ def main():
     for name, option in options.items():
         if name in inputs and (inputs[name] != "" or name in {"profile", "model"}):
             flags.append(f"--{option}={inputs[name]}")
+    mig = inputs.get("mig", "false")
+    if mig not in ("true", "false"):
+        parser.error("mig must be true or false")
+    if mig == "true":
+        flags.append("--mig")
     root = Path(__file__).resolve().parents[1]
     if args.validate_only:
         runner = str(root / "tests/run-libvirt.py")

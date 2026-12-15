@@ -98,6 +98,7 @@ for coverage at a version tag.
 | Model | Virtual hardware | Fabric checks | CUDA checks | NCCL AllReduce |
 | --- | --- | --- | --- | --- |
 | `hgx-h100` | [8 H100 GPUs and 4 NVSwitches](docs/nvswitch.md#hgx-h100) | Fabric Manager registration | Shared memory, NVLink peer reads, and asynchronous peer copies | 2, 4, or 8 ranks |
+| `hgx-h200` | [8 H200 GPUs and 4 NVSwitches](docs/nvswitch.md#hgx-h200) | Fabric Manager registration | Shared memory, NVLink peer reads, and asynchronous peer copies | 2, 4, or 8 ranks |
 | `hgx-b200` | [8 B200 GPUs and 2 NVSwitches](docs/nvswitch.md#hgx-b200-and-b300) | Fabric Manager and NVLSM registration | Shared memory, NVLink peer reads, and asynchronous peer copies | 2, 4, or 8 ranks |
 | `hgx-b300` | [8 B300 GPUs and 2 NVSwitches](docs/nvswitch.md#hgx-b200-and-b300) | Fabric Manager and NVLSM registration | Shared memory, NVLink peer reads, and asynchronous peer copies | 2, 4, or 8 ranks |
 
@@ -106,7 +107,7 @@ for coverage at a version tag.
 | Model | Virtual hardware | Checks |
 | --- | --- | --- |
 | `ls10` | [Third-generation NVSwitch](docs/nvswitch.md) | `nvidia-nvswitch` bind, device open, and unbind |
-| `cx7-bridge` | [ConnectX-7 Bridge](docs/cx7-bridge.md) | Fabric Manager precheck and NVLSM forwarding-table readback |
+| `cx7-bridge` | [ConnectX-7 Bridge](docs/cx7-bridge.md) | Fabric Manager precheck, NVLSM forwarding-table readback, and [cross-guest RC transfers](docs/cx7-bridge.md#cross-guest-rc-transfers) |
 
 ### Nested VFIO
 

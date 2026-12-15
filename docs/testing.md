@@ -24,6 +24,25 @@ The VM installs pinned packages from the Ubuntu Azure HTTPS archive. Pass
 requires. The GitHub Action builds the model from the same commit as the
 test and runs the same script.
 
+### Test Multi-Instance GPU (MIG)
+
+Pass `--mig` to exercise the stock driver's MIG lifecycle on standalone H100
+SXM, H100 PCIe, H200 SXM, B200, B300, and RTX PRO 6000 Blackwell Server and
+Workstation models with R580 or R620. Test GR100 with R620.
+
+```sh
+scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gh100 --driver-branch 620 --mig
+```
+
+The emulator provides one compute-only GPU instance with one compute instance
+using its available execution resources. The guest checks that CUDA enumerates
+the same MIG UUID as `nvidia-smi`, runs vector addition and device copies, then
+removes the instances and checks whole-device CUDA again. The Workstation
+fixture runs headless with no emulated display engine. The stock-driver CI jobs
+record the result for each applicable model and driver. Use `mig: 'true'` to run
+the same check from the GitHub Action. With `driver-and-vfio`, the direct guest
+runs the MIG lifecycle check.
+
 ### Check Rust coverage before pushing
 
 CI requires 76% Rust line coverage and 77% function coverage. The local pre-push
@@ -62,7 +81,7 @@ summary, including when the coverage check fails below the minimum.
 
 Pull request and merge-queue CI run `deviceQuery` and `vectorAdd` on the GH100
 and GB202 boards in the support matrix, on B200 and B300, and on Rubin GR100.
-CI also runs the two-rank `all_reduce_perf` check on HGX H100, B200, and B300.
+CI also runs the two-rank `all_reduce_perf` check on HGX H100, H200, B200, and B300.
 Each driver branch runs all applicable cases. Look for the `Upstream CUDA`
 checks on your pull request. Documentation-only changes skip these checks.
 
@@ -120,11 +139,16 @@ The GitHub Actions summary lists pass, fail, skip, timeout, or execution error
 for every completed case. Each model job and the local command fail if a case
 fails to pass or the guest cannot complete the suite.
 
-| Suite | What the selected upstream cases exercise |
+| Suite | What the selected cases exercise |
 | --- | --- |
 | [NVIDIA CUDA Python 13.0.3][cuda-python] | Driver and Runtime APIs for memory, arrays, module loading, streams, memory-pool attributes, and CUDA graph operations |
 | [NVIDIA CCCL 3.0.1][cccl] | CUB warp and block scans, including aggregate results |
 | [ZLUDA ptx_tests][ptx-tests] | Carry, bit operations, conversion, and floating-point kernel results compared with the CPU reference |
+| CUDA thread-block clusters | Driver-reported cluster capability and synchronized reads and writes through distributed shared memory in one- and two-block clusters |
+
+The cluster case runs on each standalone model and driver listed in the CI
+matrix. It launches four blocks so the two-block launch checks both peer
+addressing within a cluster and isolation between clusters.
 
 The PTX suite uses up to 1,024 deterministic inputs per case. Its input limit
 keeps the QEMU run bounded and leaves upstream PTX and result checks intact.
@@ -168,7 +192,7 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gr100 \
 
 ## Run NCCL AllReduce on HGX
 
-For HGX H100, B200, and B300, set `--nccl-ranks` to `2`, `4`, or `8`.
+Set `--nccl-ranks` to `2`, `4`, or `8` for any HGX model.
 The default is two ranks.
 
 ```sh

@@ -29,6 +29,13 @@ apt-get update -q
 install_nvidia_driver_packages "$nvidia_module_flavor" \
     "nvidia-utils-$nvidia_driver_branch$nvidia_utils_suffix=$nvidia_package_version"
 
+for test_name do
+    if [ "$test_name" = mig ]; then
+        apt-get install -qy --no-install-recommends nvidia-modprobe
+        break
+    fi
+done
+
 gb202_guest_uptime driver-start
 load_nvidia_driver
 result=0
@@ -75,6 +82,7 @@ fi
 shift
 for test_name do
     case "$test_name" in
+        mig) python3 -u /root/nvidia-mig-guest.py "$model" ;;
         cuda-compatibility.tar.gz) python3 -u /root/cuda-compatibility-guest.py ;;
         *) sh /root/upstream-cuda-guest.sh "$test_name" "$expected" "$capability" ;;
     esac

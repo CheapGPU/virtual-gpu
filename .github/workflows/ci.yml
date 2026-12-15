@@ -136,20 +136,28 @@ jobs:
             coverage_source: src/gpu/fsp/gsp/compute/sass.rs
             coverage_line_minimum: 45 # R580 and R620 each measured 46.53%.
           - model: gb100
+            mig: true
             nested_cuda: true
           - model: gb102
+            mig: true
             nested_cuda: true
           - model: gh100
+            mig: true
             nested_cuda: true
           - model: h100-pcie
+            mig: true
             nested_cuda: true
           - model: h200-sxm
+            mig: true
             nested_cuda: true
           - model: rtx-pro-6000-server
+            mig: true
             nested_cuda: true
           - model: rtx-pro-6000-workstation
+            mig: true
             nested_cuda: true
           - model: gr100
+            mig: true
             nested_cuda: true
           - model: ls10
             coverage_source: src/nvswitch.rs
@@ -161,6 +169,11 @@ jobs:
           - model: hgx-h100
             nccl_ranks: '4'
           - model: hgx-h100
+            nccl_ranks: '8'
+          - model: hgx-h200
+          - model: hgx-h200
+            nccl_ranks: '4'
+          - model: hgx-h200
             nccl_ranks: '8'
           - model: hgx-b200
           - model: hgx-b200
@@ -175,7 +188,7 @@ jobs:
         exclude:
           # The Rubin GR100 fixture uses R620.
           - driver_branch: '580'
-            target: { model: gr100, nested_cuda: true }
+            target: { model: gr100, mig: true, nested_cuda: true }
     # Allow 50 minutes for the direct guest and 10 for runner setup and reports.
     # Keep the existing GB202 budget while comparing the parallel tests,
     # including 12 minutes for the opt-in PCI guest. Four- and eight-rank
@@ -215,6 +228,7 @@ jobs:
           model: ${{ matrix.target.model }}
           driver-branch: ${{ matrix.driver_branch }}
           nccl-ranks: ${{ matrix.target.nccl_ranks }}
+          mig: ${{ matrix.target.mig == true }}
       - name: Test PCI passthrough and group rejection
         id: nested_pci
         if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.model == 'gb202' && matrix.driver_branch == '620' && github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough
@@ -235,6 +249,7 @@ jobs:
           profile: driver-and-vfio
           model: ${{ matrix.target.model }}
           driver-branch: ${{ matrix.driver_branch }}
+          mig: ${{ matrix.target.mig == true }}
       - name: Generate QEMU acceptance coverage
         if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.coverage_source
         shell: bash
@@ -340,7 +355,7 @@ jobs:
         model: [
           gh100, h100-pcie, h200-sxm, gb100, gb102, gb202,
           rtx-pro-6000-server, rtx-pro-6000-workstation, gr100,
-          hgx-h100, hgx-b200, hgx-b300
+          hgx-h100, hgx-h200, hgx-b200, hgx-b300
         ]
         exclude:
           - driver_branch: '580'
@@ -374,7 +389,7 @@ jobs:
             gh100|h100-pcie|h200-sxm|gb100|gb102|gb202|rtx-pro-6000-server|rtx-pro-6000-workstation)
               set -- --upstream-cuda-test "$bin/deviceQuery" --upstream-cuda-test "$bin/vectorAdd"
               ;;
-            hgx-h100|hgx-b200|hgx-b300)
+            hgx-h100|hgx-h200|hgx-b200|hgx-b300)
               set -- --nccl-ranks 2 --upstream-cuda-test "$bin/all_reduce_perf"
               ;;
             *) exit 2 ;;

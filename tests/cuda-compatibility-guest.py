@@ -19,6 +19,10 @@ PTX_MAX_INPUTS = 1024
 
 
 def read_status(family, name, result, report):
+    if (family, name) == ("runtime", "thread_block_clusters"):
+        passed = {"CUDA cluster width 1 passed", "CUDA cluster width 2 passed"}
+        return "pass" if result.returncode == 0 and passed <= set(result.stdout.splitlines()) else "fail"
+
     if family == "ptx":
         lines = result.stdout.splitlines()
         if result.returncode == 0 and f"{name}: OK" in lines:

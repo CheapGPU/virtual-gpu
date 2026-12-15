@@ -216,7 +216,11 @@ fn gr100_init_preserves_system_info_until_the_guest_provides_enough_reply_space(
         key64(&mut properties, 0x1010 + bar as u16, 0, address);
     }
     key64(&mut properties, 0x1020, 0, system_info.pci_address);
-    let config = static_config(&system_info, Model::Gr100);
+    let config = static_config(
+        &system_info,
+        Model::Gr100,
+        guest.gsp.controls.supports_mig(),
+    );
     let capacity = config.len() as u32;
 
     let too_small = guest.submit_with_reply(&gmc_record(GSP_INIT, 41, capacity - 1, &properties));
@@ -238,6 +242,115 @@ fn gr100_init_preserves_system_info_until_the_guest_provides_enough_reply_space(
     assert_eq!(&ready.payload[GMC_HEADER..ready.length], config);
     assert_eq!(guest.gsp.static_info.pci_address, system_info.pci_address);
     assert_eq!(guest.gsp.static_info.bar_offsets, system_info.bar_offsets);
+}
+
+#[test]
+fn mig_rejects_teardown_out_of_order_and_stale_instance_handles() {
+    const SET_MODE: u32 = 0x2080_0aa3;
+    const SET_GPU_INSTANCE: u32 = 0x2080_0aa5;
+    const CREATE_COMPUTE_INSTANCE: u32 = 0xc637_0101;
+    const DELETE_COMPUTE_INSTANCE: u32 = 0xc637_0102;
+    const GET_COMPUTE_IDS: u32 = 0xc637_0104;
+    const INSTANCE: u32 = 0xc123_0004;
+    const STATE_IN_USE: u32 = 0x63;
+    let mut guest = RubinGuest::boot();
+    guest.allocate_device();
+    assert_eq!(guest.allocate(DEVICE, SUBDEVICE, 0x2080, &[0; 4]), NV_OK);
+
+    let control = |guest: &mut RubinGuest, owner, object, command, arguments: &[u8], status| {
+        let mut body = vec![0; rm_control::HEADER_SIZE];
+        put_word(&mut body, 0, owner);
+        put_word(&mut body, 4, object);
+        put_word(&mut body, 8, command);
+        put_word(&mut body, 16, arguments.len() as u32);
+        body.extend_from_slice(arguments);
+        let reply = guest.submit_rpc(GSP_RM_CONTROL, &body, &[]);
+        assert_eq!(word(&reply.payload, 16), NV_OK);
+        assert_eq!(
+            word(&reply.payload, RPC_HEADER_SIZE + 12),
+            status,
+            "command {command:#x}"
+        );
+        reply.payload[RPC_HEADER_SIZE + rm_control::HEADER_SIZE..reply.length].to_vec()
+    };
+    let system_control = |guest: &mut RubinGuest, command, arguments: &[u8], status| {
+        control(
+            guest,
+            INTERNAL_CLIENT,
+            INTERNAL_SUBDEVICE,
+            command,
+            arguments,
+            status,
+        )
+    };
+
+    let mut gpu_instance = [0; 392];
+    put_word(&mut gpu_instance, 0, 1);
+    gpu_instance[32] = 1;
+    system_control(&mut guest, SET_MODE, &2u32.to_le_bytes(), NV_OK);
+    let first = system_control(&mut guest, SET_GPU_INSTANCE, &gpu_instance, NV_OK);
+    assert_eq!(guest.allocate(SUBDEVICE, INSTANCE, 0xc637, &[0; 16]), NV_OK);
+
+    let empty = control(
+        &mut guest,
+        CLIENT,
+        INSTANCE,
+        GET_COMPUTE_IDS,
+        &[0; 364],
+        NV_OK,
+    );
+    assert_eq!(word(&empty, 0), 0);
+    let mut compute_instance = [0; 492];
+    put_word(&mut compute_instance, 8, 1);
+    control(
+        &mut guest,
+        CLIENT,
+        INSTANCE,
+        CREATE_COMPUTE_INSTANCE,
+        &compute_instance,
+        NV_OK,
+    );
+    let active = control(
+        &mut guest,
+        CLIENT,
+        INSTANCE,
+        GET_COMPUTE_IDS,
+        &[0; 364],
+        NV_OK,
+    );
+    assert_eq!(word(&active, 0), 1);
+    assert_eq!(&active[36..40], b"MIG-");
+    assert_eq!(active[76], 0);
+
+    gpu_instance[32] = 0;
+    system_control(&mut guest, SET_GPU_INSTANCE, &gpu_instance, STATE_IN_USE);
+    system_control(&mut guest, SET_MODE, &[0; 4], STATE_IN_USE);
+    let mut remove = [0; 36];
+    put_word(&mut remove, 0, 1);
+    control(
+        &mut guest,
+        CLIENT,
+        INSTANCE,
+        DELETE_COMPUTE_INSTANCE,
+        &remove,
+        NV_OK,
+    );
+    system_control(&mut guest, SET_GPU_INSTANCE, &gpu_instance, NV_OK);
+    system_control(&mut guest, SET_MODE, &[0; 4], NV_OK);
+
+    system_control(&mut guest, SET_MODE, &2u32.to_le_bytes(), NV_OK);
+    gpu_instance[32] = 1;
+    let replacement = system_control(&mut guest, SET_GPU_INSTANCE, &gpu_instance, NV_OK);
+    assert_eq!(word(&replacement, 8), word(&first, 8));
+    assert_ne!(&replacement[12..28], &first[12..28]);
+    control(
+        &mut guest,
+        CLIENT,
+        INSTANCE,
+        GET_COMPUTE_IDS,
+        &[0; 364],
+        0x33,
+    );
 }
 
 #[test]

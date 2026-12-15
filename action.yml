@@ -5,7 +5,7 @@ inputs:
     description: Test scenario (driver, vfio-passthrough, or driver-and-vfio for standalone CUDA GPUs)
     default: driver
   model:
-    description: Device model (gb202, gb100, gb102, gh100, h100-pcie, h200-sxm, gr100, rtx-pro-6000-server, rtx-pro-6000-workstation, ls10, hgx-h100, hgx-b200, hgx-b300, cx7-bridge, or pci)
+    description: Device model (gb202, gb100, gb102, gh100, h100-pcie, h200-sxm, gr100, rtx-pro-6000-server, rtx-pro-6000-workstation, ls10, hgx-h100, hgx-h200, hgx-b200, hgx-b300, cx7-bridge, or pci)
     default: gb202
   nccl-ranks:
     description: NCCL rank count for HGX models (2, 4, or 8, default 2)
@@ -13,6 +13,9 @@ inputs:
   driver-branch:
     description: Stock NVIDIA driver branch (580 or 620)
     default: '620'
+  mig:
+    description: Exercise the MIG lifecycle in the direct stock-driver guest on a supported standalone GPU
+    default: 'false'
   vendor-id:
     description: PCI vendor ID as four hex digits for the pci model
     default: ''

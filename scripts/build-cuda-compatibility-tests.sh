@@ -28,6 +28,15 @@ build_cuda_components() {
     esac
     require_cuda_toolkit
 
+    native_architectures=$(printf '%s' "$architectures" | tr ';' ' ')
+    set --
+    for architecture in $native_architectures; do
+        sm=${architecture%-real}
+        set -- "$@" "-gencode=arch=compute_$sm,code=sm_$sm"
+    done
+    "$cuda_toolkit/bin/nvcc" --cudart static -L "$cuda_lib" "$@" \
+        "$root/tests/cuda-clusters.cu" -o "$suite/bin/cuda_clusters"
+
     mkdir -p "$suite/lib" "$suite/bindings-tests"
     source_archive NVIDIA/cuda-python refs/tags/v13.0.3 \
         4885b7898ba30735cdf8a07b52496ecfe2b8f7d119245f3ced190f9ad445ffd4 cuda-python

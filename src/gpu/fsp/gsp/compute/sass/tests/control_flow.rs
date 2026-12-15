@@ -21,7 +21,7 @@ pub(super) fn execute(code: &[(u64, u64)], threads: u32, setup: impl FnOnce(&mut
     }
     memory.write(program, &bytes).unwrap();
 
-    let mut grid = Grid::new(program, Vec::new(), [1; 3], [threads, 1, 1], 32).unwrap();
+    let mut grid = Grid::new(program, Vec::new(), [1; 3], [threads, 1, 1], 32, [1; 3]).unwrap();
     setup(&mut grid);
     let mut budget = code.len() * threads as usize;
     assert!(grid.step(&memory, &mut budget).unwrap());
@@ -41,12 +41,12 @@ fn predicated_branch_and_relative_return_select_each_lanes_result() {
         EXIT,
     ];
     let grid = execute(&code, 2, |grid| {
-        grid.cta.lanes[1].predicates[0] = true;
+        grid.ctas[0].lanes[1].predicates[0] = true;
         // The return adds the byte address from R2:R3, equivalent to three instructions.
-        grid.cta.lanes[1].registers[2] = (3 * INSTRUCTION_BYTES) as u32;
+        grid.ctas[0].lanes[1].registers[2] = (3 * INSTRUCTION_BYTES) as u32;
     });
-    assert_eq!(grid.cta.lanes[0].registers[8], 0x11);
-    assert_eq!(grid.cta.lanes[1].registers[8], 0x22);
+    assert_eq!(grid.ctas[0].lanes[0].registers[8], 0x11);
+    assert_eq!(grid.ctas[0].lanes[1].registers[8], 0x22);
 }
 
 #[test]
@@ -67,16 +67,16 @@ fn block_barriers_make_the_writer_warps_shared_store_visible() {
             EXIT,
         ];
         let grid = execute(&code, 64, |grid| {
-            for lane in &mut grid.cta.lanes {
+            for lane in &mut grid.ctas[0].lanes {
                 lane.registers[6] = 64;
             }
-            grid.cta.lanes[0].predicates[1] = true;
-            grid.cta.lanes[0].registers[4] = VALUE;
-            for lane in &mut grid.cta.lanes[WARP_THREADS..] {
+            grid.ctas[0].lanes[0].predicates[1] = true;
+            grid.ctas[0].lanes[0].registers[4] = VALUE;
+            for lane in &mut grid.ctas[0].lanes[WARP_THREADS..] {
                 lane.predicates[0] = true;
             }
         });
-        for (thread, lane) in grid.cta.lanes.iter().enumerate() {
+        for (thread, lane) in grid.ctas[0].lanes.iter().enumerate() {
             assert_eq!(
                 lane.registers[8], VALUE,
                 "barrier {barrier:#x}, thread {thread}"
