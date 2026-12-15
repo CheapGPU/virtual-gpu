@@ -27,6 +27,7 @@ const FB_LENGTH: usize = 1352;
 const GPU_NAME: usize = 1388;
 const GPU_SHORT_NAME: usize = 1452;
 const GPU_NAME_UTF16: usize = 1516;
+const MIG_SUPPORTED: usize = 1657;
 const BAR1_PDE_BASE: usize = 1664;
 const BAR2_DIRECTORY_BASE: usize = 1672;
 const INTERNAL_CLIENT_OFFSET: usize = 1728;
@@ -71,7 +72,7 @@ impl StaticInfo {
         gid.finalize()[..16].try_into().unwrap()
     }
 
-    pub(super) fn encode(&self, model: Model) -> [u8; SIZE] {
+    pub(super) fn encode(&self, model: Model, mig_supported: bool) -> [u8; SIZE] {
         let mut data = [0; SIZE];
         let directory_base = model.usable_framebuffer_bytes();
         let framebuffer = model.framebuffer_bytes();
@@ -106,6 +107,7 @@ impl StaticInfo {
             data[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
         }
 
+        data[MIG_SUPPORTED] = u8::from(mig_supported);
         put_word(&mut data, GID_FLAGS, 2); // Binary GID, as used by CPU RM.
         put_word(&mut data, GID_LENGTH, 16);
         data[GID_DATA..GID_DATA + 16].copy_from_slice(&self.gid(model));

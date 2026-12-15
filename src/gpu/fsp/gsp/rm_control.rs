@@ -1,5 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 
+use sha2::{Digest, Sha384};
+
+mod mig;
+
 use crate::dma::DmaMappings;
 use crate::fabric::GpuEndpoint;
 use crate::gpu::bar2::{Bar2, VirtualDirectory};
@@ -135,8 +139,32 @@ const BUS_INFO_ENTRIES: usize = 52;
 const BUS_INFO_V2_SIZE: usize = 4 + BUS_INFO_ENTRIES * 8;
 const BUS_INFO_PCIE_GEN: u32 = 0x2d;
 const DISPLAY_GET_IP_VERSION: u32 = 0x2080_0a4b;
+// The partition and compute instance control ABI is defined in ctrl2080internal.h and ctrlc637.h.
+const MIG_SET_PARTITIONING_MODE: u32 = 0x2080_0aa3;
+const MIG_CHECK_CTS_ID: u32 = 0x2080_0a46;
+const MIG_SET_PARTITIONABLE_MEMORY: u32 = 0x2080_0a51;
+const MIG_GET_PARTITIONABLE_ENGINES: u32 = 0x2080_0a65;
+const MIG_GET_MEMORY_RANGES: u32 = 0x2080_0a66;
+const MIG_GET_MEMORY_CONFIG: u32 = 0x2080_0a67;
+const MIG_GET_MEMORY_PARTITION_TABLE: u32 = 0x2080_0a6b;
+const MIG_GET_COMPUTE_PROFILES: u32 = 0x2080_0aba;
+const MIG_GET_GPU_PROFILES: u32 = 0x2080_0a63;
+const MIG_CREATE_COMPUTE_INSTANCE: u32 = 0xc637_0101;
+const MIG_DELETE_COMPUTE_INSTANCE: u32 = 0xc637_0102;
+const MIG_GET_COMPUTE_INSTANCE: u32 = 0xc637_0103;
+const MIG_GET_COMPUTE_IDS: u32 = 0xc637_0104;
+const MIG_EXPORT_COMPUTE_INSTANCE: u32 = 0xc637_0105;
+const MIG_COMPUTE_CAPACITY: u32 = 0xc637_01a9;
+const MIG_GET_CAPACITY: u32 = 0x2080_0181;
+const MIG_SET_GPU_INSTANCE: u32 = 0x2080_0aa5;
+const MIG_GET_GPU_INSTANCES: u32 = 0x2080_0aa6;
+const MIG_EXPORT_GPU_INSTANCE: u32 = 0x2080_0aa8;
+const MIG_INSTANCE_SPAN_END: u64 = 7;
+const NV_ERR_STATE_IN_USE: u32 = 0x63;
+const MIG_ENGINES: u32 = (1 << 1) | (1 << 13);
 const GPU_GET_SMC_MODE: u32 = 0x2080_0a4c;
 const GPU_SMC_MODE_UNSUPPORTED: u32 = 0;
+pub(super) const MIG_VMMU_SEGMENT_SIZE: u64 = 32 * 1024 * 1024;
 const CONF_COMPUTE_GET_STATIC_INFO: u32 = 0x2080_0af3;
 const BIF_GET_STATIC_INFO: u32 = 0x2080_0aac;
 const CE_GET_FAULT_METHOD_BUFFER_SIZE: u32 = 0x2080_2a08;
@@ -146,6 +174,8 @@ const CE_UPDATE_CLASS_DB: u32 = 0x2080_2a06;
 const CE_UPDATE_PCE_LCE_MAPPINGS: u32 = 0x2080_2a0d;
 const CE_GET_HUB_PCE_MASK: u32 = 0x2080_2a0e;
 const CE_GET_PCE_CONFIG: u32 = 0x2080_2a0f;
+const MIG_CE_GET_PCE_CONFIG: u32 = 0x2080_2a13;
+const MIG_CE_UPDATE_PCE_MAPPINGS: u32 = 0x2080_2a14;
 const CE_IS_DECOMP_LCE_ENABLED: u32 = 0x2080_2a12;
 const INIT_USER_SHARED_DATA: u32 = 0x2080_0afe;
 const USER_SHARED_DATA_SET_DATA_POLL: u32 = 0x2080_0aff;
@@ -210,6 +240,10 @@ const GR_INFO_NUM_TPC_PER_GPC: usize = 0x17;
 const GR_INFO_NUM_SM_PER_TPC: usize = 0x20;
 const GR_GET_INFO: u32 = 0x2080_0a2a;
 const GR_INFO_MAX_SUBCONTEXT_COUNT: usize = 0x2c;
+const GR_INFO_MAX_MIG_ENGINES: usize = 0x35;
+const GR_INFO_MAX_PARTITIONABLE_GPCS: usize = 0x36;
+const GR_INFO_MIN_SUBCONTEXTS_PER_MIG_ENGINE: usize = 0x37;
+const MIG_VEID_COUNT: u32 = SUBCONTEXT_COUNT as u32;
 const CCU_GET_SAMPLE_INFO: u32 = 0x2080_0ab2;
 const CCU_MAP: u32 = 0x2080_0ab3;
 const CCU_UNMAP: u32 = 0x2080_0ab4;
@@ -359,10 +393,21 @@ const BITMAP_SIZE: u32 = (NVIDIA_BAR0_SIZE / 32) as u32;
 // `head -c 524288 /dev/zero | gzip -n > gb202-register-access-map.gz`.
 const COMPRESSED_REGISTER_MAP: &[u8] = include_bytes!("gb202-register-access-map.gz");
 
+#[derive(Clone, Default)]
+struct MigState {
+    enabled: bool,
+    memory: (u64, u64),
+    gpu_uuid: [u8; 16],
+    generation: u64,
+    gpu_instance: Option<[u8; 16]>,
+    compute_instance: Option<[u8; 16]>,
+}
+
 #[derive(Clone)]
 pub(super) struct State {
     model: Model,
     r620: bool,
+    mig: MigState,
     pub(super) fabric_endpoint: Option<GpuEndpoint>,
     pub(super) probe_to_start: Option<u8>,
     pub(super) probe_count: u64,
@@ -380,6 +425,50 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn supports_mig(&self) -> bool {
+        self.fabric_endpoint.is_none()
+            && match self.model {
+                Model::Gh100(_)
+                | Model::Gb100
+                | Model::Gb110
+                | Model::RTX_PRO_6000_SERVER
+                | Model::RTX_PRO_6000_WORKSTATION => true,
+                Model::Gr100 => self.r620,
+                _ => false,
+            }
+    }
+
+    pub(super) fn wire_layout(&self) -> (Model, bool) {
+        (self.model, self.r620)
+    }
+
+    pub(super) fn mig_instance_uuid(&self) -> Option<[u8; 16]> {
+        self.mig.gpu_instance
+    }
+
+    pub(super) fn mig_compute_instance_uuid(&self) -> Option<[u8; 16]> {
+        self.mig.compute_instance
+    }
+
+    pub(super) fn set_mig_gpu_uuid(&mut self, uuid: [u8; 16]) {
+        self.mig.gpu_uuid = uuid;
+    }
+
+    fn next_mig_instance_uuid(&mut self) -> Result<[u8; 16], u32> {
+        let Some(generation) = self.mig.generation.checked_add(1) else {
+            return Err(super::NV_ERR_INSUFFICIENT_RESOURCES);
+        };
+        self.mig.generation = generation;
+        let mut hash = Sha384::new();
+        hash.update(b"virtual-gpu:mig:");
+        hash.update(self.mig.gpu_uuid);
+        hash.update(generation.to_le_bytes());
+        let mut uuid: [u8; 16] = hash.finalize()[..16].try_into().unwrap();
+        uuid[6] = (uuid[6] & 0x0f) | 0x80;
+        uuid[8] = (uuid[8] & 0x3f) | 0x80;
+        Ok(uuid)
+    }
+
     pub(super) fn has_uvm(&self) -> bool {
         matches!(
             self.model,
@@ -424,6 +513,7 @@ impl State {
         Self {
             model,
             r620,
+            mig: MigState::default(),
             fabric_endpoint: None,
             probe_to_start: None,
             probe_count: 0,
@@ -695,6 +785,7 @@ pub(super) fn reply(
         CE_GET_ALL_PHYSICAL_CAPS if state.model.has_compute_channels() => CE_ALL_CAPS_SIZE,
         GRMGR_GET_GR_FS_INFO if state.model.has_compute_channels() => GR_FS_INFO_SIZE,
         GRMGR_GET_SKYLINE_INFO if state.r620 => GRMGR_SKYLINE_INFO_SIZE,
+        GRMGR_GET_SKYLINE_INFO if state.supports_mig() => 228,
         FB_GET_INFO_V2 if state.model.has_compute_channels() => FB_INFO_V2_SIZE,
         GPU_QUERY_ECC_STATUS if state.r620 => 1824,
         GPU_QUERY_ECC_STATUS if state.model.has_compute_channels() => GPU_ECC_STATUS_SIZE,
@@ -737,7 +828,26 @@ pub(super) fn reply(
         STOP_FABRIC_PROBE => 0,
         SYNC_EXTERNAL_FABRIC_MANAGEMENT => 1,
         DISPLAY_GET_IP_VERSION => DISPLAY_IP_VERSION_SIZE,
-        GPU_GET_SMC_MODE => 4,
+        GPU_GET_SMC_MODE | MIG_SET_PARTITIONING_MODE => 4,
+        MIG_CHECK_CTS_ID => 16,
+        MIG_GET_CAPACITY | MIG_COMPUTE_CAPACITY => 280,
+        MIG_CREATE_COMPUTE_INSTANCE if state.r620 => 492,
+        MIG_CREATE_COMPUTE_INSTANCE => 460,
+        MIG_DELETE_COMPUTE_INSTANCE => 36,
+        MIG_GET_COMPUTE_INSTANCE if state.r620 => 484,
+        MIG_GET_COMPUTE_INSTANCE => 452,
+        MIG_GET_COMPUTE_IDS => 364,
+        MIG_EXPORT_COMPUTE_INSTANCE if state.r620 => 104,
+        MIG_EXPORT_COMPUTE_INSTANCE => 96,
+        MIG_SET_GPU_INSTANCE => 392,
+        MIG_GET_GPU_INSTANCES => 1864,
+        MIG_EXPORT_GPU_INSTANCE => 80,
+        MIG_SET_PARTITIONABLE_MEMORY => 40,
+        MIG_GET_PARTITIONABLE_ENGINES => 32,
+        MIG_GET_MEMORY_RANGES => 240,
+        MIG_GET_MEMORY_CONFIG | MIG_GET_MEMORY_PARTITION_TABLE => 32,
+        MIG_GET_COMPUTE_PROFILES => 196,
+        MIG_GET_GPU_PROFILES => 6488,
         CONF_COMPUTE_GET_STATIC_INFO => CONF_COMPUTE_STATIC_INFO_SIZE,
         BIF_GET_STATIC_INFO => BIF_STATIC_INFO_SIZE,
         CE_GET_FAULT_METHOD_BUFFER_SIZE => CE_FAULT_METHOD_BUFFER_PARAMS_SIZE,
@@ -749,6 +859,8 @@ pub(super) fn reply(
         CE_GET_HUB_PCE_MASK => 136,
         CE_GET_PCE_CONFIG if state.r620 => 32,
         CE_GET_PCE_CONFIG => 28,
+        MIG_CE_GET_PCE_CONFIG => 24,
+        MIG_CE_UPDATE_PCE_MAPPINGS => 264,
         CE_IS_DECOMP_LCE_ENABLED => 8,
         INIT_USER_SHARED_DATA => USER_SHARED_DATA_PARAMS_SIZE,
         USER_SHARED_DATA_SET_DATA_POLL => USER_SHARED_DATA_POLL_PARAMS_SIZE,
@@ -805,6 +917,7 @@ pub(super) fn reply(
     }
 
     let mut group_timeslice = 0;
+    let mut mig_response_uuid = None;
     let status = if command == BINAPI_GET_LICENSABLE_FEATURES {
         match root_client
             .as_ref()
@@ -859,10 +972,100 @@ pub(super) fn reply(
             Some(_) if request_params[0] != 0 => NV_ERR_NOT_SUPPORTED,
             Some(_) => NV_OK,
         }
+    } else if command == MIG_CHECK_CTS_ID {
+        let client = word(header, 0);
+        let subdevice = word(header, 4);
+        if !state.supports_mig() {
+            NV_ERR_NOT_SUPPORTED
+        } else if request_params[4] > 1 {
+            NV_ERR_INVALID_ARGUMENT
+        } else if (client, subdevice) == (INTERNAL_CLIENT, INTERNAL_SUBDEVICE)
+            && request_params[4] == 0
+        {
+            NV_OK
+        } else {
+            match root_client.as_ref().filter(|root| root.handle == client) {
+                None => NV_ERR_INVALID_CLIENT,
+                Some(root) if !root.has_subdevice(subdevice) => NV_ERR_INVALID_OBJECT_HANDLE,
+                Some(root)
+                    if request_params[4] == 1
+                        && !root.has_mig_subscription(state.mig.gpu_instance) =>
+                {
+                    NV_ERR_INVALID_OBJECT_HANDLE
+                }
+                Some(_) => NV_OK,
+            }
+        }
+    } else if matches!(
+        command,
+        MIG_CREATE_COMPUTE_INSTANCE
+            | MIG_DELETE_COMPUTE_INSTANCE
+            | MIG_GET_COMPUTE_INSTANCE
+            | MIG_GET_COMPUTE_IDS
+            | MIG_EXPORT_COMPUTE_INSTANCE
+            | MIG_COMPUTE_CAPACITY
+    ) {
+        match root_client
+            .as_ref()
+            .filter(|root| root.handle == word(header, 0))
+        {
+            None => NV_ERR_INVALID_CLIENT,
+            Some(root) if !root.has_mig_partition(word(header, 4), state.mig.gpu_instance) => {
+                NV_ERR_INVALID_OBJECT_HANDLE
+            }
+            Some(_) if state.mig.gpu_instance.is_none() => NV_ERR_INVALID_STATE,
+            Some(_) => match command {
+                MIG_CREATE_COMPUTE_INSTANCE => {
+                    let count = word(request_params, 8);
+                    let flags = word(request_params, 4);
+                    let compute_size = word(request_params, 60);
+                    let query = request_params[0];
+                    if count != 1
+                        || compute_size != 0
+                        || query > 1
+                        || flags & !3 != 0
+                        || (flags & 1 != 0 && word(request_params, request_params.len() - 32) != 0)
+                        || (flags & 2 != 0 && word(request_params, 56) != 0)
+                        || state.mig.compute_instance.is_some()
+                    {
+                        NV_ERR_INVALID_ARGUMENT
+                    } else if query == 0 {
+                        match state.next_mig_instance_uuid() {
+                            Ok(uuid) => {
+                                state.mig.compute_instance = Some(uuid);
+                                NV_OK
+                            }
+                            Err(status) => status,
+                        }
+                    } else {
+                        NV_OK
+                    }
+                }
+                MIG_DELETE_COMPUTE_INSTANCE => {
+                    if word(request_params, 0) != 1
+                        || word(request_params, 4) != 0
+                        || state.mig.compute_instance.is_none()
+                    {
+                        NV_ERR_INVALID_ARGUMENT
+                    } else {
+                        state.mig.compute_instance = None;
+                        NV_OK
+                    }
+                }
+                MIG_EXPORT_COMPUTE_INSTANCE
+                    if word(request_params, 0) != 0 || state.mig.compute_instance.is_none() =>
+                {
+                    NV_ERR_INVALID_ARGUMENT
+                }
+                _ => NV_OK,
+            },
+        }
     } else if matches!(
         command,
         GPU_GET_INFO_V2
             | BIOS_GET_INFO_V2
+            | MIG_GET_CAPACITY
+            | MIG_GET_GPU_INSTANCES
             | GSP_GET_FEATURES
             | GPU_LEGACY_FEATURE_QUERY
             | GPU_LEGACY_PEER_CAPS
@@ -891,6 +1094,10 @@ pub(super) fn reply(
             None => NV_ERR_INVALID_CLIENT,
             Some(root) if !root.has_subdevice(word(header, 4)) => NV_ERR_INVALID_OBJECT_HANDLE,
             Some(_) => match command {
+                MIG_GET_CAPACITY | MIG_GET_GPU_INSTANCES if !state.supports_mig() => {
+                    NV_ERR_NOT_SUPPORTED
+                }
+                MIG_GET_CAPACITY | MIG_GET_GPU_INSTANCES => NV_OK,
                 CE_GET_ALL_PHYSICAL_CAPS
                 | GSP_GET_FEATURES
                 | GPU_LEGACY_PEER_CAPS
@@ -1214,6 +1421,82 @@ pub(super) fn reply(
     } else {
         match command {
             // CPU-RM interprets this control status as an absent capability.
+            MIG_SET_PARTITIONING_MODE
+            | MIG_SET_GPU_INSTANCE
+            | MIG_EXPORT_GPU_INSTANCE
+            | MIG_SET_PARTITIONABLE_MEMORY
+            | MIG_GET_PARTITIONABLE_ENGINES
+            | MIG_GET_MEMORY_RANGES
+            | MIG_GET_MEMORY_CONFIG
+            | MIG_GET_MEMORY_PARTITION_TABLE
+            | MIG_GET_COMPUTE_PROFILES
+            | MIG_GET_GPU_PROFILES
+                if !state.supports_mig() =>
+            {
+                NV_ERR_NOT_SUPPORTED
+            }
+            MIG_SET_PARTITIONABLE_MEMORY => {
+                let size = double_word(request_params, 0);
+                let start = double_word(request_params, 8);
+                if size < MIG_VMMU_SEGMENT_SIZE
+                    || start
+                        .checked_add(size)
+                        .is_none_or(|end| end > state.model.usable_framebuffer_bytes())
+                {
+                    NV_ERR_INVALID_ARGUMENT
+                } else {
+                    NV_OK
+                }
+            }
+            MIG_GET_MEMORY_RANGES if state.mig.memory.1 < MIG_VMMU_SEGMENT_SIZE - 1 => {
+                NV_ERR_INVALID_STATE
+            }
+            MIG_SET_PARTITIONING_MODE => match word(request_params, 0) {
+                0 if state.mig.gpu_instance.is_some() => NV_ERR_STATE_IN_USE,
+                0 | 2 => {
+                    state.mig.enabled = word(request_params, 0) == 2;
+                    NV_OK
+                }
+                _ => NV_ERR_INVALID_ARGUMENT,
+            },
+            MIG_SET_GPU_INSTANCE => {
+                let count = word(request_params, 0);
+                let id = word(request_params, 8);
+                let flags = word(request_params, 28);
+                let valid = request_params[32];
+                match (
+                    state.mig.enabled,
+                    count,
+                    id,
+                    flags & !(1 << 31),
+                    valid,
+                    state.mig.gpu_instance,
+                ) {
+                    (false, ..) => NV_ERR_INVALID_STATE,
+                    (true, 1, 0 | u32::MAX, 0, 1, None) => match state.next_mig_instance_uuid() {
+                        Ok(uuid) => {
+                            state.mig.gpu_instance = Some(uuid);
+                            mig_response_uuid = Some(uuid);
+                            NV_OK
+                        }
+                        Err(status) => status,
+                    },
+                    (true, 1, 0, _, 0, Some(_)) if state.mig.compute_instance.is_none() => {
+                        state.mig.gpu_instance = None;
+                        NV_OK
+                    }
+                    (true, 1, 0, _, 0, Some(_)) => NV_ERR_STATE_IN_USE,
+                    _ => NV_ERR_INVALID_ARGUMENT,
+                }
+            }
+            MIG_EXPORT_GPU_INSTANCE => {
+                if word(request_params, 0) == 0 && state.mig.gpu_instance.is_some() {
+                    NV_OK
+                } else {
+                    NV_ERR_INVALID_ARGUMENT
+                }
+            }
+            GPU_GET_VMMU_SEGMENT_SIZE if state.supports_mig() => NV_OK,
             DISPLAY_GET_IP_VERSION | GPU_GET_VMMU_SEGMENT_SIZE | GET_OEM_BOARD_INFO => {
                 NV_ERR_NOT_SUPPORTED
             }
@@ -1277,6 +1560,16 @@ pub(super) fn reply(
                 NV_ERR_INVALID_ARGUMENT
             }
             CE_GET_PCE_CONFIG if !matches!(word(request_params, 0), 1..=9) => {
+                NV_ERR_INVALID_ARGUMENT
+            }
+            MIG_CE_GET_PCE_CONFIG | MIG_CE_UPDATE_PCE_MAPPINGS
+                if state.mig.gpu_instance.is_none() =>
+            {
+                NV_ERR_INVALID_STATE
+            }
+            MIG_CE_UPDATE_PCE_MAPPINGS
+                if !matches!(word(request_params, 0), 4 | 15) || word(request_params, 260) != 0 =>
+            {
                 NV_ERR_INVALID_ARGUMENT
             }
             CE_UPDATE_PCE_LCE_MAPPINGS => {
@@ -1505,6 +1798,16 @@ pub(super) fn reply(
                     state.standalone_copy_capabilities()
                 };
             }
+            CE_GET_ALL_PHYSICAL_CAPS
+                if root_client
+                    .as_ref()
+                    .is_some_and(|client| client.has_mig_subscription(state.mig.gpu_instance)) =>
+            {
+                let instance = copy_channel::mig_copy_engine_type(state.model)
+                    - copy_channel::GRAPHICS_COPY_ENGINE_TYPE;
+                params[instance as usize * 2] = state.standalone_copy_capabilities() & !CE_CAP_P2P;
+                params[CE_CAPS_TABLE_SIZE..].copy_from_slice(&(1u64 << instance).to_le_bytes());
+            }
             CE_GET_ALL_PHYSICAL_CAPS => {
                 // Both entries are available, with CE0 sharing the graphics runlist.
                 params[GRAPHICS_COPY_ENGINE_INSTANCE as usize * 2] = CE_CAP_GRCE;
@@ -1545,7 +1848,18 @@ pub(super) fn reply(
             }
             INTR_GET_KERNEL_TABLE => encode_kernel_interrupt_table(params),
             BUS_GET_PCI_BAR_INFO => encode_pci_bar_info(params, bar_offsets, state.model),
-            GPU_GET_SMC_MODE => put_word(params, 0, GPU_SMC_MODE_UNSUPPORTED),
+            GPU_GET_SMC_MODE => {
+                let mode = if state.supports_mig() {
+                    if state.mig.enabled {
+                        1
+                    } else {
+                        2
+                    }
+                } else {
+                    GPU_SMC_MODE_UNSUPPORTED
+                };
+                put_word(params, 0, mode);
+            }
             CE_GET_FAULT_METHOD_BUFFER_SIZE => put_word(params, 0, CE_FAULT_METHOD_BUFFER_BYTES),
             GPU_PROMOTE_CONTEXT
             | GR_SET_CTXSW_PREEMPTION_MODE
@@ -1620,6 +1934,19 @@ pub(super) fn reply(
                     }
                 }
             }
+            MIG_CE_GET_PCE_CONFIG => {
+                params[..8].copy_from_slice(&request_params[..8]);
+                let mask = word(request_params, 0);
+                let count = word(request_params, 4);
+                if mask & SCRUB_LCE_MASK != 0 && count != 0 {
+                    for (offset, value) in
+                        [(8, SCRUB_PCE_MASK), (12, 1), (16, SCRUB_LCE_MASK), (20, 1)]
+                    {
+                        put_word(params, offset, value);
+                    }
+                }
+            }
+            MIG_CE_UPDATE_PCE_MAPPINGS => params.copy_from_slice(request_params),
             CE_GET_PCE_CONFIG => {
                 params[..8].copy_from_slice(&request_params[..8]);
                 let engine_type = word(request_params, 0);
@@ -1736,7 +2063,37 @@ pub(super) fn reply(
                     put_word(query, 4, status);
                 }
             }
-            // The standalone model exposes no MIG partition profiles.
+            MIG_CHECK_CTS_ID
+            | MIG_SET_PARTITIONABLE_MEMORY
+            | MIG_GET_MEMORY_RANGES
+            | MIG_GET_MEMORY_CONFIG
+            | MIG_GET_MEMORY_PARTITION_TABLE
+            | MIG_SET_PARTITIONING_MODE
+            | MIG_CREATE_COMPUTE_INSTANCE
+            | MIG_GET_COMPUTE_INSTANCE
+            | MIG_DELETE_COMPUTE_INSTANCE
+            | MIG_GET_COMPUTE_IDS
+            | MIG_EXPORT_COMPUTE_INSTANCE
+            | MIG_GET_CAPACITY
+            | MIG_COMPUTE_CAPACITY
+            | MIG_SET_GPU_INSTANCE
+            | MIG_GET_GPU_INSTANCES
+            | MIG_EXPORT_GPU_INSTANCE
+            | MIG_GET_PARTITIONABLE_ENGINES
+            | MIG_GET_COMPUTE_PROFILES
+            | MIG_GET_GPU_PROFILES => {
+                mig::encode(state, command, request_params, params, mig_response_uuid);
+            }
+            GPU_GET_VMMU_SEGMENT_SIZE => {
+                params.copy_from_slice(&MIG_VMMU_SEGMENT_SIZE.to_le_bytes())
+            }
+            GRMGR_GET_SKYLINE_INFO if state.supports_mig() => {
+                let singleton = if state.r620 { 64 } else { 12 };
+                for offset in [singleton, singleton + 4, params.len() - 4] {
+                    put_word(params, offset, 1);
+                }
+            }
+            // The driver also queries skyline information when MIG is unavailable.
             GRMGR_GET_SKYLINE_INFO => {}
             GR_GET_SM_ISSUE_RATE_MODIFIER => {
                 // Each zero field selects the base rate without a throttle.
@@ -1797,6 +2154,15 @@ pub(super) fn reply(
                         (GR_INFO_NUM_GPCS, 1),
                         (GR_INFO_NUM_TPC_PER_GPC, 1),
                         (GR_INFO_NUM_SM_PER_TPC, u32::from(SMS_PER_TPC)),
+                    ] {
+                        put_word(params, index * 8 + 4, value);
+                    }
+                }
+                if state.supports_mig() {
+                    for (index, value) in [
+                        (GR_INFO_MAX_MIG_ENGINES, 1),
+                        (GR_INFO_MAX_PARTITIONABLE_GPCS, 1),
+                        (GR_INFO_MIN_SUBCONTEXTS_PER_MIG_ENGINE, MIG_VEID_COUNT),
                     ] {
                         put_word(params, index * 8 + 4, value);
                     }

@@ -17,7 +17,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from acceptance_matrix import (
-    DRIVER_BRANCHES, DRIVER_MODELS, HGX_MODELS, NCCL_RANKS, NESTED_CUDA_MODELS,
+    DRIVER_BRANCHES, DRIVER_MODELS, HGX_MODELS, MIG_MODELS, NCCL_RANKS, NESTED_CUDA_MODELS,
     STANDALONE_GPU_MODELS, UPSTREAM_CUDA_TEST_MODELS, driver_branches,
     scenario as acceptance_scenario,
 )
@@ -125,7 +125,7 @@ def qemu_timeout_seconds(*, driver, nested_cuda, extended_nccl, compatibility_su
 
 
 def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_cuda_tests=(),
-        cuda_compatibility_suite=None, *, driver_branch="620", output=None):
+        cuda_compatibility_suite=None, *, driver_branch="620", check_mig=False, output=None):
     hgx = HGX_MODELS.get(model)
     nested_cuda = not driver and model in NESTED_CUDA_MODELS
     nvidia_packages = ("nvidia-packages-guest.sh",)
@@ -144,6 +144,9 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         seed_files += (suite,)
         driver_and_cuda += ("cuda-compatibility-guest.py", "cuda_compatibility_cases.py")
         upstream_arguments.append(suite)
+    if check_mig:
+        driver_and_cuda += ("nvidia-mig-guest.py",)
+        upstream_arguments.append("mig")
     # Hosted four- and eight-rank runs reached the 10-minute deadline during
     # communicator initialization. Allow ten more minutes for NCCL and leave
     # the existing time for VM setup and shutdown (#56).
@@ -280,6 +283,11 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         check_upstream_results(transcript, [test.name for test in upstream_cuda_tests])
         if model in STANDALONE_GPU_MODELS:
             check_standalone_cuda_results(transcript)
+        if check_mig and not any(
+            guest_log_message(line) == f"MIG_LIFECYCLE_VERIFIED model={model} driver={driver_branch}"
+            for line in transcript.splitlines()
+        ):
+            raise RuntimeError("guest did not verify the MIG lifecycle")
         if hgx:
             guest_copies = re.findall(
                 r"\bCUDA_PEER_COPY_VERIFIED_BYTES=(\d+)$", transcript, re.MULTILINE,
@@ -515,7 +523,7 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
         try:
             run(work, image, gpu_binary, identity, args.model, args.profile == "driver",
                 args.nccl_ranks or 2, args.upstream_cuda_test, args.cuda_compatibility_suite,
-                driver_branch=args.driver_branch, output=output)
+                driver_branch=args.driver_branch, check_mig=args.mig, output=output)
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             report_failure(console, args, error)
             if args.cuda_compatibility_suite:
@@ -530,6 +538,7 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
             args.model, args.driver_branch, args.profile, ranks=args.nccl_ranks or 2,
             upstream=[test.name for test in args.upstream_cuda_test],
             compatibility=args.cuda_compatibility_suite is not None,
+            mig=args.mig,
         )
 
 
@@ -589,6 +598,8 @@ def main():
                         help="path to a built deviceQuery, vectorAdd, or all_reduce_perf (repeatable)")
     parser.add_argument("--cuda-compatibility-suite", type=pathlib.Path,
                         help="path to a built CUDA compatibility archive")
+    parser.add_argument("--mig", action="store_true",
+                        help="check the MIG lifecycle with the stock driver")
     parser.add_argument("--vendor", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--device", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--class-code", type=lambda x: pci_hex(x, 6))
@@ -619,6 +630,8 @@ def main():
     if args.cuda_compatibility_suite and (not driver or args.model not in STANDALONE_GPU_MODELS):
         models = ", ".join(STANDALONE_GPU_MODELS)
         parser.error(f"--cuda-compatibility-suite requires the driver profile with one of: {models}")
+    if args.mig and (not driver or args.model not in MIG_MODELS):
+        parser.error(f"--mig requires the driver profile with one of: {', '.join(MIG_MODELS)}")
     if args.validate_only:
         return
     if args.image is None or args.gpu_binary is None:

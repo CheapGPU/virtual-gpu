@@ -71,6 +71,7 @@ class TestActionInputs(unittest.TestCase):
             {"model": "hgx-h100", "nccl-ranks": "8", "driver-branch": "580"},
             {"model": "hgx-h200", "nccl-ranks": "4", "driver-branch": "620"},
             {"model": "hgx-h200", "nccl-ranks": "8", "driver-branch": "580"},
+            {"model": "gh100", "driver-branch": "580", "mig": "true"},
             {"profile": "vfio-passthrough", "model": "gb202", "driver-branch": "580"},
             {"profile": "driver-and-vfio", "model": "gb202", "driver-branch": "580"},
             {"profile": "vfio-passthrough", "model": "pci", "vendor-id": "1002",
@@ -225,7 +226,7 @@ class TestGb202Acceptance(unittest.TestCase):
                 raise RuntimeError("direct driver failed")
 
         args = Namespace(profile="driver-and-vfio", model="gb202", driver_branch="580",
-                         nccl_ranks=None, upstream_cuda_test=[], cuda_compatibility_suite=None)
+                         nccl_ranks=None, upstream_cuda_test=[], cuda_compatibility_suite=None, mig=False)
         with (tempfile.TemporaryDirectory() as tmp,
               patch.object(runner, "run", run),
               patch.object(runner, "publish_summary") as summary,
@@ -309,6 +310,7 @@ class TestAcceptanceMatrix(unittest.TestCase):
         required = list(acceptance_matrix.required_scenarios())
         nested = acceptance_matrix.scenario("gb202", "580", "vfio-passthrough")
         hgx = acceptance_matrix.scenario("hgx-b300", "620", ranks=8)
+        mig = acceptance_matrix.scenario("gh100", "620", mig=True)
         self.assertIn(nested, required)
         self.assertIn(hgx, required)
         for branch in ("580", "620"):
@@ -335,6 +337,8 @@ class TestAcceptanceMatrix(unittest.TestCase):
                 verify([row for row in required if row != nested])
             with self.assertRaisesRegex(ValueError, "Missing acceptance:.*nccl_ranks"):
                 verify([row for row in required if row != hgx] + [dict(hgx, nccl_ranks=2)])
+            with self.assertRaisesRegex(ValueError, 'Missing acceptance:.*"mig": true'):
+                verify([row for row in required if row != mig] + [dict(mig, mig=False)])
             with self.assertRaisesRegex(ValueError, "Unexpected or duplicate acceptance"):
                 verify([*required, nested])
             with self.assertRaisesRegex(ValueError, "expected results for candidate"):
@@ -387,6 +391,22 @@ class TestUpstreamCudaInputs(unittest.TestCase):
         ):
             with self.subTest(model=model, profile=profile):
                 result = self.validate(model, profile, suite=True)
+                self.assertEqual(result.returncode, status, result.stderr)
+
+    def test_mig_requires_an_applicable_standalone_device_and_driver(self):
+        for model, branch, status in (
+            ("gh100", "580", 0),
+            ("gr100", "620", 0),
+            ("gr100", "580", 2),
+            ("gb202", "620", 2),
+            ("hgx-h100", "620", 2),
+        ):
+            with self.subTest(model=model, branch=branch):
+                result = subprocess.run(
+                    [sys.executable, str(ROOT / "tests/run-libvirt.py"), "--validate-only",
+                     "--model", model, "--driver-branch", branch, "--mig"],
+                    capture_output=True, text=True,
+                )
                 self.assertEqual(result.returncode, status, result.stderr)
 
     def test_repeated_options_validate_every_executable(self):

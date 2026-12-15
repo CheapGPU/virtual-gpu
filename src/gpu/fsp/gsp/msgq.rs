@@ -6,6 +6,7 @@ use crate::dma::DmaMappings;
 use crate::gpu::bar2::{bar1_directory_base, RESERVED_SIZE};
 use crate::gpu::Model;
 
+use super::rm_control::MIG_VMMU_SEGMENT_SIZE;
 use super::{
     double_word, invalid, put_word, rm_control, word, Rpc, StaticInfo, CONTINUATION_RECORD,
     GSP_RM_CONTROL, INTERNAL_CLIENT, INTERNAL_DEVICE, INTERNAL_SUBDEVICE, MAX_RPC_PAGES,
@@ -284,7 +285,7 @@ pub(super) fn system_info(body: &[u8]) -> io::Result<StaticInfo> {
     Ok(info)
 }
 
-pub(super) fn static_config(info: &StaticInfo, model: Model) -> Vec<u8> {
+pub(super) fn static_config(info: &StaticInfo, model: Model, mig_supported: bool) -> Vec<u8> {
     // NVGMC_SC keys from gmcapi_gsp_config.h. Enumerate the region count before
     // indexed region properties so the driver's decoder can check each index.
     let mut body = Vec::new();
@@ -310,5 +311,12 @@ pub(super) fn static_config(info: &StaticInfo, model: Model) -> Vec<u8> {
     key64(&mut body, 0x1020, 0, bar1_directory_base(model));
     key64(&mut body, 0x1021, 0, usable);
     key32(&mut body, 0x0210, 0, 0x300c_0000);
+    if mig_supported {
+        const MISC_FEATURES: u16 = 0x1001;
+        const IS_MIG_SUPPORTED: u64 = 1;
+        const VMMU_SEGMENT_SIZE: u16 = 0x1050;
+        key64(&mut body, MISC_FEATURES, 0, IS_MIG_SUPPORTED);
+        key64(&mut body, VMMU_SEGMENT_SIZE, 0, MIG_VMMU_SEGMENT_SIZE);
+    }
     body
 }
