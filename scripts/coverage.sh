@@ -3,12 +3,16 @@ set -eu
 cd "$(dirname "$0")/.."
 
 CI_LINE_MINIMUM=76
+# The lowest sampled main report measured 78.07% functions (merge queue for #228).
+CI_FUNCTION_MINIMUM=77
 PRE_PUSH_MARGIN=1
 case "${1:-}" in
-    ci) minimum=$CI_LINE_MINIMUM ;;
-    pre-push) minimum=$((CI_LINE_MINIMUM + PRE_PUSH_MARGIN)) ;;
+    ci) margin=0 ;;
+    pre-push) margin=$PRE_PUSH_MARGIN ;;
     *) printf 'Usage: %s ci|pre-push\n' "$0" >&2; exit 2 ;;
 esac
+line_minimum=$((CI_LINE_MINIMUM + margin))
+function_minimum=$((CI_FUNCTION_MINIMUM + margin))
 
 mkdir -p build
 exec 9>build/coverage.lock
@@ -17,6 +21,7 @@ if ! flock -n 9; then
     exit 1
 fi
 
-printf 'Rust line coverage minimum: %s%%\n' "$minimum"
+printf 'Rust coverage minimums: %s%% lines, %s%% functions\n' "$line_minimum" "$function_minimum"
 cargo llvm-cov --locked --html --output-dir build/coverage
-exec cargo llvm-cov report --summary-only --fail-under-lines "$minimum"
+exec cargo llvm-cov report --summary-only \
+    --fail-under-lines "$line_minimum" --fail-under-functions "$function_minimum"

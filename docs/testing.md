@@ -26,9 +26,10 @@ test and runs the same script.
 
 ### Check Rust coverage before pushing
 
-CI requires 76% Rust line coverage. The local pre-push hook adds one percentage
-point to that floor. Both checks use the same coverage script and write their
-HTML report to `build/coverage/html`.
+CI requires 76% Rust line coverage and 77% function coverage. The local pre-push
+hook requires 77% line coverage and 78% function coverage. Each check uses one
+test run for both thresholds and writes its HTML report to `build/coverage/html`.
+CI uploads that report even when coverage falls below a threshold.
 
 Install `cargo-llvm-cov` and the Rust toolchain's `llvm-tools-preview` component
 before enabling the hook in your clone.
@@ -40,8 +41,8 @@ git config --local core.hooksPath .githooks
 ```
 
 Commit your changes and push from that clean checkout so the hook measures the
-commit being sent. Run `scripts/coverage.sh pre-push` to check the same coverage
-floor without pushing.
+commit being sent. Run `scripts/coverage.sh pre-push` to check both thresholds
+without pushing.
 
 ### Check QEMU acceptance coverage
 
