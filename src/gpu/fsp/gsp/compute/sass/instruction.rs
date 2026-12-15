@@ -702,6 +702,7 @@ impl Instruction {
                 dst,
                 left: src,
                 right: operand as u8,
+                negate_left: false,
                 negate_right: false,
                 carry_in: None,
                 carry_out: TRUE_PREDICATE,
