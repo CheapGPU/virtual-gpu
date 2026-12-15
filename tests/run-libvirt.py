@@ -34,6 +34,15 @@ UPSTREAM_CUDA_TEST_MODELS = {
     "vectorAdd": STANDALONE_GPU_MODELS,
     "all_reduce_perf": HGX_MODELS,
 }
+GB202_GUEST_UPTIME = re.compile(
+    r"GB202_GUEST_UPTIME (packages-start|driver-start|cuda-start|cuda-end) (\d{1,9}\.\d{2})"
+)
+NESTED_CUDA_STAGES = {
+    "packages-start": "Nested CUDA guest booted and began NVIDIA package installation",
+    "driver-start": "Nested NVIDIA packages installed",
+    "cuda-start": "Nested NVIDIA driver inventory verified",
+    "cuda-end": "Nested CUDA checks completed",
+}
 
 
 def pci_hex(value, digits):
@@ -274,8 +283,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
                 device_transcript = device_console.read_text(errors="replace")
                 print(device_transcript, end="", flush=True)
         transcript = console.read_text(errors="replace")
-        if "GPU_VFIO_TEST_RESULT=0" not in transcript.splitlines():
-            raise RuntimeError("guest VM did not report a passing result")
+        check_guest_result(transcript, nested_cuda=nested_cuda)
         if hgx:
             guest_copies = re.findall(
                 r"\bCUDA_PEER_COPY_VERIFIED_BYTES=(\d+)$", transcript, re.MULTILINE,
@@ -314,6 +322,14 @@ def guest_log_message(raw):
     return re.sub(r"^(?:\[\s*\d+\.\d+\]\s+cloud-init\[\d+\]:\s*)+", "", raw)
 
 
+def check_guest_result(transcript, *, nested_cuda):
+    lines = transcript.splitlines()
+    if "GPU_VFIO_TEST_RESULT=0" not in lines:
+        raise RuntimeError("guest VM did not report a passing result")
+    if nested_cuda and not any(guest_log_message(line) == "GPU_NESTED_CUDA_RESULT=0" for line in lines):
+        raise RuntimeError("nested CUDA guest did not report a passing result")
+
+
 def report_failure(console, args, error):
     prefix = args.model.replace("-", "_").upper()
     stages = {
@@ -341,12 +357,15 @@ def report_failure(console, args, error):
         "VFIO_TEST_CARD_GUEST_FOUND": "VFIO guest found the PCI device",
         "VFIO_TEST_CARD_RELEASED": "VFIO device released",
         "VFIO_TEST_CARD_SHARED_GROUP_REJECTED": "Shared VFIO group rejected",
+        "VFIO_NESTED_CUDA_STARTED": "Nested CUDA guest started",
         "NVSWITCH_DRIVER_READY": "NVSwitch driver ready",
         "CX7_BRIDGE_MANAGEMENT_READY": "ConnectX-7 management ready",
         "CX7_NVLSM_DISCOVERED": "ConnectX-7 discovered by NVLSM",
         "CX7_NVLSM_CONFIGURED": "ConnectX-7 configured by NVLSM",
     }
     stage = "Preparing the guest VM"
+    nested_cuda = args.profile == "vfio-passthrough" and args.model == "gb202"
+    nested_state = "unavailable"
     exit_codes = {}
     try:
         transcript = console.read_text(errors="replace")
@@ -362,6 +381,16 @@ def report_failure(console, args, error):
                 if name == "GPU_NESTED_CUDA_RESULT":
                     stage = "Nested CUDA guest exited"
                 continue
+            if nested_cuda:
+                if phase := GB202_GUEST_UPTIME.fullmatch(line):
+                    stage = NESTED_CUDA_STAGES[phase[1]]
+                    continue
+                if state := re.fullmatch(
+                    r"VFIO_NESTED_CUDA_STATE=(shut off(?: \([a-z -]{1,24}\))?|timed out|start failed|unavailable)",
+                    line,
+                ):
+                    nested_state = state[1]
+                    continue
             if re.fullmatch(r"CUDA_[A-Z0-9]+_VECTOR_ADD_READY", line):
                 stage = "CUDA vector addition verified"
             elif re.fullmatch(r"nvidia-smi -L exit status: \d{1,3}", line):
@@ -385,8 +414,9 @@ def report_failure(console, args, error):
         details.append(f"- Upstream CUDA tests {names}")
     exit_code = exit_codes.get("GPU_VFIO_TEST_RESULT", "unavailable")
     details.append(f"- Guest exit code `{exit_code}`")
-    if "GPU_NESTED_CUDA_RESULT" in exit_codes:
-        details.append(f"- Nested CUDA guest exit code `{exit_codes['GPU_NESTED_CUDA_RESULT']}`")
+    if nested_cuda:
+        details.append(f"- Nested CUDA domain state `{nested_state}`")
+        details.append(f"- Nested CUDA guest exit code `{exit_codes.get('GPU_NESTED_CUDA_RESULT', 'unavailable')}`")
     if isinstance(error, subprocess.TimeoutExpired):
         details.append(f"- Host process timed out after {error.timeout:g} seconds")
     elif isinstance(error, subprocess.CalledProcessError):
@@ -415,10 +445,7 @@ def report_gb202_timing(console, profile, elapsed):
         transcript = ""
     timestamps = {"boot": 0.0}
     for raw in transcript.splitlines():
-        marker = re.fullmatch(
-            r"GB202_GUEST_UPTIME (packages-start|driver-start|cuda-start|cuda-end) (\d{1,9}\.\d{2})",
-            guest_log_message(raw),
-        )
+        marker = GB202_GUEST_UPTIME.fullmatch(guest_log_message(raw))
         if marker:
             stage, seconds = marker.groups()
             timestamps.setdefault(stage, float(seconds))

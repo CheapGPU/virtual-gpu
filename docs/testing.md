@@ -193,6 +193,9 @@ accepts the same profile. Each test has its own guest disks, sockets, and
 serial log. CI requires both to pass and reports their combined coverage.
 The run summary includes host elapsed times and each CUDA guest's time through
 boot, NVIDIA package installation, driver load and inventory, and CUDA checks.
+The nested check requires an explicit CUDA success result. If it fails, the
+summary reports the last observed guest phase, the libvirt domain state, and
+whether the nested guest recorded an exit code.
 
 ## Test a configurable PCI device in GitHub Actions
 
