@@ -4,22 +4,25 @@ use std::collections::BTreeMap;
 
 use crate::dma::DmaMappings;
 
+pub(super) use data::DataLink;
+
 use super::command::{
     allocate_number, bits, dword, release_number, set_bits, word, STATUS_BAD_PARAM,
     STATUS_NO_RESOURCES,
 };
 use super::event::Events;
 
+mod data;
 #[cfg(test)]
 mod tests;
 mod transport;
 
-// These firmware objects own the management queues that mlx5_ib creates when
-// it registers the port. Management datagrams stay within the virtual fabric.
+// Firmware objects shared by the port management and paired data paths.
 const PD_COUNT: usize = 16;
 const CQ_COUNT: u32 = 16;
 const QP_COUNT: u32 = 8;
 pub(super) const LOG_MAX_MKEY: u32 = 8;
+pub(super) const LOG_MAX_MSG: u32 = 20;
 const MKEY_COUNT: u32 = 1 << LOG_MAX_MKEY;
 const SRQ_COUNT: u32 = 8;
 const PAGE: usize = 4096;
@@ -27,9 +30,12 @@ const CREATE_CQ_PAS: usize = 0x110;
 const CREATE_MKEY_BASE: usize = 0x110;
 const QP_CONTEXT: std::ops::Range<usize> = 24..256;
 const CREATE_QP_PAS: usize = 0x110;
+const RC_QUEUE: u64 = 0;
+const REG_UMR_QUEUE: u64 = 0xc;
 
 #[derive(Default)]
 pub(super) struct Rdma {
+    data_port: bool,
     domains: [bool; PD_COUNT],
     completion_queues: BTreeMap<u32, CompletionQueue>,
     queue_pairs: BTreeMap<u32, QueuePair>,
@@ -42,6 +48,7 @@ struct MemoryKey {
     key: u8,
     read: bool,
     write: bool,
+    translation: Option<data::Translation>,
 }
 
 struct CompletionQueue {
@@ -70,6 +77,7 @@ struct QueuePair {
     context: Vec<u8>,
     doorbell: u64,
     pages: Vec<u64>,
+    page_offset: usize,
     send_size: usize,
     recv_size: usize,
     recv_stride: usize,
@@ -78,6 +86,17 @@ struct QueuePair {
 }
 
 impl Rdma {
+    pub(super) fn data_port() -> Self {
+        Self {
+            data_port: true,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn supports_data(&self) -> bool {
+        self.data_port
+    }
+
     pub(super) fn allocate_pd(&mut self, output: &mut [u8]) -> u8 {
         allocate_number(&mut self.domains, output)
     }
@@ -93,7 +112,7 @@ impl Rdma {
         release_number(&mut self.domains, input)
     }
 
-    pub(super) fn create_mkey(&mut self, input: &[u8], output: &mut [u8]) -> u8 {
+    pub(super) fn create_mkey(&mut self, input: &[u8], output: &mut [u8], dma: &DmaMappings) -> u8 {
         let Some(context) = input.get(16..80) else {
             return STATUS_BAD_PARAM;
         };
@@ -101,7 +120,18 @@ impl Rdma {
         let mode = (bits(context, 0x3, 3) << 2) | bits(context, 0x16, 2);
         let physical = mode == 0 && input.len() == CREATE_MKEY_BASE;
         let inactive_translation = mode == 1 && bits(context, 1, 1) == 1;
-        if !self.has_domain(pd) || !(physical || inactive_translation) {
+        if !self.has_domain(pd) {
+            return STATUS_BAD_PARAM;
+        }
+        let translation = if self.data_port && mode == 1 && !inactive_translation {
+            let Some(translation) = data::Translation::from_mkey(input, context, dma) else {
+                return STATUS_BAD_PARAM;
+            };
+            Some(translation)
+        } else {
+            None
+        };
+        if !(physical || inactive_translation || translation.is_some()) {
             return STATUS_BAD_PARAM;
         }
         let Some(id) = vacant_id(&self.memory_keys, MKEY_COUNT) else {
@@ -113,13 +143,15 @@ impl Rdma {
             && bits(context, 0x60, 1) == 1
             && bits(context, 0x80, 64) == 0
             && bits(context, 0x20, 24) == 0xff_ffff;
+        let accessible = local_dma || translation.is_some();
         self.memory_keys.insert(
             id,
             MemoryKey {
                 pd,
                 key: context[7],
-                read: local_dma && bits(context, 0x15, 1) != 0,
-                write: local_dma && bits(context, 0x14, 1) != 0,
+                read: accessible && bits(context, 0x15, 1) != 0,
+                write: accessible && bits(context, 0x14, 1) != 0,
+                translation,
             },
         );
         output[8..12].copy_from_slice(&id.to_be_bytes());
@@ -316,21 +348,23 @@ impl Rdma {
         let doorbell = bits(context, 0x500, 64);
         let log_page_size = bits(context, 0xa3, 5);
         let rq_type = bits(context, 0x565, 3);
-        // Management QPs have an ordinary receive queue. The local UMR QP
-        // has only a send queue and does not reference a receive CQ.
+        // Management and RC QPs use ordinary receive queues. The kernel's
+        // registration QP has no RQ and may reference its send CQ for both.
         let recv_stride = 1 << (bits(context, 0x4d, 3) + 4);
         let recv_size = match (rq_type, kind, recv_cq) {
             (0, _, _) if self.completion_queues.contains_key(&recv_cq) => {
                 (1 << bits(context, 0x49, 4)) * recv_stride
             }
-            (3, 0xc, 0) => 0,
+            (3, REG_UMR_QUEUE, _) if recv_cq == 0 || (self.data_port && recv_cq == send_cq) => 0,
             _ => return STATUS_BAD_PARAM,
         };
         let send_size = 1 << (bits(context, 0x51, 4) + 6);
         let doorbell_mapped = dma.check_read(doorbell, 8).is_ok();
-        let pages_mapped = mapped_ring(pas, recv_size + send_size, dma);
-        if !matches!(kind, 7 | 8 | 0xc)
-            || !self.has_domain(pd)
+        let page_offset = (bits(context, 0x494, 6) as usize) * (PAGE / 64);
+        let pages_mapped = mapped_ring(pas, page_offset + recv_size + send_size, dma);
+        let pd_valid = self.has_domain(pd) || (self.data_port && kind == REG_UMR_QUEUE && pd == 0);
+        if !(matches!(kind, 7 | 8 | REG_UMR_QUEUE) || (self.data_port && kind == RC_QUEUE))
+            || !pd_valid
             || !events.has_uar(uar)
             || !self.completion_queues.contains_key(&send_cq)
             || bits(context, 0x50, 1) != 0
@@ -357,6 +391,7 @@ impl Rdma {
                 context: context.to_vec(),
                 doorbell,
                 pages: ring_pages(pas),
+                page_offset,
                 send_size,
                 recv_size,
                 recv_stride,
@@ -372,7 +407,7 @@ impl Rdma {
         let Some(qp) = self.queue_pairs.get_mut(&object_number(input)) else {
             return STATUS_BAD_PARAM;
         };
-        qp.state = match (opcode, qp.state) {
+        let state = match (opcode, qp.state) {
             (0x502, 0) => 1, // RESET -> INIT.
             (0x503, 1) => 2, // INIT -> RTR.
             (0x504, 2) => 3, // RTR -> RTS.
@@ -382,6 +417,15 @@ impl Rdma {
             (0x50a, _) => 0,
             _ => return 0x10, // Bad QP state.
         };
+        if bits(&qp.context, 8, 8) == RC_QUEUE && matches!(opcode, 0x502..=0x505 | 0x50e) {
+            let Some(context) = input.get(QP_CONTEXT) else {
+                return STATUS_BAD_PARAM;
+            };
+            if let Err(status) = qp.configure_rc(opcode, context) {
+                return status;
+            }
+        }
+        qp.state = state;
         set_bits(&mut qp.context, 0, 4, u64::from(qp.state));
         if qp.state == 0 {
             qp.send_consumer = 0;

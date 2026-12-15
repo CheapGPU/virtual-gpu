@@ -14,6 +14,7 @@ use crate::fabric::management::{ManagementPort, MAD_SIZE};
 
 use super::*;
 
+mod data;
 mod gsi;
 
 const GUEST_BASE: u64 = 0x10000;
@@ -23,7 +24,7 @@ const QP_RING: u64 = 0x2000;
 const CQ_DOORBELL_RECORD: u64 = 0x3000;
 const QP_DOORBELL_RECORD: u64 = 0x3010;
 const RECEIVE_BUFFERS: u64 = 0x4000;
-const GUEST_SIZE: u64 = 0x5000;
+const GUEST_SIZE: u64 = 0x7000;
 const BUFFER_STRIDE: u64 = 512;
 const RECEIVE_ENTRIES: usize = 4;
 const RECEIVE_WQE_BYTES: u64 = 16;
@@ -105,7 +106,7 @@ impl ManagementQueue {
         set_bits(key_context, 0x20, 24, 0xff_ffff); // Any QP.
         set_bits(key_context, 0x60, 1, 1); // Whole physical address range.
         set_bits(key_context, 0x68, 24, u64::from(pd));
-        assert_eq!(rdma.create_mkey(&create_key, &mut reply), 0);
+        assert_eq!(rdma.create_mkey(&create_key, &mut reply, &dma), 0);
         let lkey = (word(&reply, 8) << 8) | u32::from(key_tag);
 
         let mut create_cq = ring_command(CQ_RING);
@@ -205,6 +206,7 @@ impl ManagementQueue {
             &mut self.events,
             &self.interrupts,
             management,
+            None,
         )
     }
 
@@ -227,6 +229,7 @@ impl ManagementQueue {
                 &mut self.events,
                 &self.interrupts,
                 &mut ManagementPort::default(),
+                None,
             )
             .unwrap();
         input

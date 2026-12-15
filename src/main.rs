@@ -78,14 +78,33 @@ fn run_hgx(directory: &Path, layout: Hgx) -> Result<(), Box<dyn std::error::Erro
         endpoints.push((server, device));
     }
 
+    serve_endpoints(endpoints, "HGX")
+}
+
+fn run_cx7_pair(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let mut endpoints = Vec::with_capacity(2);
+    for (index, cx7) in Cx7::pair().into_iter().enumerate() {
+        let mut device = Device::new(Profile::Cx7, Cx7::IDENTITY)?;
+        device.attach_cx7(cx7);
+        let socket = directory.join(format!("card{}.sock", index + 1));
+        let server = vfio_user::Server::new(&socket, true, device.irqs(), device.regions())?;
+        endpoints.push((server, device));
+    }
+    serve_endpoints(endpoints, "CX7 pair")
+}
+
+fn serve_endpoints(
+    endpoints: Vec<(vfio_user::Server, Device)>,
+    group: &'static str,
+) -> Result<(), Box<dyn std::error::Error>> {
     let (outcomes, results) = mpsc::channel();
     for (index, (server, device)) in endpoints.into_iter().enumerate() {
         let outcome = outcomes.clone();
         thread::Builder::new()
-            .name(format!("hgx-pci-{}", index + 1))
+            .name(format!("{group}-pci-{}", index + 1))
             .spawn(move || {
                 let result = pci::serve(server, device).map_err(|error| {
-                    io::Error::other(format!("HGX PCI device {}: {error}", index + 1))
+                    io::Error::other(format!("{group} PCI device {}: {error}", index + 1))
                 });
                 let _ = outcome.send(result);
             })?;
@@ -159,6 +178,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         [flag, directory] if flag == "--hgx-b300" => {
             return run_hgx(Path::new(directory), Hgx::B300);
         }
+        [flag, directory] if flag == "--cx7-pair" => {
+            return run_cx7_pair(Path::new(directory));
+        }
         [flag, socket] if flag == "--ls10" => (socket, Profile::Ls10, Ls10::IDENTITY),
         [flag, socket] if flag == "--cx7-bridge" => (socket, Profile::Cx7, Cx7::IDENTITY),
         [socket, vendor, device, class] => {
@@ -177,7 +199,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Usage: virtual-gpu SOCKET VENDOR_ID DEVICE_ID CLASS_CODE\n       virtual-gpu --gb202|--gb100|--gb102|--gh100|--h100-pcie|--h200-sxm|--gr100|--rtx-pro-6000-server|--rtx-pro-6000-workstation|--ls10|--cx7-bridge SOCKET\n       virtual-gpu --hgx-h100|--hgx-h200|--hgx-b200|--hgx-b300 SOCKET_DIRECTORY",
+                "Usage: virtual-gpu SOCKET VENDOR_ID DEVICE_ID CLASS_CODE\n       virtual-gpu --gb202|--gb100|--gb102|--gh100|--h100-pcie|--h200-sxm|--gr100|--rtx-pro-6000-server|--rtx-pro-6000-workstation|--ls10|--cx7-bridge SOCKET\n       virtual-gpu --hgx-h100|--hgx-h200|--hgx-b200|--hgx-b300|--cx7-pair SOCKET_DIRECTORY",
             )
             .into());
         }

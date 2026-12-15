@@ -473,6 +473,10 @@ impl Device {
             .collect()
     }
 
+    pub(crate) fn attach_cx7(&mut self, cx7: Cx7) {
+        *self.cx7.as_mut().unwrap() = cx7;
+    }
+
     pub(crate) fn connect_management(
         &mut self,
         endpoint: SwitchEndpoint,
