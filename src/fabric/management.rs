@@ -51,6 +51,7 @@ pub(crate) struct Port {
     pub(crate) lid: u16,
     pub(crate) sm_lid: u16,
     pub(crate) state: u8,
+    link_present: bool,
     pub(crate) lmc: u8,
     pub(crate) sm_sl: u8,
     pub(crate) subnet_timeout: u8,
@@ -71,6 +72,7 @@ impl Default for Port {
             lid: 0,
             sm_lid: 0,
             state: 2, // Init.
+            link_present: true,
             lmc: 0,
             sm_sl: 0,
             subnet_timeout: 0,
@@ -128,7 +130,7 @@ impl Port {
             }
             self.lid = lid;
             self.sm_lid = sm_lid;
-            if state != 0 {
+            if self.link_present && state != 0 {
                 self.state = state;
             }
             self.lmc = data[34] & 7;
@@ -143,7 +145,8 @@ impl Port {
         data[20..24].copy_from_slice(&self.cap_flags.to_be_bytes());
         data[28..32].copy_from_slice(&[port, 2, 2, 2]);
         data[32] = 0x40 | self.state; // QDR compatibility speed.
-        data[33] = 0x52; // Physical LinkUp, Polling default.
+                                      // A cabled port is physically LinkUp. An unused port is Polling.
+        data[33] = if self.link_present { 0x52 } else { 0x22 };
         data[34] = self.lmc;
         data[35] = 0x44;
         data[36] = 0x50 | self.sm_sl; // Neighbor MTU 4096.
@@ -205,13 +208,19 @@ impl Default for ManagementSwitch {
 }
 
 impl ManagementSwitch {
-    pub(crate) fn qm3(index: u8) -> Self {
+    pub(crate) fn qm3(index: u8, gpu_ports: u128) -> Self {
         // Port 0 is the switch management endpoint. Port 73 attaches the CX7.
+        let present_ports = gpu_ports | 1 | (1 << subnet::CX7_LINK) | (1 << subnet::SWITCH_LINK);
         Self {
             ports: (0..=subnet::SWITCH_LINK)
-                .map(|_| Port {
-                    cap_flags: HIERARCHY_INFO_CAP,
-                    ..Port::default()
+                .map(|port| {
+                    let link_present = present_ports & (1 << port) != 0;
+                    Port {
+                        cap_flags: HIERARCHY_INFO_CAP,
+                        state: if link_present { 2 } else { 1 },
+                        link_present,
+                        ..Port::default()
+                    }
                 })
                 .collect(),
             position: index,
@@ -287,7 +296,11 @@ impl ManagementSwitch {
                     }
                     if state != port_state.admin_state {
                         port_state.admin_state = state;
-                        port_state.state = if state == 1 { 2 } else { 1 };
+                        port_state.state = if port_state.link_present && state == 1 {
+                            2
+                        } else {
+                            1
+                        };
                         self.port_state_change = true;
                     }
                 }

@@ -15,8 +15,9 @@ with a separate two-guest CX7 pair.
 
 Pull requests and the merge queue run the full stock-driver, upstream CUDA,
 and CUDA compatibility matrices for both branches on their supported models.
-Rubin GR100 requires R620. Unqualified job names refer to R620. Jobs labeled
-`R580` run the same scenario with R580.
+The standalone Rubin GR100 and its two-GPU NVLink scenario require R620.
+Unqualified job names refer to R620. Jobs labeled `R580` run the same scenario
+with R580.
 
 The standalone stock-driver CUDA check verifies CTA-local shared memory and
 synchronization across warps. The CUDA compatibility suite checks data

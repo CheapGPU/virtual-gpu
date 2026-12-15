@@ -73,6 +73,8 @@ class TestActionInputs(unittest.TestCase):
             {"model": "hgx-h200", "nccl-ranks": "4", "driver-branch": "620"},
             {"model": "hgx-h200", "nccl-ranks": "8", "driver-branch": "580"},
             {"model": "gh100", "driver-branch": "580", "mig": "true"},
+            {"model": "gr100-nvlink"},
+            {"model": "gr100-nvlink", "nccl-ranks": "2", "driver-branch": "620"},
             {"profile": "vfio-passthrough", "model": "gb202", "driver-branch": "580"},
             {"profile": "driver-and-vfio", "model": "gh100", "driver-branch": "580", "mig": "true"},
             {"profile": "vfio-passthrough", "model": "gr100", "driver-branch": "620"},
@@ -93,8 +95,10 @@ class TestActionInputs(unittest.TestCase):
              "requires a direct driver test"),
             ({"profile": "vfio-passthrough", "model": "gr100", "driver-branch": "580"},
              "R580 requires an NVIDIA device"),
-            ({"model": "gb202", "nccl-ranks": "4"}, "--nccl-ranks requires an HGX model"),
+            ({"model": "gb202", "nccl-ranks": "4"}, "--nccl-ranks requires a fabric model"),
             ({"model": "gr100", "driver-branch": "580"}, "R580 requires an NVIDIA device"),
+            ({"model": "gr100-nvlink", "driver-branch": "580"}, "R580 requires an NVIDIA device"),
+            ({"model": "gr100-nvlink", "nccl-ranks": "4"}, "supports at most 2 NCCL ranks"),
             ({"model": "gb202", "driver-branch": "595"}, "argument --driver-branch: invalid choice"),
             ({"profile": "vfio-passthrough", "model": "pci", "vendor-id": "100"},
              "argument --vendor: expected 4 hex digits"),
@@ -396,6 +400,8 @@ class TestAcceptanceMatrix(unittest.TestCase):
                 acceptance_matrix.scenario("hgx-h200", branch, ranks=2, upstream=("all_reduce_perf",)),
                 required,
             )
+        rubin = acceptance_matrix.scenario("gr100-nvlink", "620", ranks=2)
+        self.assertEqual([row for row in required if row["model"] == "gr100-nvlink"], [rubin])
         self.assertIn(acceptance_matrix.scenario("gr100", "620", compatibility=True), required)
         for model in acceptance_matrix.STANDALONE_GPU_MODELS:
             for branch in acceptance_matrix.driver_branches(model):

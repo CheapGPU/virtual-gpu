@@ -84,6 +84,7 @@ impl Mailbox {
     pub fn reset(&mut self) {
         if let Some(endpoint) = &self.fabric_endpoint {
             endpoint.enable_links(0);
+            endpoint.set_traffic_links(None);
             endpoint.stop_probe();
         }
         self.emem.fill(0);

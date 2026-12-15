@@ -4,13 +4,22 @@ import argparse
 import json
 import pathlib
 from collections import Counter
+from typing import NamedTuple
 
 
-HGX_MODELS = {
-    "hgx-h100": (12, "6144M"),
-    "hgx-h200": (12, "6144M"),
-    "hgx-b200": (10, "8192M"),
-    "hgx-b300": (10, "8192M"),
+class FabricScenario(NamedTuple):
+    gpus: int
+    switches: int
+    memory: str
+
+
+FABRIC_MODELS = {
+    "hgx-h100": FabricScenario(8, 4, "6144M"),
+    "hgx-h200": FabricScenario(8, 4, "6144M"),
+    "hgx-b200": FabricScenario(8, 2, "8192M"),
+    "hgx-b300": FabricScenario(8, 2, "8192M"),
+    # Two GR100 GSPs boot in one guest while Fabric Manager and NVLSM run.
+    "gr100-nvlink": FabricScenario(2, 2, "4096M"),
 }
 STANDALONE_GPU_MODELS = (
     "gb202", "gb100", "gb102", "gh100", "h100-pcie", "h200-sxm", "gr100",
@@ -20,7 +29,7 @@ MIG_MODELS = (
     "gh100", "h100-pcie", "h200-sxm", "gb100", "gb102", "rtx-pro-6000-server",
     "rtx-pro-6000-workstation", "gr100",
 )
-DRIVER_MODELS = (*STANDALONE_GPU_MODELS, "ls10", *HGX_MODELS, "cx7-bridge")
+DRIVER_MODELS = (*STANDALONE_GPU_MODELS, "ls10", *FABRIC_MODELS, "cx7-bridge")
 DRIVER_BRANCHES = ("580", "620")
 NCCL_RANKS = (2, 4, 8)
 # Expected PCI identities at the VFIO boundary, independently of the device model.
@@ -38,12 +47,12 @@ NESTED_CUDA_PCI_IDS = {
 UPSTREAM_CUDA_TEST_MODELS = {
     "deviceQuery": STANDALONE_GPU_MODELS,
     "vectorAdd": STANDALONE_GPU_MODELS,
-    "all_reduce_perf": HGX_MODELS,
+    "all_reduce_perf": ("hgx-h100", "hgx-h200", "hgx-b200", "hgx-b300"),
 }
 
 
 def driver_branches(model):
-    if model in ("gr100", "pci"):
+    if model in ("gr100", "gr100-nvlink", "pci"):
         return ("620",)
     return DRIVER_BRANCHES
 
@@ -54,7 +63,7 @@ def scenario(model, branch, profile="driver", *, ranks=None, upstream=(), compat
         "model": model,
         "driver_branch": branch,
         "profile": profile,
-        "nccl_ranks": ranks if model in HGX_MODELS else None,
+        "nccl_ranks": ranks if model in FABRIC_MODELS else None,
         "upstream": sorted(upstream),
         "cuda_compatibility": compatibility,
         "mig": mig,
@@ -66,9 +75,10 @@ def required_scenarios():
     # them independently, so a missing job cannot reduce the expected set.
     for model in DRIVER_MODELS:
         for branch in driver_branches(model):
-            if model in HGX_MODELS:
+            if fabric := FABRIC_MODELS.get(model):
                 for ranks in NCCL_RANKS:
-                    yield scenario(model, branch, ranks=ranks)
+                    if ranks <= fabric.gpus:
+                        yield scenario(model, branch, ranks=ranks)
             else:
                 yield scenario(model, branch, mig=model in MIG_MODELS)
             if model in NESTED_CUDA_PCI_IDS:
