@@ -120,11 +120,16 @@ The GitHub Actions summary lists pass, fail, skip, timeout, or execution error
 for every completed case. Each model job and the local command fail if a case
 fails to pass or the guest cannot complete the suite.
 
-| Suite | What the selected upstream cases exercise |
+| Suite | What the selected cases exercise |
 | --- | --- |
 | [NVIDIA CUDA Python 13.0.3][cuda-python] | Driver and Runtime APIs for memory, arrays, module loading, streams, memory-pool attributes, and CUDA graph operations |
 | [NVIDIA CCCL 3.0.1][cccl] | CUB warp and block scans, including aggregate results |
 | [ZLUDA ptx_tests][ptx-tests] | Carry, bit operations, conversion, and floating-point kernel results compared with the CPU reference |
+| CUDA thread-block clusters | Driver-reported cluster capability and synchronized reads and writes through distributed shared memory in one- and two-block clusters |
+
+The cluster case runs on each standalone model and driver listed in the CI
+matrix. It launches four blocks so the two-block launch checks both peer
+addressing within a cluster and isolation between clusters.
 
 The PTX suite uses up to 1,024 deterministic inputs per case. Its input limit
 keeps the QEMU run bounded and leaves upstream PTX and result checks intact.

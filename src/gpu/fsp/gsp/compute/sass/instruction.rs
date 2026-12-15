@@ -167,6 +167,7 @@ pub(super) enum Instruction {
         src: u8,
         mask: u32,
     },
+    UniformXor(u8, u8, u8),
     UniformSelect {
         dst: u8,
         when_true: u8,
@@ -193,7 +194,7 @@ pub(super) enum Instruction {
         src: u8,
         multiplier: ScalarOperand,
         addend: ScalarOperand,
-        carry: usize,
+        carry: Option<usize>,
         complement: bool,
         uniform_addend: bool,
     },
@@ -222,6 +223,17 @@ pub(super) enum Instruction {
         id: usize,
         count: Option<u8>,
     },
+    ClusterArrive,
+    ClusterWait,
+    GpuFence,
+    LoadClusterShared {
+        dst: u8,
+        address: u8,
+    },
+    StoreClusterShared {
+        src: u8,
+        address: u8,
+    },
     LoadShared {
         dst: u8,
         address: u8,
@@ -240,6 +252,8 @@ pub(super) enum Instruction {
         dst: u8,
         uniform: bool,
     },
+    ReadClusterSizeMode(u8),
+    ReadSharedWindow(u8),
     MoveUniformImmediate(u8, u32),
     ShiftLeft(u8, u8, u8),
     UniformAddressAdd(u8, u8, u8, u32),
@@ -390,6 +404,7 @@ pub(super) enum Instruction {
         low: u8,
         high: u8,
         selectors: ScalarOperand,
+        uniform: bool,
     },
     ExtractLowBits(u8, u8, u8),
     Yield,
@@ -455,7 +470,7 @@ impl Instruction {
                     uniform: true,
                 }
             }
-            0x77ac if src == ZERO_REGISTER && operand & 0x1f == 0 => {
+            0x77ac if (src < 64 || src == ZERO_REGISTER) && operand & 0x1f == 0 => {
                 let width = match mode {
                     0x0800_0800 => 4,
                     0x0800_0a00 => 8,
@@ -465,7 +480,7 @@ impl Instruction {
                 Self::LoadConstant {
                     dst,
                     offset: operand >> 5,
-                    index: ZERO_REGISTER,
+                    index: src,
                     width,
                     uniform: true,
                 }
@@ -753,6 +768,15 @@ impl Instruction {
                     greater_or_equal: mode & 0x4000 != 0,
                 }
             }
+            0x7980 if mode == 0x0010_0900 && operand == 0 => {
+                Self::LoadClusterShared { dst, address: src }
+            }
+            0x7385 if mode & !0xff == 0x0010_0900 && operand == 0 && dst == 0 => {
+                Self::StoreClusterShared {
+                    src: mode as u8,
+                    address: src,
+                }
+            }
             0x7981 | 0x7980 if (operand as u8) < 64 => {
                 let width = match (opcode, mode) {
                     (0x7980, 0x0c10_1500) => 2,
@@ -876,6 +900,14 @@ impl Instruction {
             {
                 Self::UniformShiftRightSigned(dst, (mode & 0x3f) as u8, operand)
             }
+            0x7292
+                if dst < 64
+                    && src < 64
+                    && operand < 64
+                    && matches!(mode, 0x0f8e_3c3f | 0x0f8e_3cff) =>
+            {
+                Self::UniformXor(dst, src, operand as u8)
+            }
             0x7892 if dst < 64 && src < 64 && matches!(mode, 0x0f8e_c03f | 0x0f8e_c0ff) => {
                 Self::UniformAnd {
                     dst,
@@ -921,6 +953,7 @@ impl Instruction {
             },
             0x7424 | 0x7824 | 0x7e24
                 if match opcode {
+                    0x7424 => mode & !0x0380_08ff == 0x000e_0600 || mode & !0xff == 0x078e_0200,
                     0x7e24 => operand < 64 && mode & !0x0380_08ff == 0x080e_0600,
                     _ => mode & !0x0380_08ff == 0x000e_0600,
                 } =>
@@ -937,7 +970,7 @@ impl Instruction {
                     src,
                     multiplier,
                     addend,
-                    carry: ((mode >> 23) & 7) as usize,
+                    carry: (mode & 0x400 != 0).then_some(((mode >> 23) & 7) as usize),
                     complement: mode & 0x800 != 0,
                     uniform_addend: opcode == 0x7e24,
                 }
@@ -1033,6 +1066,15 @@ impl Instruction {
                     count: Some(operand as u8),
                 }
             }
+            0x79c7 if mode == 0x0800_0000 && low >> 16 == 0 => Self::ClusterArrive,
+            0x7dc7 if mode == 0x0800_0000 && low >> 16 == 0 => Self::ClusterWait,
+            0x7992 if mode == 0xa000 && low >> 16 == 0 => Self::GpuFence,
+            // The interpreter completes memory operations in order and has no
+            // per-SM caches or deferred hardware errors to drain.
+            0x79ab | 0x75ab if mode == 0 && low >> 16 == 0 => Self::Nop,
+            0x798f if mode == 0x0200_0000 && low >> 16 == 0xff00 => Self::Nop,
+            0x7919 if mode == 0x2f00 && src == 0 && operand == 0 => Self::ReadSharedWindow(dst),
+            0x7805 if mode == 0x8a00 && src == 0 && operand == 0 => Self::ReadClusterSizeMode(dst),
             0x7919 if mode == 0x8800 && src == 0 && operand == 0 => Self::ReadClusterBlock {
                 dst,
                 uniform: false,
@@ -1113,7 +1155,8 @@ impl Instruction {
             }
             0x728c | 0x788c
                 if (mode & !0x000e_0200 == 0x0bf0_5070
-                    || (opcode == 0x788c && mode & !0x000e_0000 == 0x0bf0_6270))
+                    || (opcode == 0x788c
+                        && matches!(mode & !0x000e_0000, 0x0bf0_2070 | 0x0bf0_6270)))
                     && dst == 0
                     && (src < 64 || src == ZERO_REGISTER)
                     && (opcode == 0x788c
@@ -1311,6 +1354,16 @@ impl Instruction {
                     low: src,
                     high: mode as u8,
                     selectors,
+                    uniform: false,
+                }
+            }
+            0x7896 if src < 64 && dst < 64 && operand <= 0xffff && mode & !0x3f == 0x0800_0000 => {
+                Self::Permute {
+                    dst,
+                    low: src,
+                    high: (mode & 0x3f) as u8,
+                    selectors: ScalarOperand::Immediate(operand),
+                    uniform: true,
                 }
             }
             0x721a if mode == 0 && operand < 256 => Self::ExtractLowBits(dst, src, operand as u8),
