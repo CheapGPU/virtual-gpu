@@ -101,7 +101,19 @@ write_domain() {
     function=${slot_and_function#*.}
     if [ "$scenario" = cuda ]; then
         memory=1024
-        boot="<boot dev='hd'/>"
+        # Ubuntu 7.0 enables KHO by default, reserving boot memory as CMA.
+        # With this 1-GiB NVIDIA guest, unmovable high-order allocations can
+        # fail despite free CMA blocks (#274). Use the pinned kernel with KHO off.
+        root_arg=
+        for arg in $(cat /proc/cmdline); do
+            case "$arg" in root=*) root_arg=$arg ;; esac
+        done
+        test -n "$root_arg"
+        install -m 0644 /boot/microcode.cpio "$scratch/cuda-microcode.cpio"
+        boot="
+    <kernel>$scratch/vmlinuz</kernel>
+    <initrd>$scratch/cuda-microcode.cpio</initrd>
+    <cmdline>$root_arg ro console=tty1 console=ttyS0 panic=-1 kho=off</cmdline>"
         storage="
     <disk type='file' device='disk'>
       <driver name='qemu' type='qcow2'/>
