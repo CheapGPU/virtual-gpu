@@ -4,6 +4,8 @@ import ctypes as c
 import json
 import sys
 from contextlib import ExitStack
+from itertools import product
+from math import prod
 
 
 CUDA_MODELS = {
@@ -62,10 +64,58 @@ SHARED_RESULT_STORE = b"""
 """
 
 
-def vector_add_ptx(arch, shared=False):
-    ptx = VECTOR_ADD.replace(b"sm_MODEL", f"sm_{arch}".encode())
+LAUNCH_COORDINATES = b"""
+.version 8.8
+.target sm_MODEL
+.address_size 64
+.visible .entry launch_coordinates(
+    .param .u64 dst,
+    .param .u32 grid_width,
+    .param .u32 grid_height,
+    .param .u32 block_width,
+    .param .u32 block_height,
+    .param .u32 block_threads
+) {
+    .reg .b32 %t<3>, %b<3>, %n<3>, %g<2>, %i<3>;
+    .reg .b64 %p<3>;
+
+    mov.u32 %t0, %tid.x;
+    mov.u32 %t1, %tid.y;
+    mov.u32 %t2, %tid.z;
+    mov.u32 %b0, %ctaid.x;
+    mov.u32 %b1, %ctaid.y;
+    mov.u32 %b2, %ctaid.z;
+    ld.param.u32 %n0, [block_width];
+    ld.param.u32 %n1, [block_height];
+    ld.param.u32 %n2, [block_threads];
+    ld.param.u32 %g0, [grid_width];
+    ld.param.u32 %g1, [grid_height];
+
+    mad.lo.u32 %i0, %b2, %g1, %b1;
+    mad.lo.u32 %i0, %i0, %g0, %b0;
+    mad.lo.u32 %i1, %t2, %n1, %t1;
+    mad.lo.u32 %i1, %i1, %n0, %t0;
+    mad.lo.u32 %i2, %i0, %n2, %i1;
+
+    ld.param.u64 %p0, [dst];
+    mul.wide.u32 %p1, %i2, 32;
+    add.u64 %p2, %p0, %p1;
+    st.global.v4.u32 [%p2], {%t0, %t1, %t2, %b0};
+    st.global.v2.u32 [%p2 + 16], {%b1, %b2};
+    ret;
+}
+"""
+
+
+def target_ptx(ptx, arch):
+    ptx = ptx.replace(b"sm_MODEL", f"sm_{arch}".encode())
     if arch == "107":
         ptx = ptx.replace(b".version 8.8", b".version 9.4")
+    return ptx
+
+
+def vector_add_ptx(arch, shared=False):
+    ptx = target_ptx(VECTOR_ADD, arch)
     return ptx.replace(
         b"SHARED_DECLARATIONS", SHARED_DECLARATIONS if shared else b"",
     ).replace(
@@ -160,6 +210,54 @@ def vector_add(call, ptx, peer_context=None, local_context=None, *, shared=False
                         f"CUDA vector-add case {index + 1}, index {offset}: "
                         f"expected 0x{wanted:08x}, got 0x{observed:08x}"
                     )
+
+
+def check_launch_coordinates(call, arch, board):
+    cases = (
+        ("2D", (2, 3, 1), (7, 5, 1)),
+        ("Z", (2, 1, 3), (3, 1, 4)),
+        ("3D", (2, 3, 2), (3, 4, 3)),
+    )
+
+    def coordinates(dimensions):
+        x, y, z = dimensions
+        return product(range(z), range(y), range(x))
+
+    ptx = target_ptx(LAUNCH_COORDINATES, arch)
+    with ExitStack() as resources:
+        module = c.c_void_p()
+        call("cuModuleLoadData", c.byref(module), c.c_char_p(ptx))
+        resources.callback(call, "cuModuleUnload", module)
+        kernel = c.c_void_p()
+        call("cuModuleGetFunction", c.byref(kernel), module, b"launch_coordinates")
+
+        for name, grid, block in cases:
+            guard = 0xFFFFFFFF
+            expected = [
+                (tx, ty, tz, bx, by, bz, guard, guard)
+                for bz, by, bx in coordinates(grid)
+                for tz, ty, tx in coordinates(block)
+            ]
+            # Two guard words keep each coordinate record aligned for a v4 store.
+            record = c.c_uint32 * 8
+            output = (record * len(expected))()
+            size = c.c_size_t(c.sizeof(output))
+            c.memset(output, 0xFF, size)
+            strides = [c.c_uint32(value) for value in (*grid[:2], *block[:2], prod(block))]
+            with ExitStack() as case_resources:
+                pointer = allocate(call, case_resources, size)
+                call("cuMemcpyHtoD_v2", pointer, output, size)
+                arguments = (c.c_void_p * 6)(*(c.addressof(arg) for arg in (pointer, *strides)))
+                call("cuLaunchKernel", kernel, *grid, *block, 0, None, arguments, None)
+                call("cuCtxSynchronize")
+                call("cuMemcpyDtoH_v2", output, pointer, size)
+            for index, (observed, wanted) in enumerate(zip(output, expected)):
+                if tuple(observed) != wanted:
+                    raise RuntimeError(
+                        f"CUDA {name} launch grid={grid}, block={block}, index={index}: "
+                        f"expected {wanted}, got {tuple(observed)}"
+                    )
+            print(f"CUDA_{board}_LAUNCH_{name}_READY (verified {len(expected)} threads)")
 
 
 def copy_device_memory(call):
@@ -292,6 +390,7 @@ def main(model):
     try:
         vector_add(call, ptx)
         print(f"CUDA_{board}_VECTOR_ADD_READY")
+        check_launch_coordinates(call, arch, board)
         copy_device_memory(call)
     finally:
         call("cuCtxDestroy_v2", context)

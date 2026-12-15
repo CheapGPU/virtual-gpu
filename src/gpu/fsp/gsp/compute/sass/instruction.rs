@@ -28,8 +28,14 @@ pub(super) enum Instruction {
         width: usize,
         uniform: bool,
     },
-    ReadThreadX(u8),
-    ReadBlockX(u8),
+    ReadThreadId {
+        dst: u8,
+        axis: u8,
+    },
+    ReadBlockId {
+        dst: u8,
+        axis: u8,
+    },
     ReadLaneId(u8),
     Shuffle {
         dst: u8,
@@ -464,8 +470,18 @@ impl Instruction {
                     uniform: true,
                 }
             }
-            0x7919 if mode == 0x2100 && src == 0 && operand == 0 => Self::ReadThreadX(dst),
-            0x7919 if mode == 0x2500 && src == 0 && operand == 0 => Self::ReadBlockX(dst),
+            0x7919 if matches!(mode, 0x2100 | 0x2200 | 0x2300) && src == 0 && operand == 0 => {
+                Self::ReadThreadId {
+                    dst,
+                    axis: ((mode >> 8) - 0x21) as u8,
+                }
+            }
+            0x7919 if matches!(mode, 0x2500 | 0x2600 | 0x2700) && src == 0 && operand == 0 => {
+                Self::ReadBlockId {
+                    dst,
+                    axis: ((mode >> 8) - 0x25) as u8,
+                }
+            }
             0x7919 if mode == 0 && src == 0 && operand == 0 => Self::ReadLaneId(dst),
             0x7389 | 0x7989
                 if mode & !0x000e_00ff == 0

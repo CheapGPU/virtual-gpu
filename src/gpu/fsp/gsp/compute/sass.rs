@@ -20,6 +20,7 @@ use cta::{Cta, Dispatch, WARP_THREADS};
 use instruction::{Decoded, FloatComparison, Instruction, OperandSource, ScalarOperand};
 
 const INSTRUCTION_BYTES: u64 = 16;
+const MAX_CTA_THREADS: u32 = 1024;
 // Collective threads may poll a peer GPU until its independently scheduled
 // worker publishes a flag. Keep that polling bounded separately from each
 // short service slice and from the total work allowed for the grid.
@@ -70,7 +71,10 @@ pub(super) struct Grid {
     external_instructions: BTreeMap<usize, Decoded>,
     constants: Vec<u8>,
     blocks: u32,
+    grid_dimensions: [u32; 3],
+    block_dimensions: [u32; 3],
     block: u32,
+    block_coordinates: [u32; 3],
     cta: Cta,
     dispatch: Option<(Dispatch, Decoded)>,
     shuffle_sources: [u32; WARP_THREADS],
@@ -83,13 +87,25 @@ impl Grid {
     pub(super) fn new(
         program: u64,
         constants: Vec<u8>,
-        blocks: u32,
-        threads: u32,
+        grid_dimensions: [u32; 3],
+        block_dimensions: [u32; 3],
         shared: usize,
     ) -> io::Result<Self> {
-        if u64::from(blocks) * u64::from(threads) > MAX_INSTRUCTIONS_PER_GRID as u64 {
-            return Err(invalid("grid exceeds the software execution budget"));
+        let threads = block_dimensions
+            .into_iter()
+            .try_fold(1u32, u32::checked_mul)
+            .filter(|threads| (1..=MAX_CTA_THREADS).contains(threads))
+            .ok_or_else(|| invalid("Unsupported QMD block dimensions"))?;
+        if grid_dimensions.contains(&0) {
+            return Err(invalid("Unsupported QMD grid dimensions"));
         }
+        let blocks = grid_dimensions
+            .into_iter()
+            .try_fold(1u32, u32::checked_mul)
+            .filter(|&blocks| {
+                u64::from(blocks) * u64::from(threads) <= MAX_INSTRUCTIONS_PER_GRID as u64
+            })
+            .ok_or_else(|| invalid("grid exceeds the software execution budget"))?;
         let entry = usize::try_from(program / INSTRUCTION_BYTES)
             .map_err(|_| invalid("Shader entry point exceeds the execution address space"))?;
         Ok(Self {
@@ -98,7 +114,10 @@ impl Grid {
             external_instructions: BTreeMap::new(),
             constants,
             blocks,
+            grid_dimensions,
+            block_dimensions,
             block: 0,
+            block_coordinates: [0; 3],
             cta: Cta::new(threads, shared, entry),
             dispatch: None,
             shuffle_sources: [0; WARP_THREADS],
@@ -255,7 +274,8 @@ impl Grid {
                     instruction: &decoded.instruction,
                     constants: &self.constants,
                     memory,
-                    block: self.block,
+                    block_coordinates: self.block_coordinates,
+                    block_dimensions: self.block_dimensions,
                 };
                 // The selected lanes are all at dispatch.pc. Bind their slice
                 // and successor PC once for instructions that execute independently.
@@ -312,6 +332,7 @@ impl Grid {
             if self.cta.is_done() {
                 self.block += 1;
                 if self.block < self.blocks {
+                    self.block_coordinates = coordinates(self.block, self.grid_dimensions);
                     self.cta.reset(self.entry);
                 }
             }
@@ -330,7 +351,8 @@ impl Grid {
             instruction: &decoded.instruction,
             constants: &self.constants,
             memory,
-            block: self.block,
+            block_coordinates: self.block_coordinates,
+            block_dimensions: self.block_dimensions,
         };
         let mut yielded = false;
         for _ in 0..count {
@@ -977,11 +999,22 @@ impl StagedWrites {
     }
 }
 
+// CUDA linearizes lanes within a CTA with X varying fastest. Use the
+// same order for CTAs while keeping a single linear execution cursor.
+fn coordinates(index: u32, [width, height, _]: [u32; 3]) -> [u32; 3] {
+    if index < width {
+        return [index, 0, 0];
+    }
+    let row = index / width;
+    [index % width, row % height, row / height]
+}
+
 struct DispatchInputs<'a> {
     instruction: &'a Instruction,
     constants: &'a [u8],
     memory: &'a Memory<'a>,
-    block: u32,
+    block_coordinates: [u32; 3],
+    block_dimensions: [u32; 3],
 }
 
 struct Lane {
@@ -1210,13 +1243,18 @@ impl Lane {
                     registers[usize::from(dst)] = value as u32;
                 }
             }
-            Instruction::ReadThreadX(dst) => registers[usize::from(dst)] = thread,
-            Instruction::ReadBlockX(dst) => registers[usize::from(dst)] = inputs.block,
+            Instruction::ReadThreadId { dst, axis } => {
+                registers[usize::from(dst)] =
+                    coordinates(thread, inputs.block_dimensions)[usize::from(axis)];
+            }
+            Instruction::ReadBlockId { dst, axis } => {
+                registers[usize::from(dst)] = inputs.block_coordinates[usize::from(axis)];
+            }
             Instruction::ReadLaneId(dst) => {
                 registers[usize::from(dst)] = thread % WARP_THREADS as u32;
             }
             Instruction::ReadUniformBlockId { dst, axis } => {
-                uniform[usize::from(dst)] = if axis == 0 { inputs.block } else { 0 };
+                uniform[usize::from(dst)] = inputs.block_coordinates[usize::from(axis)];
             }
             Instruction::Move(dst, src) => {
                 registers[usize::from(dst)] = registers[usize::from(src)]
@@ -2198,9 +2236,80 @@ mod tests {
                 instruction: &decoded.instruction,
                 constants: &[],
                 memory,
-                block: 0,
+                block_coordinates: [0; 3],
+                block_dimensions: [1; 3],
             };
             self.execute(&inputs, 0, writes, &mut [])
+        }
+    }
+
+    #[test]
+    fn launch_dimensions_reject_empty_and_over_budget_work() {
+        for (grid, block) in [
+            ([1, 0, 2], [1; 3]),
+            ([1; 3], [1, 2, 0]),
+            ([1; 3], [32, 16, 3]),
+            ([u32::MAX, 2, 1], [1; 3]),
+            ([1 << 29, 1, 1], [2, 2, 2]),
+        ] {
+            assert!(Grid::new(0, Vec::new(), grid, block, 0).is_err());
+        }
+        assert!(Grid::new(0, Vec::new(), [2, 2, 2], [16, 8, 8], 0).is_ok());
+    }
+
+    #[test]
+    fn reads_scalar_and_uniform_coordinates_across_warps_and_ctas() {
+        let model = Model::H100_SXM;
+        let framebuffer = File::from(memfd_create("gpu-coordinates", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+            .unwrap();
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let program = 0x3000;
+        let instructions = [
+            (0x0000_7919u64, 0x2100u64), // S2R R0, SR_TID.X
+            (0x0001_7919, 0x2200),       // S2R R1, SR_TID.Y
+            (0x0002_7919, 0x2300),       // S2R R2, SR_TID.Z
+            (0x0003_7919, 0x2500),       // S2R R3, SR_CTAID.X
+            (0x0004_7919, 0x2600),       // S2R R4, SR_CTAID.Y
+            (0x0005_7919, 0x2700),       // S2R R5, SR_CTAID.Z
+            (0x0000_79c3, 0x2500),       // S2UR UR0, SR_CTAID.X
+            (0x0001_79c3, 0x2600),       // S2UR UR1, SR_CTAID.Y
+            (0x0002_79c3, 0x2700),       // S2UR UR2, SR_CTAID.Z
+            (0x0006_7919, 0),            // S2R R6, SR_LANEID
+            (0x794d, 0x0380_0000),       // EXIT
+        ];
+        for (pc, (low, high)) in instructions.into_iter().enumerate() {
+            let address = program + pc as u64 * INSTRUCTION_BYTES;
+            memory.write(address, &low.to_le_bytes()).unwrap();
+            memory.write(address + 8, &high.to_le_bytes()).unwrap();
+        }
+        let mut grid = Grid::new(program, Vec::new(), [2, 3, 2], [3, 4, 3], 0).unwrap();
+        let threads = 36;
+        for z in 0..2 {
+            for y in 0..3 {
+                for x in 0..2 {
+                    let mut budget = (instructions.len() - 1) * threads;
+                    assert!(!grid.step(&memory, &mut budget).unwrap());
+                    for (thread, lane) in grid.cta.lanes.iter().enumerate() {
+                        let thread = thread as u32;
+                        assert_eq!(
+                            &lane.registers[..3],
+                            &[thread % 3, thread / 3 % 4, thread / 12]
+                        );
+                        assert_eq!(&lane.registers[3..6], &[x, y, z]);
+                        assert_eq!(&lane.uniform[..3], &[x, y, z]);
+                        assert_eq!(lane.registers[6], thread % 32);
+                    }
+                    let mut budget = threads;
+                    assert_eq!(
+                        grid.step(&memory, &mut budget).unwrap(),
+                        [x, y, z] == [1, 2, 1]
+                    );
+                }
+            }
         }
     }
 
@@ -2477,7 +2586,7 @@ mod tests {
         let dma = DmaMappings::default();
         let memory =
             Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
-        let mut grid = Grid::new(0, Vec::new(), 1, 2, 0).unwrap();
+        let mut grid = Grid::new(0, Vec::new(), [1; 3], [2, 1, 1], 0).unwrap();
         grid.cta.lanes[0].predicates[0] = true;
         for (cached, (instruction, predicate)) in grid.entry_instructions.iter_mut().zip([
             (Instruction::Exit, 0),
@@ -2527,7 +2636,8 @@ mod tests {
             (0x3ff0, 16, 0, None, false),
             (0x3010, 16, 0, None, true),
         ] {
-            let mut grid = Grid::new(0, Vec::new(), 1, WARP_THREADS as u32, 0).unwrap();
+            let mut grid =
+                Grid::new(0, Vec::new(), [1; 3], [WARP_THREADS as u32, 1, 1], 0).unwrap();
             let words = width / size_of::<u32>();
             let end = address + (WARP_THREADS * width) as u64;
             if mixed_page {
@@ -2574,7 +2684,7 @@ mod tests {
     }
 
     fn pending_load(addresses: &[u64], width: usize) -> Grid {
-        let mut grid = Grid::new(0, Vec::new(), 1, addresses.len() as u32, 0).unwrap();
+        let mut grid = Grid::new(0, Vec::new(), [1; 3], [addresses.len() as u32, 1, 1], 0).unwrap();
         for (lane, &address) in grid.cta.lanes.iter_mut().zip(addresses) {
             set_pair(&mut lane.registers, 6, address).unwrap();
             lane.predicates[0] = true;
@@ -2625,7 +2735,7 @@ mod tests {
             .into_iter()
             .flat_map(u32::to_le_bytes)
             .collect::<Vec<_>>();
-        let mut grid = Grid::new(program, constants, 1, 2, 0).unwrap();
+        let mut grid = Grid::new(program, constants, [1; 3], [2, 1, 1], 0).unwrap();
         grid.cta.lanes[0].predicates[0] = true;
         grid.cta.lanes[1].registers[6] = 4;
         assert!(!grid.step(&memory, &mut 1).unwrap());
@@ -2640,7 +2750,7 @@ mod tests {
         assert_eq!(enabled.registers[8], 11);
         assert_eq!(disabled.registers[8], 22);
 
-        let mut truncated = Grid::new(program, vec![0; 4], 1, 2, 0).unwrap();
+        let mut truncated = Grid::new(program, vec![0; 4], [1; 3], [2, 1, 1], 0).unwrap();
         truncated.cta.lanes[1].predicates[0] = true;
         assert!(!truncated.step(&memory, &mut 1).unwrap());
         assert_eq!(
@@ -2885,7 +2995,7 @@ mod tests {
         for (low, high, supported) in [(0x094du64, 0x0380_0000u64, true), (0, 0, false)] {
             memory.write(program, &low.to_le_bytes()).unwrap();
             memory.write(program + 8, &high.to_le_bytes()).unwrap();
-            let mut grid = Grid::new(program, Vec::new(), 1, 64, 0).unwrap();
+            let mut grid = Grid::new(program, Vec::new(), [1; 3], [64, 1, 1], 0).unwrap();
             grid.cta.lanes[32].predicates[0] = true;
             let first = grid.cta.dispatch().unwrap();
             assert!(matches!(
@@ -2952,7 +3062,7 @@ mod tests {
                 (low, high),           // SHFL.UP with immediate or register operands
                 (0x794d, 0x0380_0000), // EXIT
             ];
-            let mut grid = Grid::new(0, Vec::new(), 1, threads as u32, 0).unwrap();
+            let mut grid = Grid::new(0, Vec::new(), [1; 3], [threads as u32, 1, 1], 0).unwrap();
             for (slot, (low, high)) in grid.entry_instructions.iter_mut().zip(instructions) {
                 *slot = Some(CachedInstruction::Encoded { low, high });
             }
@@ -3060,7 +3170,7 @@ mod tests {
             (0x00f8_0700_0808_7f89, 0x000e_2200_0000_0000, 8, 1),
             (0x03e0_0f00_0808_7f89, 0x000e_2200_0000_0000, 8, 2),
         ] {
-            let mut grid = Grid::new(0, Vec::new(), 1, threads as u32, 0).unwrap();
+            let mut grid = Grid::new(0, Vec::new(), [1; 3], [threads as u32, 1, 1], 0).unwrap();
             grid.entry_instructions[0] = Some(CachedInstruction::Encoded { low, high });
             grid.entry_instructions[1] = Some(CachedInstruction::Encoded {
                 low: 0x794d,
