@@ -405,7 +405,8 @@ jobs:
         run: |
           bin="$PWD/build/upstream-cuda"
           # Artifact extraction resets executable permissions.
-          chmod +x "$bin/deviceQuery" "$bin/vectorAdd" "$bin/all_reduce_perf"
+          chmod +x "$bin/deviceQuery" "$bin/vectorAdd" "$bin/all_reduce_perf" \
+            "$bin/all_gather_perf" "$bin/reduce_scatter_perf"
           case "$GPU_MODEL" in
             gr100)
               chmod +x "$bin/gr100/deviceQuery" "$bin/gr100/vectorAdd"
@@ -415,7 +416,10 @@ jobs:
               set -- --upstream-cuda-test "$bin/deviceQuery" --upstream-cuda-test "$bin/vectorAdd"
               ;;
             hgx-h100|hgx-h200|hgx-b200|hgx-b300|gr100-nvlink)
-              set -- --nccl-ranks "$NCCL_RANKS" --upstream-cuda-test "$bin/all_reduce_perf"
+              set -- --nccl-ranks "$NCCL_RANKS" \
+                --upstream-cuda-test "$bin/all_reduce_perf" \
+                --upstream-cuda-test "$bin/all_gather_perf" \
+                --upstream-cuda-test "$bin/reduce_scatter_perf"
               ;;
             *) exit 2 ;;
           esac

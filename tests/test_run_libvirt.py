@@ -366,24 +366,29 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
             runner.check_upstream_results(log, selected, 2)
         runner.check_upstream_results(log + "UPSTREAM_CUDA_TEST_PASSED=vectorAdd\n", selected, 2)
 
-    def test_upstream_all_reduce_requires_distinct_gpus_and_verified_output(self):
+    def test_each_upstream_nccl_test_requires_its_own_distinct_gpus_and_verified_output(self):
         ranks = [
             f"[ 44.00] cloud-init[210]: #  Rank  {i} Group  0 Pid    352 on      guest device  {i}"
             f" [0000:{i + 1:02x}:00] NVIDIA B300\n"
             for i in range(4)
         ]
         result = "# Out of bounds values : 0 OK\n"
-        passed = "UPSTREAM_CUDA_TEST_PASSED=all_reduce_perf\n"
-        selected = ["all_reduce_perf"]
-        runner.check_upstream_results("".join(ranks) + result + passed, selected, 4)
+        selected = acceptance_matrix.UPSTREAM_NCCL_TESTS
+
+        def section(name, output):
+            return f"UPSTREAM_CUDA_TEST_START={name}\n{output}UPSTREAM_CUDA_TEST_PASSED={name}\n"
+
+        good_output = "".join(ranks) + result
+        prefix = section("all_reduce_perf", good_output) + section("all_gather_perf", good_output)
+        runner.check_upstream_results(prefix + section("reduce_scatter_perf", good_output), selected, 4)
         for log, error in (
-            ("".join(ranks[:2]) + result, "4 all_reduce_perf ranks"),
+            ("".join(ranks[:2]) + result, "4 reduce_scatter_perf ranks"),
             ("".join(ranks).replace("[0000:04:00]", "[0000:01:00]") + result, "distinct GPUs"),
             ("".join(ranks), "zero incorrect values"),
             ("".join(ranks) + result.replace("0 OK", "1 FAILED"), "zero incorrect values"),
         ):
             with self.subTest(error=error), self.assertRaisesRegex(RuntimeError, error):
-                runner.check_upstream_results(log + passed, selected, 4)
+                runner.check_upstream_results(prefix + section("reduce_scatter_perf", log), selected, 4)
 
 
 class TestAcceptanceMatrix(unittest.TestCase):
@@ -407,19 +412,22 @@ class TestAcceptanceMatrix(unittest.TestCase):
                 required,
             )
         rubin = acceptance_matrix.scenario("gr100-nvlink", "620", ranks=2)
-        rubin_upstream = acceptance_matrix.scenario(
-            "gr100-nvlink", "620", ranks=2, upstream=("all_reduce_perf",),
-        )
+        collectives = ("all_reduce_perf", "all_gather_perf", "reduce_scatter_perf")
+        rubin_upstream = [
+            acceptance_matrix.scenario("gr100-nvlink", "620", ranks=2, upstream=(test,))
+            for test in collectives
+        ]
         self.assertEqual(
-            [row for row in required if row["model"] == "gr100-nvlink"], [rubin, rubin_upstream],
+            [row for row in required if row["model"] == "gr100-nvlink"], [rubin, *rubin_upstream],
         )
         self.assertIn(acceptance_matrix.scenario("gr100", "620", compatibility=True), required)
         self.assertFalse(any(row["model"] == "gr100" and row["driver_branch"] == "580" for row in required))
-        self.assertLessEqual(
-            {(model, branch, ranks) for model in ("hgx-h100", "hgx-h200", "hgx-b200", "hgx-b300")
-             for branch in ("580", "620") for ranks in (4, 8)},
-            {(row["model"], row["driver_branch"], row["nccl_ranks"])
-             for row in required if row["upstream"] == ["all_reduce_perf"]},
+        self.assertEqual(
+            {(model, branch, ranks, (test,))
+             for model in ("hgx-h100", "hgx-h200", "hgx-b200", "hgx-b300")
+             for branch in ("580", "620") for ranks in (2, 4, 8) for test in collectives},
+            {(row["model"], row["driver_branch"], row["nccl_ranks"], tuple(row["upstream"]))
+             for row in required if row["model"].startswith("hgx-") and row["upstream"]},
         )
         with tempfile.TemporaryDirectory() as tmp:
             directory = pathlib.Path(tmp)
@@ -438,8 +446,9 @@ class TestAcceptanceMatrix(unittest.TestCase):
                 verify([row for row in required if row != hgx] + [dict(hgx, nccl_ranks=2)])
             with self.assertRaisesRegex(ValueError, "Missing acceptance:.*all_reduce_perf"):
                 verify([row for row in required if row != upstream] + [dict(upstream, nccl_ranks=2)])
-            with self.assertRaisesRegex(ValueError, "Missing acceptance:.*gr100-nvlink.*all_reduce_perf"):
-                verify([row for row in required if row != rubin_upstream])
+            for row in rubin_upstream:
+                with self.assertRaisesRegex(ValueError, f"Missing acceptance:.*gr100-nvlink.*{row['upstream'][0]}"):
+                    verify([result for result in required if result != row])
             with self.assertRaisesRegex(ValueError, 'Missing acceptance:.*"mig": true'):
                 verify([row for row in required if row != mig] + [dict(mig, mig=False)])
             with self.assertRaisesRegex(ValueError, "Unexpected or duplicate acceptance"):
@@ -502,6 +511,9 @@ class TestUpstreamCudaInputs(unittest.TestCase):
             ("all_reduce_perf", "driver", "hgx-h200", 0),
             ("all_reduce_perf", "driver", "gr100-nvlink", 0),
             ("all_reduce_perf", "driver", "gb202", 2),
+            ("all_gather_perf", "driver", "hgx-b300", 0),
+            ("reduce_scatter_perf", "driver", "gr100-nvlink", 0),
+            ("reduce_scatter_perf", "driver", "gr100", 2),
             ("deviceQuery", "vfio-passthrough", "gb202", 2),
             ("device-query", "driver", "gh100", 2),
         ):

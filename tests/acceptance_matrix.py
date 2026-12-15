@@ -44,10 +44,11 @@ NESTED_CUDA_PCI_IDS = {
     "rtx-pro-6000-server": ("10de", "2bb5", "030200"),
     "rtx-pro-6000-workstation": ("10de", "2bb1", "030000"),
 }
+UPSTREAM_NCCL_TESTS = ("all_reduce_perf", "all_gather_perf", "reduce_scatter_perf")
 UPSTREAM_CUDA_TEST_MODELS = {
     "deviceQuery": STANDALONE_GPU_MODELS,
     "vectorAdd": STANDALONE_GPU_MODELS,
-    "all_reduce_perf": ("hgx-h100", "hgx-h200", "hgx-b200", "hgx-b300", "gr100-nvlink"),
+    **dict.fromkeys(UPSTREAM_NCCL_TESTS, tuple(FABRIC_MODELS)),
 }
 
 
@@ -82,9 +83,12 @@ def required_scenarios():
             if model in NESTED_CUDA_PCI_IDS:
                 yield scenario(model, branch, "vfio-passthrough")
             upstream = [name for name, models in UPSTREAM_CUDA_TEST_MODELS.items() if model in models]
-            if upstream:
+            if fabric:
                 for ranks in rank_counts:
-                    yield scenario(model, branch, ranks=ranks, upstream=upstream)
+                    for test in upstream:
+                        yield scenario(model, branch, ranks=ranks, upstream=(test,))
+            elif upstream:
+                yield scenario(model, branch, upstream=upstream)
             if model in STANDALONE_GPU_MODELS:
                 yield scenario(model, branch, compatibility=True)
 

@@ -18,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from acceptance_matrix import (
     DRIVER_BRANCHES, DRIVER_MODELS, FABRIC_MODELS, MIG_MODELS, NCCL_RANKS, NESTED_CUDA_PCI_IDS,
-    STANDALONE_GPU_MODELS, UPSTREAM_CUDA_TEST_MODELS, driver_branches,
+    STANDALONE_GPU_MODELS, UPSTREAM_CUDA_TEST_MODELS, UPSTREAM_NCCL_TESTS, driver_branches,
     scenario as acceptance_scenario,
 )
 from cuda_compatibility_cases import cases as compatibility_cases
@@ -443,12 +443,24 @@ def check_standalone_cuda_results(transcript):
 
 
 def check_upstream_results(transcript, selected, nccl_ranks):
-    passed = set(re.findall(r"\bUPSTREAM_CUDA_TEST_PASSED=([a-zA-Z_]+)$", transcript, re.MULTILINE))
-    if passed != set(selected):
-        raise RuntimeError(f"Expected passing upstream CUDA tests {sorted(selected)}, got {sorted(passed)}")
-    if "all_reduce_perf" not in selected:
-        return
+    markers = list(re.finditer(
+        r"\bUPSTREAM_CUDA_TEST_(START|PASSED)=([a-zA-Z_]+)$", transcript, re.MULTILINE,
+    ))
+    passed = Counter(marker[2] for marker in markers if marker[1] == "PASSED")
+    if passed != Counter(selected):
+        raise RuntimeError(f"Expected passing upstream CUDA tests {sorted(selected)}, got {sorted(passed.elements())}")
 
+    for name in (name for name in selected if name in UPSTREAM_NCCL_TESTS):
+        starts = [i for i, marker in enumerate(markers) if marker.groups() == ("START", name)]
+        if len(starts) != 1 or starts[0] + 1 == len(markers):
+            raise RuntimeError(f"Expected one complete {name} test")
+        start, end = markers[starts[0]:starts[0] + 2]
+        if end.groups() != ("PASSED", name):
+            raise RuntimeError(f"Expected one complete {name} test")
+        check_upstream_nccl_result(name, transcript[start.end():end.start()], nccl_ranks)
+
+
+def check_upstream_nccl_result(name, transcript, nccl_ranks):
     # The pinned single-process nccl-tests prints one PCI address per rank.
     ranks = re.findall(
         r"#  Rank +(\d+) Group +\d+ Pid +\d+ on +\S+ device +\d+ \[([\da-f:]+)\]",
@@ -457,12 +469,12 @@ def check_upstream_results(transcript, selected, nccl_ranks):
     if sorted(int(rank) for rank, _ in ranks) != list(range(nccl_ranks)) or (
         len({address for _, address in ranks}) != nccl_ranks
     ):
-        raise RuntimeError(f"Expected {nccl_ranks} all_reduce_perf ranks on distinct GPUs, got {ranks}")
+        raise RuntimeError(f"Expected {nccl_ranks} {name} ranks on distinct GPUs, got {ranks}")
 
     checks = re.findall(r"# Out of bounds values +: (\d+) (\S+)$", transcript, re.MULTILINE)
     if checks != [("0", "OK")]:
-        raise RuntimeError(f"Expected all_reduce_perf to verify zero incorrect values, got {checks}")
-    print(f"Verified upstream all_reduce_perf on {nccl_ranks} ranks with zero incorrect values.")
+        raise RuntimeError(f"Expected {name} to verify zero incorrect values, got {checks}")
+    print(f"Verified upstream {name} on {nccl_ranks} ranks with zero incorrect values.")
 
 
 def report_failure(console, args, error):
@@ -665,12 +677,15 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
             run_cx7_pair(pair, image, gpu_binary, args.driver_branch, output, remaining)
         if args.cuda_compatibility_suite and not report_cuda_compatibility(console, args.model):
             raise RuntimeError("guest VM did not report a passing CUDA compatibility suite")
-        return acceptance_scenario(
-            args.model, args.driver_branch, args.profile, ranks=args.nccl_ranks or 2,
-            upstream=[test.name for test in args.upstream_cuda_test],
-            compatibility=args.cuda_compatibility_suite is not None,
-            mig=args.mig,
-        )
+        upstream = [test.name for test in args.upstream_cuda_test]
+        test_sets = [(test,) for test in upstream] if args.model in FABRIC_MODELS and upstream else [upstream]
+        return [
+            acceptance_scenario(
+                args.model, args.driver_branch, args.profile, ranks=args.nccl_ranks or 2,
+                upstream=tests, compatibility=args.cuda_compatibility_suite is not None, mig=args.mig,
+            )
+            for tests in test_sets
+        ]
 
 
 def run_driver_and_vfio(args, image, gpu_binary, identity, scratch):
@@ -704,7 +719,7 @@ def run_driver_and_vfio(args, image, gpu_binary, identity, scratch):
                 failures[profile] = error
                 print(f"{label} {profile} failed: {error}", file=sys.stderr)
             else:
-                completed.append(future.result())
+                completed.extend(future.result())
 
     publish_summary(f"{label} parallel acceptance wall time: {time.monotonic() - start:.2f} s")
     if failures:
@@ -728,8 +743,9 @@ def main():
         "--nccl-ranks", type=int, choices=NCCL_RANKS,
         help="NCCL ranks for a fabric guest (default: 2)",
     )
+    upstream_test_names = ", ".join(UPSTREAM_CUDA_TEST_MODELS)
     parser.add_argument("--upstream-cuda-test", type=pathlib.Path, action="append", default=[],
-                        help="path to a built deviceQuery, vectorAdd, or all_reduce_perf (repeatable)")
+                        help=f"path to a built upstream test (repeatable): {upstream_test_names}")
     parser.add_argument("--cuda-compatibility-suite", type=pathlib.Path,
                         help="path to a built CUDA compatibility archive")
     parser.add_argument("--mig", action="store_true",
@@ -761,7 +777,7 @@ def main():
     for test in upstream_cuda_tests:
         models = UPSTREAM_CUDA_TEST_MODELS.get(test.name)
         if models is None:
-            parser.error("--upstream-cuda-test requires deviceQuery, vectorAdd, or all_reduce_perf")
+            parser.error(f"--upstream-cuda-test requires one of: {upstream_test_names}")
         if not driver or args.model not in models:
             parser.error(f"{test.name} requires the driver profile with "
                          f"one of: {', '.join(models)}")
@@ -788,7 +804,7 @@ def main():
     if args.profile == "driver-and-vfio":
         results = run_driver_and_vfio(args, image, gpu_binary, identity, scratch)
     else:
-        results = [run_scenario(args, image, gpu_binary, identity, scratch)]
+        results = run_scenario(args, image, gpu_binary, identity, scratch)
     if result_path := os.environ.get("VIRTUAL_GPU_ACCEPTANCE_RESULT"):
         pathlib.Path(result_path).write_text(json.dumps({
             "revision": os.environ["GITHUB_SHA"],
