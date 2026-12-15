@@ -17,7 +17,7 @@ vendor ID, device ID, and class code:
 build/virtual-gpu .work/card.sock 1002 73bf 030000
 ```
 
-See [NVSwitch](nvswitch.md) for HGX H100 and
+See [NVSwitch](nvswitch.md) for HGX systems and
 [CX7 Bridge](cx7-bridge.md) for the NVLink 5 management function.
 
 ## PCI identities

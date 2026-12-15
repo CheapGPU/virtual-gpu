@@ -153,6 +153,11 @@ jobs:
             nccl_ranks: '4'
           - model: hgx-h100
             nccl_ranks: '8'
+          - model: hgx-h200
+          - model: hgx-h200
+            nccl_ranks: '4'
+          - model: hgx-h200
+            nccl_ranks: '8'
           - model: hgx-b200
           - model: hgx-b200
             nccl_ranks: '4'
@@ -331,7 +336,7 @@ jobs:
         model: [
           gh100, h100-pcie, h200-sxm, gb100, gb102, gb202,
           rtx-pro-6000-server, rtx-pro-6000-workstation, gr100,
-          hgx-h100, hgx-b200, hgx-b300
+          hgx-h100, hgx-h200, hgx-b200, hgx-b300
         ]
         exclude:
           - driver_branch: '580'
@@ -365,7 +370,7 @@ jobs:
             gh100|h100-pcie|h200-sxm|gb100|gb102|gb202|rtx-pro-6000-server|rtx-pro-6000-workstation)
               set -- --upstream-cuda-test "$bin/deviceQuery" --upstream-cuda-test "$bin/vectorAdd"
               ;;
-            hgx-h100|hgx-b200|hgx-b300)
+            hgx-h100|hgx-h200|hgx-b200|hgx-b300)
               set -- --nccl-ranks 2 --upstream-cuda-test "$bin/all_reduce_perf"
               ;;
             *) exit 2 ;;

@@ -18,9 +18,14 @@ install_nvidia_driver server-open \
     "libnvidia-nscq-$nvidia_driver_branch=$nvidia_package_version"
 
 case "$model" in
-    hgx-h100)
-        gpu_name='NVIDIA H100 80GB HBM3'
-        ready=HGX_H100_FABRIC_READY
+    hgx-h100|hgx-h200)
+        if [ "$model" = hgx-h200 ]; then
+            gpu_name='NVIDIA H200'
+            ready=HGX_H200_FABRIC_READY
+        else
+            gpu_name='NVIDIA H100 80GB HBM3'
+            ready=HGX_H100_FABRIC_READY
+        fi
         test "$(find /sys/bus/pci/drivers/nvidia-nvswitch -maxdepth 1 -name '*:*' | wc -l)" -eq 4
         ;;
     hgx-b200|hgx-b300)
