@@ -15,6 +15,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # The HGX B300 guest in PR #217 spent 16 minutes fetching 85.7 MB before
+  # starting another 145 MB of driver downloads.
+  VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES: '50'
+
 jobs:
   rust-quality:
     name: Rust formatting and lint
@@ -147,9 +152,13 @@ jobs:
             nccl_ranks: '4'
           - model: hgx-b300
             nccl_ranks: '8'
-    # GB202 boots both direct and nested stock-driver scenarios. The four-
-    # and eight-rank cases keep the extra NCCL time from #56.
-    timeout-minutes: ${{ matrix.model == 'gb202' && 50 || matrix.nccl_ranks && 40 || 30 }}
+    # Allow 50 minutes for the direct guest and 10 for runner setup and reports.
+    # GB202 adds a 20-minute nested CUDA guest and, on opt-in, a 12-minute
+    # nested PCI guest. Four- and eight-rank jobs add the 10 minutes from #56.
+    timeout-minutes: >-
+      ${{ matrix.model == 'gb202' && (
+        github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough && 92 || 80
+      ) || matrix.nccl_ranks && 70 || 60 }}
     # Keep every required matrix check. A job-level condition runs before matrix expansion.
     steps:
       - name: Report documentation-only scope
@@ -274,6 +283,8 @@ jobs:
     name: Upstream CUDA (${{ matrix.model }})
     needs: build-upstream-cuda-tests
     runs-on: ubuntu-26.04
+    # Allow 50 minutes for the guest and 10 for runner setup and the build.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -351,6 +362,8 @@ jobs:
     name: CUDA compatibility (${{ matrix.model }})
     needs: build-cuda-compatibility
     runs-on: ubuntu-26.04
+    # Add the existing 17-minute compatibility probe allowance to the 60-minute job budget.
+    timeout-minutes: 77
     strategy:
       fail-fast: false
       matrix:

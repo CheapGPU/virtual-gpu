@@ -106,6 +106,21 @@ def prepare_disks(work, image, script, arguments, extra_files=(), seed_files=())
     prepare_seed(work, script, arguments, extra_files, seed_files)
 
 
+def qemu_timeout_seconds(*, driver, nested_cuda, extended_nccl, compatibility_suite):
+    if driver:
+        minutes = int(os.environ.get("VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES", "20"))
+        if minutes <= 0:
+            raise ValueError("VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES must be positive")
+    else:
+        minutes = 20 if nested_cuda else 12
+    if extended_nccl:
+        minutes += 10
+    if compatibility_suite:
+        # Each compatibility probe has its own timeout. Allow all probes to report.
+        minutes += 17
+    return minutes * 60
+
+
 def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_cuda_tests=(),
         cuda_compatibility_suite=None):
     hgx = HGX_MODELS.get(model)
@@ -130,6 +145,12 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
     # communicator initialization. Allow ten more minutes for NCCL and leave
     # the existing time for VM setup and shutdown (#56).
     extended_nccl = hgx is not None and nccl_ranks > 2
+    timeout_seconds = qemu_timeout_seconds(
+        driver=driver,
+        nested_cuda=nested_cuda,
+        extended_nccl=extended_nccl,
+        compatibility_suite=cuda_compatibility_suite is not None,
+    )
     if hgx is not None:
         extra_files = (*driver_and_cuda, "nvidia-nccl-guest.py", "install-nvlsm-guest.sh")
         nccl_seconds = 1200 if extended_nccl else 600
@@ -236,15 +257,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         if not driver:
             qemu += ["-device", "e1000,bus=shared,addr=1.0"]
         console = work / "guest.log"
-        # The 76 MB firmware download took over seven minutes on a hosted
-        # runner. Allow time to download all 145 MB and initialize the driver.
-        timeout_seconds = 20 * 60 if driver or nested_cuda else 12 * 60
-        if extended_nccl:
-            timeout_seconds += 10 * 60
-        if cuda_compatibility_suite:
-            # Each separate upstream probe has its own timeout. Leave time for all
-            # probes to report even when a preceding one timed out.
-            timeout_seconds += 17 * 60
+        print(f"QEMU timeout: {timeout_seconds // 60} minutes", flush=True)
         try:
             with subprocess.Popen(["tee", console], stdin=subprocess.PIPE) as serial:
                 try:
