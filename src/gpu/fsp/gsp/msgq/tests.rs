@@ -330,3 +330,21 @@ fn gr100_reassembles_a_late_rm_continuation_and_replies_once_across_ring_wrap() 
     assert_eq!(guest.gsp.read(COMMAND_QUEUE_TAIL), Some(end));
     assert_eq!(guest.gsp.read(STATUS_QUEUE_HEAD), Some(status_end));
 }
+
+#[test]
+fn gr100_information_queries_validate_entries_and_recover() {
+    let mut guest = RubinGuest::boot();
+
+    crate::gpu::fsp::gsp::tests::info_queries::verify_information_queries(
+        0x49,
+        |function, body| {
+            let sequence = guest.gsp.read(COMMAND_QUEUE_TAIL).unwrap();
+            let reply = guest.submit_with_reply(&rpc_record(function, sequence, body));
+            assert_eq!(reply.kind, RM_RPC);
+            assert_eq!(word(&reply.payload, 12), function);
+            assert_eq!(word(&reply.payload, 16), NV_OK);
+            assert_eq!(word(&reply.payload, RPC_SEQUENCE - RPC_OFFSET), sequence);
+            reply.payload[RPC_HEADER_SIZE..reply.length].to_vec()
+        },
+    );
+}
