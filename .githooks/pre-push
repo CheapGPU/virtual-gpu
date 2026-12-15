@@ -1,0 +1,32 @@
+#!/bin/sh
+set -eu
+
+candidate=
+while read -r local_ref object_id _; do
+    if [ "$local_ref" = '(delete)' ]; then
+        continue
+    fi
+    if [ -z "$candidate" ]; then
+        candidate=$(git rev-parse --verify HEAD)
+    fi
+    if [ "$(git rev-parse --verify "$object_id^{commit}")" != "$candidate" ]; then
+        printf 'Check out the commit being pushed before running pre-push coverage.\n' >&2
+        exit 1
+    fi
+done
+
+if [ -z "$candidate" ]; then
+    exit 0
+fi
+
+check_candidate() {
+    if [ "$(git rev-parse --verify HEAD)" != "$candidate" ] ||
+       [ -n "$(git status --porcelain)" ]; then
+        printf 'Pre-push coverage requires the same clean checkout throughout the check.\n' >&2
+        exit 1
+    fi
+}
+
+check_candidate
+scripts/coverage.sh pre-push
+check_candidate
