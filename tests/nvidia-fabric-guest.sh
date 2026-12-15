@@ -89,7 +89,7 @@ while remaining=$((deadline - $(date +%s))) && [ "$remaining" -gt 0 ]; do
         # Hosted B200 reached CUDA_PEER_READY at 84 s, then hit the deadline
         # before Python exited. Allow 120 s for CUDA discovery, testing, and exit.
         printf '%s\n' CUDA_PEER_TEST_START
-        timeout --verbose --kill-after=5 120 python3 -u /root/nvidia-cuda-guest.py "$model" "$gpu_count"
+        timeout --verbose --kill-after=5 120 python3 -u /root/nvidia-cuda-guest.py "$model" --gpu-count "$gpu_count"
         nccl_deb="/var/tmp/$nccl_runtime_deb"
         printf '%s\n' NCCL_PACKAGE_DOWNLOAD_START
         /usr/lib/apt/apt-helper download-file \

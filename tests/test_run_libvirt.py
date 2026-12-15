@@ -71,6 +71,7 @@ class TestActionInputs(unittest.TestCase):
             {"model": "hgx-h100", "nccl-ranks": "8", "driver-branch": "580"},
             {"model": "hgx-h200", "nccl-ranks": "4", "driver-branch": "620"},
             {"model": "hgx-h200", "nccl-ranks": "8", "driver-branch": "580"},
+            {"model": "gh100", "driver-branch": "580", "mig": "true"},
             {"model": "gr100-nvlink"},
             {"model": "gr100-nvlink", "nccl-ranks": "2", "driver-branch": "620"},
             {"profile": "vfio-passthrough", "model": "gb202", "driver-branch": "580"},
@@ -118,6 +119,35 @@ class TestGuestResult(unittest.TestCase):
                     runner.check_guest_result(outer + captured, nested_cuda=True)
         with self.assertRaisesRegex(RuntimeError, "^guest VM did not report a passing result$"):
             runner.check_guest_result("GPU_VFIO_TEST_RESULT=1\n" + inner, nested_cuda=True)
+
+
+    def test_peer_results_require_every_directed_pair_and_both_copy_lengths(self):
+        pairs = [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7), (7, 0)]
+        reads = "\n".join(f"CUDA_PEER_READ_SRC_GPU={src} CUDA_PEER_READ_DST_GPU={dst}" for src, dst in pairs)
+        guest_copies = "\n".join(
+            f"CUDA_PEER_COPY_SRC_GPU={src} CUDA_PEER_COPY_DST_GPU={dst} CUDA_PEER_COPY_VERIFIED_BYTES={length}"
+            for src, dst in pairs for length in (65536, 65532)
+        )
+        device_copies = "\n".join(
+            f"NVLINK_COPY_SRC_GPU={src} NVLINK_COPY_DST_GPU={dst} NVLINK_COPY_BYTES={length}"
+            for src, dst in pairs for length in (65536, 65532)
+        )
+        guest = reads + "\n" + guest_copies
+        runner.check_cuda_peer_results(guest, device_copies, 8)
+        for label, guest_log, device_log, error in (
+            ("missing GPU 7 read", guest.replace("CUDA_PEER_READ_SRC_GPU=7 CUDA_PEER_READ_DST_GPU=0", ""),
+             device_copies, "CUDA peer reads mismatch"),
+            ("missing short copy", guest.replace(
+                "CUDA_PEER_COPY_SRC_GPU=6 CUDA_PEER_COPY_DST_GPU=7 CUDA_PEER_COPY_VERIFIED_BYTES=65532", ""),
+             device_copies, "CUDA peer copies mismatch"),
+            ("swapped device direction", guest, device_copies.replace(
+                "NVLINK_COPY_SRC_GPU=7 NVLINK_COPY_DST_GPU=0", "NVLINK_COPY_SRC_GPU=0 NVLINK_COPY_DST_GPU=7"),
+             "NVLink device copies mismatch"),
+            ("duplicated device result", guest, device_copies + "\n" + device_copies.splitlines()[0],
+             "unexpected or repeated"),
+        ):
+            with self.subTest(label=label), self.assertRaisesRegex(RuntimeError, error):
+                runner.check_cuda_peer_results(guest_log, device_log, 8)
 
 
 class TestFailureSummary(unittest.TestCase):
@@ -229,7 +259,7 @@ class TestGb202Acceptance(unittest.TestCase):
                 raise RuntimeError("direct driver failed")
 
         args = Namespace(profile="driver-and-vfio", model="gb202", driver_branch="580",
-                         nccl_ranks=None, upstream_cuda_test=[], cuda_compatibility_suite=None)
+                         nccl_ranks=None, upstream_cuda_test=[], cuda_compatibility_suite=None, mig=False)
         with (tempfile.TemporaryDirectory() as tmp,
               patch.object(runner, "run", run),
               patch.object(runner, "publish_summary") as summary,
@@ -313,6 +343,7 @@ class TestAcceptanceMatrix(unittest.TestCase):
         required = list(acceptance_matrix.required_scenarios())
         nested = acceptance_matrix.scenario("gb202", "580", "vfio-passthrough")
         hgx = acceptance_matrix.scenario("hgx-b300", "620", ranks=8)
+        mig = acceptance_matrix.scenario("gh100", "620", mig=True)
         self.assertIn(nested, required)
         self.assertIn(hgx, required)
         for branch in ("580", "620"):
@@ -341,6 +372,8 @@ class TestAcceptanceMatrix(unittest.TestCase):
                 verify([row for row in required if row != nested])
             with self.assertRaisesRegex(ValueError, "Missing acceptance:.*nccl_ranks"):
                 verify([row for row in required if row != hgx] + [dict(hgx, nccl_ranks=2)])
+            with self.assertRaisesRegex(ValueError, 'Missing acceptance:.*"mig": true'):
+                verify([row for row in required if row != mig] + [dict(mig, mig=False)])
             with self.assertRaisesRegex(ValueError, "Unexpected or duplicate acceptance"):
                 verify([*required, nested])
             with self.assertRaisesRegex(ValueError, "expected results for candidate"):
@@ -393,6 +426,22 @@ class TestUpstreamCudaInputs(unittest.TestCase):
         ):
             with self.subTest(model=model, profile=profile):
                 result = self.validate(model, profile, suite=True)
+                self.assertEqual(result.returncode, status, result.stderr)
+
+    def test_mig_requires_an_applicable_standalone_device_and_driver(self):
+        for model, branch, status in (
+            ("gh100", "580", 0),
+            ("gr100", "620", 0),
+            ("gr100", "580", 2),
+            ("gb202", "620", 2),
+            ("hgx-h100", "620", 2),
+        ):
+            with self.subTest(model=model, branch=branch):
+                result = subprocess.run(
+                    [sys.executable, str(ROOT / "tests/run-libvirt.py"), "--validate-only",
+                     "--model", model, "--driver-branch", branch, "--mig"],
+                    capture_output=True, text=True,
+                )
                 self.assertEqual(result.returncode, status, result.stderr)
 
     def test_repeated_options_validate_every_executable(self):

@@ -13,6 +13,9 @@ inputs:
   driver-branch:
     description: Stock NVIDIA driver branch (580 or 620)
     default: '620'
+  mig:
+    description: Exercise the MIG lifecycle on a supported standalone GPU
+    default: 'false'
   vendor-id:
     description: PCI vendor ID as four hex digits for the pci model
     default: ''

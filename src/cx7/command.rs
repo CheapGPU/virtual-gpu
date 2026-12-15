@@ -6,7 +6,7 @@ use crate::dma::DmaMappings;
 use crate::fabric::management::ManagementPort;
 use crate::fabric::SwitchEndpoint;
 
-use super::{event::Events, port, rdma::Rdma, MSI_X_VECTORS};
+use super::{event::Events, port, rdma::Rdma, Registers, MSI_X_VECTORS};
 
 // mlx5_cmd_layout and mlx5_cmd_prot_block in Linux 7.0 device.h.
 const SLOTS: usize = 32;
@@ -51,6 +51,14 @@ impl Firmware {
         }
     }
 
+    pub(super) fn data_port(index: u8) -> Self {
+        Self {
+            rdma: Rdma::data_port(),
+            management: ManagementPort::data(index),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn reset(&mut self) {
         let mut management = std::mem::take(&mut self.management);
         management.reset();
@@ -59,7 +67,15 @@ impl Firmware {
                 endpoint.set_ready(false);
                 Self::new(endpoint, management)
             }
-            None => Self::default(),
+            None => Self {
+                rdma: if self.rdma.supports_data() {
+                    Rdma::data_port()
+                } else {
+                    Rdma::default()
+                },
+                management,
+                ..Self::default()
+            },
         };
     }
 
@@ -80,7 +96,16 @@ impl Firmware {
         value: &[u8],
         dma: &DmaMappings,
         interrupts: &[Option<File>; MSI_X_VECTORS],
+        peer: Option<&mut Registers>,
     ) -> io::Result<()> {
+        let link = peer.map(|peer| super::rdma::DataLink {
+            local_lid: self.management.host(|port| port.lid),
+            remote_lid: peer.firmware.management.host(|port| port.lid),
+            remote: &mut peer.firmware.rdma,
+            events: &mut peer.firmware.events,
+            dma: &peer.dma,
+            interrupts: &peer.interrupts,
+        });
         self.rdma.doorbell(
             offset,
             value,
@@ -88,6 +113,7 @@ impl Firmware {
             &mut self.events,
             interrupts,
             &mut self.management,
+            link,
         )
     }
 
@@ -197,7 +223,7 @@ impl Firmware {
                 } else {
                     self.capabilities
                 };
-                caps.encode(&mut output[16..]);
+                caps.encode(&mut output[16..], self.rdma.supports_data());
                 0
             }
             (0x109, Hca::Enabled) if op_mod == 0 && input.len() >= 16 + 256 => {
@@ -257,7 +283,9 @@ impl Firmware {
             }
             (0x800, Hca::Initialized) if output.len() >= 16 => self.rdma.allocate_pd(output),
             (0x801, Hca::Initialized) if input.len() >= 16 => self.rdma.deallocate_pd(input),
-            (0x200, Hca::Initialized) if output.len() >= 16 => self.rdma.create_mkey(input, output),
+            (0x200, Hca::Initialized) if output.len() >= 16 => {
+                self.rdma.create_mkey(input, output, dma)
+            }
             (0x202, Hca::Initialized) if input.len() >= 16 => self.rdma.destroy_mkey(input),
             (0x400, Hca::Initialized) if output.len() >= 16 => {
                 self.rdma.create_cq(input, output, &self.events, dma)
@@ -310,7 +338,7 @@ impl Default for Capabilities {
 }
 
 impl Capabilities {
-    fn encode(&self, data: &mut [u8]) {
+    fn encode(&self, data: &mut [u8], data_port: bool) {
         // cmd_hca_cap in Linux 7.0 mlx5_ifc.h. Bit offsets are MSB-first.
         set_bits(data, 0x80, 8, 8); // log_max_srq_sz.
         set_bits(data, 0x88, 8, 12); // log_max_qp_sz.
@@ -326,12 +354,17 @@ impl Capabilities {
         set_bits(data, 0x190, 16, u64::from(self.pkey_table_size));
         set_bits(data, 0x1a2, 1, 1); // HCA vport commands for InfiniBand.
         set_bits(data, 0x1b8, 8, 1); // Physical ports.
-        set_bits(data, 0x1c3, 5, 20); // log_max_msg.
+        set_bits(data, 0x1c3, 5, u64::from(super::rdma::LOG_MAX_MSG));
         set_bits(data, 0x1fc, 4, 1); // CQE version.
         set_bits(data, 0x207, 1, 1); // UMR cannot update page translations.
         set_bits(data, 0x23c, 1, 1); // XRC domains used by mlx5_ib setup.
+        set_bits(data, 0x23f, 1, u64::from(data_port)); // Reliable connected queue pairs.
         set_bits(data, 0x26b, 5, 8); // BlueFlame register aperture size.
-        set_bits(data, 0x290, 16, 128); // Maximum send WQE size.
+
+        // The kernel initializes a UMR SQ before registering a user MR.
+        // For a regular RC QP, rdma-core also includes memory-window control
+        // segments when calculating its maximum aligned WQE size.
+        set_bits(data, 0x290, 16, if data_port { 256 } else { 128 });
         set_bits(data, 0x2b0, 16, 64); // Maximum receive WQE size.
         set_bits(data, 0x32b, 5, 8); // log_max_pd.
         set_bits(data, 0x470, 16, 8); // max_num_eqs.

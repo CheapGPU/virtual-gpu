@@ -37,6 +37,7 @@ pub(crate) struct Standalone {
 
 pub(crate) enum ManagementPort {
     Standalone(Box<Standalone>),
+    Data(Box<Port>),
     Qm3 {
         subnet: Arc<Mutex<Qm3Subnet>>,
         index: usize,
@@ -50,9 +51,18 @@ impl Default for ManagementPort {
 }
 
 impl ManagementPort {
+    pub(crate) fn data(index: u8) -> Self {
+        let mut port = Port::management_host(index);
+        // The two endpoints form a statically configured, isolated IB link.
+        port.lid = u16::from(index) + 1;
+        port.state = 4; // Active.
+        Self::Data(Box::new(port))
+    }
+
     pub(crate) fn host<T>(&mut self, access: impl FnOnce(&mut Port) -> T) -> T {
         match self {
             Self::Standalone(device) => access(&mut device.host),
+            Self::Data(port) => access(port),
             Self::Qm3 { subnet, index } => access(&mut subnet.lock().unwrap().hosts[*index]),
         }
     }
@@ -60,6 +70,7 @@ impl ManagementPort {
     pub(crate) fn smp(&mut self, request: &[u8; MAD_SIZE]) -> Option<[u8; MAD_SIZE]> {
         match self {
             Self::Standalone(device) => device.switch.smp(request),
+            Self::Data(_) => None,
             Self::Qm3 { subnet, index } => subnet.lock().unwrap().smp(*index, request),
         }
     }
@@ -84,6 +95,7 @@ impl ManagementPort {
     pub(crate) fn reset(&mut self) {
         match self {
             Self::Standalone(device) => **device = Standalone::default(),
+            Self::Data(port) => port.cap_flags = 0,
             Self::Qm3 { subnet, index } => {
                 let mut subnet = subnet.lock().unwrap();
                 subnet.hosts[*index] = Port::management_host(*index as u8);

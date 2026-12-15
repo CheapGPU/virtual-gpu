@@ -110,7 +110,7 @@ fn nvlink_peer_reads_require_setup_and_stop_after_mapping_removal() {
     register_window(&source, &switch, 40, 0);
     register_window(&target, &switch, 46, TARGET_BASE);
     let read_peer = || {
-        source.with_peer_framebuffer(PEER_ID, TARGET_BASE, 1, |framebuffer, offset| {
+        source.with_peer_framebuffer(PEER_ID, TARGET_BASE, 1, |_, framebuffer, offset| {
             let mut byte = [0];
             framebuffer.read_exact_at(&mut byte, offset)?;
             Ok(byte[0])

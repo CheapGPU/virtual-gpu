@@ -135,7 +135,7 @@ impl GpuEndpoint {
         peer_id: u8,
         address: u64,
         length: usize,
-        access: impl FnOnce(&File, u64) -> io::Result<T>,
+        access: impl FnOnce(u8, &File, u64) -> io::Result<T>,
     ) -> io::Result<T> {
         let error = || {
             io::Error::new(
@@ -171,7 +171,7 @@ impl GpuEndpoint {
                         .checked_add(length as u64)
                         .is_some_and(|end| end <= window.size)
             }) {
-                return access(framebuffer, offset);
+                return access(module as u8, framebuffer, offset);
             }
         }
         Err(error())
@@ -566,16 +566,16 @@ mod tests {
         }
 
         let read = |peer, address| {
-            source.with_peer_framebuffer(peer, address, 1, |framebuffer, offset| {
+            source.with_peer_framebuffer(peer, address, 1, |module, framebuffer, offset| {
                 let mut buffer = [0];
                 framebuffer.read_exact_at(&mut buffer, offset)?;
-                Ok(buffer[0])
+                Ok((module, buffer[0]))
             })
         };
         let target_base = 1 << 39;
         assert!(read(0, target_base).is_err());
         source.set_active_peer_ids(1);
-        assert_eq!(read(0, target_base).unwrap(), 1);
+        assert_eq!(read(0, target_base).unwrap(), (1, 1));
         assert!(read(1, target_base).is_err());
         assert!(read(0, target_base + framebuffer_size).is_err());
         assert!(read(0, 2 << 39).is_err());

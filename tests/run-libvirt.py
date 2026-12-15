@@ -17,11 +17,12 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from acceptance_matrix import (
-    DRIVER_BRANCHES, DRIVER_MODELS, FABRIC_MODELS, NCCL_RANKS, NESTED_CUDA_MODELS,
+    DRIVER_BRANCHES, DRIVER_MODELS, FABRIC_MODELS, MIG_MODELS, NCCL_RANKS, NESTED_CUDA_MODELS,
     STANDALONE_GPU_MODELS, UPSTREAM_CUDA_TEST_MODELS, driver_branches,
     scenario as acceptance_scenario,
 )
 from cuda_compatibility_cases import cases as compatibility_cases
+from cuda_peer_cases import PEER_COPY_LENGTHS, peer_pairs
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -124,12 +125,101 @@ def qemu_timeout_seconds(*, driver, nested_cuda, extended_nccl, compatibility_su
     return minutes * 60
 
 
+def guest_qemu(machine, memory, cpu, cpus, system_disk=None):
+    return [
+        "qemu-system-x86_64",
+        "-machine", machine,
+        "-object", f"memory-backend-memfd,id=ram,size={memory},share=on",
+        "-cpu", cpu, "-smp", cpus, "-m", memory,
+        "-nodefaults", "-display", "none", "-serial", "stdio",
+        *(system_disk or ["-drive", "if=virtio,format=qcow2,file=guest.qcow2"]),
+        "-drive", "if=virtio,format=raw,readonly=on,file=seed.iso",
+        "-smbios", "type=1,serial=ds=nocloud",
+        # Exclude routed IPv6 traffic while investigating guest queue stalls (#40).
+        "-nic", "user,model=virtio,ipv6=off", "-boot", "c",
+    ]
+
+
+def vfio_device(socket, bus):
+    return ["-device", json.dumps({
+        "driver": "vfio-user-pci", "bus": bus, "addr": "0.0",
+        "socket": {"type": "unix", "path": socket},
+    })]
+
+
+def run_cx7_pair(work, image, gpu_binary, driver_branch, output, timeout):
+    deadline = time.monotonic() + timeout
+    endpoints = (1, 2)
+    guests = [work / f"rdma-{endpoint}" for endpoint in endpoints]
+    for endpoint, guest in zip(endpoints, guests):
+        guest.mkdir()
+        prepare_disks(guest, image, "cx7-rdma-guest.sh", [str(endpoint)],
+                      ("cx7-rdma-verify.py",), driver_branch=driver_branch)
+    try:
+        with contextlib.ExitStack() as stack:
+            start_device(stack, work, gpu_binary, ["card1.sock", "card2.sock"],
+                         ["--cx7-pair", "."], stderr=output, stdout=output)
+            processes = []
+            for endpoint, guest in zip(endpoints, guests):
+                qemu = guest_qemu("q35,accel=kvm,memory-backend=ram", "2048M", "host", "2")
+                server = "on" if endpoint == 1 else "off"
+                qemu += [
+                    "-device", "pcie-root-port,id=root1,chassis=1,slot=1",
+                    *vfio_device(f"../card{endpoint}.sock", "root1"),
+                    "-netdev", f"stream,id=control,addr.type=unix,addr.path=../rdma.sock,server={server}",
+                    "-device", f"virtio-net-pci,netdev=control,mac=52:54:00:00:00:0{endpoint}",
+                ]
+                console = guest / "guest.log"
+                log = stack.enter_context(console.open("w"))
+                process = subprocess.Popen(qemu, cwd=guest, stdout=log, stderr=log)
+                stack.callback(stop, process)
+                processes.append(process)
+                if endpoint == 1:
+                    # Start the client only after the server's one-shot address exchange is listening.
+                    with console.open(errors="replace") as serial:
+                        while not any(guest_log_message(line.rstrip()) == "CX7_RDMA_LISTENING"
+                                      for line in serial):
+                            if process.poll() is not None:
+                                raise RuntimeError("CX7 RC server VM exited before it began listening")
+                            if time.monotonic() >= deadline:
+                                raise subprocess.TimeoutExpired(qemu, timeout)
+                            time.sleep(0.25)
+            pending = set(endpoints)
+            while pending:
+                for endpoint in sorted(pending):
+                    guest, process = guests[endpoint - 1], processes[endpoint - 1]
+                    if process.poll() is None:
+                        continue
+                    if process.returncode:
+                        raise subprocess.CalledProcessError(process.returncode, process.args)
+                    transcript = (guest / "guest.log").read_text(errors="replace")
+                    markers = {
+                        f"CX7_RDMA_RC_VERIFIED endpoint={endpoint} bytes=262144",
+                        f"CX7_RDMA_PAYLOAD_VERIFIED endpoint={endpoint} bytes=8192",
+                    }
+                    check_guest_result(transcript, nested_cuda=False)
+                    if not markers.issubset(map(guest_log_message, transcript.splitlines())):
+                        raise RuntimeError(f"CX7 RC endpoint {endpoint} did not verify its transfer")
+                    pending.remove(endpoint)
+                if pending:
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired("CX7 RC pair", timeout)
+                    time.sleep(0.25)
+    finally:
+        for endpoint, guest in zip(endpoints, guests):
+            console = guest / "guest.log"
+            if console.exists():
+                print(f"\n=== CX7 RC endpoint {endpoint} ===", file=output, flush=True)
+                with console.open(errors="replace") as log:
+                    shutil.copyfileobj(log, output or sys.stdout)
+
+
 def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_cuda_tests=(),
-        cuda_compatibility_suite=None, *, driver_branch="620", output=None):
+        cuda_compatibility_suite=None, *, driver_branch="620", check_mig=False, output=None):
     fabric = FABRIC_MODELS.get(model)
     nested_cuda = not driver and model in NESTED_CUDA_MODELS
     nvidia_packages = ("nvidia-packages-guest.sh",)
-    driver_and_cuda = (*nvidia_packages, "nvidia-cuda-guest.py")
+    driver_and_cuda = (*nvidia_packages, "nvidia-cuda-guest.py", "cuda_peer_cases.py")
     upstream_arguments = []
     seed_files = ()
     if upstream_cuda_tests:
@@ -144,6 +234,9 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         seed_files += (suite,)
         driver_and_cuda += ("cuda-compatibility-guest.py", "cuda_compatibility_cases.py")
         upstream_arguments.append(suite)
+    if check_mig:
+        driver_and_cuda += ("nvidia-mig-guest.py",)
+        upstream_arguments.append("mig")
     # Hosted four- and eight-rank runs reached the 10-minute deadline during
     # communicator initialization. Allow ten more minutes for NCCL and leave
     # the existing time for VM setup and shutdown (#56).
@@ -189,7 +282,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
     # Use wider Linux memset stores when the fabric guest fills GPU page tables
     # through trapped BAR writes. AMD Linux also derives FSRS from FSRM.
     cpu = "host,fsrm=off,fsrs=off" if fabric else "host"
-    system_disk = ["-drive", "if=virtio,format=qcow2,file=guest.qcow2"]
+    system_disk = None
     if nested_cuda:
         # SeaBIOS can pick the read-only inner image instead of the supplier disk.
         system_disk = [
@@ -200,18 +293,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
     if not driver:
         # Interrupt remapping for nested VFIO requires the split irqchip.
         machine += ",kernel-irqchip=split"
-    qemu = [
-        "qemu-system-x86_64",
-        "-machine", machine,
-        "-object", f"memory-backend-memfd,id=ram,size={memory},share=on",
-        "-cpu", cpu, "-smp", cpus, "-m", memory,
-        "-nodefaults", "-display", "none", "-serial", "stdio",
-        *system_disk,
-        "-drive", "if=virtio,format=raw,readonly=on,file=seed.iso",
-        "-smbios", "type=1,serial=ds=nocloud",
-        # Exclude routed IPv6 traffic while investigating guest queue stalls (#40).
-        "-nic", "user,model=virtio,ipv6=off", "-boot", "c",
-    ]
+    qemu = guest_qemu(machine, memory, cpu, cpus, system_disk)
     if nested_cuda:
         # AMD-IOMMU runs can fail during GB202 firmware DMA setup (#60).
         qemu += ["-device", "intel-iommu,intremap=on,caching-mode=on"]
@@ -252,10 +334,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
                 # Conventional PCI aliases the card and NIC into the same group.
                 qemu += ["-device", f"pcie-pci-bridge,bus={bus},id=shared"]
                 bus = "shared"
-            qemu += ["-device", json.dumps({
-                "driver": "vfio-user-pci", "bus": bus, "addr": "0.0",
-                "socket": {"type": "unix", "path": socket},
-            })]
+            qemu += vfio_device(socket, bus)
         if not driver:
             qemu += ["-device", "e1000,bus=shared,addr=1.0"]
         console = work / "guest.log"
@@ -280,17 +359,13 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         check_upstream_results(transcript, [test.name for test in upstream_cuda_tests])
         if model in STANDALONE_GPU_MODELS:
             check_standalone_cuda_results(transcript)
+        if check_mig and not any(
+            guest_log_message(line) == f"MIG_LIFECYCLE_VERIFIED model={model} driver={driver_branch}"
+            for line in transcript.splitlines()
+        ):
+            raise RuntimeError("guest did not verify the MIG lifecycle")
         if fabric:
-            guest_copies = re.findall(
-                r"\bCUDA_PEER_COPY_VERIFIED_BYTES=(\d+)$", transcript, re.MULTILINE,
-            )
-            device_copies = re.findall(
-                r"\bNVLINK_COPY_BYTES=(\d+)$", device_transcript, re.MULTILINE,
-            )
-            if not guest_copies or guest_copies != device_copies:
-                raise RuntimeError(
-                    f"CUDA verified copies {guest_copies}, but the NVLink copy engine ran {device_copies}"
-                )
+            check_cuda_peer_results(transcript, device_transcript, fabric.gpus)
             ranks = re.findall(
                 r"\bNCCL_ALLREDUCE_RANK_(\d+)_ELEMENTS=(\d+)$", transcript, re.MULTILINE,
             )
@@ -311,6 +386,31 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
                 raise RuntimeError(f"NCCL AllReduce recorded only {total_bytes} NVLink write bytes")
             board = model.replace("-", " ").upper()
             print(f"{board} {nccl_ranks}-rank NCCL AllReduce recorded {total_bytes} NVLink write bytes")
+
+
+def check_cuda_peer_results(guest_transcript, device_transcript, gpu_count):
+    pairs = peer_pairs(gpu_count)
+    expected_reads = Counter((str(source), str(destination)) for source, destination in pairs)
+    expected_copies = Counter(
+        (str(source), str(destination), str(length))
+        for source, destination in pairs
+        for length in PEER_COPY_LENGTHS
+    )
+    checks = (
+        ("CUDA peer reads", expected_reads, guest_transcript,
+         r"\bCUDA_PEER_READ_SRC_GPU=(\d+) CUDA_PEER_READ_DST_GPU=(\d+)$"),
+        ("CUDA peer copies", expected_copies, guest_transcript,
+         r"\bCUDA_PEER_COPY_SRC_GPU=(\d+) CUDA_PEER_COPY_DST_GPU=(\d+) CUDA_PEER_COPY_VERIFIED_BYTES=(\d+)$"),
+        ("NVLink device copies", expected_copies, device_transcript,
+         r"\bNVLINK_COPY_SRC_GPU=(\d+) NVLINK_COPY_DST_GPU=(\d+) NVLINK_COPY_BYTES=(\d+)$"),
+    )
+    for name, expected, transcript, pattern in checks:
+        actual = Counter(re.findall(pattern, transcript, re.MULTILINE))
+        if actual != expected:
+            missing = sorted((expected - actual).elements())
+            unexpected = sorted((actual - expected).elements())
+            raise RuntimeError(f"{name} mismatch: missing {missing}, unexpected or repeated {unexpected}")
+    print(f"Verified CUDA peer reads and NVLink copies for {len(pairs)} GPU pairs.")
 
 
 def guest_log_message(raw):
@@ -515,7 +615,7 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
         try:
             run(work, image, gpu_binary, identity, args.model, args.profile == "driver",
                 args.nccl_ranks or 2, args.upstream_cuda_test, args.cuda_compatibility_suite,
-                driver_branch=args.driver_branch, output=output)
+                driver_branch=args.driver_branch, check_mig=args.mig, output=output)
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             report_failure(console, args, error)
             if args.cuda_compatibility_suite:
@@ -524,12 +624,24 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
         finally:
             if args.model == "gb202" and not (args.upstream_cuda_test or args.cuda_compatibility_suite):
                 report_gb202_timing(console, args.profile, time.monotonic() - start)
+        if args.model == "cx7-bridge":
+            pair = work / "cx7-pair"
+            pair.mkdir()
+            # Both phases belong to the same required CX7 acceptance job.
+            timeout = qemu_timeout_seconds(
+                driver=True, nested_cuda=False, extended_nccl=False, compatibility_suite=False,
+            )
+            remaining = timeout - (time.monotonic() - start)
+            if remaining <= 0:
+                raise RuntimeError("CX7 management used the acceptance budget before the RC phase")
+            run_cx7_pair(pair, image, gpu_binary, args.driver_branch, output, remaining)
         if args.cuda_compatibility_suite and not report_cuda_compatibility(console, args.model):
             raise RuntimeError("guest VM did not report a passing CUDA compatibility suite")
         return acceptance_scenario(
             args.model, args.driver_branch, args.profile, ranks=args.nccl_ranks or 2,
             upstream=[test.name for test in args.upstream_cuda_test],
             compatibility=args.cuda_compatibility_suite is not None,
+            mig=args.mig,
         )
 
 
@@ -589,6 +701,8 @@ def main():
                         help="path to a built deviceQuery, vectorAdd, or all_reduce_perf (repeatable)")
     parser.add_argument("--cuda-compatibility-suite", type=pathlib.Path,
                         help="path to a built CUDA compatibility archive")
+    parser.add_argument("--mig", action="store_true",
+                        help="check the MIG lifecycle with the stock driver")
     parser.add_argument("--vendor", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--device", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--class-code", type=lambda x: pci_hex(x, 6))
@@ -623,6 +737,8 @@ def main():
     if args.cuda_compatibility_suite and (not driver or args.model not in STANDALONE_GPU_MODELS):
         models = ", ".join(STANDALONE_GPU_MODELS)
         parser.error(f"--cuda-compatibility-suite requires the driver profile with one of: {models}")
+    if args.mig and (not driver or args.model not in MIG_MODELS):
+        parser.error(f"--mig requires the driver profile with one of: {', '.join(MIG_MODELS)}")
     if args.validate_only:
         return
     if args.image is None or args.gpu_binary is None:

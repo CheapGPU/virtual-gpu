@@ -489,6 +489,8 @@ impl Gsp {
                 queues.publish_status(dma, 0, consumed_commands, &event, None)?;
             (consumed_commands, static_info, status_write_index)
         };
+        let mut controls = rm_control::State::with_wire_layout(model, args.len() == 256);
+        controls.set_mig_gpu_uuid(static_info.gid(model));
         Ok(Self {
             model,
             queues,
@@ -496,7 +498,7 @@ impl Gsp {
             pci_identity,
             bar2,
             root_clients: HashMap::new(),
-            controls: rm_control::State::with_wire_layout(model, args.len() == 256),
+            controls,
             command_read_index: consumed_commands,
             command_sequence: 2,
             status_write_index,
@@ -714,7 +716,10 @@ impl Gsp {
                 SET_GUEST_SYSTEM_INFO => rpc.guest_system_info_reply(self.status_sequence),
                 GET_GSP_STATIC_INFO if self.queues.msgq.is_none() => {
                     let (body, result) = if rpc.payload().len() == static_info::SIZE {
-                        (Some(self.static_info.encode(self.model)), NV_OK)
+                        (
+                            Some(self.static_info.encode(self.model, controls.supports_mig())),
+                            NV_OK,
+                        )
                     } else {
                         (None, NV_ERR_INVALID_DATA)
                     };
@@ -790,8 +795,7 @@ impl Gsp {
                         previous_root.clone(),
                         &self.root_clients,
                         dma,
-                        self.model,
-                        self.queues.msgq.is_some(),
+                        &controls,
                         self.status_sequence,
                     ) else {
                         return Ok(());
@@ -826,6 +830,7 @@ impl Gsp {
                     rpc.payload()
                         .get(12..16)
                         .and_then(|handle| self.root_clients.get(&word(handle, 0))),
+                    &controls,
                     self.status_sequence,
                 ),
                 FREE => rm_alloc::free(&rpc, &mut root_client, self.status_sequence),
@@ -941,7 +946,7 @@ impl Gsp {
         let mut static_info = None;
         let response = if command == msgq::GSP_INIT {
             let info = msgq::system_info(body)?;
-            let config = msgq::static_config(&info, self.model);
+            let config = msgq::static_config(&info, self.model, self.controls.supports_mig());
             if config.len() > word(request, 16) as usize {
                 msgq::gmc_reply(request, NV_ERR_BUFFER_TOO_SMALL, &[])
             } else {
@@ -953,6 +958,7 @@ impl Gsp {
         };
         self.status_write_index = self.queues.publish_msgq(dma, next, &response, None)?;
         if let Some(info) = static_info {
+            self.controls.set_mig_gpu_uuid(info.gid(self.model));
             self.static_info = info;
         }
         self.command_read_index = next as usize;

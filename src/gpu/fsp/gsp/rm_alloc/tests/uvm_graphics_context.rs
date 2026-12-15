@@ -74,6 +74,7 @@ impl SharedContext {
             &allocation_header(OWNER, OWNER_DEVICE, GROUP),
             Some(owner),
             &group,
+            None,
             2,
         )
         .unwrap();
@@ -137,7 +138,14 @@ impl SharedContext {
             put_word(&mut dup, 4 * index, value);
         }
         assert_eq!(
-            duplicate_object(&rpc(DUP_OBJECT, &dup), &mut requester, Some(&owner), 0).1,
+            duplicate_object(
+                &rpc(DUP_OBJECT, &dup),
+                &mut requester,
+                Some(&owner),
+                &rm_control::State::new(Model::RTX_5090),
+                0,
+            )
+            .1,
             NV_OK
         );
         let mut clients = HashMap::from([(OWNER, owner)]);
