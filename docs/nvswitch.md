@@ -55,6 +55,22 @@ requires modeled NVLink writes from every participating GPU. Each H100 has
 a 2 GiB virtual framebuffer for the stock driver's allocations and the NCCL
 peer buffers.
 
+## HGX H200
+
+The HGX H200 model connects eight [H200 SXM GPUs](gh100.md) to four LS10
+switches using the [HGX H100 NVLink topology](#hgx-h100). It uses the same
+guest setup and checks the H200 identity and fabric registration on all
+eight GPUs, CUDA peer reads and copies, and NCCL AllReduce at two, four,
+or eight ranks. Each GPU has a 2 GiB virtual framebuffer.
+
+```sh
+scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model hgx-h200 --nccl-ranks 8
+```
+
+Use `model: hgx-h200` in the GitHub Action. For a custom QEMU setup, start
+`build/virtual-gpu --hgx-h200 SOCKET_DIRECTORY` and connect its twelve
+sockets in the same order as HGX H100.
+
 ## HGX B200 and B300
 
 Each model connects eight GPUs of the selected type to two fourth-generation

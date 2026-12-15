@@ -363,7 +363,12 @@ def check_peer_access(call, ptx, shared_ptx, model, gpu_count):
     print(f"{marker}_CUDA_PEER_READY")
 
 def main(model):
-    peer_devices = {"hgx-h100": "gh100", "hgx-b200": "gb100", "hgx-b300": "gb102"}
+    peer_devices = {
+        "hgx-h100": "gh100",
+        "hgx-h200": "h200-sxm",
+        "hgx-b200": "gb100",
+        "hgx-b300": "gb102",
+    }
     peer_test = model in peer_devices
     board, capability = CUDA_MODELS[peer_devices.get(model, model)]
     arch = "%d%d" % capability

@@ -62,7 +62,7 @@ summary, including when the coverage check fails below the minimum.
 
 Pull request and merge-queue CI run `deviceQuery` and `vectorAdd` on the GH100
 and GB202 boards in the support matrix, on B200 and B300, and on Rubin GR100.
-CI also runs the two-rank `all_reduce_perf` check on HGX H100, B200, and B300.
+CI also runs the two-rank `all_reduce_perf` check on HGX H100, H200, B200, and B300.
 Each driver branch runs all applicable cases. Look for the `Upstream CUDA`
 checks on your pull request. Documentation-only changes skip these checks.
 
@@ -168,7 +168,7 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gr100 \
 
 ## Run NCCL AllReduce on HGX
 
-For HGX H100, B200, and B300, set `--nccl-ranks` to `2`, `4`, or `8`.
+Set `--nccl-ranks` to `2`, `4`, or `8` for any HGX model.
 The default is two ranks.
 
 ```sh
