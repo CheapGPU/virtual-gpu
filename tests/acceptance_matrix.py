@@ -8,6 +8,7 @@ from collections import Counter
 
 HGX_MODELS = {
     "hgx-h100": (12, "6144M"),
+    "hgx-h200": (12, "6144M"),
     "hgx-b200": (10, "8192M"),
     "hgx-b300": (10, "8192M"),
 }
