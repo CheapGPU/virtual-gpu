@@ -43,6 +43,20 @@ Commit your changes and push from that clean checkout so the hook measures the
 commit being sent. Run `scripts/coverage.sh pre-push` to check the same coverage
 floor without pushing.
 
+### Check QEMU acceptance coverage
+
+The stock-driver acceptance jobs require the following line coverage on both
+R580 and R620.
+
+| Model | Measured source | Minimum |
+| --- | --- | ---: |
+| GB202 | `src/gpu/fsp/gsp/compute/sass.rs` | 45% |
+| LS10 | `src/nvswitch.rs` | 65% |
+| CX7 Bridge | `src/cx7/command.rs` | 80% |
+
+The `qemu-coverage-*` artifact contains the HTML report and per-file JSON
+summary, including when the coverage check fails below the minimum.
+
 ## Run NVIDIA's upstream CUDA tests
 
 Pull request and merge-queue CI run `deviceQuery` and `vectorAdd` on the GH100

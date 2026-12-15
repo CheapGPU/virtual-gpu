@@ -133,6 +133,7 @@ jobs:
         target:
           - model: gb202
             coverage_source: src/gpu/fsp/gsp/compute/sass.rs
+            coverage_line_minimum: 45 # R580 and R620 each measured 46.53%.
           - model: gb100
           - model: gb102
           - model: gh100
@@ -143,8 +144,10 @@ jobs:
           - model: gr100
           - model: ls10
             coverage_source: src/nvswitch.rs
+            coverage_line_minimum: 65 # R580 and R620 each measured 71.89%.
           - model: cx7-bridge
             coverage_source: src/cx7/command.rs
+            coverage_line_minimum: 80 # R580 and R620 each measured 85.43%.
           - model: hgx-h100
           - model: hgx-h100
             nccl_ranks: '4'
@@ -225,7 +228,6 @@ jobs:
         env:
           COVERAGE_MODEL: ${{ matrix.target.model }}
           DRIVER_BRANCH: ${{ matrix.driver_branch }}
-          COVERAGE_SOURCE: ${{ matrix.target.coverage_source }}
           COVERAGE_NESTED_GPU: ${{ steps.nested_gb202.outcome == 'success' }}
           COVERAGE_NESTED_PCI: ${{ steps.nested_pci.outcome == 'success' }}
         run: |
@@ -241,16 +243,6 @@ jobs:
           "$llvm/llvm-profdata" merge -sparse "${profiles[@]}" -o "$profile"
 
           object=(build/virtual-gpu "-instr-profile=$profile")
-          if ! "$llvm/llvm-cov" export "${object[@]}" -summary-only |
-            jq -e --arg source "$COVERAGE_SOURCE" '
-              any(.data[].files[];
-                (.filename == $source or (.filename | endswith("/" + $source)))
-                and .summary.lines.covered > 0
-              )' >/dev/null; then
-            printf 'No executed lines in %s for %s\n' "$COVERAGE_SOURCE" "$COVERAGE_MODEL" >&2
-            exit 1
-          fi
-
           scenarios="$COVERAGE_MODEL stock driver R$DRIVER_BRANCH"
           if [[ "$COVERAGE_NESTED_GPU" == true ]]; then
             scenarios+=", GB202 nested VFIO and CUDA"
@@ -260,13 +252,33 @@ jobs:
           fi
           "$llvm/llvm-cov" show "${object[@]}" -format=html -output-dir=build/qemu-coverage \
             "-project-title=$scenarios ($GITHUB_SHA)"
+          "$llvm/llvm-cov" export "${object[@]}" -summary-only > build/qemu-coverage/summary.json
           {
             printf '### QEMU acceptance coverage\n\n%s at `%s`\n\n```text\n' "$scenarios" "$GITHUB_SHA"
             "$llvm/llvm-cov" report "${object[@]}"
             printf '```\n'
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Upload QEMU acceptance coverage
+      - name: Enforce QEMU acceptance line coverage
         if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.coverage_source
+        env:
+          COVERAGE_SOURCE: ${{ matrix.target.coverage_source }}
+          COVERAGE_LINE_MINIMUM: ${{ matrix.target.coverage_line_minimum }}
+        run: |
+          jq -er --arg source "$COVERAGE_SOURCE" --argjson minimum "$COVERAGE_LINE_MINIMUM" '
+            [.data[].files[]
+              | select(.filename == $source or (.filename | endswith("/" + $source)))
+              | .summary.lines]
+            | if length != 1 then error("Expected one coverage entry for \($source), found \(length)")
+              else .[0] end
+            | if .count <= 0 then error("No measurable lines in \($source)") else . end
+            | "\($source) covered \(.covered)/\(.count) lines (minimum \($minimum)%)" as $measurement
+            | if .covered * 100 >= .count * $minimum then $measurement
+              else error("QEMU coverage below minimum. \($measurement)") end
+          ' build/qemu-coverage/summary.json
+      - name: Upload QEMU acceptance coverage
+        if: >-
+          ${{ !cancelled() && env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.coverage_source &&
+            hashFiles('build/qemu-coverage/index.html') != '' }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
           name: qemu-coverage-${{ matrix.target.model }}${{ matrix.driver_branch == '580' && '-r580' || '' }}
