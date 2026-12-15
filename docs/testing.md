@@ -82,6 +82,7 @@ summary, including when the coverage check fails below the minimum.
 Pull request and merge-queue CI run `deviceQuery` and `vectorAdd` on the GH100
 and GB202 boards in the support matrix, on B200 and B300, and on Rubin GR100.
 CI also runs `all_reduce_perf` at 2, 4, and 8 ranks on HGX H100, H200, B200, and B300.
+The two-GPU GR100 NVLink model runs it at 2 ranks on R620.
 Each driver branch runs all applicable cases. Look for the `Upstream CUDA`
 checks on your pull request. Documentation-only changes skip these checks.
 
@@ -94,7 +95,7 @@ amd64. It links the CUDA Runtime statically and uses native GPU code so the
 R580 guests can run the CUDA 13.5 binaries. The [CUDA Samples v13.0][cuda-samples] build targets
 `sm_90` for GH100, `sm_100` for B200, `sm_103` for B300, `sm_120` for GB202,
 and `sm_107` for Rubin GR100. [NCCL Tests
-v2.22.0][nccl-tests] targets `sm_90`, `sm_100`, and `sm_103` and links NCCL dynamically so
+v2.22.0][nccl-tests] targets `sm_90`, `sm_100`, `sm_103`, and `sm_107` and links NCCL dynamically so
 the guest uses its pinned NCCL 2.32.7 package.
 
 To reproduce the CI build on an Ubuntu 26.04 amd64 build machine, install the

@@ -47,7 +47,7 @@ NESTED_CUDA_PCI_IDS = {
 UPSTREAM_CUDA_TEST_MODELS = {
     "deviceQuery": STANDALONE_GPU_MODELS,
     "vectorAdd": STANDALONE_GPU_MODELS,
-    "all_reduce_perf": ("hgx-h100", "hgx-h200", "hgx-b200", "hgx-b300"),
+    "all_reduce_perf": ("hgx-h100", "hgx-h200", "hgx-b200", "hgx-b300", "gr100-nvlink"),
 }
 
 
@@ -74,18 +74,16 @@ def required_scenarios():
     # These are the supported acceptance combinations. GitHub Actions schedules
     # them independently, so a missing job cannot reduce the expected set.
     for model in DRIVER_MODELS:
+        fabric = FABRIC_MODELS.get(model)
+        rank_counts = tuple(ranks for ranks in NCCL_RANKS if ranks <= fabric.gpus) if fabric else (None,)
         for branch in driver_branches(model):
-            if fabric := FABRIC_MODELS.get(model):
-                for ranks in NCCL_RANKS:
-                    if ranks <= fabric.gpus:
-                        yield scenario(model, branch, ranks=ranks)
-            else:
-                yield scenario(model, branch, mig=model in MIG_MODELS)
+            for ranks in rank_counts:
+                yield scenario(model, branch, ranks=ranks, mig=model in MIG_MODELS)
             if model in NESTED_CUDA_PCI_IDS:
                 yield scenario(model, branch, "vfio-passthrough")
             upstream = [name for name, models in UPSTREAM_CUDA_TEST_MODELS.items() if model in models]
             if upstream:
-                for ranks in NCCL_RANKS if "all_reduce_perf" in upstream else (None,):
+                for ranks in rank_counts:
                     yield scenario(model, branch, ranks=ranks, upstream=upstream)
             if model in STANDALONE_GPU_MODELS:
                 yield scenario(model, branch, compatibility=True)

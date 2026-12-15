@@ -407,7 +407,12 @@ class TestAcceptanceMatrix(unittest.TestCase):
                 required,
             )
         rubin = acceptance_matrix.scenario("gr100-nvlink", "620", ranks=2)
-        self.assertEqual([row for row in required if row["model"] == "gr100-nvlink"], [rubin])
+        rubin_upstream = acceptance_matrix.scenario(
+            "gr100-nvlink", "620", ranks=2, upstream=("all_reduce_perf",),
+        )
+        self.assertEqual(
+            [row for row in required if row["model"] == "gr100-nvlink"], [rubin, rubin_upstream],
+        )
         self.assertIn(acceptance_matrix.scenario("gr100", "620", compatibility=True), required)
         self.assertFalse(any(row["model"] == "gr100" and row["driver_branch"] == "580" for row in required))
         self.assertLessEqual(
@@ -433,6 +438,8 @@ class TestAcceptanceMatrix(unittest.TestCase):
                 verify([row for row in required if row != hgx] + [dict(hgx, nccl_ranks=2)])
             with self.assertRaisesRegex(ValueError, "Missing acceptance:.*all_reduce_perf"):
                 verify([row for row in required if row != upstream] + [dict(upstream, nccl_ranks=2)])
+            with self.assertRaisesRegex(ValueError, "Missing acceptance:.*gr100-nvlink.*all_reduce_perf"):
+                verify([row for row in required if row != rubin_upstream])
             with self.assertRaisesRegex(ValueError, 'Missing acceptance:.*"mig": true'):
                 verify([row for row in required if row != mig] + [dict(mig, mig=False)])
             with self.assertRaisesRegex(ValueError, "Unexpected or duplicate acceptance"):
@@ -493,6 +500,7 @@ class TestUpstreamCudaInputs(unittest.TestCase):
             ("vectorAdd", "driver", "gb202", 0),
             ("all_reduce_perf", "driver", "hgx-h100", 0),
             ("all_reduce_perf", "driver", "hgx-h200", 0),
+            ("all_reduce_perf", "driver", "gr100-nvlink", 0),
             ("all_reduce_perf", "driver", "gb202", 2),
             ("deviceQuery", "vfio-passthrough", "gb202", 2),
             ("device-query", "driver", "gh100", 2),

@@ -59,8 +59,8 @@ download "$nccl_archive/$nccl_dev_deb" \
 dpkg-deb -x "$work/$nccl_runtime_deb" "$work/nccl"
 dpkg-deb -x "$work/$nccl_dev_deb" "$work/nccl"
 
-# Compile the NCCL Tests kernels natively for Hopper and Blackwell HGX.
-nccl_gencode='-gencode=arch=compute_90,code=sm_90 -gencode=arch=compute_100,code=sm_100 -gencode=arch=compute_103,code=sm_103'
+# Compile the NCCL Tests kernels natively for the supported NVLink GPUs.
+nccl_gencode='-gencode=arch=compute_90,code=sm_90 -gencode=arch=compute_100,code=sm_100 -gencode=arch=compute_103,code=sm_103 -gencode=arch=compute_107,code=sm_107'
 LIBRARY_PATH="$cuda_lib:$work/nccl/usr/lib/x86_64-linux-gnu" \
     make -C "$nccl_tests/src" -j"$(nproc)" CUDA_HOME="$cuda" CUDA_LIB="$cuda_lib" \
     NCCL_HOME="$work/nccl/usr" CUDARTLIB=cudart_static \
