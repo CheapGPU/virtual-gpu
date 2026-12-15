@@ -23,6 +23,25 @@ The VM installs packages from the Ubuntu Azure HTTPS archive. The GR100 test
 also fetches pinned NVIDIA driver packages. The GitHub Action builds the
 model from the same commit as the test and runs the same script.
 
+### Check Rust coverage before pushing
+
+CI requires 76% Rust line coverage. The local pre-push hook adds one percentage
+point to that floor. Both checks use the same coverage script and write their
+HTML report to `build/coverage/html`.
+
+Install `cargo-llvm-cov` and the Rust toolchain's `llvm-tools-preview` component
+before enabling the hook in your clone.
+
+```sh
+cargo install --locked cargo-llvm-cov --version 0.9.1
+rustup component add llvm-tools-preview
+git config --local core.hooksPath .githooks
+```
+
+Commit your changes and push from that clean checkout so the hook measures the
+commit being sent. Run `scripts/coverage.sh pre-push` to check the same coverage
+floor without pushing.
+
 ## Run NVIDIA's upstream CUDA tests
 
 Pull request CI runs `deviceQuery` and `vectorAdd` on the GH100 and GB202

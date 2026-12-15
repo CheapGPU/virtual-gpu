@@ -102,8 +102,9 @@ jobs:
           tar -xzf "$archive" -C "$tools" cargo-llvm-cov
           printf '%s\n' "$tools" >> "$GITHUB_PATH"
       - name: Run Rust tests and generate coverage
-        run: cargo llvm-cov --locked --html --output-dir build/coverage
+        run: scripts/coverage.sh ci
       - name: Add coverage summary
+        if: ${{ !cancelled() && hashFiles('build/coverage/html/index.html') != '' }}
         run: |
           {
             printf '### Rust unit test coverage\n\n```text\n'
@@ -111,6 +112,7 @@ jobs:
             printf '```\n'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload Rust coverage report
+        if: ${{ !cancelled() && hashFiles('build/coverage/html/index.html') != '' }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
           name: rust-coverage
