@@ -17,13 +17,13 @@ fn lop3_combines_register_immediate_and_uniform_bits_per_lane() {
         (0, 0, 0, 0),
     ];
     let grid = execute(&code, inputs.len() as u32, |grid| {
-        for (lane, &(a, b, c, uniform)) in grid.cta.lanes.iter_mut().zip(&inputs) {
+        for (lane, &(a, b, c, uniform)) in grid.ctas[0].lanes.iter_mut().zip(&inputs) {
             lane.registers[1..4].copy_from_slice(&[a, b, c]);
             lane.uniform[4] = uniform;
         }
     });
 
-    for (lane, (a, b, c, uniform)) in grid.cta.lanes.iter().zip(inputs) {
+    for (lane, (a, b, c, uniform)) in grid.ctas[0].lanes.iter().zip(inputs) {
         let parity = a ^ b ^ c;
         let selected = (a & 0xff00_ff00) | (!a & c);
         let uniform_parity = a ^ uniform ^ c;
@@ -50,14 +50,14 @@ fn isetp_uses_signedness_and_combines_predicates_per_lane() {
     ];
     let inputs = [(u32::MAX, 1, u32::MAX), (0, 2, 1), (1, 1, 1), (2, 1, 1)];
     let grid = execute(&code, inputs.len() as u32, |grid| {
-        for (lane, &(left, right, uniform)) in grid.cta.lanes.iter_mut().zip(&inputs) {
+        for (lane, &(left, right, uniform)) in grid.ctas[0].lanes.iter_mut().zip(&inputs) {
             lane.registers[1] = left;
             lane.registers[2] = right;
             lane.uniform[3] = uniform;
         }
     });
 
-    for (lane, (left, right, uniform)) in grid.cta.lanes.iter().zip(inputs) {
+    for (lane, (left, right, uniform)) in grid.ctas[0].lanes.iter().zip(inputs) {
         let signed_less = (left as i32) < 1;
         let unsigned_less = left < right;
         let selected = (left == uniform) ^ signed_less;

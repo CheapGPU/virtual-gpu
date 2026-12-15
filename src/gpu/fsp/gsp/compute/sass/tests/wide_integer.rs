@@ -21,7 +21,7 @@ fn integer_adds_respect_operand_width_and_propagate_carry() {
         (0, u32::MAX, 0x1234_5678_9abc_def0, 0x10),
     ];
     let grid = execute(&code, inputs.len() as u32, |grid| {
-        for (lane, &(left, right, addend, offset)) in grid.cta.lanes.iter_mut().zip(&inputs) {
+        for (lane, &(left, right, addend, offset)) in grid.ctas[0].lanes.iter_mut().zip(&inputs) {
             lane.registers[2] = left;
             lane.registers[4..6].copy_from_slice(&words(addend));
             lane.uniform[4] = right;
@@ -30,7 +30,7 @@ fn integer_adds_respect_operand_width_and_propagate_carry() {
         }
     });
 
-    for (lane, (left, right, addend, offset)) in grid.cta.lanes.iter().zip(inputs) {
+    for (lane, (left, right, addend, offset)) in grid.ctas[0].lanes.iter().zip(inputs) {
         let multiplied = (u64::from(left) * u64::from(right)).wrapping_add(addend);
         assert_eq!(lane.registers[8..10], words(multiplied));
         let sum = multiplied.wrapping_add(offset);
@@ -54,12 +54,12 @@ fn rubin_pair_operations_compare_and_select_full_width_values() {
     ];
     let inputs = [(-3i64, 42i64), (i64::MIN, i64::MAX)];
     let grid = execute(&code, inputs.len() as u32, |grid| {
-        for (lane, &(left, right)) in grid.cta.lanes.iter_mut().zip(&inputs) {
+        for (lane, &(left, right)) in grid.ctas[0].lanes.iter_mut().zip(&inputs) {
             lane.registers[4..6].copy_from_slice(&words(left as u64));
             lane.registers[6..8].copy_from_slice(&words(right as u64));
         }
     });
-    for (lane, (left, right)) in grid.cta.lanes.iter().zip(inputs) {
+    for (lane, (left, right)) in grid.ctas[0].lanes.iter().zip(inputs) {
         let selected = if left >= -19 { left } else { right };
         assert_eq!(lane.predicates[0], left >= -19);
         assert_eq!(lane.predicates[1], left as u64 > right as u64);
@@ -87,12 +87,12 @@ fn uniform_funnel_shifts_move_bits_between_the_two_words() {
             EXIT,
         ];
         let grid = execute(&code, inputs.len() as u32, |grid| {
-            for (lane, &input) in grid.cta.lanes.iter_mut().zip(&inputs) {
+            for (lane, &input) in grid.ctas[0].lanes.iter_mut().zip(&inputs) {
                 lane.uniform[2..4].copy_from_slice(&words(input));
             }
         });
 
-        for (lane, input) in grid.cta.lanes.iter().zip(inputs) {
+        for (lane, input) in grid.ctas[0].lanes.iter().zip(inputs) {
             assert_eq!(lane.uniform[8..10], words(input >> shift));
             assert_eq!(lane.uniform[10..12], words(input << shift));
         }

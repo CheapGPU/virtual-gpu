@@ -40,6 +40,8 @@ struct QmdLayout {
     thread_dimensions: usize,
     thread_depth_bits: usize,
     shared_memory: (usize, usize, u8),
+    cluster_dimensions: usize,
+    large_cluster_dimensions: bool,
     constant_valid: usize,
     constant_address: usize,
 }
@@ -61,6 +63,8 @@ const QMD_4_1: QmdLayout = QmdLayout {
     thread_dimensions: 1152,
     thread_depth_bits: 8,
     shared_memory: (584, 18, 0),
+    cluster_dimensions: 2144,
+    large_cluster_dimensions: true,
     constant_valid: 416,
     constant_address: 1536,
 };
@@ -68,6 +72,7 @@ const QMD_4_1: QmdLayout = QmdLayout {
 const QMD_4_0: QmdLayout = QmdLayout {
     version: 0x40,
     thread_depth_bits: 16,
+    large_cluster_dimensions: false,
     ..QMD_4_1
 };
 
@@ -88,6 +93,8 @@ const QMD_5_0: QmdLayout = QmdLayout {
     thread_dimensions: 1088,
     thread_depth_bits: 8,
     shared_memory: (1152, 11, 7),
+    cluster_dimensions: 2048,
+    large_cluster_dimensions: true,
     constant_valid: 1856,
     constant_address: 1344,
 };
@@ -220,20 +227,26 @@ impl Qmd {
         Ok(releases)
     }
 
-    fn single_cta_gpc_cluster(&self) -> bool {
-        // Hopper QMD v4.0 and Blackwell QMD v4.1 have the same GPC cluster
-        // dimensions. A 1×1×1 cluster executes like an ordinary CTA.
-        (self.layout.version == QMD_4_0.version || self.layout.version == QMD_4_1.version)
-            && [2144, 2152, 2160]
-                .iter()
-                .all(|&first| self.bits(first, 6) == 1)
-            && (self.layout.version != QMD_4_1.version || self.bits(2168, 8) == 0)
+    fn cluster_dimensions(&self) -> io::Result<[u32; 3]> {
+        let start = self.layout.cluster_dimensions;
+        if self.layout.large_cluster_dimensions && self.bits(start + 24, 8) != 0 {
+            return Err(invalid("Unsupported large QMD cluster dimensions"));
+        }
+        Ok(std::array::from_fn(|axis| {
+            self.bits(start + 8 * axis, 6) as u32
+        }))
     }
 
-    fn prepare_ctas(&self, memory: &Memory) -> io::Result<sass::Grid> {
+    fn prepare_ctas(
+        &self,
+        memory: &Memory,
+        cluster_dimensions: [u32; 3],
+    ) -> io::Result<sass::Grid> {
         let layout = self.layout;
         let (program_address, program_width, program_shift) = layout.program;
         let program = self.bits(program_address, program_width) << program_shift;
+        // GPC-CGA raster dimensions count clusters. Shader CTA coordinates
+        // still span every block in each cluster.
         let grid = [
             self.bits(layout.grid_dimensions, 32) as u32,
             self.bits(layout.grid_dimensions + 32, 16) as u32,
@@ -259,7 +272,7 @@ impl Qmd {
         memory.read(address, &mut constants)?;
         let (shared_start, shared_width, shared_shift) = layout.shared_memory;
         let shared = (self.bits(shared_start, shared_width) as usize) << shared_shift;
-        sass::Grid::new(program, constants, grid, block, shared)
+        sass::Grid::new(program, constants, grid, block, shared, cluster_dimensions)
     }
 }
 
@@ -458,8 +471,8 @@ impl Execution {
         }
 
         let grid = match qmd.grid_type() {
-            GRID_CTA => Some(qmd.prepare_ctas(memory)?),
-            GRID_GPC_CGA if qmd.single_cta_gpc_cluster() => Some(qmd.prepare_ctas(memory)?),
+            GRID_CTA => Some(qmd.prepare_ctas(memory, [1; 3])?),
+            GRID_GPC_CGA => Some(qmd.prepare_ctas(memory, qmd.cluster_dimensions()?)?),
             GRID_NULL => None,
             _ => return Err(invalid("Unsupported QMD grid type")),
         };
@@ -507,6 +520,83 @@ mod tests {
 
     use super::super::put_word;
     use super::*;
+
+    #[test]
+    fn cluster_qmd_raster_counts_clusters_and_resumes_a_sliced_barrier() {
+        let mut program = [
+            (0x0000_0000_0000_7919u64, 0x2500u64), // S2R R0, SR_CTAID for the tested axis
+            (0x0000_0000_0006_7919, 0x8800),       // S2R R6, SR_CgaCtaId
+            (0x0000_0000_ff04_7b82, 0x0a00),       // LDC.64 R4, c[0][0]
+            (0x0000_0004_0002_7825, 0x078e_0004),  // IMAD.WIDE.U32 R2, R0, 4, R4
+            (0x79c7, 0x0800_0000),                 // UCGABAR_ARV
+            (0x7dc7, 0x0800_0000),                 // UCGABAR_WAIT
+            (0x79c7, 0x0800_0000),
+            (0x7dc7, 0x0800_0000),
+            (0x0000_0006_0200_7986, 0x0c10_193f), // STG.E [R2], R6
+            (0x794d, 0x0380_0000),                // EXIT
+        ];
+        for (model, axis) in [
+            (Model::H100_SXM, 0),
+            (Model::Gr100, 1),
+            (Model::RTX_5090, 2),
+        ] {
+            program[0].1 = 0x2500 + axis as u64 * 0x100;
+            let shader: Vec<_> = program
+                .into_iter()
+                .flat_map(|(low, high)| low.to_le_bytes().into_iter().chain(high.to_le_bytes()))
+                .collect();
+            let framebuffer =
+                File::from(memfd_create("gpu-clusters", MemfdFlags::CLOEXEC).unwrap());
+            framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+            let bar = Bar2::new(framebuffer, model);
+            let dma = DmaMappings::default();
+            let directory = VirtualDirectory::new(0x1000, false, 21);
+            bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+                .unwrap();
+            let memory = Memory::new(&bar, directory, &dma, model).unwrap();
+            let layout = memory.layout;
+            let mut data = [0; QMD_BYTES];
+            let mut set = |bit: usize, value: u32| {
+                assert!(bit.is_multiple_of(8));
+                for (dst, byte) in data[bit / 8..].iter_mut().zip(value.to_le_bytes()) {
+                    *dst |= byte;
+                }
+            };
+            set(layout.version_bits, u32::from(layout.version));
+            set(layout.grid_control, (GRID_GPC_CGA as u32) << 23);
+            for dimension in 0..3 {
+                set(
+                    layout.grid_dimensions + dimension * 32,
+                    1 + u32::from(dimension == axis),
+                );
+            }
+            set(layout.thread_dimensions, 0x0001_0001);
+            set(layout.thread_dimensions + 32, 1);
+            set(layout.cluster_dimensions, 0x01_01_01 + (1 << (axis * 8)));
+            set(layout.sass_version, u32::from(memory.sass_version));
+            set(layout.program.0, 0x5000 >> layout.program.2);
+            set(layout.constant_valid, 1);
+            set(layout.constant_address, 0x6000 >> 6);
+            set(layout.constant_address + 48, 1 << 3); // 16-byte constant bank.
+            memory.write(0x3000, &data).unwrap();
+            memory.write(0x5000, &shader).unwrap();
+            memory.write(0x6000, &0x7000u64.to_le_bytes()).unwrap();
+            memory.write(0x7000, &[0xff; 16]).unwrap();
+
+            let mut queue = ComputeQueue::default();
+            let mut execution = Execution::scheduled(0x3000);
+            assert!((0..100).any(|_| execution
+                .step(&bar, directory, &dma, model, &mut queue, &mut 1)
+                .unwrap()));
+            let mut result = [0; 16];
+            memory.read(0x7000, &mut result).unwrap();
+            let ranks: Vec<_> = result
+                .chunks_exact(4)
+                .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+                .collect();
+            assert_eq!(ranks, [0, 1, 0, 1], "{model:?}");
+        }
+    }
 
     #[test]
     fn self_copy_rearms_a_null_qmd_and_coalesces_its_same_group_launch() {
@@ -640,14 +730,14 @@ mod tests {
 
         memory.write(0x6008, &0x7004u64.to_le_bytes()).unwrap();
         put_word(&mut qmd, 0, (GRID_GPC_CGA as u32) << 23);
-        put_word(&mut qmd, 268, 0x01_01_02);
+        put_word(&mut qmd, 268, 0x01_01_00);
         memory.write(0x3000, &qmd).unwrap();
         assert_eq!(
             Execution::scheduled(0x3000)
                 .step(&bar, directory, &dma, model, &mut queue, &mut 128)
                 .unwrap_err()
                 .to_string(),
-            "Unsupported QMD grid type"
+            "Unsupported QMD cluster dimensions"
         );
         assert_eq!(read_word(0x7000), 0);
         assert_eq!(read_word(0x8000), 0);

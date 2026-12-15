@@ -13,9 +13,11 @@ use rustc_apfloat::{
 use super::super::{gpu_time_ns, invalid};
 use super::Memory;
 
+mod cluster;
 mod cta;
 mod instruction;
 
+use cluster::{local_shared_range, MAX_CTAS_PER_CLUSTER, SHARED_WINDOW_HIGH};
 use cta::{Cta, Dispatch, WARP_THREADS};
 use instruction::{Decoded, FloatComparison, Instruction, OperandSource, ScalarOperand};
 
@@ -74,8 +76,12 @@ pub(super) struct Grid {
     grid_dimensions: [u32; 3],
     block_dimensions: [u32; 3],
     block: u32,
-    block_coordinates: [u32; 3],
-    cta: Cta,
+    cluster_dimensions: [u32; 3],
+    ctas: Vec<Cta>,
+    rank: usize,
+    cluster_phase: u32,
+    cluster_arrived: u32,
+    cluster_live: u32,
     dispatch: Option<(Dispatch, Decoded)>,
     shuffle_sources: [u32; WARP_THREADS],
     store_publication: Option<StorePublication>,
@@ -90,6 +96,7 @@ impl Grid {
         grid_dimensions: [u32; 3],
         block_dimensions: [u32; 3],
         shared: usize,
+        cluster_dimensions: [u32; 3],
     ) -> io::Result<Self> {
         let threads = block_dimensions
             .into_iter()
@@ -99,9 +106,15 @@ impl Grid {
         if grid_dimensions.contains(&0) {
             return Err(invalid("Unsupported QMD grid dimensions"));
         }
+        let cluster_size = cluster_dimensions
+            .into_iter()
+            .try_fold(1u32, u32::checked_mul)
+            .filter(|size| (1..=MAX_CTAS_PER_CLUSTER).contains(size))
+            .ok_or_else(|| invalid("Unsupported QMD cluster dimensions"))?;
         let blocks = grid_dimensions
             .into_iter()
             .try_fold(1u32, u32::checked_mul)
+            .and_then(|clusters| clusters.checked_mul(cluster_size))
             .filter(|&blocks| {
                 u64::from(blocks) * u64::from(threads) <= MAX_INSTRUCTIONS_PER_GRID as u64
             })
@@ -116,9 +129,19 @@ impl Grid {
             blocks,
             grid_dimensions,
             block_dimensions,
+            cluster_dimensions,
             block: 0,
-            block_coordinates: [0; 3],
-            cta: Cta::new(threads, shared, entry),
+            ctas: (0..cluster_size)
+                .map(|rank| {
+                    let mut cta = Cta::new(threads, shared, entry);
+                    cta.coordinates = coordinates(rank, cluster_dimensions);
+                    cta
+                })
+                .collect(),
+            rank: 0,
+            cluster_phase: 0,
+            cluster_arrived: 0,
+            cluster_live: threads * cluster_size,
             dispatch: None,
             shuffle_sources: [0; WARP_THREADS],
             store_publication: None,
@@ -156,17 +179,18 @@ impl Grid {
             let (mut dispatch, decoded) = match self.dispatch.take() {
                 Some(current) => current,
                 None => {
-                    let dispatch = self.cta.dispatch()?;
+                    let dispatch = self.next_dispatch()?;
                     let mut decoded = self.instruction(memory, dispatch)?;
                     if let Instruction::BranchIfDivergent { mask, offset } = decoded.instruction {
-                        decoded.instruction = if self.cta.is_divergent(dispatch, mask)? {
-                            Instruction::Branch(offset, TRUE_PREDICATE as u8)
-                        } else {
-                            Instruction::Nop
-                        };
+                        decoded.instruction =
+                            if self.ctas[self.rank].is_divergent(dispatch, mask)? {
+                                Instruction::Branch(offset, TRUE_PREDICATE as u8)
+                            } else {
+                                Instruction::Nop
+                            };
                     }
                     if let Instruction::MoveToUniform(dst, src) = decoded.instruction {
-                        let enabled = self.cta.predicated_lanes(
+                        let enabled = self.ctas[self.rank].predicated_lanes(
                             dispatch,
                             decoded.predicate,
                             decoded.inverted,
@@ -176,7 +200,7 @@ impl Grid {
                         } else {
                             let thread =
                                 dispatch.warp * WARP_THREADS + enabled.trailing_zeros() as usize;
-                            self.cta.lanes[thread].registers[usize::from(src)]
+                            self.ctas[self.rank].lanes[thread].registers[usize::from(src)]
                         };
                         decoded.instruction = Instruction::MoveUniformImmediate(dst, value);
                     }
@@ -184,17 +208,17 @@ impl Grid {
                         // Snapshot inputs once, including across service slices, so an in-place
                         // shuffle can never read a register it has already written.
                         let start = dispatch.warp * WARP_THREADS;
-                        let count = (self.cta.lanes.len() - start).min(WARP_THREADS);
+                        let count = (self.ctas[self.rank].lanes.len() - start).min(WARP_THREADS);
                         self.shuffle_sources[count..].fill(0);
                         for (value, lane) in self
                             .shuffle_sources
                             .iter_mut()
-                            .zip(&self.cta.lanes[start..])
+                            .zip(&self.ctas[self.rank].lanes[start..])
                         {
                             *value = lane.registers[usize::from(src)];
                         }
                     }
-                    self.cta.open_reconvergence(dispatch, decoded)?;
+                    self.ctas[self.rank].open_reconvergence(dispatch, decoded)?;
                     if matches!(
                         decoded.instruction,
                         Instruction::BranchUniform(..)
@@ -203,7 +227,7 @@ impl Grid {
                             | Instruction::JumpRegister(_)
                             | Instruction::ReturnRelative(..)
                     ) {
-                        self.cta.invalidate_shared_pc(dispatch.warp);
+                        self.ctas[self.rank].invalidate_shared_pc(dispatch.warp);
                     }
                     (dispatch, decoded)
                 }
@@ -211,10 +235,11 @@ impl Grid {
             let atomic = matches!(decoded.instruction, Instruction::ReduceAdd64 { .. });
             if atomic
                 && !self.writes.page_slots.is_empty()
-                && self
-                    .cta
-                    .predicated_lanes(dispatch, decoded.predicate, decoded.inverted)
-                    != 0
+                && self.ctas[self.rank].predicated_lanes(
+                    dispatch,
+                    decoded.predicate,
+                    decoded.inverted,
+                ) != 0
             {
                 // A device-scope atomic must observe earlier writes to its
                 // destination, even when the prior dispatch staged them.
@@ -260,6 +285,11 @@ impl Grid {
                 Instruction::Yield
                     | Instruction::Exit
                     | Instruction::BlockBarrier { .. }
+                    | Instruction::ClusterArrive
+                    | Instruction::ClusterWait
+                    | Instruction::GpuFence
+                    | Instruction::LoadClusterShared { .. }
+                    | Instruction::StoreClusterShared { .. }
                     | Instruction::Reconverge(_)
                     | Instruction::BreakReconvergence(_)
                     | Instruction::BeginCollective { .. }
@@ -274,13 +304,15 @@ impl Grid {
                     instruction: &decoded.instruction,
                     constants: &self.constants,
                     memory,
-                    block_coordinates: self.block_coordinates,
+                    block_coordinates: self.ctas[self.rank].coordinates,
                     block_dimensions: self.block_dimensions,
+                    cluster_rank: self.rank as u32,
                 };
                 // The selected lanes are all at dispatch.pc. Bind their slice
                 // and successor PC once for instructions that execute independently.
                 let first_thread = dispatch.warp * WARP_THREADS;
-                let lanes = &mut self.cta.lanes[first_thread..];
+                let cta = &mut self.ctas[self.rank];
+                let lanes = &mut cta.lanes[first_thread..];
                 let next_pc = dispatch.pc + 1;
                 let mut issue = |lane_index: usize, lane: &mut Lane| -> io::Result<()> {
                     if lane.remaining == 0 {
@@ -298,7 +330,7 @@ impl Grid {
                             &inputs,
                             (first_thread + lane_index) as u32,
                             &mut self.writes,
-                            &mut self.cta.shared,
+                            &mut cta.shared,
                         )?;
                     }
                     Ok(())
@@ -329,12 +361,8 @@ impl Grid {
                 // the same scheduler path as an acquire waiting on memory.
                 return Err(ErrorKind::WouldBlock.into());
             }
-            if self.cta.is_done() {
-                self.block += 1;
-                if self.block < self.blocks {
-                    self.block_coordinates = coordinates(self.block, self.grid_dimensions);
-                    self.cta.reset(self.entry);
-                }
+            if self.ctas[self.rank].is_done() && self.ctas.iter().all(Cta::is_done) {
+                self.finish_cluster();
             }
         }
         Ok(self.block == self.blocks)
@@ -347,20 +375,14 @@ impl Grid {
         decoded: Decoded,
         count: usize,
     ) -> io::Result<bool> {
-        let inputs = DispatchInputs {
-            instruction: &decoded.instruction,
-            constants: &self.constants,
-            memory,
-            block_coordinates: self.block_coordinates,
-            block_dimensions: self.block_dimensions,
-        };
         let mut yielded = false;
         for _ in 0..count {
             let lane_index = dispatch.lanes.trailing_zeros();
             let bit = 1 << lane_index;
             dispatch.lanes ^= bit;
             let thread = dispatch.warp * WARP_THREADS + lane_index as usize;
-            let lane = &mut self.cta.lanes[thread];
+            let cta = &mut self.ctas[self.rank];
+            let lane = &mut cta.lanes[thread];
             if lane.remaining == 0 {
                 return Err(Self::lane_budget_error(
                     thread, self.block, lane.pc, self.entry,
@@ -372,29 +394,42 @@ impl Grid {
             if lane.enabled(decoded) {
                 match decoded.instruction {
                     Instruction::Yield => yielded = true,
-                    Instruction::Exit => self.cta.exit(dispatch.warp, bit)?,
+                    Instruction::Exit => self.exit_cluster_lane(dispatch.warp, bit)?,
+                    Instruction::ClusterArrive
+                    | Instruction::ClusterWait
+                    | Instruction::LoadClusterShared { .. }
+                    | Instruction::StoreClusterShared { .. } => {
+                        self.execute_cluster_instruction(decoded.instruction, dispatch.warp, bit)?;
+                    }
+                    Instruction::GpuFence => {
+                        if !self.writes.page_slots.is_empty() {
+                            self.store_publication = Some(StorePublication::Validate);
+                        }
+                    }
                     Instruction::BlockBarrier { id, count } => {
                         let count = count.map(|register| lane.registers[usize::from(register)]);
-                        self.cta.synchronize_block(dispatch.warp, bit, id, count)?;
+                        self.ctas[self.rank].synchronize_block(dispatch.warp, bit, id, count)?;
                     }
                     Instruction::Reconverge(id) => {
-                        self.cta
-                            .synchronize_warp(dispatch.warp, bit, id, dispatch.pc + 1)?;
+                        self.ctas[self.rank].synchronize_warp(
+                            dispatch.warp,
+                            bit,
+                            id,
+                            dispatch.pc + 1,
+                        )?;
                     }
                     Instruction::BreakReconvergence(id) => {
-                        self.cta.break_reconvergence(dispatch.warp, bit, id)?;
+                        self.ctas[self.rank].break_reconvergence(dispatch.warp, bit, id)?;
                     }
                     Instruction::BeginCollective { mask, end } => {
                         let mask = lane.registers[usize::from(mask)];
-                        self.cta.begin_collective(dispatch.warp, bit, mask, end)?;
+                        self.ctas[self.rank].begin_collective(dispatch.warp, bit, mask, end)?;
                     }
                     Instruction::EndCollective => {
-                        self.cta
-                            .end_collective(dispatch.warp, bit, dispatch.pc + 1)?;
+                        self.ctas[self.rank].end_collective(dispatch.warp, bit, dispatch.pc + 1)?;
                     }
                     Instruction::SynchronizeWarp => {
-                        self.cta
-                            .wait_for_warp(dispatch.warp, bit, dispatch.pc + 1)?;
+                        self.ctas[self.rank].wait_for_warp(dispatch.warp, bit, dispatch.pc + 1)?;
                     }
                     Instruction::Shuffle {
                         dst,
@@ -432,12 +467,15 @@ impl Grid {
                         // Make system-scope stores visible before issuing
                         // another warp instruction, including a peer poll.
                         self.store_publication = Some(StorePublication::Validate);
-                        lane.execute(
-                            &inputs,
-                            thread as u32,
-                            &mut self.writes,
-                            &mut self.cta.shared,
-                        )?;
+                        let inputs = DispatchInputs {
+                            instruction: &decoded.instruction,
+                            constants: &self.constants,
+                            memory,
+                            block_coordinates: cta.coordinates,
+                            block_dimensions: self.block_dimensions,
+                            cluster_rank: self.rank as u32,
+                        };
+                        lane.execute(&inputs, thread as u32, &mut self.writes, &mut cta.shared)?;
                     }
                     _ => unreachable!(),
                 }
@@ -473,7 +511,7 @@ impl Grid {
             return false;
         }
         let base = warp * WARP_THREADS;
-        let lanes = &mut self.cta.lanes[base..base + WARP_THREADS];
+        let lanes = &mut self.ctas[self.rank].lanes[base..base + WARP_THREADS];
         let first = &lanes[0];
         let value = first.registers[start];
         if lanes[1].registers[start] != value {
@@ -578,7 +616,7 @@ impl Grid {
         let mut length = 0;
         for _ in 0..count {
             let index = lanes.trailing_zeros();
-            let lane = &self.cta.lanes[dispatch.warp * WARP_THREADS + index as usize];
+            let lane = &self.ctas[self.rank].lanes[dispatch.warp * WARP_THREADS + index as usize];
             lanes &= lanes - 1;
             if lane.remaining == 0 {
                 return None;
@@ -625,7 +663,7 @@ impl Grid {
     }
 
     fn write_local_load(&mut self, warp: usize, load: &LocalLoad, bytes: &[u8]) {
-        let lanes = &mut self.cta.lanes[warp * WARP_THREADS..];
+        let lanes = &mut self.ctas[self.rank].lanes[warp * WARP_THREADS..];
         let mut issued = load.issued;
         let mut values = bytes.chunks_exact(load.width);
         let words = load.width.div_ceil(size_of::<u32>());
@@ -694,7 +732,7 @@ impl Grid {
         // A later warp or block may enable this instruction. Retain its
         // encoding in the entry cache so disabled warps need no new page
         // walk, and defer decoding until a lane actually executes it.
-        if self.cta.predicated_lanes(dispatch, predicate, inverted) == 0 {
+        if self.ctas[self.rank].predicated_lanes(dispatch, predicate, inverted) == 0 {
             if let (Some(offset), None) = (entry_index, cached) {
                 self.entry_instructions[offset] = Some(CachedInstruction::Encoded { low, high });
             }
@@ -1015,11 +1053,13 @@ struct DispatchInputs<'a> {
     memory: &'a Memory<'a>,
     block_coordinates: [u32; 3],
     block_dimensions: [u32; 3],
+    cluster_rank: u32,
 }
 
 struct Lane {
     pc: usize,
     remaining: usize,
+    cluster_arrival: Option<u32>,
     registers: [u32; 256],
     uniform: [u32; 64],
     predicates: [bool; 8],
@@ -1031,6 +1071,7 @@ impl Default for Lane {
         Self {
             pc: 0,
             remaining: MAX_INSTRUCTIONS_PER_THREAD,
+            cluster_arrival: None,
             registers: [0; 256],
             uniform: [0; 64],
             predicates: [false, false, false, false, false, false, false, true],
@@ -1145,13 +1186,8 @@ fn valid_load_destination(dst: u8, width: usize) -> bool {
     start.is_multiple_of(words) && start + words <= 256
 }
 
-fn shared_range(
-    address: u32,
-    uniform: u32,
-    offset: i32,
-    width: usize,
-) -> io::Result<std::ops::Range<usize>> {
-    let address = address.wrapping_add(uniform).wrapping_add_signed(offset) as usize;
+fn shared_range(address: u32, width: usize) -> io::Result<Range<usize>> {
+    let address = address as usize;
     if !address.is_multiple_of(width) {
         return Err(invalid("Unaligned CTA shared memory access"));
     }
@@ -1220,10 +1256,12 @@ impl Lane {
             Instruction::LoadConstant {
                 dst,
                 offset,
+                index,
                 width,
                 uniform: true,
-                ..
             } => {
+                let offset =
+                    offset.wrapping_add(uniform[usize::from(index) & UNIFORM_ZERO_REGISTER]);
                 let start = usize::from(dst);
                 let words = width / 4;
                 if start % words != 0 || start + words > uniform.len() {
@@ -1573,15 +1611,23 @@ impl Lane {
                 registers[usize::from(dst)] = registers[usize::from(src)]
                     .wrapping_mul(multiplier.value(registers))
                     .wrapping_add(addend)
-                    .wrapping_add(u32::from(predicates[carry]));
+                    .wrapping_add(u32::from(carry.is_some_and(|carry| predicates[carry])));
             }
             Instruction::ReadClusterBlock { dst, uniform: true } => {
-                uniform[usize::from(dst)] = 0;
+                uniform[usize::from(dst)] = inputs.cluster_rank;
             }
             Instruction::ReadClusterBlock {
                 dst,
                 uniform: false,
             } => {
+                registers[usize::from(dst)] = inputs.cluster_rank;
+            }
+            Instruction::ReadSharedWindow(dst) => {
+                registers[usize::from(dst)] = SHARED_WINDOW_HIGH;
+            }
+            Instruction::ReadClusterSizeMode(dst) => {
+                // The modeled GPC clusters use the standard constant bank,
+                // rather than the alternate bank selected by the large-CGA mode.
                 registers[usize::from(dst)] = 0;
             }
             Instruction::MoveUniformImmediate(dst, value) => uniform[usize::from(dst)] = value,
@@ -1599,6 +1645,10 @@ impl Lane {
             Instruction::UniformAddressAdd(dst, src, base, shift) => {
                 uniform[usize::from(dst)] =
                     (uniform[usize::from(src)] << shift).wrapping_add(uniform[usize::from(base)]);
+            }
+            Instruction::UniformXor(dst, left, right) => {
+                uniform[usize::from(dst)] =
+                    uniform[usize::from(left)] ^ uniform[usize::from(right)];
             }
             Instruction::Logic {
                 dst,
@@ -2081,7 +2131,13 @@ impl Lane {
                 low,
                 high,
                 selectors,
+                uniform: is_uniform,
             } => {
+                let registers = if is_uniform {
+                    &mut uniform[..]
+                } else {
+                    &mut registers[..]
+                };
                 let value = u64::from(registers[usize::from(low)])
                     | (u64::from(registers[usize::from(high)]) << 32);
                 let selectors = selectors.value(registers);
@@ -2108,11 +2164,12 @@ impl Lane {
                 offset,
                 width,
             } => {
-                let range = shared_range(
+                let range = local_shared_range(
                     registers[usize::from(address)],
                     uniform[usize::from(base)],
                     offset,
                     width,
+                    inputs.cluster_rank,
                 )?;
                 let bytes = shared
                     .get(range)
@@ -2138,11 +2195,12 @@ impl Lane {
                 offset,
                 width,
             } => {
-                let range = shared_range(
+                let range = local_shared_range(
                     registers[usize::from(address)],
                     uniform[usize::from(base)],
                     offset,
                     width,
+                    inputs.cluster_rank,
                 )?;
                 let bytes = shared
                     .get_mut(range)
@@ -2168,6 +2226,11 @@ impl Lane {
             Instruction::Yield
             | Instruction::Exit
             | Instruction::BlockBarrier { .. }
+            | Instruction::ClusterArrive
+            | Instruction::ClusterWait
+            | Instruction::GpuFence
+            | Instruction::LoadClusterShared { .. }
+            | Instruction::StoreClusterShared { .. }
             | Instruction::Reconverge(_)
             | Instruction::BreakReconvergence(_)
             | Instruction::SynchronizeWarp
@@ -2319,6 +2382,7 @@ mod tests {
                 memory,
                 block_coordinates: [0; 3],
                 block_dimensions: [1; 3],
+                cluster_rank: 0,
             };
             self.execute(&inputs, 0, writes, &mut [])
         }
@@ -2333,9 +2397,9 @@ mod tests {
             ([u32::MAX, 2, 1], [1; 3]),
             ([1 << 29, 1, 1], [2, 2, 2]),
         ] {
-            assert!(Grid::new(0, Vec::new(), grid, block, 0).is_err());
+            assert!(Grid::new(0, Vec::new(), grid, block, 0, [1; 3]).is_err());
         }
-        assert!(Grid::new(0, Vec::new(), [2, 2, 2], [16, 8, 8], 0).is_ok());
+        assert!(Grid::new(0, Vec::new(), [2, 2, 2], [16, 8, 8], 0, [1; 3]).is_ok());
     }
 
     #[test]
@@ -2367,14 +2431,14 @@ mod tests {
             memory.write(address, &low.to_le_bytes()).unwrap();
             memory.write(address + 8, &high.to_le_bytes()).unwrap();
         }
-        let mut grid = Grid::new(program, Vec::new(), [2, 3, 2], [3, 4, 3], 0).unwrap();
+        let mut grid = Grid::new(program, Vec::new(), [2, 3, 2], [3, 4, 3], 0, [1; 3]).unwrap();
         let threads = 36;
         for z in 0..2 {
             for y in 0..3 {
                 for x in 0..2 {
                     let mut budget = (instructions.len() - 1) * threads;
                     assert!(!grid.step(&memory, &mut budget).unwrap());
-                    for (thread, lane) in grid.cta.lanes.iter().enumerate() {
+                    for (thread, lane) in grid.ctas[0].lanes.iter().enumerate() {
                         let thread = thread as u32;
                         assert_eq!(
                             &lane.registers[..3],
@@ -2528,8 +2592,8 @@ mod tests {
         let mut grid = pending_load(&[address, address + 2], 2);
         grid.writes = writes;
         assert!(!grid.step(&memory, &mut 2).unwrap());
-        assert_eq!(grid.cta.lanes[0].registers[4], 0x2211);
-        assert_eq!(grid.cta.lanes[1].registers[4], 0xabcd);
+        assert_eq!(grid.ctas[0].lanes[0].registers[4], 0x2211);
+        assert_eq!(grid.ctas[0].lanes[1].registers[4], 0xabcd);
 
         let mut writes = grid.writes;
         assert!(writes.validate(&memory, &mut 2).unwrap());
@@ -2667,8 +2731,8 @@ mod tests {
         let dma = DmaMappings::default();
         let memory =
             Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
-        let mut grid = Grid::new(0, Vec::new(), [1; 3], [2, 1, 1], 0).unwrap();
-        grid.cta.lanes[0].predicates[0] = true;
+        let mut grid = Grid::new(0, Vec::new(), [1; 3], [2, 1, 1], 0, [1; 3]).unwrap();
+        grid.ctas[0].lanes[0].predicates[0] = true;
         for (cached, (instruction, predicate)) in grid.entry_instructions.iter_mut().zip([
             (Instruction::Exit, 0),
             (Instruction::MoveImmediate(4, 17), TRUE_PREDICATE),
@@ -2692,8 +2756,8 @@ mod tests {
 
         assert!(!grid.step(&memory, &mut 1).unwrap());
         assert!(!grid.step(&memory, &mut 2).unwrap());
-        assert_eq!(grid.cta.lanes[0].registers[4], 0);
-        assert_eq!(grid.cta.lanes[1].registers[4], 17);
+        assert_eq!(grid.ctas[0].lanes[0].registers[4], 0);
+        assert_eq!(grid.ctas[0].lanes[1].registers[4], 17);
         let error = grid.step(&memory, &mut 1).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
         assert_eq!(error.to_string(), "constant load exceeds its buffer");
@@ -2717,20 +2781,27 @@ mod tests {
             (0x3ff0, 16, 0, None, false),
             (0x3010, 16, 0, None, true),
         ] {
-            let mut grid =
-                Grid::new(0, Vec::new(), [1; 3], [WARP_THREADS as u32, 1, 1], 0).unwrap();
+            let mut grid = Grid::new(
+                0,
+                Vec::new(),
+                [1; 3],
+                [WARP_THREADS as u32, 1, 1],
+                0,
+                [1; 3],
+            )
+            .unwrap();
             let words = width / size_of::<u32>();
             let end = address + (WARP_THREADS * width) as u64;
             if mixed_page {
                 grid.writes.stage(end, &[value ^ 1]).unwrap();
             }
-            for (index, lane) in grid.cta.lanes.iter_mut().enumerate() {
+            for (index, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
                 let base = address.checked_add_signed(-i64::from(offset)).unwrap();
                 set_pair(&mut lane.registers, 2, base + (index * width) as u64).unwrap();
                 lane.registers[8..8 + words].fill(value);
                 lane.predicates[0] = Some(index) != skip;
             }
-            let dispatch = grid.cta.dispatch().unwrap();
+            let dispatch = grid.ctas[0].dispatch().unwrap();
             grid.dispatch = Some((
                 dispatch,
                 Decoded {
@@ -2751,7 +2822,7 @@ mod tests {
             assert!(!grid.step(&memory, &mut budget).unwrap());
             assert_eq!(budget, 0);
             assert_eq!(grid.writes.read(address - 4), None);
-            for (index, lane) in grid.cta.lanes.iter().enumerate() {
+            for (index, lane) in grid.ctas[0].lanes.iter().enumerate() {
                 assert_eq!(lane.pc, 1);
                 assert_eq!(lane.remaining, MAX_INSTRUCTIONS_PER_THREAD - 1);
                 for word in 0..words {
@@ -2765,12 +2836,20 @@ mod tests {
     }
 
     fn pending_load(addresses: &[u64], width: usize) -> Grid {
-        let mut grid = Grid::new(0, Vec::new(), [1; 3], [addresses.len() as u32, 1, 1], 0).unwrap();
-        for (lane, &address) in grid.cta.lanes.iter_mut().zip(addresses) {
+        let mut grid = Grid::new(
+            0,
+            Vec::new(),
+            [1; 3],
+            [addresses.len() as u32, 1, 1],
+            0,
+            [1; 3],
+        )
+        .unwrap();
+        for (lane, &address) in grid.ctas[0].lanes.iter_mut().zip(addresses) {
             set_pair(&mut lane.registers, 6, address).unwrap();
             lane.predicates[0] = true;
         }
-        let dispatch = grid.cta.dispatch().unwrap();
+        let dispatch = grid.ctas[0].dispatch().unwrap();
         let load = Decoded {
             instruction: Instruction::LoadGlobal {
                 dst: 4,
@@ -2816,12 +2895,12 @@ mod tests {
             .into_iter()
             .flat_map(u32::to_le_bytes)
             .collect::<Vec<_>>();
-        let mut grid = Grid::new(program, constants, [1; 3], [2, 1, 1], 0).unwrap();
-        grid.cta.lanes[0].predicates[0] = true;
-        grid.cta.lanes[1].registers[6] = 4;
+        let mut grid = Grid::new(program, constants, [1; 3], [2, 1, 1], 0, [1; 3]).unwrap();
+        grid.ctas[0].lanes[0].predicates[0] = true;
+        grid.ctas[0].lanes[1].registers[6] = 4;
         assert!(!grid.step(&memory, &mut 1).unwrap());
         assert!(grid.step(&memory, &mut 7).unwrap());
-        let [enabled, disabled] = grid.cta.lanes.as_slice() else {
+        let [enabled, disabled] = grid.ctas[0].lanes.as_slice() else {
             unreachable!();
         };
         assert_eq!(&enabled.registers[2..4], &[11, 22]);
@@ -2831,8 +2910,8 @@ mod tests {
         assert_eq!(enabled.registers[8], 11);
         assert_eq!(disabled.registers[8], 22);
 
-        let mut truncated = Grid::new(program, vec![0; 4], [1; 3], [2, 1, 1], 0).unwrap();
-        truncated.cta.lanes[1].predicates[0] = true;
+        let mut truncated = Grid::new(program, vec![0; 4], [1; 3], [2, 1, 1], 0, [1; 3]).unwrap();
+        truncated.ctas[0].lanes[1].predicates[0] = true;
         assert!(!truncated.step(&memory, &mut 1).unwrap());
         assert_eq!(
             truncated.step(&memory, &mut 1).unwrap_err().to_string(),
@@ -2855,18 +2934,18 @@ mod tests {
         memory.write(0x3000, &[1, 0, 0, 0, 2, 0, 0, 0]).unwrap();
 
         let mut grid = pending_load(&[0x3000, u64::MAX, 0x3004, 0x20_0000, 0x20_0004], 4);
-        grid.cta.lanes[1].predicates[0] = false;
+        grid.ctas[0].lanes[1].predicates[0] = false;
         assert!(!grid.step(&memory, &mut 3).unwrap());
-        assert_eq!(grid.cta.lanes[0].registers[4], 1);
-        assert_eq!(grid.cta.lanes[1].registers[4], 0);
-        assert_eq!(grid.cta.lanes[2].registers[4], 2);
-        assert_eq!(grid.cta.lanes[3].pc, 0);
+        assert_eq!(grid.ctas[0].lanes[0].registers[4], 1);
+        assert_eq!(grid.ctas[0].lanes[1].registers[4], 0);
+        assert_eq!(grid.ctas[0].lanes[2].registers[4], 2);
+        assert_eq!(grid.ctas[0].lanes[3].pc, 0);
 
         // The unmapped loads are satisfied by the shader's own pending writes.
         grid.writes.stage(0x20_0000, &[3, 4]).unwrap();
         assert!(!grid.step(&memory, &mut 2).unwrap());
-        assert_eq!(grid.cta.lanes[3].registers[4], 3);
-        assert_eq!(grid.cta.lanes[4].registers[4], 4);
+        assert_eq!(grid.ctas[0].lanes[3].registers[4], 3);
+        assert_eq!(grid.ctas[0].lanes[4].registers[4], 4);
     }
 
     #[test]
@@ -2888,7 +2967,7 @@ mod tests {
         memory.write(address, &bytes).unwrap();
         let mut half = pending_load(&[address, address + 2], 2);
         assert!(!half.step(&memory, &mut 2).unwrap());
-        for (lane, value) in half.cta.lanes.iter().zip(halfwords) {
+        for (lane, value) in half.ctas[0].lanes.iter().zip(halfwords) {
             assert_eq!(lane.registers[4], u32::from(value));
         }
 
@@ -2902,7 +2981,7 @@ mod tests {
         };
         *dst = 252;
         assert!(!wide.step(&memory, &mut 2).unwrap());
-        for (lane, values) in wide.cta.lanes.iter().zip(words.chunks_exact(4)) {
+        for (lane, values) in wide.ctas[0].lanes.iter().zip(words.chunks_exact(4)) {
             assert_eq!(&lane.registers[252..255], &values[..3]);
             assert_eq!(lane.registers[usize::from(ZERO_REGISTER)], 0);
         }
@@ -2925,8 +3004,8 @@ mod tests {
 
         let mut grid = pending_load(&[0xffc, 0x1000], 4);
         assert!(!grid.step(&memory, &mut 2).unwrap());
-        assert_eq!(grid.cta.lanes[0].registers[4], 42);
-        assert_eq!(grid.cta.lanes[1].registers[4], 43);
+        assert_eq!(grid.ctas[0].lanes[0].registers[4], 42);
+        assert_eq!(grid.ctas[0].lanes[1].registers[4], 43);
     }
 
     #[test]
@@ -3076,14 +3155,14 @@ mod tests {
         for (low, high, supported) in [(0x094du64, 0x0380_0000u64, true), (0, 0, false)] {
             memory.write(program, &low.to_le_bytes()).unwrap();
             memory.write(program + 8, &high.to_le_bytes()).unwrap();
-            let mut grid = Grid::new(program, Vec::new(), [1; 3], [64, 1, 1], 0).unwrap();
-            grid.cta.lanes[32].predicates[0] = true;
-            let first = grid.cta.dispatch().unwrap();
+            let mut grid = Grid::new(program, Vec::new(), [1; 3], [64, 1, 1], 0, [1; 3]).unwrap();
+            grid.ctas[0].lanes[32].predicates[0] = true;
+            let first = grid.ctas[0].dispatch().unwrap();
             assert!(matches!(
                 grid.instruction(&memory, first).unwrap().instruction,
                 Instruction::Nop
             ));
-            let second = grid.cta.dispatch().unwrap();
+            let second = grid.ctas[0].dispatch().unwrap();
             let active = grid.instruction(&memory, second);
             if supported {
                 assert!(matches!(active.unwrap().instruction, Instruction::Exit));
@@ -3143,11 +3222,12 @@ mod tests {
                 (low, high),           // SHFL.UP with immediate or register operands
                 (0x794d, 0x0380_0000), // EXIT
             ];
-            let mut grid = Grid::new(0, Vec::new(), [1; 3], [threads as u32, 1, 1], 0).unwrap();
+            let mut grid =
+                Grid::new(0, Vec::new(), [1; 3], [threads as u32, 1, 1], 0, [1; 3]).unwrap();
             for (slot, (low, high)) in grid.entry_instructions.iter_mut().zip(instructions) {
                 *slot = Some(CachedInstruction::Encoded { low, high });
             }
-            for (thread, lane) in grid.cta.lanes.iter_mut().enumerate() {
+            for (thread, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
                 lane.registers[4] = 100 + thread as u32;
                 lane.registers[14] = 100 + thread as u32;
                 lane.registers[13] = 2;
@@ -3159,7 +3239,7 @@ mod tests {
                 grid.step(&memory, &mut 5).unwrap();
             }
             assert_eq!(grid.block, 1);
-            for (thread, lane) in grid.cta.lanes.iter().enumerate() {
+            for (thread, lane) in grid.ctas[0].lanes.iter().enumerate() {
                 let lane_id = thread % WARP_THREADS;
                 let (valid, distance) = if register_form {
                     (lane_id % 8 >= 4, 2)
@@ -3251,13 +3331,14 @@ mod tests {
             (0x00f8_0700_0808_7f89, 0x000e_2200_0000_0000, 8, 1),
             (0x03e0_0f00_0808_7f89, 0x000e_2200_0000_0000, 8, 2),
         ] {
-            let mut grid = Grid::new(0, Vec::new(), [1; 3], [threads as u32, 1, 1], 0).unwrap();
+            let mut grid =
+                Grid::new(0, Vec::new(), [1; 3], [threads as u32, 1, 1], 0, [1; 3]).unwrap();
             grid.entry_instructions[0] = Some(CachedInstruction::Encoded { low, high });
             grid.entry_instructions[1] = Some(CachedInstruction::Encoded {
                 low: 0x794d,
                 high: 0x0380_0000,
             });
-            for (thread, lane) in grid.cta.lanes.iter_mut().enumerate() {
+            for (thread, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
                 lane.registers[8] = 100 + thread as u32;
                 lane.predicates[0] = index == 2;
             }
@@ -3265,7 +3346,7 @@ mod tests {
                 grid.step(&memory, &mut 5).unwrap();
             }
             assert_eq!(grid.block, 1);
-            for (thread, lane) in grid.cta.lanes.iter().enumerate() {
+            for (thread, lane) in grid.ctas[0].lanes.iter().enumerate() {
                 let source = match index {
                     0 => thread / WARP_THREADS * WARP_THREADS + 31,
                     1 => thread / 8 * 8 + 7,

@@ -18,6 +18,10 @@ The standalone Rubin GR100 and its two-GPU NVLink scenario require R620.
 Unqualified job names refer to R620. Jobs labeled `R580` run the same scenario
 with R580.
 
+The standalone stock-driver CUDA check verifies CTA-local shared memory and
+synchronization across warps. The CUDA compatibility suite checks data
+exchange across CTAs through distributed shared memory.
+
 See the
 [`v0.7.0` support matrix](https://github.com/CheapGPU/virtual-gpu/blob/v0.7.0/README.md#support-matrix)
 for the two-rank HGX H100 test and the two-, four-, and eight-rank HGX B200
