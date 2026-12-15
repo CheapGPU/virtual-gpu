@@ -4,7 +4,7 @@ set -eu
 vendor=$1
 device=$2
 class=$3
-profile=$4
+model=$4
 scratch=/var/lib/libvirt/images/virtual-gpu
 positive_logs=$scratch/guest.log
 guest_domain=virtual-gpu-inner
@@ -77,7 +77,7 @@ for pci in /sys/bus/pci/devices/*; do
         if [ "\$irq" -gt 0 ]; then
             echo "VFIO_TEST_CARD_GUEST_IRQ irq=\$irq"
         fi
-        if [ "$profile" = gb202 ] && check_bar 0 16777216 "\$memory" &&
+        if [ "$model" = gb202 ] && check_bar 0 16777216 "\$memory" &&
             check_bar 1 268435456 "\$prefetchable_64bit" &&
             check_bar 3 33554432 "\$prefetchable_64bit"; then
             echo "VFIO_TEST_CARD_GUEST_GB202_BARS"
@@ -205,7 +205,7 @@ for cycle in 1 2; do
     wait_for_shutdown 90
     if ! grep -F "VFIO_TEST_CARD_GUEST_FOUND $vendor:$device class=$class" "$positive_logs" ||
         ! grep -E '^VFIO_TEST_CARD_GUEST_IRQ irq=[1-9][0-9]*' "$positive_logs" ||
-        { [ "$profile" = gb202 ] && ! grep -F 'VFIO_TEST_CARD_GUEST_GB202_BARS' "$positive_logs"; }; then
+        { [ "$model" = gb202 ] && ! grep -F 'VFIO_TEST_CARD_GUEST_GB202_BARS' "$positive_logs"; }; then
         cat "$positive_logs"
         exit 1
     fi
@@ -230,7 +230,7 @@ test "$(readlink "$shared/driver" || true)" = "$original_driver"
 test "$(basename "$(readlink "$peer/driver")")" = e1000
 echo "VFIO_TEST_CARD_SHARED_GROUP_REJECTED"
 
-if [ "$profile" = gb202 ]; then
+if [ "$model" != pci ]; then
     apt-get -qq install -y --no-install-recommends qemu-utils
     mkdir "$scratch/cidata"
     mount -o ro /dev/disk/by-label/cidata "$scratch/cidata"
@@ -269,4 +269,5 @@ if [ "$profile" = gb202 ]; then
     # The stock-driver script checks vector addition and both copies before
     # returning 0. Cloud-init can also prefix its output with timestamps.
     grep -Fxq 'GPU_NESTED_CUDA_RESULT=0' "$scratch/cuda-result.log"
+    echo 'VFIO_NESTED_CUDA_RELEASED'
 fi

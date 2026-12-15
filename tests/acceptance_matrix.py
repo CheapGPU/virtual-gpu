@@ -23,7 +23,18 @@ MIG_MODELS = (
 DRIVER_MODELS = (*STANDALONE_GPU_MODELS, "ls10", *HGX_MODELS, "cx7-bridge")
 DRIVER_BRANCHES = ("580", "620")
 NCCL_RANKS = (2, 4, 8)
-NESTED_CUDA_MODELS = ("gb202",)
+# Expected PCI identities at the VFIO boundary, independently of the device model.
+NESTED_CUDA_PCI_IDS = {
+    "gb202": ("10de", "2b85", "030000"),
+    "gb100": ("10de", "2901", "030200"),
+    "gb102": ("10de", "3182", "030200"),
+    "gh100": ("10de", "2330", "030200"),
+    "h100-pcie": ("10de", "2331", "030200"),
+    "h200-sxm": ("10de", "2335", "030200"),
+    "gr100": ("10de", "3041", "030200"),
+    "rtx-pro-6000-server": ("10de", "2bb5", "030200"),
+    "rtx-pro-6000-workstation": ("10de", "2bb1", "030000"),
+}
 UPSTREAM_CUDA_TEST_MODELS = {
     "deviceQuery": STANDALONE_GPU_MODELS,
     "vectorAdd": STANDALONE_GPU_MODELS,
@@ -60,7 +71,7 @@ def required_scenarios():
                     yield scenario(model, branch, ranks=ranks)
             else:
                 yield scenario(model, branch, mig=model in MIG_MODELS)
-            if model in NESTED_CUDA_MODELS:
+            if model in NESTED_CUDA_PCI_IDS:
                 yield scenario(model, branch, "vfio-passthrough")
             upstream = [name for name, models in UPSTREAM_CUDA_TEST_MODELS.items() if model in models]
             if upstream:
