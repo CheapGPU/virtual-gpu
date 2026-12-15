@@ -12,9 +12,9 @@ pub(crate) const GPU_LINKS: usize = 18;
 pub(crate) const GPU_LINK_MASK: u32 = (1 << GPU_LINKS) - 1;
 
 // GPU modules and switches are numbered from zero. Each row maps GPU links to switch ports.
-// NVIDIA Fabric Manager User Guide, HGX H100 GPU baseboard NVLink topology.
+// NVIDIA Fabric Manager User Guide, shared HGX H100 and H200 NVLink topology.
 // https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html#the-nvidia-hgx-h100-gpu-baseboard
-const H100_PORTS: [[(u8, u8); GPU_LINKS]; GPU_COUNT] = [
+const HOPPER_PORTS: [[(u8, u8); GPU_LINKS]; GPU_COUNT] = [
     [
         (1, 36),
         (1, 37),
@@ -346,16 +346,22 @@ const QM3_PORTS: [[(u8, u8); GPU_LINKS]; GPU_COUNT] = [
 pub(crate) enum Hgx {
     #[default]
     H100,
+    H200,
     B200,
     B300,
     Gr100,
 }
 
 impl Hgx {
+    pub(crate) fn uses_ls10(self) -> bool {
+        matches!(self, Self::H100 | Self::H200)
+    }
+
     pub(crate) fn gpu_model(self) -> crate::gpu::Model {
         use crate::gpu::Model;
         match self {
             Self::H100 => Model::H100_SXM,
+            Self::H200 => Model::H200_SXM,
             Self::B200 => Model::Gb100,
             Self::B300 => Model::Gb110,
             Self::Gr100 => Model::Gr100,
@@ -364,7 +370,7 @@ impl Hgx {
 
     fn ports(self) -> &'static [[(u8, u8); GPU_LINKS]] {
         match self {
-            Self::H100 => &H100_PORTS,
+            Self::H100 | Self::H200 => &HOPPER_PORTS,
             Self::B200 | Self::B300 => &QM3_PORTS,
             // The two-GPU test uses the first two port groups of the modeled
             // management subnet. This is a synthetic NVLink 6 topology.
@@ -378,7 +384,7 @@ impl Hgx {
 
     pub(crate) fn switch_count(self) -> usize {
         match self {
-            Self::H100 => SWITCH_COUNT,
+            Self::H100 | Self::H200 => SWITCH_COUNT,
             Self::B200 | Self::B300 | Self::Gr100 => 2,
         }
     }
@@ -394,7 +400,7 @@ impl Hgx {
     fn nvlink_version(self) -> u32 {
         // NV2080_CTRL_NVLINK_CAPS_NVLINK_VERSION in ctrl2080nvlink.h.
         match self {
-            Self::H100 => 7,
+            Self::H100 | Self::H200 => 7,
             Self::B200 | Self::B300 => 8,
             Self::Gr100 => 9,
         }

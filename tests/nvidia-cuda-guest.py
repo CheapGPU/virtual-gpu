@@ -354,7 +354,10 @@ def check_peer_access(call, ptx, shared_ptx, model):
 
 def main(model, expected_count):
     peer_devices = {
-        "hgx-h100": "gh100", "hgx-b200": "gb100", "hgx-b300": "gb102",
+        "hgx-h100": "gh100",
+        "hgx-h200": "h200-sxm",
+        "hgx-b200": "gb100",
+        "hgx-b300": "gb102",
         "gr100-nvlink": "gr100",
     }
     peer_test = model in peer_devices

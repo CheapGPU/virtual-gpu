@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{GpuEndpoint, Hgx, SwitchEndpoint};
+use super::{GpuEndpoint, SwitchEndpoint};
 
 const PACKET_BYTES: usize = 256; // nvlink_inband_drv_header.h transfer size.
 const PROBE_REQ_SIZE: usize = 105;
@@ -268,7 +268,7 @@ impl GpuEndpoint {
             .unwrap();
         // QM3 retransmits through its management queue. LS10 receives the probe
         // via an NVLink MINION interrupt, even if the first delivery was early.
-        if matches!(self.board.layout, Hgx::H100) {
+        if self.board.layout.uses_ls10() {
             if let Some(probe) = gpu.outstanding.as_mut() {
                 let now = Instant::now();
                 if now >= probe.retry_at {
@@ -473,7 +473,13 @@ mod tests {
 
     #[test]
     fn routes_a_reply_only_to_the_current_gpu_probe() {
-        let board = Arc::new(HgxFabric::default());
+        for layout in [Hgx::H100, Hgx::H200] {
+            check_ls10_probe_response(layout);
+        }
+    }
+
+    fn check_ls10_probe_response(layout: Hgx) {
+        let board = Arc::new(HgxFabric::new(layout));
         let gpu = board.gpu(0);
         let switch = board.switch(1);
         assert!(!gpu.start_probe(0x100, [1; 16], 0));
@@ -510,7 +516,7 @@ mod tests {
 
     #[test]
     fn peer_reads_follow_the_registered_vram_window() {
-        for layout in [Hgx::H100, Hgx::B200, Hgx::B300] {
+        for layout in [Hgx::H100, Hgx::H200, Hgx::B200, Hgx::B300] {
             check_peer_window(layout);
         }
     }
@@ -538,7 +544,7 @@ mod tests {
             response[38..46].copy_from_slice(&base.to_le_bytes());
             response[46..54].copy_from_slice(&(1u64 << 39).to_le_bytes());
             response[74..78].copy_from_slice(&clique.to_le_bytes());
-            if matches!(layout, Hgx::H100) {
+            if layout.uses_ls10() {
                 let switch = board.switch(0);
                 let &(_, port) = layout.ports()[index]
                     .iter()

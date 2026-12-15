@@ -15,6 +15,7 @@ class FabricScenario(NamedTuple):
 
 FABRIC_MODELS = {
     "hgx-h100": FabricScenario(8, 4, "6144M"),
+    "hgx-h200": FabricScenario(8, 4, "6144M"),
     "hgx-b200": FabricScenario(8, 2, "8192M"),
     "hgx-b300": FabricScenario(8, 2, "8192M"),
     # Two GR100 GSPs boot in one guest while Fabric Manager and NVLSM run.
@@ -31,7 +32,7 @@ NESTED_CUDA_MODELS = ("gb202",)
 UPSTREAM_CUDA_TEST_MODELS = {
     "deviceQuery": STANDALONE_GPU_MODELS,
     "vectorAdd": STANDALONE_GPU_MODELS,
-    "all_reduce_perf": ("hgx-h100", "hgx-b200", "hgx-b300"),
+    "all_reduce_perf": ("hgx-h100", "hgx-h200", "hgx-b200", "hgx-b300"),
 }
 
 

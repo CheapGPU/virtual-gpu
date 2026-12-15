@@ -69,6 +69,8 @@ class TestActionInputs(unittest.TestCase):
         for inputs in (
             {"model": "hgx-h100", "nccl-ranks": "8"},
             {"model": "hgx-h100", "nccl-ranks": "8", "driver-branch": "580"},
+            {"model": "hgx-h200", "nccl-ranks": "4", "driver-branch": "620"},
+            {"model": "hgx-h200", "nccl-ranks": "8", "driver-branch": "580"},
             {"model": "gr100-nvlink"},
             {"model": "gr100-nvlink", "nccl-ranks": "2", "driver-branch": "620"},
             {"profile": "vfio-passthrough", "model": "gb202", "driver-branch": "580"},
@@ -313,6 +315,13 @@ class TestAcceptanceMatrix(unittest.TestCase):
         hgx = acceptance_matrix.scenario("hgx-b300", "620", ranks=8)
         self.assertIn(nested, required)
         self.assertIn(hgx, required)
+        for branch in ("580", "620"):
+            for ranks in (2, 4, 8):
+                self.assertIn(acceptance_matrix.scenario("hgx-h200", branch, ranks=ranks), required)
+            self.assertIn(
+                acceptance_matrix.scenario("hgx-h200", branch, ranks=2, upstream=("all_reduce_perf",)),
+                required,
+            )
         rubin = acceptance_matrix.scenario("gr100-nvlink", "620", ranks=2)
         self.assertEqual([row for row in required if row["model"] == "gr100-nvlink"], [rubin])
         self.assertIn(acceptance_matrix.scenario("gr100", "620", compatibility=True), required)
@@ -363,6 +372,7 @@ class TestUpstreamCudaInputs(unittest.TestCase):
             ("vectorAdd", "driver", "gr100", 0),
             ("vectorAdd", "driver", "gb202", 0),
             ("all_reduce_perf", "driver", "hgx-h100", 0),
+            ("all_reduce_perf", "driver", "hgx-h200", 0),
             ("all_reduce_perf", "driver", "gb202", 2),
             ("deviceQuery", "vfio-passthrough", "gb202", 2),
             ("device-query", "driver", "gh100", 2),
