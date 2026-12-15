@@ -1,14 +1,15 @@
 """Exercise the stock CUDA driver against a virtual NVIDIA GPU."""
 
+import argparse
 import ctypes as c
 import json
-import sys
 from contextlib import ExitStack
 
-from cuda_peer_cases import HGX_GPU_COUNT, PEER_COPY_LENGTHS, gpu_pci_address, peer_pairs
 from itertools import product
 from math import prod
 from uuid import UUID
+
+from cuda_peer_cases import PEER_COPY_LENGTHS, gpu_pci_address, peer_pairs
 
 
 CUDA_MODELS = {
@@ -363,12 +364,14 @@ def check_peer_access(call, ptx, shared_ptx, model, gpu_count):
     print(f"{marker}_CUDA_PEER_VECTOR_ADD_READY")
     print(f"{marker}_CUDA_PEER_READY")
 
-def main(model, mig_uuid=None):
+
+def main(model, mig_uuid=None, *, expected_count=1):
     peer_devices = {
         "hgx-h100": "gh100",
         "hgx-h200": "h200-sxm",
         "hgx-b200": "gb100",
         "hgx-b300": "gb102",
+        "gr100-nvlink": "gr100",
     }
     peer_test = model in peer_devices
     board, capability = CUDA_MODELS[peer_devices.get(model, model)]
@@ -386,7 +389,6 @@ def main(model, mig_uuid=None):
     call("cuInit", 0)
     count = c.c_int()
     call("cuDeviceGetCount", c.byref(count))
-    expected_count = HGX_GPU_COUNT if peer_test else 1
     if count.value != expected_count:
         raise RuntimeError(f"Expected {expected_count} CUDA devices, got {count.value}")
     if peer_test:
@@ -421,4 +423,9 @@ def main(model, mig_uuid=None):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model")
+    parser.add_argument("mig_uuid", nargs="?")
+    parser.add_argument("--gpu-count", type=int, default=1)
+    args = parser.parse_args()
+    main(args.model, args.mig_uuid, expected_count=args.gpu_count)

@@ -1,4 +1,4 @@
-"""Verify the stock NCCL AllReduce results in one HGX guest."""
+"""Verify the stock NCCL AllReduce results in one fabric guest."""
 
 import ctypes as c
 import sys
@@ -17,7 +17,7 @@ def checked_call(library, name, *args):
         raise RuntimeError(f"{name} returned {status}")
 
 
-def main(model, rank_count):
+def main(model, gpu_count, rank_count):
     marker = model.replace("-", "_").upper()
     phase_start = monotonic()
 
@@ -51,8 +51,8 @@ def main(model, rank_count):
 
     count = c.c_int()
     driver("cuDeviceGetCount", c.byref(count))
-    if count.value != 8:
-        raise RuntimeError(f"Expected eight CUDA devices on {model}, got {count.value}")
+    if count.value != gpu_count:
+        raise RuntimeError(f"Expected {gpu_count} CUDA devices on {model}, got {count.value}")
     devices = (c.c_int * rank_count)()
     for rank in range(rank_count):
         device = c.c_int()
@@ -139,4 +139,4 @@ def main(model, rank_count):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], int(sys.argv[2]))
+    main(sys.argv[1], int(sys.argv[2]), int(sys.argv[3]))
