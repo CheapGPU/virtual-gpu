@@ -26,6 +26,7 @@ from cuda_compatibility_cases import cases as compatibility_cases
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 UBUNTU_ARCHIVE = "https://azure.archive.ubuntu.com/ubuntu"
+CUDA_VECTOR_ADD_READY = re.compile(r"\bCUDA_[A-Za-z0-9_]+_VECTOR_ADD_READY$", re.MULTILINE)
 GB202_GUEST_UPTIME = re.compile(
     r"GB202_GUEST_UPTIME (packages-start|driver-start|cuda-start|cuda-end) (\d{1,9}\.\d{2})"
 )
@@ -278,10 +279,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         check_guest_result(transcript, nested_cuda=nested_cuda)
         check_upstream_results(transcript, [test.name for test in upstream_cuda_tests])
         if model in STANDALONE_GPU_MODELS:
-            if (not re.search(r"\bCUDA_[A-Z0-9_]+_VECTOR_ADD_READY$", transcript, re.MULTILINE)
-                    or set(re.findall(r"\bCUDA_DTO_D_VERIFIED_BYTES=(\d+)$", transcript, re.MULTILINE))
-                    != {"65536", "65532"}):
-                raise RuntimeError("guest did not verify CUDA vector addition and both device copies")
+            check_standalone_cuda_results(transcript)
         if hgx:
             guest_copies = re.findall(
                 r"\bCUDA_PEER_COPY_VERIFIED_BYTES=(\d+)$", transcript, re.MULTILINE,
@@ -326,6 +324,12 @@ def check_guest_result(transcript, *, nested_cuda):
         raise RuntimeError("guest VM did not report a passing result")
     if nested_cuda and not any(guest_log_message(line) == "GPU_NESTED_CUDA_RESULT=0" for line in lines):
         raise RuntimeError("nested CUDA guest did not report a passing result")
+
+
+def check_standalone_cuda_results(transcript):
+    copies = set(re.findall(r"\bCUDA_DTO_D_VERIFIED_BYTES=(\d+)$", transcript, re.MULTILINE))
+    if not CUDA_VECTOR_ADD_READY.search(transcript) or copies != {"65536", "65532"}:
+        raise RuntimeError("guest did not verify CUDA vector addition and both device copies")
 
 
 def check_upstream_results(transcript, selected):
@@ -395,7 +399,7 @@ def report_failure(console, args, error):
                 ):
                     nested_state = state[1]
                     continue
-            if re.fullmatch(r"CUDA_[A-Z0-9]+_VECTOR_ADD_READY", line):
+            if CUDA_VECTOR_ADD_READY.fullmatch(line):
                 stage = "CUDA vector addition verified"
             elif re.fullmatch(r"nvidia-smi -L exit status: \d{1,3}", line):
                 stage = "NVIDIA driver inventory"

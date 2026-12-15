@@ -283,6 +283,17 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
                     self.assertEqual(runner.report_cuda_compatibility(console, "gh100"), passed)
                 self.assertIn(message, summary.call_args.args[0])
 
+    def test_standalone_cuda_accepts_the_h100_pcie_result_marker(self):
+        log = (
+            "[ 44.227617] cloud-init[210]: CUDA_H100PCIe_VECTOR_ADD_READY\n"
+            "[ 44.290990] cloud-init[210]: CUDA_DTO_D_VERIFIED_BYTES=65536\n"
+            "[ 44.347493] cloud-init[210]: CUDA_DTO_D_VERIFIED_BYTES=65532\n"
+        )
+        runner.check_standalone_cuda_results(log)
+        for missing in ("CUDA_H100PCIe_VECTOR_ADD_READY", "CUDA_DTO_D_VERIFIED_BYTES=65532"):
+            with self.subTest(missing=missing), self.assertRaisesRegex(RuntimeError, "guest did not verify CUDA"):
+                runner.check_standalone_cuda_results(log.replace(missing, ""))
+
     def test_upstream_start_does_not_satisfy_a_required_result(self):
         selected = ["deviceQuery", "vectorAdd"]
         log = "UPSTREAM_CUDA_TEST_PASSED=deviceQuery\nUPSTREAM_CUDA_TEST_START=vectorAdd\n"
