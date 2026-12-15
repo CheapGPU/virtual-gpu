@@ -436,6 +436,32 @@ class TestAcceptanceMatrix(unittest.TestCase):
 
 
 class TestUpstreamCudaInputs(unittest.TestCase):
+    def test_upstream_all_reduce_uses_the_fabric_deadline_at_every_rank(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = pathlib.Path(tmp)
+            for name, body in (
+                ("mount", "exit 0"),
+                ("umount", "exit 0"),
+                ("timeout", 'while [ "${1#-}" != "$1" ]; do shift; done\nprintf "%s\\n" "$1"'),
+            ):
+                command = bin_dir / name
+                command.write_text(f"#!/bin/sh\n{body}\n")
+                command.chmod(0o755)
+            env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", TMPDIR=tmp)
+
+            for args, seconds in (
+                (("vectorAdd",), "180"),
+                (("all_reduce_perf", "2", "600"), "600"),
+                (("all_reduce_perf", "4", "1200"), "1200"),
+                (("all_reduce_perf", "8", "1200"), "1200"),
+            ):
+                with self.subTest(args=args):
+                    result = subprocess.run(
+                        ["sh", str(ROOT / "tests/upstream-cuda-guest.sh"), *args],
+                        env=env, capture_output=True, text=True, check=True,
+                    )
+                    self.assertIn(seconds, result.stdout.splitlines())
+
     def test_builder_validates_target_independently_of_guest_driver_branch(self):
         env = {name: value for name, value in os.environ.items() if name != "NVIDIA_DRIVER_BRANCH"}
         result = subprocess.run(
