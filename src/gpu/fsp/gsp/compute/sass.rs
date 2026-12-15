@@ -235,104 +235,69 @@ impl Grid {
                 }
                 continue;
             }
-            let inputs = DispatchInputs {
-                instruction: &decoded.instruction,
-                constants: &self.constants,
-                memory,
-                block: self.block,
-            };
             let mut yielded = false;
-            for _ in 0..count {
-                let lane_index = dispatch.lanes.trailing_zeros();
-                let bit = 1 << lane_index;
-                dispatch.lanes ^= bit;
-                let thread = dispatch.warp * WARP_THREADS + lane_index as usize;
-                let lane = &mut self.cta.lanes[thread];
-                if lane.remaining == 0 {
-                    let offset =
-                        (lane.pc as i128 - self.entry as i128) * i128::from(INSTRUCTION_BYTES);
-                    log::debug!("Shader thread {thread} of block {} exhausted its work budget at offset {offset:#x}", self.block);
-                    return Err(invalid("shader exceeds the per-thread execution budget"));
-                }
-                lane.remaining -= 1;
-                lane.pc += 1;
-
-                if lane.enabled(decoded) {
-                    match decoded.instruction {
-                        Instruction::Yield => yielded = true,
-                        Instruction::Exit => self.cta.exit(dispatch.warp, bit)?,
-                        Instruction::BlockBarrier { id, count } => {
-                            let count = count.map(|register| lane.registers[usize::from(register)]);
-                            self.cta.synchronize_block(dispatch.warp, bit, id, count)?;
-                        }
-                        Instruction::Reconverge(id) => {
-                            self.cta
-                                .synchronize_warp(dispatch.warp, bit, id, dispatch.pc + 1)?;
-                        }
-                        Instruction::BreakReconvergence(id) => {
-                            self.cta.break_reconvergence(dispatch.warp, bit, id)?;
-                        }
-                        Instruction::BeginCollective { mask, end } => {
-                            let mask = lane.registers[usize::from(mask)];
-                            self.cta.begin_collective(dispatch.warp, bit, mask, end)?;
-                        }
-                        Instruction::EndCollective => {
-                            self.cta
-                                .end_collective(dispatch.warp, bit, dispatch.pc + 1)?;
-                        }
-                        Instruction::SynchronizeWarp => {
-                            self.cta
-                                .wait_for_warp(dispatch.warp, bit, dispatch.pc + 1)?;
-                        }
-                        Instruction::Shuffle {
-                            dst,
-                            lane: selector,
-                            clamp,
-                            predicate,
-                            mode,
-                            ..
-                        } => {
-                            let lane_mask = WARP_THREADS as u32 - 1;
-                            let selector = selector.value(&lane.registers) & lane_mask;
-                            let control = clamp.value(&lane.registers);
-                            let segment_mask = (control >> 8) & lane_mask;
-                            let segment_base = lane_index & segment_mask;
-                            let lane_bits = lane_mask ^ segment_mask;
-                            let bound = segment_base | (control & lane_bits);
-                            let source = match mode {
-                                instruction::ShuffleMode::Up => lane_index
-                                    .checked_sub(selector)
-                                    .filter(|&source| source >= bound),
-                                instruction::ShuffleMode::Index => {
-                                    let source = segment_base | (selector & lane_bits);
-                                    (source <= bound).then_some(source)
-                                }
-                            };
-                            if dst != ZERO_REGISTER {
-                                lane.registers[usize::from(dst)] =
-                                    self.shuffle_sources[source.unwrap_or(lane_index) as usize];
-                            }
-                            if predicate != TRUE_PREDICATE {
-                                lane.predicates[predicate] = source.is_some();
-                            }
-                        }
-                        _ => {
-                            if matches!(
-                                decoded.instruction,
-                                Instruction::StoreGlobal { system: true, .. }
-                            ) {
-                                // Make system-scope stores visible before issuing
-                                // another warp instruction, including a peer poll.
-                                self.store_publication = Some(StorePublication::Validate);
-                            }
-                            lane.execute(
-                                &inputs,
-                                thread as u32,
-                                &mut self.writes,
-                                &mut self.cta.shared,
-                            )?;
-                        }
+            if matches!(
+                decoded.instruction,
+                Instruction::Yield
+                    | Instruction::Exit
+                    | Instruction::BlockBarrier { .. }
+                    | Instruction::Reconverge(_)
+                    | Instruction::BreakReconvergence(_)
+                    | Instruction::BeginCollective { .. }
+                    | Instruction::EndCollective
+                    | Instruction::SynchronizeWarp
+                    | Instruction::Shuffle { .. }
+                    | Instruction::StoreGlobal { system: true, .. }
+            ) {
+                yielded = self.execute_warp_instruction(memory, &mut dispatch, decoded, count)?;
+            } else {
+                let inputs = DispatchInputs {
+                    instruction: &decoded.instruction,
+                    constants: &self.constants,
+                    memory,
+                    block: self.block,
+                };
+                // The selected lanes are all at dispatch.pc. Bind their slice
+                // and successor PC once for instructions that execute independently.
+                let first_thread = dispatch.warp * WARP_THREADS;
+                let lanes = &mut self.cta.lanes[first_thread..];
+                let next_pc = dispatch.pc + 1;
+                let mut issue = |lane_index: usize, lane: &mut Lane| -> io::Result<()> {
+                    if lane.remaining == 0 {
+                        return Err(Self::lane_budget_error(
+                            first_thread + lane_index,
+                            self.block,
+                            lane.pc,
+                            self.entry,
+                        ));
                     }
+                    lane.remaining -= 1;
+                    lane.pc = next_pc;
+                    if lane.enabled(decoded) {
+                        lane.execute(
+                            &inputs,
+                            (first_thread + lane_index) as u32,
+                            &mut self.writes,
+                            &mut self.cta.shared,
+                        )?;
+                    }
+                    Ok(())
+                };
+                if count == WARP_THREADS {
+                    // A full dispatch selects all 32 lanes in order. Iterate the
+                    // slice directly to avoid selecting a bit for each lane.
+                    for (index, lane) in lanes[..WARP_THREADS].iter_mut().enumerate() {
+                        issue(index, lane)?;
+                    }
+                    dispatch.lanes = 0;
+                } else {
+                    let mut selected = dispatch.lanes;
+                    for _ in 0..count {
+                        let lane_index = selected.trailing_zeros() as usize;
+                        selected &= selected - 1;
+                        issue(lane_index, &mut lanes[lane_index])?;
+                    }
+                    dispatch.lanes = selected;
                 }
             }
             if dispatch.lanes != 0 {
@@ -352,6 +317,118 @@ impl Grid {
             }
         }
         Ok(self.block == self.blocks)
+    }
+
+    fn execute_warp_instruction(
+        &mut self,
+        memory: &Memory,
+        dispatch: &mut Dispatch,
+        decoded: Decoded,
+        count: usize,
+    ) -> io::Result<bool> {
+        let inputs = DispatchInputs {
+            instruction: &decoded.instruction,
+            constants: &self.constants,
+            memory,
+            block: self.block,
+        };
+        let mut yielded = false;
+        for _ in 0..count {
+            let lane_index = dispatch.lanes.trailing_zeros();
+            let bit = 1 << lane_index;
+            dispatch.lanes ^= bit;
+            let thread = dispatch.warp * WARP_THREADS + lane_index as usize;
+            let lane = &mut self.cta.lanes[thread];
+            if lane.remaining == 0 {
+                return Err(Self::lane_budget_error(
+                    thread, self.block, lane.pc, self.entry,
+                ));
+            }
+            lane.remaining -= 1;
+            lane.pc += 1;
+
+            if lane.enabled(decoded) {
+                match decoded.instruction {
+                    Instruction::Yield => yielded = true,
+                    Instruction::Exit => self.cta.exit(dispatch.warp, bit)?,
+                    Instruction::BlockBarrier { id, count } => {
+                        let count = count.map(|register| lane.registers[usize::from(register)]);
+                        self.cta.synchronize_block(dispatch.warp, bit, id, count)?;
+                    }
+                    Instruction::Reconverge(id) => {
+                        self.cta
+                            .synchronize_warp(dispatch.warp, bit, id, dispatch.pc + 1)?;
+                    }
+                    Instruction::BreakReconvergence(id) => {
+                        self.cta.break_reconvergence(dispatch.warp, bit, id)?;
+                    }
+                    Instruction::BeginCollective { mask, end } => {
+                        let mask = lane.registers[usize::from(mask)];
+                        self.cta.begin_collective(dispatch.warp, bit, mask, end)?;
+                    }
+                    Instruction::EndCollective => {
+                        self.cta
+                            .end_collective(dispatch.warp, bit, dispatch.pc + 1)?;
+                    }
+                    Instruction::SynchronizeWarp => {
+                        self.cta
+                            .wait_for_warp(dispatch.warp, bit, dispatch.pc + 1)?;
+                    }
+                    Instruction::Shuffle {
+                        dst,
+                        lane: selector,
+                        clamp,
+                        predicate,
+                        mode,
+                        ..
+                    } => {
+                        let lane_mask = WARP_THREADS as u32 - 1;
+                        let selector = selector.value(&lane.registers) & lane_mask;
+                        let control = clamp.value(&lane.registers);
+                        let segment_mask = (control >> 8) & lane_mask;
+                        let segment_base = lane_index & segment_mask;
+                        let lane_bits = lane_mask ^ segment_mask;
+                        let bound = segment_base | (control & lane_bits);
+                        let source = match mode {
+                            instruction::ShuffleMode::Up => lane_index
+                                .checked_sub(selector)
+                                .filter(|&source| source >= bound),
+                            instruction::ShuffleMode::Index => {
+                                let source = segment_base | (selector & lane_bits);
+                                (source <= bound).then_some(source)
+                            }
+                        };
+                        if dst != ZERO_REGISTER {
+                            lane.registers[usize::from(dst)] =
+                                self.shuffle_sources[source.unwrap_or(lane_index) as usize];
+                        }
+                        if predicate != TRUE_PREDICATE {
+                            lane.predicates[predicate] = source.is_some();
+                        }
+                    }
+                    Instruction::StoreGlobal { system: true, .. } => {
+                        // Make system-scope stores visible before issuing
+                        // another warp instruction, including a peer poll.
+                        self.store_publication = Some(StorePublication::Validate);
+                        lane.execute(
+                            &inputs,
+                            thread as u32,
+                            &mut self.writes,
+                            &mut self.cta.shared,
+                        )?;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        Ok(yielded)
+    }
+
+    #[cold]
+    fn lane_budget_error(thread: usize, block: u32, pc: usize, entry: usize) -> io::Error {
+        let offset = (pc as i128 - entry as i128) * i128::from(INSTRUCTION_BYTES);
+        log::debug!("Shader thread {thread} of block {block} exhausted its work budget at offset {offset:#x}");
+        invalid("shader exceeds the per-thread execution budget")
     }
 
     // Keep the full-warp validation out of the scalar dispatch loop.
