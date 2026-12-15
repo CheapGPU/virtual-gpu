@@ -1782,12 +1782,18 @@ impl Lane {
                     .checked_shl(registers[usize::from(shift)])
                     .unwrap_or(0);
             }
-            Instruction::ShiftRightLow(dst, low, high, shift) => {
+            Instruction::ShiftRightLow {
+                dst,
+                low,
+                high,
+                shift,
+                wrap,
+            } => {
                 let value = u64::from(registers[usize::from(low)])
                     | (u64::from(registers[usize::from(high)]) << 32);
-                registers[usize::from(dst)] = value
-                    .checked_shr(registers[usize::from(shift)])
-                    .unwrap_or(0) as u32;
+                let shift = registers[usize::from(shift)];
+                let shift = if wrap { shift & 31 } else { shift };
+                registers[usize::from(dst)] = value.checked_shr(shift).unwrap_or(0) as u32;
             }
             Instruction::ShiftLeftHighImmediate(dst, low, shift, high) => {
                 let value = u64::from(registers[usize::from(low)]) | (u64::from(high) << 32);
@@ -3077,6 +3083,26 @@ mod tests {
         assert_eq!(lane.registers[34], 0xffff_fffc);
         assert_eq!(lane.registers[19], 7);
         assert_eq!(lane.uniform[5], 3);
+    }
+
+    #[test]
+    fn nccl_allgather_funnel_shift_wraps_the_register_count() {
+        let model = Model::H100_SXM;
+        let framebuffer =
+            File::from(memfd_create("gpu-nccl-funnel-shift", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        // SHF.R.W.U32 R12, R12, R71, R15 from the stock NCCL AllGather kernel.
+        let shift = Instruction::decode(0x0000_0047_0c0c_7219, 0x004f_c400_0000_1e0f).unwrap();
+        let mut lane = Lane::default();
+        lane.registers[12] = 0x1234_5678;
+        lane.registers[15] = 0xf000_000f;
+        lane.registers[71] = 36;
+        lane.execute_for_test(&shift, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[12], 0xf123_4567);
     }
 
     #[test]

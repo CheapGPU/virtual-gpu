@@ -298,7 +298,13 @@ pub(super) enum Instruction {
     AddUniformImmediate(u8, u8, u32),
     CountBits(u8, u8),
     ShiftLeftRegister(u8, u8, u8),
-    ShiftRightLow(u8, u8, u8, u8),
+    ShiftRightLow {
+        dst: u8,
+        low: u8,
+        high: u8,
+        shift: u8,
+        wrap: bool,
+    },
     ShiftRightHighRegister(u8, u8, u8),
     ShiftLeftHighImmediate(u8, u8, u8, u32),
     ShiftRightImmediate(u8, u8, u32),
@@ -1260,8 +1266,14 @@ impl Instruction {
             0x7219 if mode == 0x6ff && operand < 256 => {
                 Self::ShiftLeftRegister(dst, src, operand as u8)
             }
-            0x7219 if mode & !0xff == 0x1200 && operand < 256 => {
-                Self::ShiftRightLow(dst, src, mode as u8, operand as u8)
+            0x7219 if matches!(mode & !0xff, 0x1200 | 0x1e00) && operand < 256 => {
+                Self::ShiftRightLow {
+                    dst,
+                    low: src,
+                    high: mode as u8,
+                    shift: operand as u8,
+                    wrap: mode & !0xff == 0x1e00,
+                }
             }
             0x7419 if mode & !0xff == 0x0001_0200 => {
                 Self::ShiftLeftHighImmediate(dst, src, mode as u8, operand)
