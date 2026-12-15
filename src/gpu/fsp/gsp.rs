@@ -1158,9 +1158,13 @@ fn read_rpc(
 
 #[cfg(test)]
 mod tests {
+    pub(super) mod info_queries;
+    mod nvle_lids;
     mod nvlink_peers;
     mod queue;
     mod uvm_directory;
+
+    pub(super) mod clock_controls;
 
     use std::fs::File;
     use std::os::unix::fs::FileExt;
@@ -1170,6 +1174,8 @@ mod tests {
 
     use super::*;
 
+    pub(super) mod access_counters;
+
     const BASE: u64 = 0x1_0020_0000;
     const PAGES: usize = 10;
     const LIBOS: usize = 0;
@@ -1178,6 +1184,8 @@ mod tests {
     const COMMAND: usize = 3 * PAGE;
     const STATUS: usize = 7 * PAGE;
     const GUEST_BAR_OFFSETS: [u64; 3] = [0xc100_0000, 0x8_0000_0000, 0x8_1000_0000];
+
+    pub(super) mod initialization;
 
     fn boot_test_gsp(
         args: &[u8; 88],
@@ -1773,10 +1781,10 @@ mod tests {
         assert_eq!(word(&wire, 40), 3);
         assert_eq!(word(&wire, 72), 10);
         assert_eq!(checksum(&wire[..8328]), 0);
-        assert_eq!(word(&wire, 120), 524288);
-        assert_ne!(word(&wire, 124), 0);
-        assert_eq!(&wire[128..130], &[0x1f, 0x8b]);
-        assert_eq!(&wire[4224..8324], &[0; 4100]);
+        let params = RPC_OFFSET + RPC_HEADER_SIZE + rm_control::HEADER_SIZE;
+        let end = RPC_OFFSET + word(&wire, RPC_OFFSET + 8) as usize;
+        assert_eq!(word(&wire, RPC_OFFSET + RPC_HEADER_SIZE + 16), 8204);
+        initialization::verify_register_map(&wire[params..end], 8204);
     }
 
     #[test]

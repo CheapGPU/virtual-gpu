@@ -103,7 +103,7 @@ the sample build, plus NVRTC 13.5.1, CMake, Ninja, `m4`, `patch`, `python3-pip`,
 and Rustup. The standard bundle keeps CUDA Runtime 13.0.3 for the pinned CUDA
 Python tests on R580. The Rubin bundle uses CUDA Runtime 13.5.1. CUB uses
 native GPU code, and the PTX tests use the guest's driver JIT. Run the archive
-on a host that meets the [QEMU requirements](../README.md#run-locally).
+on a host that meets the [QEMU requirements](#run-locally).
 
 ```sh
 sudo sh scripts/install-upstream-cuda-toolchain.sh

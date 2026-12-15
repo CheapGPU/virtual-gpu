@@ -17,6 +17,41 @@ runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
 
 
+class TestQemuTimeout(unittest.TestCase):
+    def test_hosted_budget_applies_only_to_the_direct_driver_guest(self):
+        cases = (
+            (True, False, False, False, 50),
+            (True, False, True, False, 60),
+            (True, False, False, True, 67),
+            (False, True, False, False, 20),
+            (False, False, False, False, 12),
+        )
+        with patch.dict(os.environ, {"VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES": "50"}):
+            for driver, nested_cuda, extended_nccl, compatibility_suite, minutes in cases:
+                with self.subTest(minutes=minutes):
+                    self.assertEqual(
+                        runner.qemu_timeout_seconds(
+                            driver=driver,
+                            nested_cuda=nested_cuda,
+                            extended_nccl=extended_nccl,
+                            compatibility_suite=compatibility_suite,
+                        ),
+                        minutes * 60,
+                    )
+
+    def test_direct_driver_uses_the_local_budget_without_an_override(self):
+        with patch.dict(os.environ, clear=True):
+            self.assertEqual(
+                runner.qemu_timeout_seconds(
+                    driver=True,
+                    nested_cuda=False,
+                    extended_nccl=False,
+                    compatibility_suite=False,
+                ),
+                20 * 60,
+            )
+
+
 class TestActionInputs(unittest.TestCase):
     def validate(self, inputs):
         env = {**os.environ, "VIRTUAL_GPU_ACTION_INPUTS": json.dumps(inputs)}

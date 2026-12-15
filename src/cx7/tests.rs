@@ -9,6 +9,7 @@ use rustix::fs::{memfd_create, MemfdFlags};
 
 use super::*;
 
+mod receive_queues;
 mod vport;
 
 const QUEUE_ADDRESS: u64 = 0x0123_4000_0000;
@@ -41,15 +42,19 @@ struct CommandQueue {
 
 impl CommandQueue {
     fn new() -> Self {
+        Self::with_memory_size(GUEST_MEMORY_SIZE)
+    }
+
+    fn with_memory_size(memory_size: u64) -> Self {
         let memory = File::from(memfd_create("cx7-command-queue", MemfdFlags::CLOEXEC).unwrap());
-        memory.set_len(GUEST_MEMORY_SIZE).unwrap();
+        memory.set_len(memory_size).unwrap();
         let mut device = Cx7::default();
         device
             .dma_map(
                 DmaMapFlags::READ | DmaMapFlags::WRITE,
                 0,
                 QUEUE_ADDRESS,
-                GUEST_MEMORY_SIZE,
+                memory_size,
                 Some(memory.try_clone().unwrap()),
             )
             .unwrap();
@@ -124,7 +129,7 @@ impl CommandQueue {
         self.submit(opcode, 0, &[], INLINE_BYTES as u32)[0]
     }
 
-    fn create_command_eq(&mut self) -> (u32, u8) {
+    fn initialize_with_event_queue(&mut self, event_mask: u64) -> (u32, u8) {
         assert_eq!(self.command_status(ENABLE_HCA), 0);
         assert_eq!(self.command_status(INIT_HCA), 0);
         let allocation = self.submit(ALLOC_UAR, 0, &[], INLINE_BYTES as u32);
@@ -138,7 +143,7 @@ impl CommandQueue {
         context[0x0c] = 1; // log2 of the two-entry ring size.
         context[0x0d..0x10].copy_from_slice(&uar.to_be_bytes()[1..]);
         context[0x17] = EQ_VECTOR;
-        context[0x48..0x50].copy_from_slice(&(1u64 << COMMAND_EVENT).to_be_bytes());
+        context[0x48..0x50].copy_from_slice(&event_mask.to_be_bytes());
         context[0x100..].copy_from_slice(&(QUEUE_ADDRESS + EVENT_RING).to_be_bytes());
         let reply = self.submit(CREATE_EQ, 0, &context, INLINE_BYTES as u32);
         assert_eq!(reply[0], 0);
@@ -215,7 +220,7 @@ fn hca_capability_mailboxes_report_maximum_and_keep_the_last_valid_setting() {
 #[test]
 fn command_completion_waits_for_the_guest_to_arm_msix() {
     let mut queue = CommandQueue::new();
-    let (uar, eq) = queue.create_command_eq();
+    let (uar, eq) = queue.initialize_with_event_queue(1u64 << COMMAND_EVENT);
     let (output, mut input) = UnixStream::pair().unwrap();
     input.set_nonblocking(true).unwrap();
     queue
@@ -257,7 +262,7 @@ fn command_completion_waits_for_the_guest_to_arm_msix() {
 #[test]
 fn command_event_owner_changes_when_the_ring_wraps() {
     let mut queue = CommandQueue::new();
-    let (uar, eq) = queue.create_command_eq();
+    let (uar, eq) = queue.initialize_with_event_queue(1u64 << COMMAND_EVENT);
     let update_consumer = (u64::from(uar) << 12) + 0x48;
     let eq_number = u32::from(eq) << 24;
 

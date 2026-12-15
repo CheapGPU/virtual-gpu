@@ -2095,6 +2095,9 @@ impl Lane {
 
 #[cfg(test)]
 mod tests {
+    mod control_flow;
+    mod shared_memory;
+
     use std::fs::File;
 
     use rustix::fs::{memfd_create, MemfdFlags};
@@ -2102,6 +2105,8 @@ mod tests {
     use super::*;
     use crate::dma::DmaMappings;
     use crate::gpu::{bar2::Bar2, bar2::VirtualDirectory, Model};
+
+    mod float_conversion;
 
     impl Lane {
         fn execute_for_test(
