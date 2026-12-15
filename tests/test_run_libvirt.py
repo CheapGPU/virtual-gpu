@@ -114,6 +114,35 @@ class TestGuestResult(unittest.TestCase):
             runner.check_guest_result("GPU_VFIO_TEST_RESULT=1\n" + inner, nested_cuda=True)
 
 
+    def test_peer_results_require_every_directed_pair_and_both_copy_lengths(self):
+        pairs = [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7), (7, 0)]
+        reads = "\n".join(f"CUDA_PEER_READ_SRC_GPU={src} CUDA_PEER_READ_DST_GPU={dst}" for src, dst in pairs)
+        guest_copies = "\n".join(
+            f"CUDA_PEER_COPY_SRC_GPU={src} CUDA_PEER_COPY_DST_GPU={dst} CUDA_PEER_COPY_VERIFIED_BYTES={length}"
+            for src, dst in pairs for length in (65536, 65532)
+        )
+        device_copies = "\n".join(
+            f"NVLINK_COPY_SRC_GPU={src} NVLINK_COPY_DST_GPU={dst} NVLINK_COPY_BYTES={length}"
+            for src, dst in pairs for length in (65536, 65532)
+        )
+        guest = reads + "\n" + guest_copies
+        runner.check_cuda_peer_results(guest, device_copies, 8)
+        for label, guest_log, device_log, error in (
+            ("missing GPU 7 read", guest.replace("CUDA_PEER_READ_SRC_GPU=7 CUDA_PEER_READ_DST_GPU=0", ""),
+             device_copies, "CUDA peer reads mismatch"),
+            ("missing short copy", guest.replace(
+                "CUDA_PEER_COPY_SRC_GPU=6 CUDA_PEER_COPY_DST_GPU=7 CUDA_PEER_COPY_VERIFIED_BYTES=65532", ""),
+             device_copies, "CUDA peer copies mismatch"),
+            ("swapped device direction", guest, device_copies.replace(
+                "NVLINK_COPY_SRC_GPU=7 NVLINK_COPY_DST_GPU=0", "NVLINK_COPY_SRC_GPU=0 NVLINK_COPY_DST_GPU=7"),
+             "NVLink device copies mismatch"),
+            ("duplicated device result", guest, device_copies + "\n" + device_copies.splitlines()[0],
+             "unexpected or repeated"),
+        ):
+            with self.subTest(label=label), self.assertRaisesRegex(RuntimeError, error):
+                runner.check_cuda_peer_results(guest_log, device_log, 8)
+
+
 class TestFailureSummary(unittest.TestCase):
     def report(self, transcript, *, profile="driver", model="hgx-b200", error=None, upstream=()):
         error = error or RuntimeError("guest test failed")

@@ -304,7 +304,7 @@ impl Bar2 {
                 }
                 Address::Peer { id, address } if !write => self
                     .peer_endpoint()?
-                    .with_peer_framebuffer(id, address, length, |_, _| Ok(()))?,
+                    .with_peer_framebuffer(id, address, length, |_, _, _| Ok(()))?,
                 Address::Peer { .. } => {}
                 Address::System(base) if !write => dma.check_read(base, length)?,
                 Address::System(_) => {}
@@ -322,7 +322,7 @@ impl Bar2 {
         dma: &DmaMappings,
     ) -> io::Result<()> {
         let accesses = self.accesses(directory, offset, buffer.len(), false, dma)?;
-        self.read_accesses(accesses, buffer, dma)
+        self.read_accesses(accesses, buffer, dma, |_| {})
     }
 
     pub(crate) fn read_virtual_framebuffer(
@@ -336,7 +336,7 @@ impl Bar2 {
         if !matches!(accesses.as_slice(), [(Address::Video(_), _)]) {
             return Ok(false);
         }
-        self.read_accesses(accesses, buffer, dma)?;
+        self.read_accesses(accesses, buffer, dma, |_| {})?;
         Ok(true)
     }
 
@@ -350,7 +350,7 @@ impl Bar2 {
     ) -> io::Result<()> {
         let source = self.accesses(directory, source, length, false, dma)?;
         let destination = self.accesses(directory, destination, length, true, dma)?;
-        let nvlink = !source.is_empty()
+        let mut nvlink = !source.is_empty()
             && source
                 .iter()
                 .all(|(address, _)| matches!(address, Address::Peer { .. }))
@@ -361,10 +361,21 @@ impl Bar2 {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(length).map_err(io::Error::other)?;
         bytes.resize(length, 0);
-        self.read_accesses(source, &mut bytes, dma)?;
+        let mut source_module = None;
+        self.read_accesses(source, &mut bytes, dma, |module| {
+            nvlink &= source_module
+                .replace(module)
+                .is_none_or(|previous| previous == module);
+        })?;
         self.write_accesses(destination, &bytes, dma)?;
-        if nvlink {
-            log::debug!(target: "virtual_gpu::nvlink_copy", "NVLINK_COPY_BYTES={length}");
+        if let (Some(source), Some(destination)) =
+            (source_module.filter(|_| nvlink), self.fabric.as_ref())
+        {
+            log::debug!(
+                target: "virtual_gpu::nvlink_copy",
+                "NVLINK_COPY_SRC_GPU={source} NVLINK_COPY_DST_GPU={} NVLINK_COPY_BYTES={length}",
+                destination.module()
+            );
         }
         Ok(())
     }
@@ -374,6 +385,7 @@ impl Bar2 {
         accesses: Vec<(Address, usize)>,
         mut buffer: &mut [u8],
         dma: &DmaMappings,
+        mut peer_read: impl FnMut(u8),
     ) -> io::Result<()> {
         for (destination, count) in accesses {
             let (segment, remainder) = buffer.split_at_mut(count);
@@ -383,7 +395,11 @@ impl Bar2 {
                     id,
                     address,
                     count,
-                    |framebuffer, offset| framebuffer.read_exact_at(segment, offset),
+                    |module, framebuffer, offset| {
+                        framebuffer.read_exact_at(segment, offset)?;
+                        peer_read(module);
+                        Ok(())
+                    },
                 )?,
                 Address::System(address) => dma.read_exact(address, segment)?,
                 Address::Register(APERTURE_DOORBELL) if count == 4 => segment.fill(0),
@@ -451,9 +467,12 @@ impl Bar2 {
                 Address::System(address) => dma.write_all(address, segment)?,
                 Address::Peer { id, address } => {
                     let source = self.peer_endpoint()?;
-                    source.with_peer_framebuffer(id, address, count, |framebuffer, offset| {
-                        framebuffer.write_all_at(segment, offset)
-                    })?;
+                    source.with_peer_framebuffer(
+                        id,
+                        address,
+                        count,
+                        |_, framebuffer, offset| framebuffer.write_all_at(segment, offset),
+                    )?;
                     log::debug!(
                         target: "virtual_gpu::nvlink_write",
                         "NVLINK_WRITE_GPU={} NVLINK_WRITE_BYTES={count}",
@@ -505,7 +524,7 @@ impl Bar2 {
                         id,
                         address,
                         segment,
-                        |_, _| Ok(()),
+                        |_, _, _| Ok(()),
                     )?,
                     Address::System(address) => dma.check_write(address, segment)?,
                     _ => {}
