@@ -6,9 +6,7 @@ use rustix::fs::{memfd_create, MemfdFlags};
 use vfio_user::DmaMapFlags;
 
 use super::*;
-use crate::gpu::fsp::gsp::{
-    DUP_OBJECT, GSP_RM_CONTROL, RPC_HEADER_SIZE, RPC_HEADER_VERSION, RPC_OFFSET, RPC_SIGNATURE,
-};
+use crate::gpu::fsp::gsp::{DUP_OBJECT, GSP_RM_CONTROL};
 
 const OWNER: u32 = 0xc123_0001;
 const OWNER_DEVICE: u32 = 0xc123_0002;
@@ -28,31 +26,6 @@ const VA_BASE: u64 = 0x1_0000_0000;
 const FB_ADDRESSES: [u64; 3] = [0x20000, 0x24000, 0x28000];
 const VA_ADDRESSES: [u64; 3] = [VA_BASE, VA_BASE + 0x2000, VA_BASE + 0x4000];
 const BUFFER_IDS: [u16; 3] = [CONTEXT_BUFFER_MAIN, CONTEXT_BUFFER_PATCH, CONTEXT_BUFFER_PM];
-
-fn allocation_header(client: u32, parent: u32, object: u32) -> [u8; HEADER_SIZE] {
-    let mut header = [0; HEADER_SIZE];
-    put_word(&mut header, CLIENT, client);
-    put_word(&mut header, PARENT, parent);
-    put_word(&mut header, OBJECT, object);
-    header
-}
-
-fn client_with_device(client: u32, device: u32) -> RootClient {
-    let root = allocate_root(&allocation_header(client, 0, 0), None).unwrap();
-    allocate_device(&allocation_header(client, client, device), Some(root)).unwrap()
-}
-
-fn rpc(function: u32, body: &[u8]) -> Rpc {
-    let length = RPC_HEADER_SIZE + body.len();
-    let mut data = vec![0; PAGE];
-    put_word(&mut data, RPC_OFFSET, RPC_HEADER_VERSION);
-    put_word(&mut data, RPC_OFFSET + 4, RPC_SIGNATURE);
-    put_word(&mut data, RPC_OFFSET + 8, length as u32);
-    put_word(&mut data, RPC_OFFSET + 12, function);
-    let start = RPC_OFFSET + RPC_HEADER_SIZE;
-    data[start..start + body.len()].copy_from_slice(body);
-    Rpc { data, length }
-}
 
 fn context_params(channel: u32) -> [u8; PROMOTE_CONTEXT_PARAMS_SIZE] {
     let mut params = [0; PROMOTE_CONTEXT_PARAMS_SIZE];

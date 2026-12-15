@@ -79,6 +79,41 @@ fn gsi_send_queries_qm3_gpu_and_posts_send_and_receive_completions() {
 }
 
 #[test]
+fn gsi_send_reports_a_wrong_destination_and_completes_the_next_request() {
+    let (mut management, _) = qm3_management();
+    let mut guest = ManagementQueue::new(ManagementQp::GeneralServices);
+    guest.post_receives(1);
+    let posted_buffer = [0xa5; RECEIVE_SIZE];
+    guest
+        .memory
+        .write_all_at(&posted_buffer, RECEIVE_BUFFERS)
+        .unwrap();
+
+    // QP0 is the subnet management endpoint. A GSI send requires QP1.
+    guest.post_management_send(0, &class_port_info_query(1), (GPU_LID, 0));
+    guest.ring_send_doorbell(&mut management).unwrap();
+
+    let error = guest.read::<CQE_SIZE>(CQ_RING);
+    assert_eq!(error[55], 4); // Local protection error.
+    assert_eq!(word(&error, 56), (u32::from(SEND_OPCODE) << 24) | guest.qp);
+    assert_eq!(&error[60..62], &0u16.to_be_bytes());
+    assert_eq!(error[63], 0xd0); // Send error opcode and initial owner phase.
+    assert_eq!(guest.read::<RECEIVE_SIZE>(RECEIVE_BUFFERS), posted_buffer);
+
+    guest
+        .memory
+        .write_all_at(&1u32.to_be_bytes(), CQ_DOORBELL_RECORD)
+        .unwrap();
+    let request = class_port_info_query(2);
+    guest.post_management_send(SEND_WQE_BLOCKS, &request, (GPU_LID, QP1));
+    guest.ring_send_doorbell(&mut management).unwrap();
+
+    assert_class_port_info_reply(&guest, 0, &request);
+    guest.assert_receive_cqe(1, (GPU_LID, QP1), 0, 0);
+    guest.assert_send_cqe(0, SEND_WQE_BLOCKS, 1);
+}
+
+#[test]
 fn gsi_send_keeps_the_last_shared_cq_slot_for_send_completion() {
     let (mut management, _) = qm3_management();
     let mut guest = ManagementQueue::new(ManagementQp::GeneralServices);

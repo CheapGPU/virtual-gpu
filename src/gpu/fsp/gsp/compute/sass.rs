@@ -2185,6 +2185,7 @@ mod tests {
     use crate::gpu::{bar2::Bar2, bar2::VirtualDirectory, Model};
 
     mod float_conversion;
+    mod wide_integer;
 
     impl Lane {
         fn execute_for_test(
