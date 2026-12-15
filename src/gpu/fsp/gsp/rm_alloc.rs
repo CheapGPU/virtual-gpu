@@ -2481,11 +2481,39 @@ fn allocate_event(
 
 #[cfg(test)]
 mod tests {
+    mod fault_method_buffers;
     mod uvm_graphics_context;
 
     use super::*;
-    use crate::gpu::fsp::gsp::{rm_control, PAGE};
+    use crate::gpu::fsp::gsp::{
+        rm_control, RPC_HEADER_SIZE, RPC_HEADER_VERSION, RPC_OFFSET, RPC_SIGNATURE,
+    };
     use crate::pci::PciIdentity;
+
+    fn allocation_header(client: u32, parent: u32, object: u32) -> [u8; HEADER_SIZE] {
+        let mut header = [0; HEADER_SIZE];
+        put_word(&mut header, CLIENT, client);
+        put_word(&mut header, PARENT, parent);
+        put_word(&mut header, OBJECT, object);
+        header
+    }
+
+    fn client_with_device(client: u32, device: u32) -> RootClient {
+        let root = allocate_root(&allocation_header(client, 0, 0), None).unwrap();
+        allocate_device(&allocation_header(client, client, device), Some(root)).unwrap()
+    }
+
+    fn rpc(function: u32, body: &[u8]) -> Rpc {
+        let length = RPC_HEADER_SIZE + body.len();
+        let mut data = vec![0; PAGE];
+        put_word(&mut data, RPC_OFFSET, RPC_HEADER_VERSION);
+        put_word(&mut data, RPC_OFFSET + 4, RPC_SIGNATURE);
+        put_word(&mut data, RPC_OFFSET + 8, length as u32);
+        put_word(&mut data, RPC_OFFSET + 12, function);
+        let start = RPC_OFFSET + RPC_HEADER_SIZE;
+        data[start..start + body.len()].copy_from_slice(body);
+        Rpc { data, length }
+    }
 
     fn reply_for_test(
         rpc: &Rpc,
