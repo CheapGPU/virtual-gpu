@@ -36,7 +36,6 @@ const ENTRY_CACHE_INSTRUCTIONS: usize = 4096;
 const EXTERNAL_CACHE_INSTRUCTIONS: usize = 4096;
 const STAGING_PAGE_BYTES: usize = 4096;
 const WORDS_PER_PAGE: usize = STAGING_PAGE_BYTES / size_of::<u32>();
-const HALFWORDS_PER_PAGE: usize = STAGING_PAGE_BYTES / size_of::<u16>();
 const DIRTY_MASK_BITS: usize = u64::BITS as usize;
 // The largest observed stock initialization grid fills 256 MiB. Uniform
 // dirty words share a value per page, while mixed pages use at most 64 MiB.
@@ -681,9 +680,11 @@ impl Grid {
             if load.enabled & bit != 0 {
                 let value = values.next().unwrap();
                 let registers = &mut lane.registers[load.destination..end];
-                if load.width == 2 {
+                if load.width < size_of::<u32>() {
                     if let [register] = registers {
-                        *register = u32::from(u16::from_le_bytes(value.try_into().unwrap()));
+                        let mut word = [0; size_of::<u32>()];
+                        word[..load.width].copy_from_slice(value);
+                        *register = u32::from_le_bytes(word);
                     }
                 } else {
                     for (register, word) in registers.iter_mut().zip(value.chunks_exact(4)) {
@@ -745,7 +746,7 @@ impl Grid {
         let instruction = Instruction::decode(low, high)
             .inspect_err(|error| {
                 log::debug!(
-                    "Shader instruction at offset {:#x} was rejected: {error}",
+                    "Shader instruction at offset {:#x} ({low:#018x}/{high:#018x}) was rejected: {error}",
                     (pc as i128 - self.entry as i128) * i128::from(INSTRUCTION_BYTES)
                 );
             })?
@@ -793,7 +794,7 @@ enum DirtyWords {
 
 struct DirtyPage {
     words: DirtyWords,
-    dirty: [u64; HALFWORDS_PER_PAGE / DIRTY_MASK_BITS],
+    dirty: [u64; STAGING_PAGE_BYTES / DIRTY_MASK_BITS],
 }
 
 impl DirtyPage {
@@ -804,9 +805,9 @@ impl DirtyPage {
         }
     }
 
-    fn valid_halves(&self, word: usize) -> u8 {
-        let half = word * 2;
-        ((self.dirty[half / DIRTY_MASK_BITS] >> (half % DIRTY_MASK_BITS)) & 3) as u8
+    fn valid_bytes(&self, word: usize) -> u8 {
+        let byte = word * size_of::<u32>();
+        ((self.dirty[byte / DIRTY_MASK_BITS] >> (byte % DIRTY_MASK_BITS)) & 0xf) as u8
     }
 
     fn dirty_run(&self, cursor: usize, limit: usize) -> Option<Range<usize>> {
@@ -861,13 +862,13 @@ impl StagedWrites {
     fn read(&self, address: u64) -> Option<(u32, u8)> {
         let (base, index) = Self::split(address);
         let page = self.page(base)?;
-        let valid = page.valid_halves(index);
+        let valid = page.valid_bytes(index);
         (valid != 0).then(|| (page.word(index), valid))
     }
 
     fn overlaps(&self, page: u64, mut words: std::ops::RangeInclusive<usize>) -> bool {
         self.page(page)
-            .is_some_and(|writes| words.any(|word| writes.valid_halves(word) != 0))
+            .is_some_and(|writes| words.any(|word| writes.valid_bytes(word) != 0))
     }
 
     fn page(&self, base: u64) -> Option<&DirtyPage> {
@@ -879,17 +880,17 @@ impl StagedWrites {
     }
 
     fn stage(&mut self, address: u64, values: &[u32]) -> io::Result<()> {
-        // A full word sets both halfword bits. Naturally aligned stores of
+        // A full word sets four byte bits. Naturally aligned stores of
         // one, two, or four words fit in a single dirty mask.
-        self.stage_words(address, values, (1 << (values.len() * 2)) - 1)
+        self.stage_words(address, values, (1 << size_of_val(values)) - 1)
     }
 
-    fn stage_half(&mut self, address: u64, value: u16) -> io::Result<()> {
-        let high = address & 2 != 0;
-        let shift = if high { 16 } else { 0 };
-        let previous = self.read(address).map_or(0, |(word, _)| word);
-        let value = (previous & !(0xffff << shift)) | (u32::from(value) << shift);
-        self.stage_words(address, &[value], if high { 2 } else { 1 })
+    fn stage_subword(&mut self, address: u64, bytes: &[u8]) -> io::Result<()> {
+        let offset = address as usize % size_of::<u32>();
+        let mut word = self.read(address).map_or(0, |(word, _)| word).to_le_bytes();
+        word[offset..offset + bytes.len()].copy_from_slice(bytes);
+        let valid = ((1 << bytes.len()) - 1) << offset;
+        self.stage_words(address, &[u32::from_le_bytes(word)], valid)
     }
 
     fn stage_words(&mut self, address: u64, values: &[u32], valid: u64) -> io::Result<()> {
@@ -909,8 +910,8 @@ impl StagedWrites {
         if let DirtyWords::Mixed(words) = &mut page.words {
             words[index..index + values.len()].copy_from_slice(values);
         }
-        let half = index * 2;
-        page.dirty[half / DIRTY_MASK_BITS] |= valid << (half % DIRTY_MASK_BITS);
+        let byte = index * size_of::<u32>();
+        page.dirty[byte / DIRTY_MASK_BITS] |= valid << (byte % DIRTY_MASK_BITS);
         Ok(())
     }
 
@@ -923,8 +924,8 @@ impl StagedWrites {
         if !matches!(page.words, DirtyWords::Uniform(previous) if previous == value) {
             return false;
         }
-        let first_bit = index * 2;
-        let last_bit = first_bit + length / size_of::<u16>() - 1;
+        let first_bit = index * size_of::<u32>();
+        let last_bit = first_bit + length - 1;
         let first = first_bit / DIRTY_MASK_BITS;
         let last = last_bit / DIRTY_MASK_BITS;
         let first_mask = u64::MAX << (first_bit % DIRTY_MASK_BITS);
@@ -953,7 +954,7 @@ impl StagedWrites {
                         let slot = self.pages.len();
                         self.pages.push(Some(Box::new(DirtyPage {
                             words: DirtyWords::Uniform(value),
-                            dirty: [0; HALFWORDS_PER_PAGE / DIRTY_MASK_BITS],
+                            dirty: [0; STAGING_PAGE_BYTES / DIRTY_MASK_BITS],
                         })));
                         entry.insert(slot);
                         slot
@@ -969,7 +970,7 @@ impl StagedWrites {
     fn validate(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
         while *budget != 0 {
             let (base, slot, cursor) = match self.checked_through {
-                Some((base, cursor)) if cursor < HALFWORDS_PER_PAGE => {
+                Some((base, cursor)) if cursor < STAGING_PAGE_BYTES => {
                     (base, self.page_slots[&base], cursor)
                 }
                 Some((base, _)) => {
@@ -988,13 +989,13 @@ impl StagedWrites {
                 }
             };
             let page = self.pages[slot].as_deref().unwrap();
-            let Some(run) = page.dirty_run(cursor, budget.saturating_mul(2)) else {
-                self.checked_through = Some((base, HALFWORDS_PER_PAGE));
+            let Some(run) = page.dirty_run(cursor, budget.saturating_mul(size_of::<u32>())) else {
+                self.checked_through = Some((base, STAGING_PAGE_BYTES));
                 continue;
             };
-            memory.check_write(base + (run.start * 2) as u64, run.len() * 2)?;
+            memory.check_write(base + run.start as u64, run.len())?;
             self.checked_through = Some((base, run.end));
-            *budget -= run.len().div_ceil(2);
+            *budget -= run.len().div_ceil(size_of::<u32>());
         }
         Ok(false)
     }
@@ -1009,19 +1010,21 @@ impl StagedWrites {
             let base = *entry.key();
             let slot = *entry.get();
             let page = self.pages[slot].as_deref_mut().unwrap();
-            let run = page.dirty_run(0, budget.saturating_mul(2)).unwrap();
+            let run = page
+                .dirty_run(0, budget.saturating_mul(size_of::<u32>()))
+                .unwrap();
             for (target, index) in bytes
                 .chunks_exact_mut(4)
-                .zip(run.start / 2..run.end.div_ceil(2))
+                .zip(run.start / size_of::<u32>()..run.end.div_ceil(size_of::<u32>()))
             {
                 target.copy_from_slice(&page.word(index).to_le_bytes());
             }
-            let leading = (run.start % 2) * 2;
+            let leading = run.start % size_of::<u32>();
             memory.write(
-                base + (run.start * 2) as u64,
-                &bytes[leading..leading + run.len() * 2],
+                base + run.start as u64,
+                &bytes[leading..leading + run.len()],
             )?;
-            *budget -= run.len().div_ceil(2);
+            *budget -= run.len().div_ceil(size_of::<u32>());
             page.clear_dirty_run(run);
             if page.dirty.iter().all(|&mask| mask == 0) {
                 entry.remove();
@@ -1879,21 +1882,31 @@ impl Lane {
                 };
                 set_pair(registers, dst, value)?;
             }
-            Instruction::SignedPairMinMax {
+            Instruction::IntegerPairMinMax {
                 dst,
                 left,
                 right,
                 selector,
                 uniform_right,
+                signed,
             } => {
-                let left = pair(registers, left)? as i64;
-                let right = pair(if uniform_right { uniform } else { registers }, right)? as i64;
-                let value = if predicate_value(predicates, selector) {
-                    left.min(right)
+                let left = pair(registers, left)?;
+                let right = pair(if uniform_right { uniform } else { registers }, right)?;
+                let left_is_less = if signed {
+                    (left as i64) < (right as i64)
                 } else {
-                    left.max(right)
+                    left < right
                 };
-                set_pair(registers, dst, value as u64)?;
+                let select_minimum = predicate_value(predicates, selector);
+                set_pair(
+                    registers,
+                    dst,
+                    if left_is_less == select_minimum {
+                        left
+                    } else {
+                        right
+                    },
+                )?;
             }
             Instruction::IntegerMinMax {
                 dst,
@@ -2281,18 +2294,21 @@ impl Lane {
                     return Err(invalid("Invalid global load destination registers"));
                 }
                 let start = usize::from(dst);
-                if width == 2 {
-                    let half = ((address >> 1) & 1) as u32;
-                    registers[start] = match writes.read(address) {
-                        Some((word, valid)) if valid & (1 << half) != 0 => {
-                            (word >> (half * 16)) & 0xffff
+                if width < size_of::<u32>() {
+                    let offset = address as usize % size_of::<u32>();
+                    let needed = ((1 << width) - 1) << offset;
+                    let (word, valid) = writes.read(address).unwrap_or((0, 0));
+                    let mut bytes = [0; size_of::<u32>()];
+                    if valid & needed != needed {
+                        inputs.memory.read(address, &mut bytes[..width])?;
+                    }
+                    let staged = word.to_le_bytes();
+                    for (index, byte) in bytes[..width].iter_mut().enumerate() {
+                        if valid & (1 << (index + offset)) != 0 {
+                            *byte = staged[index + offset];
                         }
-                        _ => {
-                            let mut bytes = [0; 2];
-                            inputs.memory.read(address, &mut bytes)?;
-                            u32::from(u16::from_le_bytes(bytes))
-                        }
-                    };
+                    }
+                    registers[start] = u32::from_le_bytes(bytes);
                 } else {
                     let words = width / 4;
                     let mut bytes = [0; MAX_GLOBAL_LOAD_BYTES];
@@ -2303,20 +2319,28 @@ impl Lane {
                     });
                     if staged[..words]
                         .iter()
-                        .any(|word| !matches!(word, Some((_, 3))))
+                        .any(|word| !matches!(word, Some((_, 0xf))))
                     {
                         inputs.memory.read(address, &mut bytes[..width])?;
                     }
                     for (index, destination) in
                         registers[start..start + words].iter_mut().enumerate()
                     {
-                        let input =
-                            u32::from_le_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap());
+                        let input: [u8; 4] = bytes[index * 4..index * 4 + 4].try_into().unwrap();
                         *destination = match staged[index] {
-                            Some((word, 3)) => word,
-                            Some((word, 1)) => (input & 0xffff_0000) | (word & 0x0000_ffff),
-                            Some((word, 2)) => (input & 0x0000_ffff) | (word & 0xffff_0000),
-                            _ => input,
+                            Some((word, 0xf)) => word,
+                            Some((word, valid)) => {
+                                let mut merged = input;
+                                for (index, (byte, staged)) in
+                                    merged.iter_mut().zip(word.to_le_bytes()).enumerate()
+                                {
+                                    if valid & (1 << index) != 0 {
+                                        *byte = staged;
+                                    }
+                                }
+                                u32::from_le_bytes(merged)
+                            }
+                            None => u32::from_le_bytes(input),
                         };
                     }
                 }
@@ -2332,8 +2356,8 @@ impl Lane {
                 let address =
                     global_address(registers, uniform, address, descriptor, offset, width)?;
                 let start = usize::from(src);
-                if width == 2 {
-                    writes.stage_half(address, registers[start] as u16)?;
+                if width < size_of::<u32>() {
+                    writes.stage_subword(address, &registers[start].to_le_bytes()[..width])?;
                 } else {
                     let words = width / 4;
                     if !start.is_multiple_of(words) || start + words > registers.len() {
@@ -2565,7 +2589,7 @@ mod tests {
     }
 
     #[test]
-    fn halfword_global_store_is_forwarded_and_publishes_only_its_bytes() {
+    fn subword_global_stores_are_forwarded_and_publish_only_their_bytes() {
         let model = Model::H100_SXM;
         let framebuffer = File::from(memfd_create("gpu-halfword", MemfdFlags::CLOEXEC).unwrap());
         let bar = Bar2::new(framebuffer, model);
@@ -2589,12 +2613,24 @@ mod tests {
         lane.execute_for_test(&load, &memory, &mut writes).unwrap();
         assert_eq!(lane.registers[6], 0xabcd);
 
-        // A full-word load merges the staged upper half with the original lower half.
+        // ST.E.U8 from AllGather writes one byte, including when its offset is negative.
+        let store_byte = Instruction::decode(0xffff_fe49_3a00_3985, 0x000f_e200_0c10_1124).unwrap();
+        set_pair(&mut lane.registers, 58, address + 3).unwrap();
+        lane.registers[73] = 0x125e;
+        lane.execute_for_test(&store_byte, &memory, &mut writes)
+            .unwrap();
+        let load_byte = Instruction::decode(0x0000_0004_0206_7980, 0x0c10_1100).unwrap();
+        set_pair(&mut lane.registers, 2, address + 1).unwrap();
+        lane.execute_for_test(&load_byte, &memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.registers[6], 0x5e);
+
+        // A full-word load merges the three staged bytes with the original first byte.
         let word_load = Instruction::decode(0x0000_0004_0206_7980, 0x0c10_1900).unwrap();
         set_pair(&mut lane.registers, 2, address).unwrap();
         lane.execute_for_test(&word_load, &memory, &mut writes)
             .unwrap();
-        assert_eq!(lane.registers[6], 0xabcd_2211);
+        assert_eq!(lane.registers[6], 0xabcd_5e11);
         let mut bytes = [0; 4];
         memory.read(address, &mut bytes).unwrap();
         assert_eq!(bytes, [0x11, 0x22, 0x33, 0x44]);
@@ -2602,14 +2638,14 @@ mod tests {
         let mut grid = pending_load(&[address, address + 2], 2);
         grid.writes = writes;
         assert!(!grid.step(&memory, &mut 2).unwrap());
-        assert_eq!(grid.ctas[0].lanes[0].registers[4], 0x2211);
+        assert_eq!(grid.ctas[0].lanes[0].registers[4], 0x5e11);
         assert_eq!(grid.ctas[0].lanes[1].registers[4], 0xabcd);
 
         let mut writes = grid.writes;
         assert!(writes.validate(&memory, &mut 2).unwrap());
         assert!(writes.publish(&memory, &mut 1).unwrap());
         memory.read(address, &mut bytes).unwrap();
-        assert_eq!(bytes, [0x11, 0x22, 0xcd, 0xab]);
+        assert_eq!(bytes, [0x11, 0x5e, 0xcd, 0xab]);
     }
 
     #[test]
@@ -2626,18 +2662,20 @@ mod tests {
         let initial = [0x5a; STAGING_PAGE_BYTES + 2];
         memory.write(address, &initial).unwrap();
 
-        let start = DIRTY_MASK_BITS - 1;
+        let start = DIRTY_MASK_BITS / size_of::<u16>() - 1;
         let length = 2 * DIRTY_MASK_BITS + 3;
         let mut writes = StagedWrites::default();
         let mut expected = initial;
         for index in (start..start + length).chain([
             start + length + 1,
-            HALFWORDS_PER_PAGE - 1,
-            HALFWORDS_PER_PAGE,
+            STAGING_PAGE_BYTES / size_of::<u16>() - 1,
+            STAGING_PAGE_BYTES / size_of::<u16>(),
         ]) {
             let value = 0xab00 ^ index as u16;
             let offset = index * 2;
-            writes.stage_half(address + offset as u64, value).unwrap();
+            writes
+                .stage_subword(address + offset as u64, &value.to_le_bytes())
+                .unwrap();
             expected[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
         }
 
@@ -2837,11 +2875,14 @@ mod tests {
                 assert_eq!(lane.remaining, MAX_INSTRUCTIONS_PER_THREAD - 1);
                 for word in 0..words {
                     let location = address + (index * width + word * 4) as u64;
-                    let expected = (Some(index) != skip).then_some((value, 3));
+                    let expected = (Some(index) != skip).then_some((value, 0xf));
                     assert_eq!(grid.writes.read(location), expected);
                 }
             }
-            assert_eq!(grid.writes.read(end), mixed_page.then_some((value ^ 1, 3)));
+            assert_eq!(
+                grid.writes.read(end),
+                mixed_page.then_some((value ^ 1, 0xf))
+            );
         }
     }
 
@@ -3021,20 +3062,20 @@ mod tests {
     #[test]
     fn wide_store_forwards_its_words_at_the_end_of_a_page() {
         let mut writes = StagedWrites::default();
-        writes.stage_half(0xffe, 9).unwrap();
-        assert_eq!(writes.read(0xffc), Some((9 << 16, 2)));
+        writes.stage_subword(0xffe, &9u16.to_le_bytes()).unwrap();
+        assert_eq!(writes.read(0xffc), Some((9 << 16, 0xc)));
         writes.stage(0x1000, &[5]).unwrap();
         writes.stage(0xff0, &[1, 2, 3, 4]).unwrap();
-        assert_eq!(writes.read(0xff4), Some((2, 3)));
+        assert_eq!(writes.read(0xff4), Some((2, 0xf)));
         writes.stage(0xff4, &[6]).unwrap();
-        writes.stage_half(0xffa, 5).unwrap();
+        writes.stage_subword(0xffa, &5u16.to_le_bytes()).unwrap();
 
         assert_eq!(writes.read(0xfec), None);
-        assert_eq!(writes.read(0xff0), Some((1, 3)));
-        assert_eq!(writes.read(0xff4), Some((6, 3)));
-        assert_eq!(writes.read(0xff8), Some(((5 << 16) | 3, 3)));
-        assert_eq!(writes.read(0xffc), Some((4, 3)));
-        assert_eq!(writes.read(0x1000), Some((5, 3)));
+        assert_eq!(writes.read(0xff0), Some((1, 0xf)));
+        assert_eq!(writes.read(0xff4), Some((6, 0xf)));
+        assert_eq!(writes.read(0xff8), Some(((5 << 16) | 3, 0xf)));
+        assert_eq!(writes.read(0xffc), Some((4, 0xf)));
+        assert_eq!(writes.read(0x1000), Some((5, 0xf)));
         assert_eq!(writes.read(0x1004), None);
     }
 
@@ -3135,6 +3176,14 @@ mod tests {
         lane.execute_for_test(&minimum, &memory, &mut writes)
             .unwrap();
         assert_eq!(pair(&lane.registers, 4).unwrap(), u64::MAX - 1);
+
+        let unsigned_minimum =
+            Instruction::decode(0x0000_0016_0c16_7217, 0x000f_c600_03ff_e400).unwrap();
+        set_pair(&mut lane.registers, 12, u64::MAX - 1).unwrap();
+        set_pair(&mut lane.registers, 22, 0x1_0000_0000).unwrap();
+        lane.execute_for_test(&unsigned_minimum, &memory, &mut writes)
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 22).unwrap(), 0x1_0000_0000);
 
         let subtract_pair =
             Instruction::decode(0x8000_0006_ff04_7c35, 0x002f_e400_0f8e_0200).unwrap();

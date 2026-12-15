@@ -358,12 +358,13 @@ pub(super) enum Instruction {
         condition: u8,
     },
     PredicatesToRegister(u8, u8, u8),
-    SignedPairMinMax {
+    IntegerPairMinMax {
         dst: u8,
         left: u8,
         right: u8,
         selector: u8,
         uniform_right: bool,
+        signed: bool,
     },
     IntegerMinMax {
         dst: u8,
@@ -836,6 +837,7 @@ impl Instruction {
             }
             0x7981 | 0x7980 if (operand as u8) < 64 => {
                 let width = match (opcode, mode) {
+                    (0x7980, 0x0c10_1100) => 1,
                     (0x7980, 0x0c10_1500) => 2,
                     (0x7981, 0x0c1e_1900 | 0x0c1e_f900 | 0x0c1f_5900)
                     | (0x7980, 0x0c10_1900 | 0x0c11_5900) => 4,
@@ -854,6 +856,7 @@ impl Instruction {
             0x7986 | 0x7985 if dst == 0 && (mode as u8) < 64 => {
                 let encoding = mode & !0xff;
                 let (width, system) = match encoding {
+                    0x0c10_1100 => (1, false),
                     0x0c10_1500 => (2, false),
                     0x0c10_1900 => (4, false),
                     0x0c10_1b00 => (8, false),
@@ -1462,19 +1465,20 @@ impl Instruction {
                     condition: ((mode >> 23) & 15) as u8,
                 }
             }
-            // Rubin IMNMX.S64 with discarded predicate outputs and no second result.
+            // Rubin IMNMX with discarded predicate outputs and no second result.
             0x7217 | 0x7c17
                 if match opcode {
-                    0x7c17 => mode & !0x0780_0000 == 0x087f_e600 && operand < 64,
-                    _ => mode & !0x0780_0000 == 0x007f_e600 && operand < 256,
+                    0x7c17 => mode & !0x0780_0200 == 0x087f_e400 && operand < 64,
+                    _ => mode & !0x0780_0200 == 0x007f_e400 && operand < 256,
                 } =>
             {
-                Self::SignedPairMinMax {
+                Self::IntegerPairMinMax {
                     dst,
                     left: src,
                     right: operand as u8,
                     selector: ((mode >> 23) & 15) as u8,
                     uniform_right: opcode == 0x7c17,
+                    signed: mode & 0x200 != 0,
                 }
             }
             0x7248 | 0x7848 | 0x7c48
