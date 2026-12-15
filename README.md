@@ -105,7 +105,7 @@ for coverage at a version tag.
 | Model | Virtual hardware | Checks |
 | --- | --- | --- |
 | `ls10` | [Third-generation NVSwitch](docs/nvswitch.md) | `nvidia-nvswitch` bind, device open, and unbind |
-| `cx7-bridge` | [ConnectX-7 Bridge](docs/cx7-bridge.md) | Fabric Manager precheck and NVLSM forwarding-table readback |
+| `cx7-bridge` | [ConnectX-7 Bridge](docs/cx7-bridge.md) | Fabric Manager precheck, NVLSM forwarding-table readback, and [cross-guest RC transfers](docs/cx7-bridge.md#cross-guest-rc-transfers) |
 
 ### Nested VFIO
 
