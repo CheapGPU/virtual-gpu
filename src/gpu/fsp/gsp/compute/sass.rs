@@ -2173,6 +2173,7 @@ impl Lane {
 #[cfg(test)]
 mod tests {
     mod control_flow;
+    mod integer_logic;
     mod shared_memory;
 
     use std::fs::File;
