@@ -347,8 +347,35 @@ jobs:
           esac
           scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" --driver-branch "$DRIVER_BRANCH" "$@"
 
-  build-cuda-compatibility:
-    name: Build CUDA compatibility suite (${{ matrix.target }})
+  build-ptx-tests:
+    name: Build shared ptx_tests
+    needs: rust-quality
+    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.rust-quality.outputs.docs-only != 'true'
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the ptx_tests build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends m4 patch
+      - name: Install the ptx_tests Rust toolchain
+        run: rustup toolchain install nightly-2026-02-17 --profile minimal
+      - name: Build the PTX archive
+        run: scripts/build-cuda-compatibility-tests.sh --ptx build/ptx-tests.tar.gz
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: cuda-compatibility-ptx-tests
+          path: build/ptx-tests.tar.gz
+          if-no-files-found: error
+          # The tarball is already compressed.
+          compression-level: 0
+          # Full reruns can replace this workflow run's artifact.
+          overwrite: true
+
+  build-cuda-components:
+    name: Build CUDA compatibility components (${{ matrix.target }})
     needs: rust-quality
     if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.rust-quality.outputs.docs-only != 'true'
     runs-on: ubuntu-26.04
@@ -364,19 +391,53 @@ jobs:
         run: |
           sudo sh scripts/install-upstream-cuda-toolchain.sh
           # The CUB test targets link CUDA::nvrtc.
-          sudo apt-get install -qy --no-install-recommends cmake ninja-build m4 patch python3-pip \
+          sudo apt-get install -qy --no-install-recommends cmake ninja-build python3-pip \
             cuda-nvrtc-13-5=13.5.79-1 cuda-nvrtc-dev-13-5=13.5.79-1
-      - name: Install the ptx_tests Rust toolchain
-        run: rustup toolchain install nightly-2026-02-17 --profile minimal
-      - name: Build the compatibility bundle
+      - name: Build the CUDA component archive
         env:
           CUDA_TARGET: ${{ matrix.target }}
-        run: scripts/build-cuda-compatibility-tests.sh build/cuda-compatibility.tar.gz "$CUDA_TARGET"
+        run: scripts/build-cuda-compatibility-tests.sh --cuda-components build/cuda-components.tar.gz "$CUDA_TARGET"
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: cuda-compatibility-components-${{ matrix.target }}
+          path: build/cuda-components.tar.gz
+          if-no-files-found: error
+          # The tarball is already compressed.
+          compression-level: 0
+          # Full reruns can replace this workflow run's artifact.
+          overwrite: true
+
+  build-cuda-compatibility:
+    name: Assemble CUDA compatibility suite (${{ matrix.target }})
+    needs: [build-ptx-tests, build-cuda-components]
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [standard, gr100]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: cuda-compatibility-ptx-tests
+          path: build
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: cuda-compatibility-components-${{ matrix.target }}
+          path: build
+      - name: Assemble the compatibility bundle
+        run: |
+          scripts/build-cuda-compatibility-tests.sh --assemble build/cuda-compatibility.tar.gz \
+            build/cuda-components.tar.gz build/ptx-tests.tar.gz
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
           name: cuda-compatibility-suite-${{ matrix.target }}
           path: build/cuda-compatibility.tar.gz
           if-no-files-found: error
+          # Full reruns can replace this workflow run's artifact.
+          overwrite: true
 
   cuda-compatibility:
     name: CUDA compatibility (${{ matrix.model }}${{ matrix.driver_branch == '580' && ', R580' || '' }})
@@ -417,7 +478,15 @@ jobs:
 
   cuda-compatibility-required:
     name: CUDA compatibility required
-    needs: [rust-quality, acceptance, build-upstream-cuda-tests, upstream-cuda, build-cuda-compatibility, cuda-compatibility]
+    needs:
+      - rust-quality
+      - acceptance
+      - build-upstream-cuda-tests
+      - upstream-cuda
+      - build-ptx-tests
+      - build-cuda-components
+      - build-cuda-compatibility
+      - cuda-compatibility
     # Report a real result even when a dependency fails or the matrix is skipped.
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
     runs-on: ubuntu-26.04
@@ -429,19 +498,21 @@ jobs:
           STOCK_RESULT: ${{ needs.acceptance.result }}
           UPSTREAM_BUILD_RESULT: ${{ needs.build-upstream-cuda-tests.result }}
           UPSTREAM_RESULT: ${{ needs.upstream-cuda.result }}
+          PTX_BUILD_RESULT: ${{ needs.build-ptx-tests.result }}
+          CUDA_COMPONENTS_RESULT: ${{ needs.build-cuda-components.result }}
           COMPAT_BUILD_RESULT: ${{ needs.build-cuda-compatibility.result }}
           COMPAT_RESULT: ${{ needs.cuda-compatibility.result }}
         run: |
-          case "$SCOPE_RESULT/$DOCS_ONLY/$STOCK_RESULT/$UPSTREAM_BUILD_RESULT/$UPSTREAM_RESULT/$COMPAT_BUILD_RESULT/$COMPAT_RESULT" in
-            success/true/success/skipped/skipped/skipped/skipped)
+          case "$SCOPE_RESULT/$DOCS_ONLY/$STOCK_RESULT/$UPSTREAM_BUILD_RESULT/$UPSTREAM_RESULT/$PTX_BUILD_RESULT/$CUDA_COMPONENTS_RESULT/$COMPAT_BUILD_RESULT/$COMPAT_RESULT" in
+            success/true/success/skipped/skipped/skipped/skipped/skipped/skipped)
               printf 'CUDA compatibility is out of scope for a documentation-only change.\n'
               ;;
-            success/false/success/success/success/success/success)
+            success/false/success/success/success/success/success/success/success)
               printf 'The stock-driver, upstream CUDA, and CUDA compatibility matrices passed.\n'
               ;;
             *)
-              printf 'GPU acceptance verification failed (scope=%s, docs-only=%s, stock=%s, upstream build=%s, upstream=%s, compatibility build=%s, compatibility=%s).\n' \
-                "$SCOPE_RESULT" "$DOCS_ONLY" "$STOCK_RESULT" "$UPSTREAM_BUILD_RESULT" "$UPSTREAM_RESULT" "$COMPAT_BUILD_RESULT" "$COMPAT_RESULT" >&2
+              printf 'GPU acceptance verification failed (scope=%s, docs-only=%s, stock=%s, upstream build=%s, upstream=%s, PTX build=%s, CUDA components=%s, compatibility bundle=%s, compatibility=%s).\n' \
+                "$SCOPE_RESULT" "$DOCS_ONLY" "$STOCK_RESULT" "$UPSTREAM_BUILD_RESULT" "$UPSTREAM_RESULT" "$PTX_BUILD_RESULT" "$CUDA_COMPONENTS_RESULT" "$COMPAT_BUILD_RESULT" "$COMPAT_RESULT" >&2
               exit 1
               ;;
           esac

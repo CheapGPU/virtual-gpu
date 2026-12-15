@@ -124,6 +124,10 @@ Python tests on R580. The Rubin bundle uses CUDA Runtime 13.5.1. CUB uses
 native GPU code, and the PTX tests use the guest's driver JIT. Run the archive
 on a host that meets the [QEMU requirements](#run-locally).
 
+CI builds `ptx_tests` once per workflow run, in parallel with the standard and
+GR100 CUDA components. Each bundle includes that same executable and the native
+CUB binaries for its target.
+
 ```sh
 sudo sh scripts/install-upstream-cuda-toolchain.sh
 sudo apt-get install cmake ninja-build m4 patch python3-pip \
