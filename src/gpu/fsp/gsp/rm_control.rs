@@ -101,6 +101,7 @@ const GET_CHIP_INFO: u32 = 0x2080_0a36;
 // R620 reassigns the former chip-info control to NV2080_CTRL_CMD_INTERNAL_GPU_SYNC_FABRIC_PROBE_INFO.
 const SYNC_FABRIC_PROBE_INFO: u32 = 0x2080_0a36;
 const BINAPI_GET_LICENSABLE_FEATURES: u32 = 0x2081_0108;
+const BINAPI_GET_DISPLAY_ACTIVE: u32 = 0x2081_0110;
 const BINAPI_LICENSABLE_FEATURES_SIZE: usize = 992;
 const BINAPI_FEATURE_COUNT: usize = 0x84;
 const BINAPI_HAS_FEATURE_INFO: usize = 0x3d8;
@@ -763,6 +764,7 @@ pub(super) fn reply(
         BINAPI_GET_LICENSABLE_FEATURES if state.model.has_compute_channels() => {
             BINAPI_LICENSABLE_FEATURES_SIZE
         }
+        BINAPI_GET_DISPLAY_ACTIVE => 1, // Both R580 and R620 send a one-byte parameter.
         GROUP_PROMOTE_FAULT_METHOD_BUFFERS if state.model.has_compute_channels() => {
             FAULT_BUFFER_PARAMS_SIZE
         }
@@ -919,13 +921,18 @@ pub(super) fn reply(
 
     let mut group_timeslice = 0;
     let mut mig_response_uuid = None;
-    let status = if command == BINAPI_GET_LICENSABLE_FEATURES {
+    let status = if matches!(
+        command,
+        BINAPI_GET_LICENSABLE_FEATURES | BINAPI_GET_DISPLAY_ACTIVE
+    ) {
         match root_client
             .as_ref()
             .filter(|root| root.handle == word(header, 0))
         {
             None => NV_ERR_INVALID_CLIENT,
             Some(root) if !root.has_binary_api(word(header, 4)) => NV_ERR_INVALID_OBJECT_HANDLE,
+            // The headless model has no display engine to query.
+            Some(_) if command == BINAPI_GET_DISPLAY_ACTIVE => NV_ERR_NOT_SUPPORTED,
             Some(_) => NV_OK,
         }
     } else if command == DEVICE_DISABLE_PERF_CUDA_LIMIT {
