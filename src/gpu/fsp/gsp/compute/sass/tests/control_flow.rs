@@ -21,7 +21,7 @@ pub(super) fn execute(code: &[(u64, u64)], threads: u32, setup: impl FnOnce(&mut
     }
     memory.write(program, &bytes).unwrap();
 
-    let mut grid = Grid::new(program, Vec::new(), 1, threads, 32).unwrap();
+    let mut grid = Grid::new(program, Vec::new(), [1; 3], [threads, 1, 1], 32).unwrap();
     setup(&mut grid);
     let mut budget = code.len() * threads as usize;
     assert!(grid.step(&memory, &mut budget).unwrap());

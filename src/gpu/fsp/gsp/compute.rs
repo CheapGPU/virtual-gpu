@@ -17,7 +17,6 @@ pub(super) const QMD_BYTES: usize = 384;
 const GRID_NULL: u64 = 1;
 const GRID_CTA: u64 = 2;
 const GRID_GPC_CGA: u64 = 3;
-const MAX_CTA_THREADS: u32 = 1024;
 const MAX_DEPENDENT_GRIDS: usize = 32;
 // Eight-rank R620 NCCL initialization retains more than 32 independent
 // QMDs on one channel. This queue has a separate bound from chain depth.
@@ -235,16 +234,18 @@ impl Qmd {
         let layout = self.layout;
         let (program_address, program_width, program_shift) = layout.program;
         let program = self.bits(program_address, program_width) << program_shift;
-        let blocks = self.bits(layout.grid_dimensions, 32) as u32;
-        let threads = self.bits(layout.thread_dimensions, 16) as u32;
+        let grid = [
+            self.bits(layout.grid_dimensions, 32) as u32,
+            self.bits(layout.grid_dimensions + 32, 16) as u32,
+            self.bits(layout.grid_dimensions + 64, 16) as u32,
+        ];
+        let block = [
+            self.bits(layout.thread_dimensions, 16) as u32,
+            self.bits(layout.thread_dimensions + 16, 16) as u32,
+            self.bits(layout.thread_dimensions + 32, layout.thread_depth_bits) as u32,
+        ];
         if self.bits(layout.sass_version, 8) != u64::from(memory.sass_version)
             || !program.is_multiple_of(16)
-            || self.bits(layout.grid_dimensions + 32, 16) != 1
-            || self.bits(layout.grid_dimensions + 64, 16) != 1
-            || self.bits(layout.thread_dimensions + 16, 16) != 1
-            || self.bits(layout.thread_dimensions + 32, layout.thread_depth_bits) != 1
-            || blocks == 0
-            || !(1..=MAX_CTA_THREADS).contains(&threads)
         {
             return Err(invalid("Unsupported QMD grid"));
         }
@@ -258,7 +259,7 @@ impl Qmd {
         memory.read(address, &mut constants)?;
         let (shared_start, shared_width, shared_shift) = layout.shared_memory;
         let shared = (self.bits(shared_start, shared_width) as usize) << shared_shift;
-        sass::Grid::new(program, constants, blocks, threads, shared)
+        sass::Grid::new(program, constants, grid, block, shared)
     }
 }
 
