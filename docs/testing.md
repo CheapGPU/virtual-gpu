@@ -37,10 +37,10 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gh100 --driver-bran
 The emulator provides one compute-only GPU instance with one compute instance
 using its available execution resources. The guest checks that CUDA enumerates
 the same MIG UUID as `nvidia-smi`, runs vector addition and device copies, then
-removes the instances and checks whole-device CUDA again. The Workstation guest
-also checks that the display is inactive. The stock-driver CI jobs record this
-result for each applicable model and driver. Use `mig: 'true'` to run the same
-check from the GitHub Action.
+removes the instances and checks whole-device CUDA again. The Workstation
+fixture runs headless with no emulated display engine. The stock-driver CI jobs
+record the result for each applicable model and driver. Use `mig: 'true'` to run
+the same check from the GitHub Action.
 
 ### Check Rust coverage before pushing
 

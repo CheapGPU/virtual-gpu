@@ -50,10 +50,6 @@ def disable_mig():
 
 def main(model):
     cuda_test = Path(__file__).with_name("nvidia-cuda-guest.py")
-    if model == "rtx-pro-6000-workstation":
-        display = nvidia_smi("-i", "0", "--query-gpu=display_active", "--format=csv,noheader").strip()
-        if display != "Disabled":
-            raise RuntimeError(f"Expected an inactive display on the MIG Workstation, got {display!r}")
     require_mode("Disabled")
     nvidia_smi("-i", "0", "-mig", "1")
     with ExitStack() as cleanup:
