@@ -104,6 +104,9 @@ write_domain() {
     function=${slot_and_function#*.}
     if [ "$scenario" = cuda ]; then
         memory=1024
+        # CUDA samples built on Ubuntu 26.04 require x86-64-v3. Expose the
+        # CPU features implemented by QEMU's software emulator in this VM.
+        cpu="<cpu mode='maximum'/>"
         boot="<boot dev='hd'/>"
         storage="
     <disk type='file' device='disk'>
@@ -120,6 +123,7 @@ write_domain() {
     <interface type='user'><model type='virtio'/></interface>"
     else
         memory=384
+        cpu=
         boot="
     <kernel>$scratch/vmlinuz</kernel>
     <initrd>$scratch/initrd</initrd>
@@ -131,6 +135,7 @@ write_domain() {
   <name>$guest_domain</name>
   <memory unit='MiB'>$memory</memory>
   <vcpu>1</vcpu>
+  $cpu
   <os>
     <type arch='x86_64' machine='q35'>hvm</type>
     $boot
