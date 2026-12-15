@@ -1,0 +1,85 @@
+/* SPDX-License-Identifier: MIT */
+
+use super::*;
+
+fn with_memory(test: impl FnOnce(&Memory<'_>)) {
+    let model = Model::H100_SXM;
+    let framebuffer =
+        File::from(memfd_create("gpu-float-conversion", MemfdFlags::CLOEXEC).unwrap());
+    let bar = Bar2::new(framebuffer, model);
+    let dma = DmaMappings::default();
+    let memory = Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+    test(&memory);
+}
+
+#[test]
+fn packed_half_conversion_preserves_rounding_and_signed_zero() {
+    with_memory(|memory| {
+        let pack = Instruction::decode(0x0000_0005_0408_723e, 0xff).unwrap();
+        // HADD2.F32 widens the low half of R8 into R10.
+        let widen = Instruction::decode(0x2000_0008_ff0a_7230, 0x4100).unwrap();
+        let mut writes = StagedWrites::default();
+        for (inputs, packed, expanded) in [
+            // The midpoints around 1 + 2^-10 round to the even half on each side.
+            ([0x3f80_3000, 0x3f80_1000], 0x3c02_3c00, 0x3f80_0000),
+            ([0x3f80_1000, 0x3f80_3000], 0x3c00_3c02, 0x3f80_4000),
+            // Negative zero and the smallest positive half subnormal.
+            ([0x4000_0000, 0x8000_0000], 0x4000_8000, 0x8000_0000),
+            ([0x8000_0000, 0x3380_0000], 0x8000_0001, 0x3380_0000),
+            // Halfway between zero and the first subnormal, with both signs.
+            ([0xb300_0000, 0x3300_0000], 0x8000_0000, 0),
+        ] {
+            let mut lane = Lane::default();
+            lane.registers[4..6].copy_from_slice(&inputs);
+            lane.registers[10] = u32::MAX;
+            lane.execute_for_test(&pack, memory, &mut writes).unwrap();
+            assert_eq!(lane.registers[8], packed, "pack {inputs:08x?}");
+            lane.execute_for_test(&widen, memory, &mut writes).unwrap();
+            assert_eq!(lane.registers[10], expanded, "widen {packed:08x}");
+        }
+    });
+}
+
+#[test]
+fn integer_conversion_rounds_up_from_general_and_uniform_registers() {
+    let unsigned = [
+        (0x00ff_ffffu32, 0x4b7f_ffffu32), // 2^24 - 1 is exact.
+        (0x0100_0000, 0x4b80_0000),       // 2^24 is exact.
+        (0x0100_0001, 0x4b80_0001),       // 2^24 + 1 rounds up to 2^24 + 2.
+        (0x0100_0002, 0x4b80_0001),       // 2^24 + 2 is exact.
+        (u32::MAX, 0x4f80_0000),          // Rounds up to 2^32.
+    ];
+    let signed = [
+        (0x0100_0001u32, 0x4b80_0001u32), // 2^24 + 1 rounds up to 2^24 + 2.
+        (0xfeff_ffff, 0xcb80_0000),       // -(2^24 + 1) rounds up to -2^24.
+        (0xfeff_fffd, 0xcb80_0001),       // -(2^24 + 3) rounds up to -(2^24 + 2).
+        (0x8000_0000, 0xcf00_0000),       // i32::MIN is exact.
+        (0x7fff_ffff, 0x4f00_0000),       // i32::MAX rounds up to 2^31.
+        (u32::MAX, 0xbf80_0000),          // The same input bits represent -1.
+    ];
+
+    with_memory(|memory| {
+        let mut writes = StagedWrites::default();
+        for (cases, register_mode, uniform_mode) in [
+            (&unsigned[..], 0x0020_9000, 0x0820_9000),
+            (&signed[..], 0x0020_9400, 0x0820_9400),
+        ] {
+            let register = Instruction::decode(0x0000_0004_0008_7306, register_mode).unwrap();
+            let uniform = Instruction::decode(0x0000_0004_0008_7d06, uniform_mode).unwrap();
+            for &(input, expected) in cases {
+                // Keep a distinct value in the other bank so using it will fail.
+                for (is_uniform, instruction) in [(false, &register), (true, &uniform)] {
+                    let mut lane = Lane::default();
+                    lane.registers[4] = if is_uniform { 7 } else { input };
+                    lane.uniform[4] = if is_uniform { input } else { 7 };
+                    lane.execute_for_test(instruction, memory, &mut writes)
+                        .unwrap();
+                    assert_eq!(
+                        lane.registers[8], expected,
+                        "input {input:08x}, mode {register_mode:08x}, uniform {is_uniform}"
+                    );
+                }
+            }
+        }
+    });
+}
