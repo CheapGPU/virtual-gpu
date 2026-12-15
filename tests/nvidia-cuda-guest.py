@@ -352,8 +352,11 @@ def check_peer_access(call, ptx, shared_ptx, model):
     print(f"{marker}_CUDA_PEER_READY")
 
 
-def main(model):
-    peer_devices = {"hgx-h100": "gh100", "hgx-b200": "gb100", "hgx-b300": "gb102"}
+def main(model, expected_count):
+    peer_devices = {
+        "hgx-h100": "gh100", "hgx-b200": "gb100", "hgx-b300": "gb102",
+        "gr100-nvlink": "gr100",
+    }
     peer_test = model in peer_devices
     board, capability = CUDA_MODELS[peer_devices.get(model, model)]
     arch = "%d%d" % capability
@@ -370,7 +373,6 @@ def main(model):
     call("cuInit", 0)
     count = c.c_int()
     call("cuDeviceGetCount", c.byref(count))
-    expected_count = 8 if peer_test else 1
     if count.value != expected_count:
         raise RuntimeError(f"Expected {expected_count} CUDA devices, got {count.value}")
     if peer_test:
@@ -397,4 +399,4 @@ def main(model):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(sys.argv[1], int(sys.argv[2]) if len(sys.argv) == 3 else 1)

@@ -36,6 +36,10 @@ pub(super) const GET_LINK_AND_CLOCK_INFO: u32 = 0x2080_0a93;
 const GET_POWER_STATE: u32 = 0x2080_300e;
 const GET_NVLE_LIDS: u32 = 0x2080_308d;
 const REPLAY_SUPPRESSED_ERRORS: u32 = 0x2080_0b01;
+// R620 ctrl2080internal.h, NV2080_CTRL_INTERNAL_BIF_NVLINK_STATE.
+const SET_TRAFFIC_LINKS: u32 = 0x2080_0b23;
+const GET_TRAFFIC_LINKS: u32 = 0x2080_0b24;
+const TRAFFIC_LINKS_SIZE: usize = 32;
 
 const LINKS_PER_IOCTRL: usize = 6;
 const IOCTRL_COUNT: usize = GPU_LINKS / LINKS_PER_IOCTRL;
@@ -80,6 +84,7 @@ impl LinkState {
 
 pub(super) fn size(command: u32, r620: bool) -> Option<usize> {
     match command {
+        GET_TRAFFIC_LINKS | SET_TRAFFIC_LINKS if r620 => Some(TRAFFIC_LINKS_SIZE),
         GET_MODULE_INFO | GET_POWER_STATE | ENABLE_NVLINK_PEER => Some(8),
         ALI_ENABLED => Some(1),
         GET_PORT_EVENTS if r620 => Some(R620_PORT_EVENTS_SIZE),
@@ -131,6 +136,14 @@ pub(super) fn status(
         return NV_ERR_NOT_SUPPORTED;
     };
     match command {
+        SET_TRAFFIC_LINKS
+            if request[0] > 1
+                || request[8] > R620_LINK_MASK_WORDS
+                || double_word(request, 16) & !u64::from(GPU_LINK_MASK) != 0
+                || double_word(request, 24) != 0 =>
+        {
+            NV_ERR_INVALID_ARGUMENT
+        }
         GET_NVLE_LIDS if gpu.nvle_lids().is_none() => super::NV_ERR_INVALID_STATE,
         GET_HSHUB_IDS_FOR_LINKS if word(request, 0) == 0 => NV_WARN_NOTHING_TO_DO,
         GET_HSHUB_IDS_FOR_LINKS if word(request, 0) & !GPU_LINK_MASK != 0 => {
@@ -229,6 +242,17 @@ pub(super) fn encode(
     state: &mut LinkState,
 ) {
     match command {
+        GET_TRAFFIC_LINKS => {
+            response[8] = R620_LINK_MASK_WORDS;
+            if let Some(links) = gpu.traffic_links() {
+                response[0] = 1;
+                put_word(response, 16, links);
+            }
+        }
+        SET_TRAFFIC_LINKS => {
+            gpu.set_traffic_links((request[0] != 0).then(|| word(request, 16)));
+            response.copy_from_slice(request);
+        }
         GET_NVLE_LIDS => {
             let (clid, alid) = gpu.nvle_lids().unwrap();
             put_word(response, 0, word(request, 0));

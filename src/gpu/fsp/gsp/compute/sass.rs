@@ -1190,6 +1190,14 @@ impl ScalarOperand {
             Self::Register(register) => registers[usize::from(register)],
         }
     }
+
+    fn wide_value(self, registers: &[u32], signed: bool) -> io::Result<u64> {
+        match self {
+            Self::Register(reg) => pair(registers, reg),
+            Self::Immediate(value) if signed => Ok(i64::from(value as i32) as u64),
+            Self::Immediate(value) => Ok(u64::from(value)),
+        }
+    }
 }
 
 impl Lane {
@@ -1255,6 +1263,10 @@ impl Lane {
             }
             Instruction::ReadUniformBlockId { dst, axis } => {
                 uniform[usize::from(dst)] = inputs.block_coordinates[usize::from(axis)];
+            }
+            Instruction::MovePair(dst, src) => {
+                let value = pair(registers, src)?;
+                set_pair(registers, dst, value)?;
             }
             Instruction::Move(dst, src) => {
                 registers[usize::from(dst)] = registers[usize::from(src)]
@@ -1356,9 +1368,28 @@ impl Lane {
                 registers[usize::from(dst)] = value as u32;
                 predicates[carry_out] = value >> 32 != 0;
             }
-            Instruction::AddWideUniform { dst, left, right } => {
-                let value = pair(registers, left)?.wrapping_add(pair(uniform, right)?);
-                set_pair(registers, dst, value)?;
+            Instruction::AddWide {
+                dst,
+                left,
+                right,
+                uniform_right,
+                negate_left,
+                negate_right,
+            } => {
+                let left = pair(registers, left)?;
+                let right =
+                    right.wide_value(if uniform_right { uniform } else { registers }, true)?;
+                let left = if negate_left {
+                    left.wrapping_neg()
+                } else {
+                    left
+                };
+                let right = if negate_right {
+                    right.wrapping_neg()
+                } else {
+                    right
+                };
+                set_pair(registers, dst, left.wrapping_add(right))?;
             }
             Instruction::SubtractUniformPair {
                 dst,
@@ -1630,21 +1661,42 @@ impl Lane {
                 combine,
                 input,
                 extended,
+                wide,
             } => {
-                let (left, predicates) = if both_uniform {
-                    (uniform[usize::from(left)], &mut *uniform_predicates)
+                let order = if wide {
+                    let left = pair(registers, left)?;
+                    let right = match source {
+                        OperandSource::Register => ScalarOperand::Register(right as u8),
+                        OperandSource::Immediate => ScalarOperand::Immediate(right),
+                        OperandSource::Uniform => unreachable!(),
+                    }
+                    .wide_value(registers, signed)?;
+                    if signed {
+                        (left as i64).cmp(&(right as i64))
+                    } else {
+                        left.cmp(&right)
+                    }
                 } else {
-                    (registers[usize::from(left)], &mut *predicates)
+                    let left = if both_uniform {
+                        uniform[usize::from(left)]
+                    } else {
+                        registers[usize::from(left)]
+                    };
+                    let right = match source {
+                        OperandSource::Immediate => right,
+                        OperandSource::Register => registers[right as usize],
+                        OperandSource::Uniform => uniform[right as usize],
+                    };
+                    if signed {
+                        (left as i32).cmp(&(right as i32))
+                    } else {
+                        left.cmp(&right)
+                    }
                 };
-                let right = match source {
-                    OperandSource::Immediate => right,
-                    OperandSource::Register => registers[right as usize],
-                    OperandSource::Uniform => uniform[right as usize],
-                };
-                let order = if signed {
-                    (left as i32).cmp(&(right as i32))
+                let predicates = if both_uniform {
+                    &mut *uniform_predicates
                 } else {
-                    left.cmp(&right)
+                    &mut *predicates
                 };
                 let predicate =
                     |encoded: u8| predicates[usize::from(encoded & 7)] ^ (encoded & 8 != 0);
@@ -1753,6 +1805,35 @@ impl Lane {
                 } else {
                     right.value(registers)
                 };
+            }
+            Instruction::SelectPair {
+                dst,
+                left,
+                right,
+                condition,
+            } => {
+                let source = if predicate_value(predicates, condition) {
+                    left
+                } else {
+                    right
+                };
+                let value = pair(registers, source)?;
+                set_pair(registers, dst, value)?;
+            }
+            Instruction::SignedPairMinMax {
+                dst,
+                left,
+                right,
+                selector,
+            } => {
+                let left = pair(registers, left)? as i64;
+                let right = pair(registers, right)? as i64;
+                let value = if predicate_value(predicates, selector) {
+                    left.min(right)
+                } else {
+                    left.max(right)
+                };
+                set_pair(registers, dst, value as u64)?;
             }
             Instruction::IntegerMinMax {
                 dst,

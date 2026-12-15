@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use super::*;
 use crate::fabric::inband::{PROBE_RESPONSE_SIZE, PROBE_RETRY_DELAY};
-use crate::fabric::{GpuEndpoint, Hgx, HgxFabric, GPU_COUNT, GPU_LINKS, QM3_PORTS};
+use crate::fabric::{GpuEndpoint, Hgx, HgxFabric, GPU_LINKS};
 use crate::gpu::Model;
 
 const SWITCHES: usize = 2;
@@ -23,7 +23,9 @@ const GPU_PROBE_RESPONSE: u16 = 0x13;
 const GPU_UNICAST_REMAP: u16 = 0x14;
 const GPU_GENERAL_INFO: u16 = 0x18;
 const GPU_PORT_ENTRIES: u16 = 0x19;
-const GB100_ARCH: u32 = 0x1a0; // NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_GB100.
+// NVIDIA 620.70.06 ctrl2080mc.h architecture identifiers.
+const GB100_ARCH: u32 = 0x1a0;
+const GR100_ARCH: u32 = 0x1c0;
 const ALID_MASK: u32 = 0x000f_ffff;
 const GPU_GUID_BASE: u64 = 0x0200_0000_0000_0200;
 
@@ -85,7 +87,9 @@ impl ManagementPort {
             Self::Qm3 { subnet, index } => {
                 let mut subnet = subnet.lock().unwrap();
                 subnet.hosts[*index] = Port::management_host(*index as u8);
-                subnet.switches[*index] = ManagementSwitch::qm3(*index as u8);
+                let position = *index as u8;
+                subnet.switches[*index] =
+                    ManagementSwitch::qm3(position, subnet.board.layout.switch_port_mask(position));
             }
         }
     }
@@ -94,19 +98,25 @@ impl ManagementPort {
 pub(crate) struct Qm3Subnet {
     hosts: [Port; SWITCHES],
     switches: [ManagementSwitch; SWITCHES],
-    gpus: [GpuNode; GPU_COUNT],
+    gpus: Vec<GpuNode>,
     board: Arc<HgxFabric>,
     manager: Option<usize>,
 }
 
 impl Qm3Subnet {
     pub(crate) fn new(board: Arc<HgxFabric>) -> Self {
+        let layout = board.layout;
         Self {
-            gpus: std::array::from_fn(|index| GpuNode::new(index, board.layout.gpu_model())),
+            gpus: (0..board.layout.gpu_count())
+                .map(|index| GpuNode::new(index, board.layout.gpu_model()))
+                .collect(),
             board,
             manager: None,
             hosts: std::array::from_fn(|index| Port::management_host(index as u8)),
-            switches: std::array::from_fn(|index| ManagementSwitch::qm3(index as u8)),
+            switches: std::array::from_fn(|index| {
+                let position = index as u8;
+                ManagementSwitch::qm3(position, layout.switch_port_mask(position))
+            }),
         }
     }
 }
@@ -119,18 +129,22 @@ enum Target {
 }
 
 impl Target {
-    fn peer(self, port: u8) -> Option<(Self, u8)> {
+    fn peer(self, port: u8, layout: Hgx) -> Option<(Self, u8)> {
         match (self, port) {
             (Self::Cx7(index), 1) => Some((Self::Switch(index), CX7_LINK)),
             (Self::Switch(index), CX7_LINK) => Some((Self::Cx7(index), 1)),
             (Self::Switch(index), SWITCH_LINK) => Some((Self::Switch(1 - index), SWITCH_LINK)),
             (Self::Switch(index), port @ 1..=72) => {
-                QM3_PORTS.iter().enumerate().find_map(|(module, ports)| {
-                    ports
-                        .iter()
-                        .position(|&link| link == (index as u8, port))
-                        .map(|link| (Self::Gpu(module), link as u8 + 1))
-                })
+                layout
+                    .ports()
+                    .iter()
+                    .enumerate()
+                    .find_map(|(module, ports)| {
+                        ports
+                            .iter()
+                            .position(|&link| link == (index as u8, port))
+                            .map(|link| (Self::Gpu(module), link as u8 + 1))
+                    })
             }
             _ => None,
         }
@@ -146,7 +160,7 @@ impl Qm3Subnet {
         if self.manager != Some(root) || self.hosts[root].lid == 0 {
             return Ok(());
         }
-        for index in 0..GPU_COUNT {
+        for index in 0..self.gpus.len() {
             let endpoint = self.board.gpu(index);
             let Some(inband) = endpoint.pending_probe() else {
                 continue;
@@ -167,7 +181,7 @@ impl Qm3Subnet {
             if !receive(lid, &packet)? {
                 break;
             }
-            log::debug!("CX7 delivered Blackwell fabric probe from PLID {lid:#06x}");
+            log::debug!("CX7 delivered NVLink fabric probe from PLID {lid:#06x}");
             gpu.sent_probe = Some((request_id, now + PROBE_RETRY_DELAY));
         }
         Ok(())
@@ -178,7 +192,7 @@ impl Qm3Subnet {
         self.gpus[gpu]
             .ports
             .iter()
-            .zip(QM3_PORTS[gpu])
+            .zip(self.board.layout.ports()[gpu])
             .enumerate()
             .find_map(|(index, (port, (switch, _)))| {
                 let switch = usize::from(switch);
@@ -216,7 +230,7 @@ impl Qm3Subnet {
         for _ in 0..SWITCHES {
             let switch = &self.switches[index];
             let port = *switch.lft.get(usize::from(lid))?;
-            let (target, ingress) = Target::Switch(index).peer(port)?;
+            let (target, ingress) = Target::Switch(index).peer(port, self.board.layout)?;
             match target {
                 Target::Switch(next) => index = next,
                 Target::Gpu(module) => {
@@ -250,7 +264,7 @@ impl Qm3Subnet {
             if hop != 1 && !matches!(target, Target::Switch(_)) {
                 return None;
             }
-            (target, ingress) = target.peer(packet[128 + hop])?;
+            (target, ingress) = target.peer(packet[128 + hop], self.board.layout)?;
             return_path[hop] = ingress;
         }
         let result = match target {
@@ -262,6 +276,7 @@ impl Qm3Subnet {
                     Hgx::H100 => unreachable!("HGX H100 has no QM3 subnet"),
                     Hgx::B200 => b"VIRTUALGPU-B200",
                     Hgx::B300 => b"VIRTUALGPU-B300",
+                    Hgx::Gr100 => b"VIRTUALGPU-R100",
                 };
                 Ok(chassis_info(serial))
             }
@@ -318,8 +333,15 @@ impl GpuNode {
         })
     }
 
+    fn architecture(&self) -> u32 {
+        match self.model {
+            Model::Gr100 => GR100_ARCH,
+            _ => GB100_ARCH,
+        }
+    }
+
     fn probe_mad(&self, request_id: u64, inband: &[u8], pkey: u16) -> [u8; MAD_SIZE] {
-        // The Blackwell NVLink management class carries the probe in a MAD.
+        // The NVLink management class carries the probe in a MAD.
         // The integer fields in the MAD are in network byte order.
         let mut packet = [0; MAD_SIZE];
         packet[..4].copy_from_slice(&[1, NVLINK_MGMT_CLASS, 1, 2]);
@@ -334,7 +356,7 @@ impl GpuNode {
             .copy_from_slice(&u64::from_le_bytes(inband[..8].try_into().unwrap()).to_be_bytes());
         payload[0x28..0x38].copy_from_slice(&inband[9..25]);
         payload[0x38] = self.module;
-        payload[0x3c..0x40].copy_from_slice(&GB100_ARCH.to_be_bytes());
+        payload[0x3c..0x40].copy_from_slice(&self.architecture().to_be_bytes());
         payload[0x40..0x44]
             .copy_from_slice(&u32::from_le_bytes(inband[41..45].try_into().unwrap()).to_be_bytes());
         for (new, old) in [(0x44, 25), (0x4c, 33)] {
@@ -409,7 +431,7 @@ impl GpuNode {
         }
         let accepted = endpoint.receive_managed_probe(request_id, status, &body, lids);
         log::debug!(
-            "GB100 module {} probe response {request_id:#x}: status {status:#x}, LIDs {lids:?}, accepted {accepted}",
+            "GPU module {} probe response {request_id:#x}: status {status:#x}, LIDs {lids:?}, accepted {accepted}",
             self.module,
         );
         accepted
@@ -419,7 +441,7 @@ impl GpuNode {
         response[0x18..0x1c].copy_from_slice(&1u32.to_be_bytes()); // Protocol version 1.12.
         response[0x1c..0x20].copy_from_slice(&12u32.to_be_bytes());
         response[0x24..0x2c].copy_from_slice(&self.guid.to_be_bytes());
-        response[0x34..0x38].copy_from_slice(&GB100_ARCH.to_be_bytes());
+        response[0x34..0x38].copy_from_slice(&self.architecture().to_be_bytes());
         response[0x38..0x3c].copy_from_slice(&0x1f0u32.to_be_bytes()); // Architecture mask.
         let mask = |state| {
             self.ports
@@ -549,7 +571,7 @@ impl GpuNode {
             }
             self.anycast_lids = entries;
             log::debug!(
-                "GB100 node {:#018x} assigned AnycastLID entries {entries:#x?}",
+                "GPU node {:#018x} assigned AnycastLID entries {entries:#x?}",
                 self.guid
             );
         }
@@ -593,6 +615,22 @@ mod tests {
         assert_ne!(first[84..92], second[84..92]);
         assert_eq!(first[193..195], [CX7_LINK, 3]);
         assert_eq!(second[193..196], [CX7_LINK, SWITCH_LINK, 1]);
+    }
+
+    #[test]
+    fn rubin_subnet_exposes_only_cabled_gpu_ports() {
+        let board = Arc::new(HgxFabric::new(Hgx::Gr100));
+        let mut subnet = Qm3Subnet::new(board);
+        for (port, expected) in [(3, 0x42), (9, 0x42), (70, 0x41)] {
+            let reply = subnet.smp(0, &request(&[1], PORT_INFO, port)).unwrap();
+            assert_eq!(reply[64 + 32], expected);
+        }
+        let gpu0 = subnet.smp(0, &request(&[1, 3], NODE_INFO, 0)).unwrap();
+        let gpu1 = subnet.smp(0, &request(&[1, 9], NODE_INFO, 0)).unwrap();
+        assert_ne!(&gpu0[76..84], &gpu1[76..84]);
+        assert_eq!(half(&gpu0, 64 + 30), 0x3041);
+        assert_eq!(half(&gpu1, 64 + 30), 0x3041);
+        assert!(subnet.smp(0, &request(&[1, 70], NODE_INFO, 0)).is_none());
     }
 
     #[test]

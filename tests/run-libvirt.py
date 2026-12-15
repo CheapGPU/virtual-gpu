@@ -15,24 +15,33 @@ import tempfile
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import NamedTuple
+
+
+class FabricScenario(NamedTuple):
+    gpus: int
+    switches: int
+    memory: str
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 UBUNTU_ARCHIVE = "https://azure.archive.ubuntu.com/ubuntu"
-HGX_MODELS = {
-    "hgx-h100": (12, "6144M"),
-    "hgx-b200": (10, "8192M"),
-    "hgx-b300": (10, "8192M"),
+FABRIC_MODELS = {
+    "hgx-h100": FabricScenario(8, 4, "6144M"),
+    "hgx-b200": FabricScenario(8, 2, "8192M"),
+    "hgx-b300": FabricScenario(8, 2, "8192M"),
+    # Two GR100 GSPs boot in one guest while Fabric Manager and NVLSM run.
+    "gr100-nvlink": FabricScenario(2, 2, "4096M"),
 }
 STANDALONE_GPU_MODELS = (
     "gb202", "gb100", "gb102", "gh100", "h100-pcie", "h200-sxm", "gr100",
     "rtx-pro-6000-server", "rtx-pro-6000-workstation",
 )
-DRIVER_MODELS = (*STANDALONE_GPU_MODELS, "ls10", *HGX_MODELS, "cx7-bridge")
+DRIVER_MODELS = (*STANDALONE_GPU_MODELS, "ls10", *FABRIC_MODELS, "cx7-bridge")
 UPSTREAM_CUDA_TEST_MODELS = {
     "deviceQuery": STANDALONE_GPU_MODELS,
     "vectorAdd": STANDALONE_GPU_MODELS,
-    "all_reduce_perf": HGX_MODELS,
+    "all_reduce_perf": ("hgx-h100", "hgx-b200", "hgx-b300"),
 }
 GB202_GUEST_UPTIME = re.compile(
     r"GB202_GUEST_UPTIME (packages-start|driver-start|cuda-start|cuda-end) (\d{1,9}\.\d{2})"
@@ -133,7 +142,7 @@ def qemu_timeout_seconds(*, driver, nested_cuda, extended_nccl, compatibility_su
 
 def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_cuda_tests=(),
         cuda_compatibility_suite=None, *, driver_branch="620", output=None):
-    hgx = HGX_MODELS.get(model)
+    fabric = FABRIC_MODELS.get(model)
     nested_cuda = not driver and model == "gb202"
     nvidia_packages = ("nvidia-packages-guest.sh",)
     driver_and_cuda = (*nvidia_packages, "nvidia-cuda-guest.py")
@@ -154,19 +163,19 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
     # Hosted four- and eight-rank runs reached the 10-minute deadline during
     # communicator initialization. Allow ten more minutes for NCCL and leave
     # the existing time for VM setup and shutdown (#56).
-    extended_nccl = hgx is not None and nccl_ranks > 2
+    extended_nccl = fabric is not None and nccl_ranks > 2
     timeout_seconds = qemu_timeout_seconds(
         driver=driver,
         nested_cuda=nested_cuda,
         extended_nccl=extended_nccl,
         compatibility_suite=cuda_compatibility_suite is not None,
     )
-    if hgx is not None:
+    if fabric is not None:
         extra_files = (*driver_and_cuda, "nccl-packages.sh", "nvidia-nccl-guest.py", "install-nvlsm-guest.sh")
         nccl_seconds = 1200 if extended_nccl else 600
         prepare_disks(
             work, image, "nvidia-fabric-guest.sh",
-            [model, str(nccl_ranks), str(nccl_seconds), *upstream_arguments], extra_files,
+            [model, str(fabric.gpus), str(nccl_ranks), str(nccl_seconds), *upstream_arguments], extra_files,
             seed_files, driver_branch=driver_branch,
         )
     elif model == "cx7-bridge":
@@ -187,15 +196,15 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         prepare_disks(work, image, "libvirt-guest.sh",
                       [*identity, "gb202" if nested_cuda else "generic"], seed_files=seed_files)
 
-    # HGX boots eight separate GSP instances in the guest.
-    memory = hgx[1] if hgx else "2048M"
+    # Each GPU in a fabric guest boots a separate GSP instance.
+    memory = fabric.memory if fabric else "2048M"
     if nested_cuda:
         # Leave RAM for the supplier kernel and libvirt while VFIO pins the inner VM's RAM.
         memory = "3072M"
-    cpus = "4" if hgx else "2"
-    # Use wider Linux memset stores when the HGX driver fills GPU page tables
+    cpus = "4" if fabric else "2"
+    # Use wider Linux memset stores when the fabric guest fills GPU page tables
     # through trapped BAR writes. AMD Linux also derives FSRS from FSRM.
-    cpu = "host,fsrm=off,fsrs=off" if hgx else "host"
+    cpu = "host,fsrm=off,fsrs=off" if fabric else "host"
     system_disk = ["-drive", "if=virtio,format=qcow2,file=guest.qcow2"]
     if nested_cuda:
         # SeaBIOS can pick the read-only inner image instead of the supplier disk.
@@ -233,9 +242,9 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         ]
 
     with contextlib.ExitStack() as stack:
-        count = hgx[0] if hgx else 1 if driver else 2
+        count = fabric.gpus + fabric.switches if fabric else 1 if driver else 2
         sockets = [f"card{i}.sock" for i in range(1, count + 1)]
-        if hgx:
+        if fabric:
             device_console = work / "nvlink-copy.log"
             device_stderr = stack.enter_context(device_console.open("w"))
             env = dict(os.environ)
@@ -250,12 +259,12 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
                 stderr=device_stderr, env=env,
             )
         for i, socket in enumerate(sockets, 1):
-            if not hgx:
+            if not fabric:
                 args = [socket, *identity] if model == "pci" else [f"--{model}", socket]
                 start_device(stack, work, gpu_binary, [socket], args, stderr=output, stdout=output)
             bus = f"root{i}"
             qemu += ["-device", f"pcie-root-port,id={bus},chassis={i},slot={i}"]
-            if i == 2 and not driver and not hgx:
+            if i == 2 and not driver and not fabric:
                 # Conventional PCI aliases the card and NIC into the same group.
                 qemu += ["-device", f"pcie-pci-bridge,bus={bus},id=shared"]
                 bus = "shared"
@@ -279,12 +288,12 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
                 if serial.wait():
                     raise subprocess.CalledProcessError(serial.returncode, serial.args)
         finally:
-            if hgx:
+            if fabric:
                 device_transcript = device_console.read_text(errors="replace")
                 print(device_transcript, end="", flush=True)
         transcript = console.read_text(errors="replace")
         check_guest_result(transcript, nested_cuda=nested_cuda)
-        if hgx:
+        if fabric:
             guest_copies = re.findall(
                 r"\bCUDA_PEER_COPY_VERIFIED_BYTES=(\d+)$", transcript, re.MULTILINE,
             )
@@ -407,7 +416,7 @@ def report_failure(console, args, error):
     ]
     if args.model != "pci":
         details.append(f"- NVIDIA driver R{args.driver_branch}")
-    if args.model in HGX_MODELS:
+    if args.model in FABRIC_MODELS:
         details.append(f"- NCCL ranks {args.nccl_ranks or 2}")
     if args.upstream_cuda_test:
         names = ", ".join(f"`{test.name}`" for test in args.upstream_cuda_test)
@@ -561,7 +570,7 @@ def main():
                         help="stock NVIDIA driver branch (default: 620)")
     parser.add_argument(
         "--nccl-ranks", type=int, choices=(2, 4, 8),
-        help="NCCL ranks for an HGX guest (default: 2)",
+        help="NCCL ranks for a fabric guest (default: 2)",
     )
     parser.add_argument("--upstream-cuda-test", type=pathlib.Path, action="append", default=[],
                         help="path to a built deviceQuery, vectorAdd, or all_reduce_perf (repeatable)")
@@ -578,10 +587,14 @@ def main():
         parser.error("the driver profile requires a stock-driver device model")
     if not driver and args.model not in ("gb202", "pci"):
         parser.error(f"the {args.model} model supports the driver profile")
-    if args.driver_branch == "580" and args.model in ("gr100", "pci"):
+    if args.driver_branch == "580" and args.model in ("gr100", "gr100-nvlink", "pci"):
         parser.error("R580 requires an NVIDIA device or fabric test supported on that branch")
-    if args.nccl_ranks is not None and args.model not in HGX_MODELS:
-        parser.error("--nccl-ranks requires an HGX model")
+    if args.nccl_ranks is not None:
+        fabric = FABRIC_MODELS.get(args.model)
+        if fabric is None:
+            parser.error("--nccl-ranks requires a fabric model")
+        if args.nccl_ranks > fabric.gpus:
+            parser.error(f"the {args.model} model supports at most {fabric.gpus} NCCL ranks")
     if args.model != "pci" and any((args.vendor, args.device, args.class_code)):
         parser.error(f"the {args.model} model supplies its own PCI identity")
     upstream_cuda_tests = args.upstream_cuda_test

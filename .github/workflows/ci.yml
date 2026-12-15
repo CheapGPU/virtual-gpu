@@ -142,6 +142,7 @@ jobs:
           - model: rtx-pro-6000-server
           - model: rtx-pro-6000-workstation
           - model: gr100
+          - model: gr100-nvlink
           - model: ls10
             coverage_source: src/nvswitch.rs
             coverage_line_minimum: 65 # R580 and R620 each measured 71.89%.
@@ -164,9 +165,11 @@ jobs:
           - model: hgx-b300
             nccl_ranks: '8'
         exclude:
-          # The Rubin GR100 fixture uses R620.
+          # The Rubin GR100 fixtures use R620.
           - driver_branch: '580'
             target: { model: gr100 }
+          - driver_branch: '580'
+            target: { model: gr100-nvlink }
     # Allow 50 minutes for the direct guest and 10 for runner setup and reports.
     # Keep the existing GB202 budget while comparing the parallel tests,
     # including 12 minutes for the opt-in PCI guest. Four- and eight-rank

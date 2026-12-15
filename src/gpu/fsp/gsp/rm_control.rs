@@ -388,7 +388,8 @@ impl State {
     }
 
     fn has_nvlink_copy_engine(&self) -> bool {
-        matches!(self.model, Model::Gb100 | Model::Gb110) && self.fabric_endpoint.is_some()
+        matches!(self.model, Model::Gb100 | Model::Gb110 | Model::Gr100)
+            && self.fabric_endpoint.is_some()
     }
 
     fn standalone_copy_capabilities(&self) -> u8 {

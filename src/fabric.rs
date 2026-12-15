@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 mod inband;
 pub(crate) mod management;
 
-pub(crate) const GPU_COUNT: usize = 8;
+const GPU_COUNT: usize = 8;
 pub(crate) const SWITCH_COUNT: usize = 4;
 pub(crate) const GPU_LINKS: usize = 18;
 pub(crate) const GPU_LINK_MASK: u32 = (1 << GPU_LINKS) - 1;
@@ -348,6 +348,7 @@ pub(crate) enum Hgx {
     H100,
     B200,
     B300,
+    Gr100,
 }
 
 impl Hgx {
@@ -357,21 +358,37 @@ impl Hgx {
             Self::H100 => Model::H100_SXM,
             Self::B200 => Model::Gb100,
             Self::B300 => Model::Gb110,
+            Self::Gr100 => Model::Gr100,
         }
     }
 
-    fn ports(self) -> &'static [[(u8, u8); GPU_LINKS]; GPU_COUNT] {
+    fn ports(self) -> &'static [[(u8, u8); GPU_LINKS]] {
         match self {
             Self::H100 => &H100_PORTS,
             Self::B200 | Self::B300 => &QM3_PORTS,
+            // The two-GPU test uses the first two port groups of the modeled
+            // management subnet. This is a synthetic NVLink 6 topology.
+            Self::Gr100 => &QM3_PORTS[..2],
         }
+    }
+
+    pub(crate) fn gpu_count(self) -> usize {
+        self.ports().len()
     }
 
     pub(crate) fn switch_count(self) -> usize {
         match self {
             Self::H100 => SWITCH_COUNT,
-            Self::B200 | Self::B300 => 2,
+            Self::B200 | Self::B300 | Self::Gr100 => 2,
         }
+    }
+
+    fn switch_port_mask(self, position: u8) -> u128 {
+        self.ports()
+            .iter()
+            .flatten()
+            .filter(|&&(switch, _)| switch == position)
+            .fold(0, |mask, &(_, port)| mask | (1 << port))
     }
 
     fn nvlink_version(self) -> u32 {
@@ -379,6 +396,7 @@ impl Hgx {
         match self {
             Self::H100 => 7,
             Self::B200 | Self::B300 => 8,
+            Self::Gr100 => 9,
         }
     }
 }
@@ -413,7 +431,7 @@ impl HgxFabric {
     }
 
     pub(crate) fn gpu(self: &Arc<Self>, module: usize) -> GpuEndpoint {
-        assert!(module < GPU_COUNT);
+        assert!(module < self.layout.gpu_count());
         GpuEndpoint {
             board: Arc::clone(self),
             module: module as u8,
@@ -467,7 +485,11 @@ impl GpuEndpoint {
 
     fn shares_trained_switch(&self, peer: &Self) -> bool {
         let trained_switches = |gpu: &Self| {
-            let trained = gpu.trained_links();
+            let mut trained = gpu.trained_links();
+            // Rubin programs BIF traffic permissions separately from training.
+            if matches!(self.board.layout, Hgx::Gr100) {
+                trained &= gpu.traffic_links().unwrap_or_default();
+            }
             self.board.layout.ports()[usize::from(gpu.module)]
                 .iter()
                 .enumerate()
@@ -506,13 +528,7 @@ impl SwitchEndpoint {
     }
 
     pub(crate) fn port_mask(&self) -> u128 {
-        self.board
-            .layout
-            .ports()
-            .iter()
-            .flatten()
-            .filter(|&&(switch, _)| switch == self.position)
-            .fold(0, |mask, &(_, port)| mask | (1 << port))
+        self.board.layout.switch_port_mask(self.position)
     }
 
     pub(crate) fn trained_ports(&self) -> u128 {
@@ -563,6 +579,25 @@ fn set_ready(mask: &AtomicU8, index: u8, ready: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rubin_peer_traffic_requires_a_bif_enabled_path() {
+        let board = Arc::new(HgxFabric::new(Hgx::Gr100));
+        let source = board.gpu(0);
+        let destination = board.gpu(1);
+        let switch = board.switch(0);
+        source.enable_links(1 << 2);
+        destination.enable_links(1 << 2);
+        switch.set_ready(true);
+        assert_eq!(source.trained_links(), 1 << 2);
+        assert_eq!(destination.trained_links(), 1 << 2);
+        source.set_traffic_links(Some(1 << 2));
+        assert!(!source.shares_trained_switch(&destination));
+        destination.set_traffic_links(Some(1 << 2));
+        assert!(source.shares_trained_switch(&destination));
+        switch.set_ready(false);
+        assert!(!source.shares_trained_switch(&destination));
+    }
 
     #[test]
     fn each_link_trains_only_when_both_ends_are_ready() {

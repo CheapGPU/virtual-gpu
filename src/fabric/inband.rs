@@ -32,6 +32,7 @@ pub(super) struct GpuInband {
     nvle_lids: Option<(u32, u16)>,
     framebuffer: Option<Arc<File>>,
     active_peer_ids: u32,
+    traffic_links: Option<u32>,
     peer_window: Option<PeerWindow>,
 }
 
@@ -115,6 +116,20 @@ impl GpuEndpoint {
             .active_peer_ids = mask;
     }
 
+    pub(crate) fn traffic_links(&self) -> Option<u32> {
+        self.board.inband_gpus[usize::from(self.module)]
+            .lock()
+            .unwrap()
+            .traffic_links
+    }
+
+    pub(crate) fn set_traffic_links(&self, links: Option<u32>) {
+        self.board.inband_gpus[usize::from(self.module)]
+            .lock()
+            .unwrap()
+            .traffic_links = links;
+    }
+
     pub(crate) fn with_peer_framebuffer<T>(
         &self,
         peer_id: u8,
@@ -137,7 +152,7 @@ impl GpuEndpoint {
             }
             source.peer_window.as_ref().ok_or_else(error)?.group
         };
-        for module in 0..super::GPU_COUNT {
+        for module in 0..self.board.layout.gpu_count() {
             if module == usize::from(self.module) {
                 continue;
             }

@@ -14,8 +14,9 @@ preflight script.
 
 Pull requests and the merge queue run the full stock-driver, upstream CUDA,
 and CUDA compatibility matrices for both branches on their supported models.
-Rubin GR100 requires R620. Unqualified job names refer to R620. Jobs labeled
-`R580` run the same scenario with R580.
+The standalone Rubin GR100 and its two-GPU NVLink scenario require R620.
+Unqualified job names refer to R620. Jobs labeled `R580` run the same scenario
+with R580.
 
 See the
 [`v0.7.0` support matrix](https://github.com/CheapGPU/virtual-gpu/blob/v0.7.0/README.md#support-matrix)

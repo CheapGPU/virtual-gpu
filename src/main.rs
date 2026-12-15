@@ -20,7 +20,7 @@ mod pci;
 use cx7::Cx7;
 use fabric::{
     management::{ManagementPort, Qm3Subnet},
-    Hgx, HgxFabric, GPU_COUNT,
+    Hgx, HgxFabric,
 };
 use gpu::Model;
 use nvswitch::Ls10;
@@ -45,33 +45,36 @@ where
     T::try_from(u32::from_str_radix(digits, 16).map_err(|_| error())?).map_err(|_| error())
 }
 
-fn run_hgx(directory: &Path, layout: Hgx) -> Result<(), Box<dyn std::error::Error>> {
+fn run_fabric(directory: &Path, layout: Hgx) -> Result<(), Box<dyn std::error::Error>> {
     let board = Arc::new(HgxFabric::new(layout));
     let model = layout.gpu_model();
     let subnet = match layout {
         Hgx::H100 => None,
-        Hgx::B200 | Hgx::B300 => Some(Arc::new(Mutex::new(Qm3Subnet::new(Arc::clone(&board))))),
+        Hgx::B200 | Hgx::B300 | Hgx::Gr100 => {
+            Some(Arc::new(Mutex::new(Qm3Subnet::new(Arc::clone(&board)))))
+        }
     };
-    let count = GPU_COUNT + layout.switch_count();
+    let gpu_count = layout.gpu_count();
+    let count = gpu_count + layout.switch_count();
     let mut endpoints = Vec::with_capacity(count);
     for index in 0..count {
-        let device = if index < GPU_COUNT {
+        let device = if index < gpu_count {
             let mut gpu = Device::new(Profile::Nvidia(model), model.identity())?;
             gpu.connect_gpu(board.gpu(index));
             gpu
         } else {
-            let switch = board.switch(index - GPU_COUNT);
+            let switch = board.switch(index - gpu_count);
             match layout {
                 Hgx::H100 => {
                     let mut device = Device::new(Profile::Ls10, Ls10::IDENTITY)?;
                     device.connect_switch(switch);
                     device
                 }
-                Hgx::B200 | Hgx::B300 => {
+                Hgx::B200 | Hgx::B300 | Hgx::Gr100 => {
                     let mut device = Device::new(Profile::Cx7, Cx7::IDENTITY)?;
                     let management = ManagementPort::Qm3 {
                         subnet: Arc::clone(subnet.as_ref().unwrap()),
-                        index: index - GPU_COUNT,
+                        index: index - gpu_count,
                     };
                     device.connect_management(switch, management)?;
                     device
@@ -87,10 +90,10 @@ fn run_hgx(directory: &Path, layout: Hgx) -> Result<(), Box<dyn std::error::Erro
     for (index, (server, device)) in endpoints.into_iter().enumerate() {
         let outcome = outcomes.clone();
         thread::Builder::new()
-            .name(format!("hgx-pci-{}", index + 1))
+            .name(format!("fabric-pci-{}", index + 1))
             .spawn(move || {
                 let result = pci::serve(server, device).map_err(|error| {
-                    io::Error::other(format!("HGX PCI device {}: {error}", index + 1))
+                    io::Error::other(format!("Fabric PCI device {}: {error}", index + 1))
                 });
                 let _ = outcome.send(result);
             })?;
@@ -153,13 +156,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Model::Gb110.identity(),
         ),
         [flag, directory] if flag == "--hgx-h100" => {
-            return run_hgx(Path::new(directory), Hgx::H100);
+            return run_fabric(Path::new(directory), Hgx::H100);
         }
         [flag, directory] if flag == "--hgx-b200" => {
-            return run_hgx(Path::new(directory), Hgx::B200);
+            return run_fabric(Path::new(directory), Hgx::B200);
         }
         [flag, directory] if flag == "--hgx-b300" => {
-            return run_hgx(Path::new(directory), Hgx::B300);
+            return run_fabric(Path::new(directory), Hgx::B300);
+        }
+        [flag, directory] if flag == "--gr100-nvlink" => {
+            return run_fabric(Path::new(directory), Hgx::Gr100);
         }
         [flag, socket] if flag == "--ls10" => (socket, Profile::Ls10, Ls10::IDENTITY),
         [flag, socket] if flag == "--cx7-bridge" => (socket, Profile::Cx7, Cx7::IDENTITY),
@@ -179,7 +185,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Usage: virtual-gpu SOCKET VENDOR_ID DEVICE_ID CLASS_CODE\n       virtual-gpu --gb202|--gb100|--gb102|--gh100|--h100-pcie|--h200-sxm|--gr100|--rtx-pro-6000-server|--rtx-pro-6000-workstation|--ls10|--cx7-bridge SOCKET\n       virtual-gpu --hgx-h100|--hgx-b200|--hgx-b300 SOCKET_DIRECTORY",
+                "Usage: virtual-gpu SOCKET VENDOR_ID DEVICE_ID CLASS_CODE\n       virtual-gpu --gb202|--gb100|--gb102|--gh100|--h100-pcie|--h200-sxm|--gr100|--rtx-pro-6000-server|--rtx-pro-6000-workstation|--ls10|--cx7-bridge SOCKET\n       virtual-gpu --hgx-h100|--hgx-b200|--hgx-b300|--gr100-nvlink SOCKET_DIRECTORY",
             )
             .into());
         }
