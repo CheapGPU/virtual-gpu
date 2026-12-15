@@ -38,6 +38,16 @@ done
 
 gb202_guest_uptime driver-start
 load_nvidia_driver
+if [ "$model" = rtx-pro-6000-workstation ]; then
+    printf '%s\n' 'Checking the headless display status'
+    # Bound the entire command to catch the GSP stall measured at about 20 seconds (#264).
+    display=$(timeout --kill-after=5 10 nvidia-smi --query-gpu=display_active --format=csv,noheader)
+    if [ "$display" != Disabled ]; then
+        printf 'Expected headless display status Disabled, got %s\n' "$display" >&2
+        exit 1
+    fi
+    printf 'Headless display status: %s\n' "$display"
+fi
 result=0
 devices=$(timeout 90 nvidia-smi -L) || result=$?
 printf '%s\n' "$devices"
