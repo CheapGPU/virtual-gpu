@@ -37,8 +37,17 @@ runs:
       shell: bash
       run: |
         "$GITHUB_ACTION_PATH/scripts/build.sh"
+    - name: Set up VM console redaction
+      id: console-redaction
+      uses: CheapGPU/github-actions/actions/setup-diagnostic-redaction@59ace7368f2976011966114fa8feb526bbf5ee7f
+    - name: Capture the nested VM console
+      if: inputs.profile == 'driver-and-vfio' || (inputs.profile == 'vfio-passthrough' && inputs.model != 'pci')
+      uses: CheapGPU/github-actions/actions/capture-vm-console@7cf6897839dc640c250532566ab73e593ed7aaeb
+      with:
+        redactor: ${{ steps.console-redaction.outputs.script }}
     - name: Run QEMU acceptance test
       shell: bash
       env:
         VIRTUAL_GPU_ACTION_INPUTS: ${{ toJSON(inputs) }}
+        VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.console-redaction.outputs.script }}
       run: python3 "$GITHUB_ACTION_PATH/scripts/action-test.py"
