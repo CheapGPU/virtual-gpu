@@ -1,0 +1,65 @@
+name: Hosted VFIO console timeout proof
+
+on:
+  push:
+    branches: [test/hosted-vfio-console-timeout-286]
+
+permissions:
+  contents: read
+
+jobs:
+  force-deadline:
+    name: Forced outer QEMU deadline
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare QEMU and build the merged Virtual GPU fixture
+        run: |
+          sh .github/setup-qemu-runner.sh
+          scripts/build.sh
+          scripts/smoke-test.sh --validate-only --model h100-pcie --driver-branch 580 --profile vfio-passthrough
+      - name: Set up nested VM console redaction
+        id: console-redaction
+        uses: CheapGPU/github-actions/actions/setup-diagnostic-redaction@59ace7368f2976011966114fa8feb526bbf5ee7f
+      - name: Capture the nested VM console
+        uses: CheapGPU/github-actions/actions/capture-vm-console@7cf6897839dc640c250532566ab73e593ed7aaeb
+        with:
+          redactor: ${{ steps.console-redaction.outputs.script }}
+      - name: Force the outer deadline after the inner checkpoint
+        run: |
+          python3 .github/scripts/hosted-vfio-console-timeout.py \
+            .work/ubuntu-26.04-minimal-20261206-amd64.img \
+            --gpu-binary build/virtual-gpu --model h100-pcie --driver-branch 580 --profile vfio-passthrough
+
+  verify-github-log:
+    name: Verify the redacted GitHub job log
+    if: ${{ always() && !cancelled() }}
+    needs: force-deadline
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the failed job and its published checkpoint
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_RESULT: ${{ needs.force-deadline.result }}
+        run: |
+          test "$FORCE_RESULT" = failure
+          job_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" \
+            --jq '.jobs[] | select(.name == "Forced outer QEMU deadline" and .conclusion == "failure") | .id')
+          test -n "$job_id"
+          log="$RUNNER_TEMP/forced-deadline-job.log"
+          for delay in 0 2 4 8; do
+            sleep "$delay"
+            if gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$job_id/logs" > "$log"; then
+              break
+            fi
+          done
+          python3 .github/scripts/hosted-vfio-console-timeout.py verify-log "$log"
