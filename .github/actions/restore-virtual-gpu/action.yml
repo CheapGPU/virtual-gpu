@@ -1,15 +1,30 @@
 name: Restore the current CUDA acceptance executable
-description: Verify and install the Virtual GPU executable from the exact CI attempt.
+description: Verify and install the Virtual GPU executable selected by the build job.
 inputs:
+  executable-artifact-id:
+    description: Artifact ID returned by the build job's upload step.
+    required: true
   executable-sha256:
     description: SHA-256 of the uninstrumented executable before artifact packaging.
     required: true
 runs:
   using: composite
   steps:
+    - name: Validate the build outputs
+      shell: bash
+      env:
+        EXECUTABLE_ARTIFACT_ID: ${{ inputs.executable-artifact-id }}
+        EXECUTABLE_SHA256: ${{ inputs.executable-sha256 }}
+      run: |
+        # An empty artifact selector would download every artifact in the run.
+        if [[ ! "$EXECUTABLE_ARTIFACT_ID" =~ ^[1-9][0-9]*$ || ! "$EXECUTABLE_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+          printf '%s\n' 'Expected an executable artifact ID and SHA-256 from the build job.' >&2
+          exit 1
+        fi
     - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
       with:
-        name: virtual-gpu-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+        # A partial rerun can reuse outputs from a previous build attempt.
+        artifact-ids: ${{ inputs.executable-artifact-id }}
         path: build
         digest-mismatch: error
     - name: Verify and make the executable runnable
@@ -17,6 +32,5 @@ runs:
       env:
         EXECUTABLE_SHA256: ${{ inputs.executable-sha256 }}
       run: |
-        [[ "$EXECUTABLE_SHA256" =~ ^[0-9a-f]{64}$ ]]
         printf '%s  %s\n' "$EXECUTABLE_SHA256" build/virtual-gpu | sha256sum --check --strict
         chmod 0755 build/virtual-gpu
