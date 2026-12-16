@@ -100,7 +100,8 @@ write_domain() {
     slot=${slot_and_function%.*}
     function=${slot_and_function#*.}
     if [ "$scenario" = cuda ]; then
-        memory=1024
+        # The 1-GiB KHO guest intermittently refused a contiguous GSP allocation (#274).
+        memory=2048
         boot="<boot dev='hd'/>"
         storage="
     <disk type='file' device='disk'>

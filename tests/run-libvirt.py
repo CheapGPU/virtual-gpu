@@ -282,8 +282,9 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
     # Each GPU in a fabric guest boots a separate GSP instance.
     memory = fabric.memory if fabric else "2048M"
     if nested_cuda:
-        # Leave RAM for the supplier kernel and libvirt while VFIO pins the inner VM's RAM.
-        memory = "3072M"
+        # A 3-GiB outer guest OOM-killed the 2-GiB inner QEMU before driver load (#274).
+        # Reserve 4 GiB for the pinned inner RAM plus the supplier kernel and libvirt.
+        memory = "4096M"
     cpus = "4" if fabric else "2"
     # Use wider Linux memset stores when the fabric guest fills GPU page tables
     # through trapped BAR writes. AMD Linux also derives FSRS from FSRM.
