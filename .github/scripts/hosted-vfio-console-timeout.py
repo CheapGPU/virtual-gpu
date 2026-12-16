@@ -18,7 +18,7 @@ run = subprocess.run
 
 
 def run_with_test_deadline(command, *args, **kwargs):
-    if command[0] == "xorriso" and "inner-seed.iso" in command:
+    if command[0] == "xorriso" and command[command.index("-o") + 1] == "inner-seed.iso":
         seed = pathlib.Path(kwargs["cwd"]) / "user-data"
         cloud_config = json.loads(seed.read_text().split("\n", 1)[1])
         # Arm the deadline only after the checkpoint crossed the real inner UART.
