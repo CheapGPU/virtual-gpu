@@ -1,0 +1,69 @@
+name: Verify hosted outer VM console redaction
+
+on:
+  push:
+    branches: [test/hosted-outer-console-redaction-294]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  outer-console:
+    name: Outer console (${{ matrix.mode }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: normal
+            model: pci
+          - mode: timeout
+            model: h100-pcie
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install QEMU dependencies and enable KVM
+        run: sh .github/setup-qemu-runner.sh
+      - name: Run the Virtual GPU acceptance action
+        env:
+          OUTER_CONSOLE_PROOF: ${{ matrix.mode }}
+          VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
+        uses: ./
+        with:
+          model: ${{ matrix.model }}
+          driver-branch: ${{ matrix.mode == 'timeout' && '580' || '620' }}
+          profile: vfio-passthrough
+      - name: Verify the normal acceptance result
+        if: matrix.mode == 'normal'
+        run: jq -e --arg revision "$GITHUB_SHA" '.revision == $revision and (.scenarios | length) == 1' build/acceptance.json
+
+  verify-github-logs:
+    name: Verify the actual GitHub job logs
+    needs: outer-console
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read both concluded job logs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs")
+          for mode in normal timeout; do
+            expected=success
+            if [[ "$mode" == timeout ]]; then
+              expected=failure
+            fi
+            job=$(jq -er --arg name "Outer console ($mode)" --arg expected "$expected" '
+              [.jobs[] | select(.name == $name and .conclusion == $expected)] | select(length == 1) | .[0].id
+            ' <<< "$jobs")
+            log="$RUNNER_TEMP/$mode.log"
+            gh api --allow-escape-sequences "repos/$GITHUB_REPOSITORY/actions/jobs/$job/logs" > "$log"
+            python3 tests/hosted_outer_console_proof.py "$mode" "$log"
+          done

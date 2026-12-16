@@ -23,6 +23,7 @@ from acceptance_matrix import (
 )
 from cuda_compatibility_cases import cases as compatibility_cases
 from cuda_peer_cases import PEER_COPY_LENGTHS, peer_pairs
+from hosted_outer_console_proof import run_qemu, seed_outer_console
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -93,6 +94,8 @@ def prepare_seed(work, script, arguments, extra_files=(), seed_files=(), *,
         "power_state": {"mode": "poweroff"},
         "output": {"all": "| tee -a /var/log/cloud-init-output.log /dev/ttyS0"},
     }
+    if name == "seed.iso":
+        seed_outer_console(config)
     (work / "user-data").write_text("#cloud-config\n" + json.dumps(config))
     (work / "meta-data").write_text(
         "instance-id: virtual-gpu-test\nlocal-hostname: virtual-gpu-test\n"
@@ -356,7 +359,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         try:
             with subprocess.Popen(["tee", console], stdin=subprocess.PIPE, stdout=output) as serial:
                 try:
-                    subprocess.run(
+                    run_qemu(
                         qemu, cwd=work, stdout=serial.stdin, stderr=output,
                         timeout=timeout_seconds, check=True,
                     )
