@@ -222,7 +222,8 @@ def run_cx7_pair(work, image, gpu_binary, driver_branch, output, timeout):
 
 
 def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_cuda_tests=(),
-        cuda_compatibility_suite=None, *, driver_branch="620", check_mig=False, output=None):
+        cuda_compatibility_suite=None, *, driver_branch="620", check_mig=False, output=None,
+        inner_console=None):
     fabric = FABRIC_MODELS.get(model)
     nested_cuda = not driver and model in NESTED_CUDA_PCI_IDS
     nvidia_packages = ("nvidia-packages-guest.sh",)
@@ -311,6 +312,9 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         qemu += ["-device", "amd-iommu,intremap=on,dma-remap=on"]
     if nested_cuda:
         qemu += [
+            # Write the inner console outside the outer VM as it runs, so a
+            # host deadline cannot discard the already transmitted bytes (#286).
+            "-serial", f"file:{inner_console}",
             # Keep assigned VGA-class GPUs out of the supplier firmware's VGA role.
             "-device", "VGA",
             "-drive", f"if=none,id=inner-base,format=raw,readonly=on,file={image}",
@@ -365,7 +369,8 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
                 device_transcript = device_console.read_text(errors="replace")
                 print(device_transcript, end="", flush=True)
         transcript = console.read_text(errors="replace")
-        cuda_transcript = check_guest_result(transcript, nested_cuda=nested_cuda)
+        inner_log = inner_console.read_text(errors="replace") if nested_cuda else None
+        cuda_transcript = check_guest_result(transcript, inner_log=inner_log)
         check_upstream_results(cuda_transcript, [test.name for test in upstream_cuda_tests], nccl_ranks)
         if model in STANDALONE_GPU_MODELS:
             check_standalone_cuda_results(cuda_transcript)
@@ -428,20 +433,11 @@ def guest_log_message(raw):
     return re.sub(r"^(?:\[\s*\d+\.\d+\]\s+cloud-init\[\d+\]:\s*)+", "", raw)
 
 
-def split_nested_cuda_log(transcript):
-    match = re.search(r"^VFIO_NESTED_CUDA_LOG_BEGIN\n(.*?)^VFIO_NESTED_CUDA_LOG_END$",
-                      transcript, re.MULTILINE | re.DOTALL)
-    if match is None:
-        return transcript, ""
-    return transcript[:match.start()] + transcript[match.end():], match[1]
-
-
-def check_guest_result(transcript, *, nested_cuda):
-    outer_log, inner_log = split_nested_cuda_log(transcript) if nested_cuda else (transcript, "")
-    lines = outer_log.splitlines()
+def check_guest_result(transcript, *, inner_log=None):
+    lines = transcript.splitlines()
     if "GPU_VFIO_TEST_RESULT=0" not in lines:
         raise RuntimeError("guest VM did not report a passing result")
-    if not nested_cuda:
+    if inner_log is None:
         return transcript
     if "VFIO_NESTED_CUDA_RELEASED" not in map(guest_log_message, lines):
         raise RuntimeError("outer VM did not confirm reattachment after nested CUDA")
@@ -491,7 +487,7 @@ def check_upstream_nccl_result(name, transcript, nccl_ranks):
     print(f"Verified upstream {name} on {nccl_ranks} ranks with zero incorrect values.")
 
 
-def report_failure(console, args, error):
+def report_failure(console, args, error, *, inner_console=None):
     prefix = args.model.replace("-", "_").upper()
     stages = {
         "NVLSM_PACKAGE_INSTALL_START": "NVLSM package download and installation",
@@ -535,18 +531,27 @@ def report_failure(console, args, error):
         transcript = None
     if transcript is not None:
         stage = "Guest boot and setup" if transcript else "Launching QEMU"
-        for raw in transcript.splitlines():
+        outer_lines = transcript.splitlines()
+        try:
+            inner_lines = inner_console.read_text(errors="replace").splitlines() if inner_console else []
+        except OSError:
+            inner_lines = []
+        for is_inner, raw in [(False, raw) for raw in outer_lines] + [(True, raw) for raw in inner_lines]:
             line = guest_log_message(raw)
-            if result := re.fullmatch(r"(GPU_(?:VFIO_TEST|NESTED_CUDA)_RESULT)=(\d{1,3})", line):
-                name, code = result.groups()
-                exit_codes[name] = int(code)
-                if name == "GPU_NESTED_CUDA_RESULT":
+            result_name = "GPU_NESTED_CUDA_RESULT" if is_inner else "GPU_VFIO_TEST_RESULT"
+            if result := re.fullmatch(rf"{result_name}=(\d{{1,3}})", line):
+                exit_codes[result_name] = int(result[1])
+                if is_inner:
                     stage = "Nested CUDA guest exited"
                 continue
-            if nested_cuda:
+            if is_inner:
                 if phase := GB202_GUEST_UPTIME.fullmatch(line):
                     stage = NESTED_CUDA_STAGES[phase[1]]
                     continue
+                if re.match(r"\[\s*\d+\.\d+\] Linux version ", line):
+                    stage = "Nested CUDA guest booted Linux"
+                    continue
+            elif nested_cuda:
                 if state := re.fullmatch(
                     r"VFIO_NESTED_CUDA_STATE=(shut off(?: \([a-z -]{1,24}\))?|timed out|start failed|unavailable)",
                     line,
@@ -631,8 +636,6 @@ def report_cuda_compatibility(console, model, profile):
         transcript = console.read_text(errors="replace")
     except OSError:
         transcript = ""
-    if profile == "vfio-passthrough":
-        _, transcript = split_nested_cuda_log(transcript)
     cases = list(dict.fromkeys(re.findall(
         r"CUDA_COMPAT_RESULT\t(driver|runtime|cub|ptx)\t([A-Za-z0-9_ -]+)"
         r"\t(pass|fail|skip|timeout|error)\t([0-9]+\.[0-9]+)$",
@@ -667,15 +670,23 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
     with tempfile.TemporaryDirectory(prefix="vm-", dir=scratch) as tmp:
         work = pathlib.Path(tmp)
         console = work / "guest.log"
+        inner_console = None
+        if args.profile == "vfio-passthrough" and args.model in NESTED_CUDA_PCI_IDS:
+            if directory := os.environ.get("VM_CONSOLE_DIR"):
+                inner_console = pathlib.Path(directory).resolve() / f"{work.name}-inner.log"
+            else:
+                inner_console = work / "inner.log"
+        cuda_console = inner_console or console
         start = time.monotonic()
         try:
             run(work, image, gpu_binary, identity, args.model, args.profile == "driver",
                 args.nccl_ranks or 2, args.upstream_cuda_test, args.cuda_compatibility_suite,
-                driver_branch=args.driver_branch, check_mig=args.mig, output=output)
+                driver_branch=args.driver_branch, check_mig=args.mig, output=output,
+                inner_console=inner_console)
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-            report_failure(console, args, error)
+            report_failure(console, args, error, inner_console=inner_console)
             if args.cuda_compatibility_suite:
-                report_cuda_compatibility(console, args.model, args.profile)
+                report_cuda_compatibility(cuda_console, args.model, args.profile)
             raise
         finally:
             if args.model == "gb202" and not (args.upstream_cuda_test or args.cuda_compatibility_suite):
@@ -691,7 +702,7 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
             if remaining <= 0:
                 raise RuntimeError("CX7 management used the acceptance budget before the RC phase")
             run_cx7_pair(pair, image, gpu_binary, args.driver_branch, output, remaining)
-        if args.cuda_compatibility_suite and not report_cuda_compatibility(console, args.model, args.profile):
+        if args.cuda_compatibility_suite and not report_cuda_compatibility(cuda_console, args.model, args.profile):
             raise RuntimeError("guest VM did not report a passing CUDA compatibility suite")
         upstream = [test.name for test in args.upstream_cuda_test]
         test_sets = [(test,) for test in upstream] if args.model in FABRIC_MODELS and upstream else [upstream]
