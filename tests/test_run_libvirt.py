@@ -111,27 +111,24 @@ class TestActionInputs(unittest.TestCase):
 
 class TestGuestResult(unittest.TestCase):
     def test_nested_guest_requires_success_and_reattachment_results(self):
-        begin, end = "VFIO_NESTED_CUDA_LOG_BEGIN\n", "VFIO_NESTED_CUDA_LOG_END\n"
         outer = "GPU_VFIO_TEST_RESULT=0\n"
         inner = "GPU_NESTED_CUDA_RESULT=0\n"
         released = "[ 10.20] cloud-init[12]: VFIO_NESTED_CUDA_RELEASED\n"
-        framed_inner = begin + inner + end
-        self.assertEqual(runner.check_guest_result(outer + framed_inner + released, nested_cuda=True), inner)
-        runner.check_guest_result(outer, nested_cuda=False)
+        self.assertEqual(runner.check_guest_result(outer + released, inner_log=inner), inner)
+        runner.check_guest_result(outer)
         with self.assertRaisesRegex(RuntimeError, "did not confirm reattachment"):
-            runner.check_guest_result(outer + begin + inner + released + end, nested_cuda=True)
+            runner.check_guest_result(outer, inner_log=inner + released)
 
         for captured in (
             "",
-            inner,  # The outer console cannot supply the inner completion code.
-            begin + inner,  # A truncated relay is incomplete.
-            begin + "CUDA_RTX5090_VECTOR_ADD_READY\nGPU_NESTED_CUDA_RESULT=1\n" + end,
+            "GPU_NESTED_CUDA_RES",
+            "CUDA_RTX5090_VECTOR_ADD_READY\nGPU_NESTED_CUDA_RESULT=1\n",
         ):
             with self.subTest(captured=captured):
                 with self.assertRaisesRegex(RuntimeError, "nested CUDA guest did not report a passing result"):
-                    runner.check_guest_result(outer + captured + released, nested_cuda=True)
+                    runner.check_guest_result(outer + inner + released, inner_log=captured)
         with self.assertRaisesRegex(RuntimeError, "^guest VM did not report a passing result$"):
-            runner.check_guest_result("GPU_VFIO_TEST_RESULT=1\n" + framed_inner, nested_cuda=True)
+            runner.check_guest_result("GPU_VFIO_TEST_RESULT=1\n", inner_log=inner + outer)
 
 
     def test_peer_results_require_every_directed_pair_and_both_copy_lengths(self):
@@ -164,12 +161,14 @@ class TestGuestResult(unittest.TestCase):
 
 
 class TestFailureSummary(unittest.TestCase):
-    def report(self, transcript, *, profile="driver", model="hgx-b200", error=None, upstream=()):
+    def report(self, transcript, *, profile="driver", model="hgx-b200", error=None, upstream=(), inner=None):
         error = error or RuntimeError("guest test failed")
 
         def fail(work, *_args, **_kwargs):
             if transcript is not None:
                 (work / "guest.log").write_bytes(transcript.encode())
+            if inner is not None:
+                _kwargs["inner_console"].write_bytes(inner.encode())
             raise error
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -235,7 +234,9 @@ class TestFailureSummary(unittest.TestCase):
 
     def test_nested_exit_and_host_timeout_have_separate_results(self):
         report = self.report(
-            "[   10.110] cloud-init[12]: [ 4.200] cloud-init[20]: GPU_NESTED_CUDA_RESULT=137\n",
+            "VFIO_NESTED_CUDA_STARTED\nGPU_NESTED_CUDA_RESULT=0\n",
+            inner="[ 4.200] cloud-init[20]: GPU_NESTED_CUDA_RESULT=137\n"
+                  "GPU_VFIO_TEST_RESULT=0\nsample password=synthetic-secret\n",
             profile="vfio-passthrough", model="gb202",
             error=subprocess.TimeoutExpired(["qemu-system-x86_64"], 1800),
         )
@@ -243,14 +244,15 @@ class TestFailureSummary(unittest.TestCase):
         self.assertIn("Nested CUDA guest exit code `137`", report)
         self.assertIn("Guest exit code `unavailable`", report)
         self.assertIn("Host process timed out after 1800 seconds", report)
+        self.assertNotIn("synthetic-secret", report)
 
     def test_missing_cuda_result_reports_the_inner_phase_and_shutdown_reason(self):
         report = self.report(
             "[ 40.10] cloud-init[12]: VFIO_TEST_CARD_SHARED_GROUP_REJECTED\n"
             "[ 41.10] cloud-init[12]: VFIO_NESTED_CUDA_STARTED\n"
             "GPU_VFIO_TEST_RESULT=1\n"
-            "[ 90.10] cloud-init[12]: VFIO_NESTED_CUDA_STATE=shut off (crashed)\n"
-            "[ 91.10] cloud-init[12]: [ 33.20] cloud-init[20]: GB202_GUEST_UPTIME packages-start 30.00\n",
+            "[ 90.10] cloud-init[12]: VFIO_NESTED_CUDA_STATE=shut off (crashed)\n",
+            inner="[ 33.20] cloud-init[20]: GB202_GUEST_UPTIME packages-start 30.00\n",
             profile="vfio-passthrough", model="gb202",
         )
         self.assertIn("Last stage **Nested CUDA guest booted and began NVIDIA package installation**", report)
@@ -352,10 +354,11 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
                     self.assertEqual(runner.report_cuda_compatibility(console, "gh100", "driver"), passed)
                 self.assertIn(message, summary.call_args.args[0])
                 # A complete roster on the outer console cannot fill missing inner cases.
-                console.write_bytes((transcript(required) + "VFIO_NESTED_CUDA_LOG_BEGIN\r\n"
-                                     + log + "VFIO_NESTED_CUDA_LOG_END\r\n").encode())
+                console.write_bytes(transcript(required).encode())
+                nested = pathlib.Path(tmp) / "inner.log"
+                nested.write_bytes(log.encode())
                 with patch.object(runner, "publish_summary") as summary:
-                    self.assertEqual(runner.report_cuda_compatibility(console, "gh100", "vfio-passthrough"), passed)
+                    self.assertEqual(runner.report_cuda_compatibility(nested, "gh100", "vfio-passthrough"), passed)
                 self.assertIn(message, summary.call_args.args[0])
 
     def test_standalone_cuda_accepts_the_h100_pcie_result_marker(self):
@@ -376,9 +379,9 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
             runner.check_upstream_results(log, selected, 2)
         runner.check_upstream_results(log + "UPSTREAM_CUDA_TEST_PASSED=vectorAdd\n", selected, 2)
         outer = "UPSTREAM_CUDA_TEST_PASSED=vectorAdd\nGPU_VFIO_TEST_RESULT=0\nVFIO_NESTED_CUDA_RELEASED\n"
-        inner = "VFIO_NESTED_CUDA_LOG_BEGIN\n" + log + "GPU_NESTED_CUDA_RESULT=0\nVFIO_NESTED_CUDA_LOG_END\n"
+        inner = log + "GPU_NESTED_CUDA_RESULT=0\n"
         with self.assertRaisesRegex(RuntimeError, "vectorAdd"):
-            runner.check_upstream_results(runner.check_guest_result(outer + inner, nested_cuda=True), selected, 2)
+            runner.check_upstream_results(runner.check_guest_result(outer, inner_log=inner), selected, 2)
 
     def test_each_upstream_nccl_test_requires_its_own_distinct_gpus_and_verified_output(self):
         ranks = [

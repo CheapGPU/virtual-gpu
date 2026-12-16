@@ -122,6 +122,7 @@ write_domain() {
       <readonly/>
     </disk>
     <interface type='user'><model type='virtio'/></interface>"
+        serial="<serial type='dev'><source path='/dev/ttyS1'/><target port='0'/></serial>"
     else
         memory=384
         cpu=
@@ -130,6 +131,7 @@ write_domain() {
     <initrd>$scratch/initrd</initrd>
     <cmdline>console=ttyS0 quiet panic=1</cmdline>"
         storage=
+        serial="<serial type='file'><source path='$positive_logs'/><target port='0'/></serial>"
     fi
     cat > "$scratch/domain.xml" <<EOF
 <domain type='qemu'>
@@ -146,10 +148,7 @@ write_domain() {
   <on_poweroff>destroy</on_poweroff>
   <on_crash>destroy</on_crash>
   <devices>$storage
-    <serial type='file'>
-      <source path='$positive_logs'/>
-      <target port='0'/>
-    </serial>
+    $serial
     <video><model type='none'/></video>
     <hostdev mode='subsystem' type='pci' managed='no'>
       <source>
@@ -173,7 +172,8 @@ wait_for_shutdown() {
             case "$state" in
                 'shut off'|'shut off ('*)
                     printf 'VFIO_NESTED_CUDA_STATE=%s\n' "$state"
-                    return 0
+                    test "$state" = 'shut off (shutdown)'
+                    return $?
                     ;;
             esac
         fi
@@ -250,14 +250,13 @@ if [ "$model" != pci ]; then
     cp --sparse=always /dev/disk/by-id/virtio-inner-cuda-base "$scratch/cuda-base.qcow2"
     chmod 0644 "$scratch/cuda-base.qcow2"
     qemu-img create -q -f qcow2 -F qcow2 -b "$scratch/cuda-base.qcow2" "$scratch/cuda.qcow2" 8G
-    positive_logs=$scratch/cuda.log
     write_domain "$isolated" cuda
     node=$(node_name "$isolated")
     original_driver=$(readlink "$isolated/driver" || true)
     virsh nodedev-detach "$node"
     test "$(basename "$(readlink "$isolated/driver")")" = vfio-pci
-    # A transient domain disappears on exit. Keep this definition until the
-    # shutdown reason and final serial output have been collected.
+    # A transient domain disappears on exit. Keep the definition to collect
+    # the shutdown reason after the inner QEMU exits.
     virsh define "$scratch/domain.xml"
     cuda_status=0
     if virsh start "$guest_domain"; then
@@ -267,21 +266,9 @@ if [ "$model" != pci ]; then
         echo 'VFIO_NESTED_CUDA_STATE=start failed'
         cuda_status=1
     fi
-    if [ -f "$positive_logs" ]; then
-        tr -d '\r' < "$positive_logs" > "$scratch/cuda-result.log"
-        # Send the captured inner console once, outside cloud-init's log mirroring.
-        {
-            printf '\nVFIO_NESTED_CUDA_LOG_BEGIN\n'
-            cat "$scratch/cuda-result.log"
-            printf '\nVFIO_NESTED_CUDA_LOG_END\n'
-        } > /dev/ttyS0
-    fi
     virsh undefine "$guest_domain"
     virsh nodedev-reattach "$node"
     test "$(readlink "$isolated/driver" || true)" = "$original_driver"
     test "$cuda_status" -eq 0
-    # The stock-driver script checks vector addition and both copies before
-    # returning 0. Cloud-init can also prefix its output with timestamps.
-    grep -Fxq 'GPU_NESTED_CUDA_RESULT=0' "$scratch/cuda-result.log"
     echo 'VFIO_NESTED_CUDA_RELEASED'
 fi

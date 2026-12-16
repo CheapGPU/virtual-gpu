@@ -239,6 +239,15 @@ jobs:
         with:
           profile: vfio-passthrough
           model: pci
+      - name: Set up nested VM console redaction
+        id: console-redaction
+        if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.nested_cuda
+        uses: CheapGPU/github-actions/actions/setup-diagnostic-redaction@59ace7368f2976011966114fa8feb526bbf5ee7f
+      - name: Capture the nested VM console
+        if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.nested_cuda
+        uses: CheapGPU/github-actions/actions/capture-vm-console@7cf6897839dc640c250532566ab73e593ed7aaeb
+        with:
+          redactor: ${{ steps.console-redaction.outputs.script }}
       - name: Test ${{ matrix.target.model }} with the stock driver and nested VFIO/CUDA in parallel
         id: nested_cuda
         if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.nested_cuda
@@ -422,6 +431,15 @@ jobs:
         uses: ./.github/actions/restore-virtual-gpu
         with:
           executable-sha256: ${{ needs.build-virtual-gpu.outputs.executable-sha256 }}
+      - name: Set up nested VM console redaction
+        id: console-redaction
+        if: ${{ !matrix.target.nccl_ranks }}
+        uses: CheapGPU/github-actions/actions/setup-diagnostic-redaction@59ace7368f2976011966114fa8feb526bbf5ee7f
+      - name: Capture the nested VM console
+        if: ${{ !matrix.target.nccl_ranks }}
+        uses: CheapGPU/github-actions/actions/capture-vm-console@7cf6897839dc640c250532566ab73e593ed7aaeb
+        with:
+          redactor: ${{ steps.console-redaction.outputs.script }}
       - name: Run NVIDIA's upstream CUDA tests
         env:
           VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
@@ -581,6 +599,13 @@ jobs:
         uses: ./.github/actions/restore-virtual-gpu
         with:
           executable-sha256: ${{ needs.build-virtual-gpu.outputs.executable-sha256 }}
+      - name: Set up nested VM console redaction
+        id: console-redaction
+        uses: CheapGPU/github-actions/actions/setup-diagnostic-redaction@59ace7368f2976011966114fa8feb526bbf5ee7f
+      - name: Capture the nested VM console
+        uses: CheapGPU/github-actions/actions/capture-vm-console@7cf6897839dc640c250532566ab73e593ed7aaeb
+        with:
+          redactor: ${{ steps.console-redaction.outputs.script }}
       - name: Run CUDA compatibility probes
         env:
           VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
