@@ -324,6 +324,30 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  build-virtual-gpu:
+    name: Build Virtual GPU for CUDA acceptance
+    needs: rust-quality
+    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.rust-quality.outputs.docs-only != 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    outputs:
+      executable-sha256: ${{ steps.build.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the uninstrumented CUDA test executable
+        id: build
+        run: |
+          scripts/build.sh
+          sha256sum build/virtual-gpu | awk '{print "sha256=" $1}' >> "$GITHUB_OUTPUT"
+      - name: Retain the executable for this CI attempt
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: virtual-gpu-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/virtual-gpu
+          if-no-files-found: error
+
   build-upstream-cuda-tests:
     name: Build upstream CUDA tests
     needs: rust-quality
@@ -347,7 +371,7 @@ jobs:
 
   upstream-cuda:
     name: Upstream CUDA (${{ matrix.target.model }}${{ matrix.target.nccl_ranks && format(', {0} ranks', matrix.target.nccl_ranks) || '' }}${{ matrix.driver_branch == '580' && ', R580' || '' }})
-    needs: build-upstream-cuda-tests
+    needs: [build-upstream-cuda-tests, build-virtual-gpu]
     runs-on: ubuntu-26.04
     # Allow 50 minutes for the guest and 10 for runner setup and the build.
     # Four- and eight-rank HGX guests have the same additional window as stock acceptance (#56).
@@ -394,8 +418,10 @@ jobs:
           path: build/upstream-cuda
       - name: Install QEMU dependencies and enable KVM
         run: sh .github/setup-qemu-runner.sh
-      - name: Build virtual GPU
-        run: scripts/build.sh
+      - name: Restore the verified Virtual GPU executable
+        uses: ./.github/actions/restore-virtual-gpu
+        with:
+          executable-sha256: ${{ needs.build-virtual-gpu.outputs.executable-sha256 }}
       - name: Run NVIDIA's upstream CUDA tests
         env:
           VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
@@ -526,7 +552,7 @@ jobs:
 
   cuda-compatibility:
     name: CUDA compatibility (${{ matrix.model }}${{ matrix.driver_branch == '580' && ', R580' || '' }})
-    needs: build-cuda-compatibility
+    needs: [build-cuda-compatibility, build-virtual-gpu]
     runs-on: ubuntu-26.04
     # Add the existing 17-minute compatibility probe allowance to the 60-minute job budget.
     timeout-minutes: 77
@@ -551,8 +577,10 @@ jobs:
           path: build
       - name: Install QEMU dependencies and enable KVM
         run: sh .github/setup-qemu-runner.sh
-      - name: Build virtual GPU
-        run: scripts/build.sh
+      - name: Restore the verified Virtual GPU executable
+        uses: ./.github/actions/restore-virtual-gpu
+        with:
+          executable-sha256: ${{ needs.build-virtual-gpu.outputs.executable-sha256 }}
       - name: Run CUDA compatibility probes
         env:
           VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
@@ -574,6 +602,7 @@ jobs:
     needs:
       - rust-quality
       - acceptance
+      - build-virtual-gpu
       - build-upstream-cuda-tests
       - upstream-cuda
       - build-ptx-tests
@@ -589,6 +618,7 @@ jobs:
           SCOPE_RESULT: ${{ needs.rust-quality.result }}
           DOCS_ONLY: ${{ needs.rust-quality.outputs.docs-only }}
           STOCK_RESULT: ${{ needs.acceptance.result }}
+          GPU_BUILD_RESULT: ${{ needs.build-virtual-gpu.result }}
           UPSTREAM_BUILD_RESULT: ${{ needs.build-upstream-cuda-tests.result }}
           UPSTREAM_RESULT: ${{ needs.upstream-cuda.result }}
           PTX_BUILD_RESULT: ${{ needs.build-ptx-tests.result }}
@@ -596,16 +626,16 @@ jobs:
           COMPAT_BUILD_RESULT: ${{ needs.build-cuda-compatibility.result }}
           COMPAT_RESULT: ${{ needs.cuda-compatibility.result }}
         run: |
-          case "$SCOPE_RESULT/$DOCS_ONLY/$STOCK_RESULT/$UPSTREAM_BUILD_RESULT/$UPSTREAM_RESULT/$PTX_BUILD_RESULT/$CUDA_COMPONENTS_RESULT/$COMPAT_BUILD_RESULT/$COMPAT_RESULT" in
-            success/true/success/skipped/skipped/skipped/skipped/skipped/skipped)
+          case "$SCOPE_RESULT/$DOCS_ONLY/$STOCK_RESULT/$GPU_BUILD_RESULT/$UPSTREAM_BUILD_RESULT/$UPSTREAM_RESULT/$PTX_BUILD_RESULT/$CUDA_COMPONENTS_RESULT/$COMPAT_BUILD_RESULT/$COMPAT_RESULT" in
+            success/true/success/skipped/skipped/skipped/skipped/skipped/skipped/skipped)
               printf 'CUDA compatibility is out of scope for a documentation-only change.\n'
               ;;
-            success/false/success/success/success/success/success/success/success)
+            success/false/success/success/success/success/success/success/success/success)
               printf 'The configured GPU jobs succeeded. Verifying the required scenario results next.\n'
               ;;
             *)
-              printf 'GPU acceptance verification failed (scope=%s, docs-only=%s, stock=%s, upstream build=%s, upstream=%s, PTX build=%s, CUDA components=%s, compatibility bundle=%s, compatibility=%s).\n' \
-                "$SCOPE_RESULT" "$DOCS_ONLY" "$STOCK_RESULT" "$UPSTREAM_BUILD_RESULT" "$UPSTREAM_RESULT" "$PTX_BUILD_RESULT" "$CUDA_COMPONENTS_RESULT" "$COMPAT_BUILD_RESULT" "$COMPAT_RESULT" >&2
+              printf 'GPU acceptance verification failed (scope=%s, docs-only=%s, stock=%s, GPU build=%s, upstream build=%s, upstream=%s, PTX build=%s, CUDA components=%s, compatibility bundle=%s, compatibility=%s).\n' \
+                "$SCOPE_RESULT" "$DOCS_ONLY" "$STOCK_RESULT" "$GPU_BUILD_RESULT" "$UPSTREAM_BUILD_RESULT" "$UPSTREAM_RESULT" "$PTX_BUILD_RESULT" "$CUDA_COMPONENTS_RESULT" "$COMPAT_BUILD_RESULT" "$COMPAT_RESULT" >&2
               exit 1
               ;;
           esac

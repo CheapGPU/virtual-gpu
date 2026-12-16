@@ -103,7 +103,8 @@ write_domain() {
     slot=${slot_and_function%.*}
     function=${slot_and_function#*.}
     if [ "$scenario" = cuda ]; then
-        memory=1024
+        # The 1-GiB KHO guest intermittently refused a contiguous GSP allocation (#274).
+        memory=2048
         # CUDA samples built on Ubuntu 26.04 require x86-64-v3. Expose the
         # CPU features implemented by QEMU's software emulator in this VM.
         cpu="<cpu mode='maximum'/>"

@@ -1,0 +1,22 @@
+name: Restore the current CUDA acceptance executable
+description: Verify and install the Virtual GPU executable from the exact CI attempt.
+inputs:
+  executable-sha256:
+    description: SHA-256 of the uninstrumented executable before artifact packaging.
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        name: virtual-gpu-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: build
+        digest-mismatch: error
+    - name: Verify and make the executable runnable
+      shell: bash
+      env:
+        EXECUTABLE_SHA256: ${{ inputs.executable-sha256 }}
+      run: |
+        [[ "$EXECUTABLE_SHA256" =~ ^[0-9a-f]{64}$ ]]
+        printf '%s  %s\n' "$EXECUTABLE_SHA256" build/virtual-gpu | sha256sum --check --strict
+        chmod 0755 build/virtual-gpu
