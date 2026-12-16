@@ -204,7 +204,7 @@ def run_cx7_pair(work, image, gpu_binary, driver_branch, output, timeout):
                         f"CX7_RDMA_RC_VERIFIED endpoint={endpoint} bytes=262144",
                         f"CX7_RDMA_PAYLOAD_VERIFIED endpoint={endpoint} bytes=8192",
                     }
-                    check_guest_result(transcript, nested_cuda=False)
+                    check_guest_result(transcript)
                     if not markers.issubset(map(guest_log_message, transcript.splitlines())):
                         raise RuntimeError(f"CX7 RC endpoint {endpoint} did not verify its transfer")
                     pending.remove(endpoint)
