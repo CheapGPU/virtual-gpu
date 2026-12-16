@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -23,4 +23,27 @@ if [ ! -f "$image" ]; then
 fi
 printf '%s  %s\n' "$sha" "$image" | sha256sum --check
 
-python3 tests/run-libvirt.py "$image" "$@"
+if [[ ${GITHUB_ACTIONS:-} != true ]]; then
+    exec python3 tests/run-libvirt.py "$image" "$@"
+fi
+
+redactor="${VIRTUAL_GPU_DIAGNOSTIC_REDACTOR:-}"
+if [[ ! -x "$redactor" ]]; then
+    printf '%s\n' 'Set up the shared diagnostic redactor before running VM acceptance.' >&2
+    exit 1
+fi
+
+# Treat the guest console as text, including any GitHub workflow command syntax.
+command_token=$(cat /proc/sys/kernel/random/uuid)
+printf '::stop-commands::%s\n' "$command_token"
+set +e
+python3 tests/run-libvirt.py "$image" "$@" 2>&1 | "$redactor" --text -
+statuses=("${PIPESTATUS[@]}")
+printf '\n::%s::\n' "$command_token"
+if (( statuses[1] != 0 )); then
+    printf '%s\n' 'VM acceptance diagnostic redaction failed.' >&2
+fi
+if (( statuses[0] != 0 )); then
+    exit "${statuses[0]}"
+fi
+exit "${statuses[1]}"
