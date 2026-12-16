@@ -81,7 +81,9 @@ summary, including when the coverage check fails below the minimum.
 
 Pull request and merge-queue CI run `deviceQuery` and `vectorAdd` in both
 the direct VM and the nested VFIO guest for each standalone GPU.
-CI also runs `all_reduce_perf` at 2, 4, and 8 ranks on HGX H100, H200, B200, and B300.
+CI also runs `all_reduce_perf`, `all_gather_perf`, and `reduce_scatter_perf` at 2, 4,
+and 8 ranks on HGX H100, H200, B200, and B300. The two-GPU GR100 NVLink model runs
+all three tests at 2 ranks on R620.
 Each driver branch runs all applicable cases. Look for the `Upstream CUDA`
 checks on your pull request. Documentation-only changes skip these checks.
 
@@ -94,7 +96,7 @@ amd64. It links the CUDA Runtime statically and uses native GPU code so the
 R580 guests can run the CUDA 13.5 binaries. The [CUDA Samples v13.0][cuda-samples] build targets
 `sm_90` for GH100, `sm_100` for B200, `sm_103` for B300, `sm_120` for GB202,
 and `sm_107` for Rubin GR100. [NCCL Tests
-v2.22.0][nccl-tests] targets `sm_90`, `sm_100`, and `sm_103` and links NCCL dynamically so
+v2.22.0][nccl-tests] targets `sm_90`, `sm_100`, `sm_103`, and `sm_107` and links NCCL dynamically so
 the guest uses its pinned NCCL 2.32.7 package.
 
 To reproduce the CI build on an Ubuntu 26.04 amd64 build machine, install the
@@ -114,16 +116,19 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gh100 \
   --upstream-cuda-test "$PWD/build/upstream-cuda/deviceQuery" \
   --upstream-cuda-test "$PWD/build/upstream-cuda/vectorAdd"
 scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model hgx-h100 --nccl-ranks 2 \
-  --upstream-cuda-test "$PWD/build/upstream-cuda/all_reduce_perf"
+  --upstream-cuda-test "$PWD/build/upstream-cuda/all_reduce_perf" \
+  --upstream-cuda-test "$PWD/build/upstream-cuda/all_gather_perf" \
+  --upstream-cuda-test "$PWD/build/upstream-cuda/reduce_scatter_perf"
 ```
 
 The harness uses each executable's exit status for its result. It also checks
 that `deviceQuery` reports one CUDA device with the expected model and compute
 capability. The software GPU reports 0 MHz for the GPU and memory clock
-attributes because it has no physical clocks. `all_reduce_perf` runs its
-correctness check on a 512-byte INT32 sum at the selected rank count. The runner
-requires a distinct GPU for each reported rank and zero incorrect values.
-Timing and bandwidth are informational.
+attributes because it has no physical clocks. The NCCL tests use a 512-byte
+INT32 payload at the selected rank count and sum for the reduction operations.
+The runner requires each collective to report a distinct GPU per rank and zero
+incorrect values. CI verifies a separate acceptance result per board, driver,
+rank count, and collective. Timing and bandwidth are informational.
 
 [cuda-samples]: https://github.com/NVIDIA/cuda-samples/tree/3f1c50965017932fc81e6d94a3fc9e04c105b312
 [nccl-tests]: https://github.com/NVIDIA/nccl-tests/tree/826b3e67e00e479cba37196806a5e310bf1adb20

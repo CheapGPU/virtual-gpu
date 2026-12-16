@@ -33,12 +33,12 @@ case "$test_name" in
         ' "$output"
         ;;
     vectorAdd) run_test ;;
-    all_reduce_perf)
+    all_reduce_perf|all_gather_perf|reduce_scatter_perf)
         # Hosted four- and eight-rank runs hit the standalone deadline, even
         # after reporting zero errors. Use the fabric deadline at every rank (#254).
         timeout_seconds=$3
-        # Match the existing per-rank payload and INT32 sum. One timed and one
-        # checked iteration keep this a data-correctness test for CPU emulation.
+        # Use a 512-byte INT32 payload, with sum for the reduction operations.
+        # One timed and one checked iteration keep this a correctness test.
         run_test -b 512 -e 512 -g "$2" -d int32 -o sum -w 0 -n 1 -c 1
         ;;
     *) exit 2 ;;
