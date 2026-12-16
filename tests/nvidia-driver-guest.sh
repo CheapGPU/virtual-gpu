@@ -36,24 +36,8 @@ for test_name do
     fi
 done
 
-gb202_guest_uptime driver-start
-load_nvidia_driver
-if [ "$model" = rtx-pro-6000-workstation ]; then
-    printf '%s\n' 'Checking the headless display status'
-    # Bound the entire command to catch the GSP stall measured at about 20 seconds (#264).
-    display=$(timeout --kill-after=5 10 nvidia-smi --query-gpu=display_active --format=csv,noheader)
-    if [ "$display" != Disabled ]; then
-        printf 'Expected headless display status Disabled, got %s\n' "$display" >&2
-        exit 1
-    fi
-    printf 'Headless display status: %s\n' "$display"
-fi
-result=0
-devices=$(timeout 90 nvidia-smi -L) || result=$?
-printf '%s\n' "$devices"
-printf 'nvidia-smi -L exit status: %s\n' "$result"
 lists_expected_device() {
-    if [ "$1" = gr100 ]; then
+    if [ "$model" = gr100 ]; then
         printf '%s\n' "$devices" | awk -v expected="$expected" '
             /^GPU / { count++ }
             $0 ~ "^GPU 0: " expected " [(]UUID: GPU-[[:xdigit:]-]+[)]$" { matches++ }
@@ -63,12 +47,34 @@ lists_expected_device() {
         printf '%s\n' "$devices" | grep -qE "^GPU [0-9]+: $expected([[:space:]]|$)"
     fi
 }
-if [ "$result" -ne 0 ] || ! lists_expected_device "$1"; then
-    dmesg --color=never |
-        grep -E 'NVRM: (Xid|.*FSP boot|.*WaitForGfwBootOk|.*RmInitAdapter|.*rm_init_adapter)' |
-        tail -n 12
-    printf 'Expected the stock NVIDIA driver to list %s\n' "$expected" >&2
-    exit 1
+check_driver_inventory() {
+    result=0
+    devices=$(timeout 90 nvidia-smi -L) || result=$?
+    printf '%s\n' "$devices"
+    printf 'nvidia-smi -L exit status: %s\n' "$result"
+    if [ "$result" -ne 0 ] || ! lists_expected_device; then
+        dmesg --color=never |
+            grep -E 'NVRM: (Xid|.*FSP boot|.*WaitForGfwBootOk|.*RmInitAdapter|.*rm_init_adapter)' |
+            tail -n 12
+        printf 'Expected the stock NVIDIA driver to list %s\n' "$expected" >&2
+        exit 1
+    fi
+}
+
+gb202_guest_uptime driver-start
+load_nvidia_driver
+check_driver_inventory
+if [ "$model" = rtx-pro-6000-workstation ]; then
+    printf '%s\n' 'Checking the headless display status'
+    # Verify cold GPU initialization separately so it does not consume the
+    # display deadline that catches the stalled GSP control (#264, #273).
+    display=$(timeout --kill-after=5 10 nvidia-smi --query-gpu=display_active --format=csv,noheader)
+    if [ "$display" != Disabled ]; then
+        printf 'Expected headless display status Disabled, got %s\n' "$display" >&2
+        exit 1
+    fi
+    printf 'Headless display status: %s\n' "$display"
+    check_driver_inventory
 fi
 
 gb202_guest_uptime cuda-start

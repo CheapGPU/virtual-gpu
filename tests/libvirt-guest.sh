@@ -5,6 +5,9 @@ vendor=$1
 device=$2
 class=$3
 model=$4
+if [ "$model" != pci ]; then
+    nested_cuda_timeout=$5
+fi
 scratch=/var/lib/libvirt/images/virtual-gpu
 positive_logs=$scratch/guest.log
 guest_domain=virtual-gpu-inner
@@ -102,6 +105,9 @@ write_domain() {
     if [ "$scenario" = cuda ]; then
         # The 1-GiB KHO guest intermittently refused a contiguous GSP allocation (#274).
         memory=2048
+        # CUDA samples built on Ubuntu 26.04 require x86-64-v3. Expose the
+        # CPU features implemented by QEMU's software emulator in this VM.
+        cpu="<cpu mode='maximum'/>"
         boot="<boot dev='hd'/>"
         storage="
     <disk type='file' device='disk'>
@@ -118,6 +124,7 @@ write_domain() {
     <interface type='user'><model type='virtio'/></interface>"
     else
         memory=384
+        cpu=
         boot="
     <kernel>$scratch/vmlinuz</kernel>
     <initrd>$scratch/initrd</initrd>
@@ -129,6 +136,7 @@ write_domain() {
   <name>$guest_domain</name>
   <memory unit='MiB'>$memory</memory>
   <vcpu>1</vcpu>
+  $cpu
   <os>
     <type arch='x86_64' machine='q35'>hvm</type>
     $boot
@@ -254,14 +262,19 @@ if [ "$model" != pci ]; then
     cuda_status=0
     if virsh start "$guest_domain"; then
         echo 'VFIO_NESTED_CUDA_STARTED'
-        wait_for_shutdown 900 cuda || cuda_status=$?
+        wait_for_shutdown "$nested_cuda_timeout" cuda || cuda_status=$?
     else
         echo 'VFIO_NESTED_CUDA_STATE=start failed'
         cuda_status=1
     fi
     if [ -f "$positive_logs" ]; then
         tr -d '\r' < "$positive_logs" > "$scratch/cuda-result.log"
-        cat "$scratch/cuda-result.log"
+        # Send the captured inner console once, outside cloud-init's log mirroring.
+        {
+            printf '\nVFIO_NESTED_CUDA_LOG_BEGIN\n'
+            cat "$scratch/cuda-result.log"
+            printf '\nVFIO_NESTED_CUDA_LOG_END\n'
+        } > /dev/ttyS0
     fi
     virsh undefine "$guest_domain"
     virsh nodedev-reattach "$node"

@@ -29,6 +29,7 @@ class TestQemuTimeout(unittest.TestCase):
             (True, False, True, False, 60),
             (True, False, False, True, 67),
             (False, True, False, False, 20),
+            (False, True, False, True, 37),
             (False, False, False, False, 12),
         )
         with patch.dict(os.environ, {"VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES": "50"}):
@@ -110,24 +111,27 @@ class TestActionInputs(unittest.TestCase):
 
 class TestGuestResult(unittest.TestCase):
     def test_nested_guest_requires_success_and_reattachment_results(self):
-        outer = "GPU_VFIO_TEST_RESULT=0\r\n"
-        inner = "[ 10.10] cloud-init[12]: GPU_NESTED_CUDA_RESULT=0\r\n"
-        released = "[ 10.20] cloud-init[12]: VFIO_NESTED_CUDA_RELEASED\r\n"
-        runner.check_guest_result(outer + inner + released, nested_cuda=True)
+        begin, end = "VFIO_NESTED_CUDA_LOG_BEGIN\n", "VFIO_NESTED_CUDA_LOG_END\n"
+        outer = "GPU_VFIO_TEST_RESULT=0\n"
+        inner = "GPU_NESTED_CUDA_RESULT=0\n"
+        released = "[ 10.20] cloud-init[12]: VFIO_NESTED_CUDA_RELEASED\n"
+        framed_inner = begin + inner + end
+        self.assertEqual(runner.check_guest_result(outer + framed_inner + released, nested_cuda=True), inner)
         runner.check_guest_result(outer, nested_cuda=False)
         with self.assertRaisesRegex(RuntimeError, "did not confirm reattachment"):
-            runner.check_guest_result(outer + inner, nested_cuda=True)
+            runner.check_guest_result(outer + begin + inner + released + end, nested_cuda=True)
 
         for captured in (
             "",
-            "CUDA_RTX5090_VECTOR_ADD_READY\nGB202_GUEST_UPTIME cuda-end 19.20\n",
-            "[ 10.10] cloud-init[12]: GPU_NESTED_CUDA_RESULT=1\n",
+            inner,  # The outer console cannot supply the inner completion code.
+            begin + inner,  # A truncated relay is incomplete.
+            begin + "CUDA_RTX5090_VECTOR_ADD_READY\nGPU_NESTED_CUDA_RESULT=1\n" + end,
         ):
             with self.subTest(captured=captured):
                 with self.assertRaisesRegex(RuntimeError, "nested CUDA guest did not report a passing result"):
                     runner.check_guest_result(outer + captured + released, nested_cuda=True)
         with self.assertRaisesRegex(RuntimeError, "^guest VM did not report a passing result$"):
-            runner.check_guest_result("GPU_VFIO_TEST_RESULT=1\n" + inner, nested_cuda=True)
+            runner.check_guest_result("GPU_VFIO_TEST_RESULT=1\n" + framed_inner, nested_cuda=True)
 
 
     def test_peer_results_require_every_directed_pair_and_both_copy_lengths(self):
@@ -345,7 +349,13 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
                 console = pathlib.Path(tmp) / "guest.log"
                 console.write_bytes(log.encode())
                 with patch.object(runner, "publish_summary") as summary:
-                    self.assertEqual(runner.report_cuda_compatibility(console, "gh100"), passed)
+                    self.assertEqual(runner.report_cuda_compatibility(console, "gh100", "driver"), passed)
+                self.assertIn(message, summary.call_args.args[0])
+                # A complete roster on the outer console cannot fill missing inner cases.
+                console.write_bytes((transcript(required) + "VFIO_NESTED_CUDA_LOG_BEGIN\r\n"
+                                     + log + "VFIO_NESTED_CUDA_LOG_END\r\n").encode())
+                with patch.object(runner, "publish_summary") as summary:
+                    self.assertEqual(runner.report_cuda_compatibility(console, "gh100", "vfio-passthrough"), passed)
                 self.assertIn(message, summary.call_args.args[0])
 
     def test_standalone_cuda_accepts_the_h100_pcie_result_marker(self):
@@ -365,6 +375,10 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "vectorAdd"):
             runner.check_upstream_results(log, selected, 2)
         runner.check_upstream_results(log + "UPSTREAM_CUDA_TEST_PASSED=vectorAdd\n", selected, 2)
+        outer = "UPSTREAM_CUDA_TEST_PASSED=vectorAdd\nGPU_VFIO_TEST_RESULT=0\nVFIO_NESTED_CUDA_RELEASED\n"
+        inner = "VFIO_NESTED_CUDA_LOG_BEGIN\n" + log + "GPU_NESTED_CUDA_RESULT=0\nVFIO_NESTED_CUDA_LOG_END\n"
+        with self.assertRaisesRegex(RuntimeError, "vectorAdd"):
+            runner.check_upstream_results(runner.check_guest_result(outer + inner, nested_cuda=True), selected, 2)
 
     def test_each_upstream_nccl_test_requires_its_own_distinct_gpus_and_verified_output(self):
         ranks = [
@@ -421,6 +435,13 @@ class TestAcceptanceMatrix(unittest.TestCase):
             [row for row in required if row["model"] == "gr100-nvlink"], [rubin, *rubin_upstream],
         )
         self.assertIn(acceptance_matrix.scenario("gr100", "620", compatibility=True), required)
+        for model in acceptance_matrix.STANDALONE_GPU_MODELS:
+            for branch in acceptance_matrix.driver_branches(model):
+                for profile in ("driver", "vfio-passthrough"):
+                    self.assertIn(acceptance_matrix.scenario(
+                        model, branch, profile, upstream=("deviceQuery", "vectorAdd"),
+                    ), required)
+                    self.assertIn(acceptance_matrix.scenario(model, branch, profile, compatibility=True), required)
         self.assertFalse(any(row["model"] == "gr100" and row["driver_branch"] == "580" for row in required))
         self.assertEqual(
             {(model, branch, ranks, (test,))
@@ -442,6 +463,9 @@ class TestAcceptanceMatrix(unittest.TestCase):
             self.assertEqual(verify(required), len(required))
             with self.assertRaisesRegex(ValueError, "Missing acceptance:.*vfio-passthrough"):
                 verify([row for row in required if row != nested])
+            nested_suite = acceptance_matrix.scenario("gb202", "580", "vfio-passthrough", compatibility=True)
+            with self.assertRaisesRegex(ValueError, 'Missing acceptance:.*"cuda_compatibility": true'):
+                verify([row for row in required if row != nested_suite] + [dict(nested_suite, profile="driver")])
             with self.assertRaisesRegex(ValueError, "Missing acceptance:.*nccl_ranks"):
                 verify([row for row in required if row != hgx] + [dict(hgx, nccl_ranks=2)])
             with self.assertRaisesRegex(ValueError, "Missing acceptance:.*all_reduce_perf"):
@@ -514,7 +538,9 @@ class TestUpstreamCudaInputs(unittest.TestCase):
             ("all_gather_perf", "driver", "hgx-b300", 0),
             ("reduce_scatter_perf", "driver", "gr100-nvlink", 0),
             ("reduce_scatter_perf", "driver", "gr100", 2),
-            ("deviceQuery", "vfio-passthrough", "gb202", 2),
+            ("deviceQuery", "vfio-passthrough", "gb202", 0),
+            ("vectorAdd", "driver-and-vfio", "gr100", 0),
+            ("deviceQuery", "vfio-passthrough", "pci", 2),
             ("device-query", "driver", "gh100", 2),
         ):
             with self.subTest(name=name, profile=profile, model=model):
@@ -529,7 +555,9 @@ class TestUpstreamCudaInputs(unittest.TestCase):
             ("gb202", "driver", 0),
             ("gr100", "driver", 0),
             ("hgx-h100", "driver", 2),
-            ("gb202", "vfio-passthrough", 2),
+            ("gb202", "vfio-passthrough", 0),
+            ("gr100", "driver-and-vfio", 0),
+            ("pci", "vfio-passthrough", 2),
         ):
             with self.subTest(model=model, profile=profile):
                 result = self.validate(model, profile, suite=True)

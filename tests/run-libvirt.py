@@ -27,6 +27,8 @@ from cuda_peer_cases import PEER_COPY_LENGTHS, peer_pairs
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 UBUNTU_ARCHIVE = "https://azure.archive.ubuntu.com/ubuntu"
+# The outer VM installs libvirt and checks the PCI fixtures before booting CUDA.
+NESTED_CUDA_SETUP_SECONDS = 300
 CUDA_VECTOR_ADD_READY = re.compile(r"\bCUDA_[A-Za-z0-9_]+_VECTOR_ADD_READY$", re.MULTILINE)
 GB202_GUEST_UPTIME = re.compile(
     r"GB202_GUEST_UPTIME (packages-start|driver-start|cuda-start|cuda-end) (\d{1,9}\.\d{2})"
@@ -225,23 +227,23 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
     nested_cuda = not driver and model in NESTED_CUDA_PCI_IDS
     nvidia_packages = ("nvidia-packages-guest.sh",)
     driver_and_cuda = (*nvidia_packages, "nvidia-cuda-guest.py", "cuda_peer_cases.py")
-    upstream_arguments = []
+    test_arguments = []
     seed_files = ()
     if upstream_cuda_tests:
         for test in upstream_cuda_tests:
             shutil.copy2(test, work / test.name)
         seed_files = tuple(test.name for test in upstream_cuda_tests)
         driver_and_cuda += ("upstream-cuda-guest.sh",)
-        upstream_arguments = list(seed_files)
+        test_arguments = list(seed_files)
     if cuda_compatibility_suite:
         suite = "cuda-compatibility.tar.gz"
         shutil.copy2(cuda_compatibility_suite, work / suite)
         seed_files += (suite,)
         driver_and_cuda += ("cuda-compatibility-guest.py", "cuda_compatibility_cases.py")
-        upstream_arguments.append(suite)
+        test_arguments.append(suite)
     if check_mig:
         driver_and_cuda += ("nvidia-mig-guest.py",)
-        upstream_arguments.append("mig")
+        test_arguments.append("mig")
     # Hosted four- and eight-rank runs reached the 10-minute deadline during
     # communicator initialization. Allow ten more minutes for NCCL and leave
     # the existing time for VM setup and shutdown (#56).
@@ -257,7 +259,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         nccl_seconds = 1200 if extended_nccl else 600
         prepare_disks(
             work, image, "nvidia-fabric-guest.sh",
-            [model, str(nccl_ranks), str(nccl_seconds), *upstream_arguments], extra_files,
+            [model, str(nccl_ranks), str(nccl_seconds), *test_arguments], extra_files,
             seed_files, driver_branch=driver_branch,
             guest_env=(f"VIRTUAL_GPU_FABRIC_GPU_COUNT={fabric.gpus}",),
         )
@@ -268,16 +270,17 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         prepare_disks(work, image, "nvidia-nvswitch-guest.sh", [], nvidia_packages,
                       driver_branch=driver_branch)
     elif driver:
-        prepare_disks(work, image, "nvidia-driver-guest.sh", [model, *upstream_arguments],
+        prepare_disks(work, image, "nvidia-driver-guest.sh", [model, *test_arguments],
                       driver_and_cuda, seed_files, driver_branch=driver_branch)
+    elif nested_cuda:
+        prepare_seed(work, "nvidia-driver-guest.sh", [model, *test_arguments],
+                     driver_and_cuda, seed_files, name="inner-seed.iso",
+                     result_marker="GPU_NESTED_CUDA_RESULT", driver_branch=driver_branch)
+        inner_timeout = timeout_seconds - NESTED_CUDA_SETUP_SECONDS
+        prepare_disks(work, image, "libvirt-guest.sh", [*identity, model, str(inner_timeout)],
+                      seed_files=("inner-seed.iso",))
     else:
-        if nested_cuda:
-            prepare_seed(work, "nvidia-driver-guest.sh", [model], driver_and_cuda,
-                         name="inner-seed.iso", result_marker="GPU_NESTED_CUDA_RESULT",
-                         driver_branch=driver_branch)
-            seed_files = ("inner-seed.iso",)
-        prepare_disks(work, image, "libvirt-guest.sh",
-                      [*identity, model], seed_files=seed_files)
+        prepare_disks(work, image, "libvirt-guest.sh", [*identity, model])
 
     # Each GPU in a fabric guest boots a separate GSP instance.
     memory = fabric.memory if fabric else "2048M"
@@ -362,10 +365,10 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
                 device_transcript = device_console.read_text(errors="replace")
                 print(device_transcript, end="", flush=True)
         transcript = console.read_text(errors="replace")
-        check_guest_result(transcript, nested_cuda=nested_cuda)
-        check_upstream_results(transcript, [test.name for test in upstream_cuda_tests], nccl_ranks)
+        cuda_transcript = check_guest_result(transcript, nested_cuda=nested_cuda)
+        check_upstream_results(cuda_transcript, [test.name for test in upstream_cuda_tests], nccl_ranks)
         if model in STANDALONE_GPU_MODELS:
-            check_standalone_cuda_results(transcript)
+            check_standalone_cuda_results(cuda_transcript)
         if check_mig and not any(
             guest_log_message(line) == f"MIG_LIFECYCLE_VERIFIED model={model} driver={driver_branch}"
             for line in transcript.splitlines()
@@ -425,16 +428,26 @@ def guest_log_message(raw):
     return re.sub(r"^(?:\[\s*\d+\.\d+\]\s+cloud-init\[\d+\]:\s*)+", "", raw)
 
 
+def split_nested_cuda_log(transcript):
+    match = re.search(r"^VFIO_NESTED_CUDA_LOG_BEGIN\n(.*?)^VFIO_NESTED_CUDA_LOG_END$",
+                      transcript, re.MULTILINE | re.DOTALL)
+    if match is None:
+        return transcript, ""
+    return transcript[:match.start()] + transcript[match.end():], match[1]
+
+
 def check_guest_result(transcript, *, nested_cuda):
-    lines = transcript.splitlines()
+    outer_log, inner_log = split_nested_cuda_log(transcript) if nested_cuda else (transcript, "")
+    lines = outer_log.splitlines()
     if "GPU_VFIO_TEST_RESULT=0" not in lines:
         raise RuntimeError("guest VM did not report a passing result")
-    if nested_cuda:
-        messages = {guest_log_message(line) for line in lines}
-        if "GPU_NESTED_CUDA_RESULT=0" not in messages:
-            raise RuntimeError("nested CUDA guest did not report a passing result")
-        if "VFIO_NESTED_CUDA_RELEASED" not in messages:
-            raise RuntimeError("outer VM did not confirm reattachment after nested CUDA")
+    if not nested_cuda:
+        return transcript
+    if "VFIO_NESTED_CUDA_RELEASED" not in map(guest_log_message, lines):
+        raise RuntimeError("outer VM did not confirm reattachment after nested CUDA")
+    if "GPU_NESTED_CUDA_RESULT=0" not in inner_log.splitlines():
+        raise RuntimeError("nested CUDA guest did not report a passing result")
+    return inner_log
 
 
 def check_standalone_cuda_results(transcript):
@@ -613,11 +626,13 @@ def report_gb202_timing(console, profile, elapsed):
     publish_summary("\n".join(details))
 
 
-def report_cuda_compatibility(console, model):
+def report_cuda_compatibility(console, model, profile):
     try:
         transcript = console.read_text(errors="replace")
     except OSError:
         transcript = ""
+    if profile == "vfio-passthrough":
+        _, transcript = split_nested_cuda_log(transcript)
     cases = list(dict.fromkeys(re.findall(
         r"CUDA_COMPAT_RESULT\t(driver|runtime|cub|ptx)\t([A-Za-z0-9_ -]+)"
         r"\t(pass|fail|skip|timeout|error)\t([0-9]+\.[0-9]+)$",
@@ -633,7 +648,7 @@ def report_cuda_compatibility(console, model):
     reported = {(family, name) for family, name, _, _ in cases}
     complete = (bool(expected) and reported == expected and len(reported) == len(cases)
                 and bool(completed) and tuple(str(counts[key]) for key in statuses) == completed[-1])
-    details = [f"### CUDA compatibility ({model})", "",
+    details = [f"### CUDA compatibility ({model}, {profile})", "",
                "Completed all cases." if complete else "The guest did not complete the suite.",
                ", ".join(f"{counts[key]} {key}" for key in statuses)]
     for label, identities in (("Missing cases", expected - reported),
@@ -660,7 +675,7 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             report_failure(console, args, error)
             if args.cuda_compatibility_suite:
-                report_cuda_compatibility(console, args.model)
+                report_cuda_compatibility(console, args.model, args.profile)
             raise
         finally:
             if args.model == "gb202" and not (args.upstream_cuda_test or args.cuda_compatibility_suite):
@@ -676,7 +691,7 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
             if remaining <= 0:
                 raise RuntimeError("CX7 management used the acceptance budget before the RC phase")
             run_cx7_pair(pair, image, gpu_binary, args.driver_branch, output, remaining)
-        if args.cuda_compatibility_suite and not report_cuda_compatibility(console, args.model):
+        if args.cuda_compatibility_suite and not report_cuda_compatibility(console, args.model, args.profile):
             raise RuntimeError("guest VM did not report a passing CUDA compatibility suite")
         upstream = [test.name for test in args.upstream_cuda_test]
         test_sets = [(test,) for test in upstream] if args.model in FABRIC_MODELS and upstream else [upstream]
@@ -772,6 +787,7 @@ def main():
             parser.error(f"the {args.model} model supports at most {fabric.gpus} NCCL ranks")
     if args.model != "pci" and any((args.vendor, args.device, args.class_code)):
         parser.error(f"the {args.model} model supplies its own PCI identity")
+    cuda_profile = driver or args.model in NESTED_CUDA_PCI_IDS
     upstream_cuda_tests = args.upstream_cuda_test
     if len({test.name for test in upstream_cuda_tests}) != len(upstream_cuda_tests):
         parser.error("specify each upstream CUDA test at most once")
@@ -779,12 +795,11 @@ def main():
         models = UPSTREAM_CUDA_TEST_MODELS.get(test.name)
         if models is None:
             parser.error(f"--upstream-cuda-test requires one of: {upstream_test_names}")
-        if not driver or args.model not in models:
-            parser.error(f"{test.name} requires the driver profile with "
-                         f"one of: {', '.join(models)}")
-    if args.cuda_compatibility_suite and (not driver or args.model not in STANDALONE_GPU_MODELS):
+        if not cuda_profile or args.model not in models:
+            parser.error(f"{test.name} requires a CUDA profile with one of: {', '.join(models)}")
+    if args.cuda_compatibility_suite and (not cuda_profile or args.model not in STANDALONE_GPU_MODELS):
         models = ", ".join(STANDALONE_GPU_MODELS)
-        parser.error(f"--cuda-compatibility-suite requires the driver profile with one of: {models}")
+        parser.error(f"--cuda-compatibility-suite requires a CUDA profile with one of: {models}")
     if args.mig and (args.profile == "vfio-passthrough" or args.model not in MIG_MODELS):
         parser.error(f"--mig requires a direct driver test with one of: {', '.join(MIG_MODELS)}")
     if args.validate_only:
