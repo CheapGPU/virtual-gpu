@@ -84,6 +84,8 @@ the direct VM and the nested VFIO guest for each standalone GPU.
 CI also runs `all_reduce_perf`, `all_gather_perf`, and `reduce_scatter_perf` at 2, 4,
 and 8 ranks on HGX H100, H200, B200, and B300. The two-GPU GR100 NVLink model runs
 all three tests at 2 ranks on R620.
+The 2-rank job also runs `deviceQuery` and `vectorAdd` on every GPU in each
+fabric model, once per applicable driver branch.
 Each driver branch runs all applicable cases. Look for the `Upstream CUDA`
 checks on your pull request. Documentation-only changes skip these checks.
 
@@ -116,6 +118,8 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gh100 \
   --upstream-cuda-test "$PWD/build/upstream-cuda/deviceQuery" \
   --upstream-cuda-test "$PWD/build/upstream-cuda/vectorAdd"
 scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model hgx-h100 --nccl-ranks 2 \
+  --upstream-cuda-test "$PWD/build/upstream-cuda/deviceQuery" \
+  --upstream-cuda-test "$PWD/build/upstream-cuda/vectorAdd" \
   --upstream-cuda-test "$PWD/build/upstream-cuda/all_reduce_perf" \
   --upstream-cuda-test "$PWD/build/upstream-cuda/all_gather_perf" \
   --upstream-cuda-test "$PWD/build/upstream-cuda/reduce_scatter_perf"
@@ -123,7 +127,10 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model hgx-h100 --nccl-ran
 
 The harness uses each executable's exit status for its result. It also checks
 that `deviceQuery` reports one CUDA device with the expected model and compute
-capability. The software GPU reports 0 MHz for the GPU and memory clock
+capability. On a fabric GPU, pass both samples together. The guest makes one
+GPU visible to both samples and the runner checks its PCI address against the
+expected slot. CI requires both passing results for each expected GPU address.
+The software GPU reports 0 MHz for the GPU and memory clock
 attributes because it has no physical clocks. The NCCL tests use a 512-byte
 INT32 payload at the selected rank count and sum for the reduction operations.
 The runner requires each collective to report a distinct GPU per rank and zero
