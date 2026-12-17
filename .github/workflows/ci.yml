@@ -641,6 +641,7 @@ jobs:
         with:
           redactor: ${{ steps.console-redaction.outputs.script }}
       - name: Run CUDA compatibility probes
+        id: cuda-probes
         env:
           VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.console-redaction.outputs.script }}
           VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
@@ -653,6 +654,25 @@ jobs:
           if [[ "$CHECK_MIG" == true ]]; then options+=(--mig); fi
           scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" --driver-branch "$DRIVER_BRANCH" \
             --profile driver-and-vfio --cuda-compatibility-suite build/cuda-compatibility.tar.gz "${options[@]}"
+      - name: Log the failed nested VM console from boot
+        if: failure() && steps.cuda-probes.outcome == 'failure'
+        env:
+          VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.console-redaction.outputs.script }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The shared action's tail can omit the kernel partition scan.
+          # Publish the complete inner log only after Vector has redacted it.
+          redacted=$(mktemp "$RUNNER_TEMP/nested-console.XXXXXX")
+          trap 'rm -f -- "$redacted"' EXIT
+          command_token=$(cat /proc/sys/kernel/random/uuid)
+          for console in "$VM_CONSOLE_DIR"/*-inner.log; do
+            [[ -f "$console" && ! -L "$console" && -s "$console" ]] || continue
+            "$VIRTUAL_GPU_DIAGNOSTIC_REDACTOR" --text "$console" > "$redacted"
+            printf 'Nested VM console from boot:\n::stop-commands::%s\n' "$command_token"
+            cat "$redacted"
+            printf '\n::%s::\n' "$command_token"
+          done
       - name: Upload CUDA compatibility acceptance results
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
