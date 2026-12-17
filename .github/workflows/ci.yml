@@ -385,15 +385,15 @@ jobs:
       matrix:
         driver_branch: ['620', '580']
         target:
-          - model: gh100
-          - model: h100-pcie
-          - model: h200-sxm
-          - model: gb100
-          - model: gb102
+          - { model: gh100, mig: true }
+          - { model: h100-pcie, mig: true }
+          - { model: h200-sxm, mig: true }
+          - { model: gb100, mig: true }
+          - { model: gb102, mig: true }
           - model: gb202
-          - model: rtx-pro-6000-server
-          - model: rtx-pro-6000-workstation
-          - model: gr100
+          - { model: rtx-pro-6000-server, mig: true }
+          - { model: rtx-pro-6000-workstation, mig: true }
+          - { model: gr100, mig: true }
           - { model: hgx-h100, nccl_ranks: 2 }
           - { model: hgx-h100, nccl_ranks: 4 }
           - { model: hgx-h100, nccl_ranks: 8 }
@@ -409,7 +409,7 @@ jobs:
           - { model: gr100-nvlink, nccl_ranks: 2 }
         exclude:
           - driver_branch: '580'
-            target: { model: gr100 }
+            target: { model: gr100, mig: true }
           - driver_branch: '580'
             target: { model: gr100-nvlink, nccl_ranks: 2 }
     steps:
@@ -429,7 +429,7 @@ jobs:
           executable-sha256: ${{ needs.build-virtual-gpu.outputs.executable-sha256 }}
       - name: Set up VM console redaction
         id: console-redaction
-        uses: CheapGPU/github-actions/actions/setup-diagnostic-redaction@59ace7368f2976011966114fa8feb526bbf5ee7f
+        uses: CheapGPU/github-actions/actions/setup-diagnostic-redaction@1c7bec7c4f421e613974674addf868661caf665f
       - name: Capture the nested VM console
         if: ${{ !matrix.target.nccl_ranks }}
         uses: CheapGPU/github-actions/actions/capture-vm-console@7cf6897839dc640c250532566ab73e593ed7aaeb
@@ -442,6 +442,7 @@ jobs:
           GPU_MODEL: ${{ matrix.target.model }}
           DRIVER_BRANCH: ${{ matrix.driver_branch }}
           NCCL_RANKS: ${{ matrix.target.nccl_ranks }}
+          RUN_MIG: ${{ matrix.target.mig == true }}
         run: |
           bin="$PWD/build/upstream-cuda"
           # Artifact extraction resets executable permissions.
@@ -473,6 +474,9 @@ jobs:
               ;;
             *) exit 2 ;;
           esac
+          if [ "$RUN_MIG" = true ]; then
+            set -- "$@" --mig
+          fi
           scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" --driver-branch "$DRIVER_BRANCH" "$@"
       - name: Upload upstream CUDA acceptance results
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
@@ -614,7 +618,7 @@ jobs:
           executable-sha256: ${{ needs.build-virtual-gpu.outputs.executable-sha256 }}
       - name: Set up VM console redaction
         id: console-redaction
-        uses: CheapGPU/github-actions/actions/setup-diagnostic-redaction@59ace7368f2976011966114fa8feb526bbf5ee7f
+        uses: CheapGPU/github-actions/actions/setup-diagnostic-redaction@1c7bec7c4f421e613974674addf868661caf665f
       - name: Capture the nested VM console
         uses: CheapGPU/github-actions/actions/capture-vm-console@7cf6897839dc640c250532566ab73e593ed7aaeb
         with:

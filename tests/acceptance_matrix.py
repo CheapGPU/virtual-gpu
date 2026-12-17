@@ -100,6 +100,8 @@ def required_scenarios():
                 yield scenario(model, branch, upstream=upstream)
                 if model in NESTED_CUDA_PCI_IDS:
                     yield scenario(model, branch, "vfio-passthrough", upstream=upstream)
+                if model in MIG_MODELS:
+                    yield scenario(model, branch, upstream=upstream, mig=True)
             if model in STANDALONE_GPU_MODELS:
                 yield scenario(model, branch, compatibility=True, mig=model in MIG_MODELS)
                 if model in NESTED_CUDA_PCI_IDS:

@@ -98,11 +98,18 @@ if printf '%s\n' "$kernel_log" | grep -E "$config_errors"; then
     exit 1
 fi
 
+run_mig() {
+    if [ -n "${VIRTUAL_GPU_MIG_UPSTREAM:-}" ]; then
+        set -- "$@" --upstream "$expected" "$capability" "$nvidia_driver_version"
+    fi
+    python3 -u /root/nvidia-mig-guest.py "$model" "$@"
+}
+
 shift
 for test_name do
     case "$test_name" in
-        mig) python3 -u /root/nvidia-mig-guest.py "$model" ;;
-        mig-cuda-compatibility) python3 -u /root/nvidia-mig-guest.py "$model" --cuda-compatibility ;;
+        mig) run_mig ;;
+        mig-cuda-compatibility) run_mig --cuda-compatibility ;;
         cuda-compatibility.tar.gz) python3 -u /root/cuda-compatibility-guest.py ;;
         *) sh /root/upstream-cuda-guest.sh "$test_name" "$expected" "$capability" ;;
     esac
