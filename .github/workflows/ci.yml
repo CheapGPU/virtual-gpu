@@ -373,7 +373,7 @@ jobs:
           if-no-files-found: error
 
   upstream-cuda:
-    name: Upstream CUDA (${{ matrix.target.model }}${{ matrix.target.nccl_ranks && format(', {0} ranks', matrix.target.nccl_ranks) || '' }}${{ matrix.driver_branch == '580' && ', R580' || '' }})
+    name: Upstream CUDA (${{ matrix.target.model }}${{ matrix.target.nccl_ranks && format(', {0} ranks', matrix.target.nccl_ranks) || '' }}${{ matrix.driver_branch == '580' && ', R580' || '' }}${{ matrix.target.nccl_shard && format(', {0}', matrix.target.nccl_shard) || '' }})
     needs: [build-upstream-cuda-tests, build-virtual-gpu]
     runs-on: ubuntu-26.04
     # Allow 50 minutes for the direct guest, or 35 for the nested host, plus
@@ -400,12 +400,16 @@ jobs:
           - { model: hgx-h200, nccl_ranks: 2 }
           - { model: hgx-h200, nccl_ranks: 4 }
           - { model: hgx-h200, nccl_ranks: 8 }
+          # Other jobs would have set the workflow duration after a two-way
+          # split on the measured B200/B300 eight-rank runs (#319).
           - { model: hgx-b200, nccl_ranks: 2 }
           - { model: hgx-b200, nccl_ranks: 4 }
-          - { model: hgx-b200, nccl_ranks: 8 }
+          - { model: hgx-b200, nccl_ranks: 8, nccl_shard: all-reduce }
+          - { model: hgx-b200, nccl_ranks: 8, nccl_shard: gather-scatter }
           - { model: hgx-b300, nccl_ranks: 2 }
           - { model: hgx-b300, nccl_ranks: 4 }
-          - { model: hgx-b300, nccl_ranks: 8 }
+          - { model: hgx-b300, nccl_ranks: 8, nccl_shard: all-reduce }
+          - { model: hgx-b300, nccl_ranks: 8, nccl_shard: gather-scatter }
           - { model: gr100-nvlink, nccl_ranks: 2 }
         exclude:
           - driver_branch: '580'
@@ -442,6 +446,7 @@ jobs:
           GPU_MODEL: ${{ matrix.target.model }}
           DRIVER_BRANCH: ${{ matrix.driver_branch }}
           NCCL_RANKS: ${{ matrix.target.nccl_ranks }}
+          NCCL_SHARD: ${{ matrix.target.nccl_shard }}
           RUN_MIG: ${{ matrix.target.mig == true }}
         run: |
           bin="$PWD/build/upstream-cuda"
@@ -457,10 +462,22 @@ jobs:
               set -- --profile driver-and-vfio --upstream-cuda-test "$bin/deviceQuery" --upstream-cuda-test "$bin/vectorAdd"
               ;;
             hgx-h100|hgx-h200|hgx-b200|hgx-b300|gr100-nvlink)
-              set -- --nccl-ranks "$NCCL_RANKS" \
-                --upstream-cuda-test "$bin/all_reduce_perf" \
-                --upstream-cuda-test "$bin/all_gather_perf" \
-                --upstream-cuda-test "$bin/reduce_scatter_perf"
+              set -- --nccl-ranks "$NCCL_RANKS"
+              case "$NCCL_SHARD" in
+                '')
+                  set -- "$@" --upstream-cuda-test "$bin/all_reduce_perf" \
+                    --upstream-cuda-test "$bin/all_gather_perf" \
+                    --upstream-cuda-test "$bin/reduce_scatter_perf"
+                  ;;
+                all-reduce)
+                  set -- "$@" --upstream-cuda-test "$bin/all_reduce_perf"
+                  ;;
+                gather-scatter)
+                  set -- "$@" --upstream-cuda-test "$bin/all_gather_perf" \
+                    --upstream-cuda-test "$bin/reduce_scatter_perf"
+                  ;;
+                *) printf 'Unknown NCCL shard: %s\n' "$NCCL_SHARD" >&2; exit 2 ;;
+              esac
               # The two-rank NCCL job boots the full board. Run the per-GPU
               # samples once per model and driver, independently of NCCL ranks.
               if [ "$NCCL_RANKS" = 2 ]; then
@@ -481,7 +498,7 @@ jobs:
       - name: Upload upstream CUDA acceptance results
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
-          name: acceptance-result-upstream-${{ matrix.target.model }}-${{ matrix.target.nccl_ranks || 'default' }}-${{ matrix.driver_branch }}
+          name: acceptance-result-upstream-${{ matrix.target.model }}-${{ matrix.target.nccl_ranks || 'default' }}-${{ matrix.driver_branch }}${{ matrix.target.nccl_shard && format('-{0}', matrix.target.nccl_shard) || '' }}
           path: build/acceptance.json
           if-no-files-found: error
           overwrite: true

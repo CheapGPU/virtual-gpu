@@ -92,6 +92,8 @@ the direct VM and the nested VFIO guest for each standalone GPU.
 CI also runs `all_reduce_perf`, `all_gather_perf`, and `reduce_scatter_perf` at 2, 4,
 and 8 ranks on HGX H100, H200, B200, and B300. The two-GPU GR100 NVLink model runs
 all three tests at 2 ranks on R620.
+At 8 ranks on HGX B200 and B300, AllReduce runs in one guest and AllGather and
+ReduceScatter run in a second guest in parallel, on each driver branch.
 The 2-rank job also runs `deviceQuery` and `vectorAdd` on every GPU in each
 fabric model, once per applicable driver branch.
 Each driver branch runs all applicable cases. Look for the `Upstream CUDA`
