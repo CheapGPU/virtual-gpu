@@ -6,6 +6,9 @@ import pathlib
 from collections import Counter
 from typing import NamedTuple
 
+from cuda_compatibility_cases import STANDALONE, cases as compatibility_cases
+from cuda_peer_cases import gpu_pci_address
+
 
 class FabricScenario(NamedTuple):
     gpus: int
@@ -52,13 +55,23 @@ UPSTREAM_CUDA_TEST_MODELS = {
 }
 
 
+def required_compatibility_cases(model):
+    fabric = FABRIC_MODELS.get(model)
+    devices = [gpu_pci_address(module) for module in range(fabric.gpus)] if fabric else [STANDALONE]
+    # All selected cases already qualify on the corresponding single-GPU
+    # architectures and driver branches. A driver skip needs evidence and
+    # an explicit disposition before it can satisfy a fabric requirement.
+    case_ids = sorted(f"{family}/{name}" for family, name, _ in compatibility_cases())
+    return {device: case_ids.copy() for device in devices}
+
+
 def driver_branches(model):
     if model in ("gr100", "gr100-nvlink", "pci"):
         return ("620",)
     return DRIVER_BRANCHES
 
 
-def scenario(model, branch, profile="driver", *, ranks=None, upstream=(), compatibility=False,
+def scenario(model, branch, profile="driver", *, ranks=None, upstream=(), compatibility=None,
              mig=False):
     return {
         "model": model,
@@ -91,10 +104,11 @@ def required_scenarios():
                 yield scenario(model, branch, upstream=upstream)
                 if model in NESTED_CUDA_PCI_IDS:
                     yield scenario(model, branch, "vfio-passthrough", upstream=upstream)
-            if model in STANDALONE_GPU_MODELS:
-                yield scenario(model, branch, compatibility=True)
+            if fabric or model in STANDALONE_GPU_MODELS:
+                compatibility = required_compatibility_cases(model)
+                yield scenario(model, branch, ranks=rank_counts[0], compatibility=compatibility)
                 if model in NESTED_CUDA_PCI_IDS:
-                    yield scenario(model, branch, "vfio-passthrough", compatibility=True)
+                    yield scenario(model, branch, "vfio-passthrough", compatibility=compatibility)
 
 
 def verify_results(directory, revision):

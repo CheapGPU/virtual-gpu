@@ -4,6 +4,7 @@
 import argparse
 import contextlib
 import json
+import math
 import os
 import pathlib
 import re
@@ -19,9 +20,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from acceptance_matrix import (
     DRIVER_BRANCHES, DRIVER_MODELS, FABRIC_MODELS, MIG_MODELS, NCCL_RANKS, NESTED_CUDA_PCI_IDS,
     STANDALONE_GPU_MODELS, UPSTREAM_CUDA_TEST_MODELS, UPSTREAM_NCCL_TESTS, driver_branches,
-    scenario as acceptance_scenario,
+    required_compatibility_cases, scenario as acceptance_scenario,
 )
-from cuda_compatibility_cases import cases as compatibility_cases
+from cuda_compatibility_cases import CASE_SECONDS, STANDALONE, cases as compatibility_cases
 from cuda_peer_cases import PEER_COPY_LENGTHS, peer_pairs
 
 
@@ -117,7 +118,7 @@ def prepare_disks(work, image, script, arguments, extra_files=(), seed_files=(),
                  driver_branch=driver_branch, guest_env=guest_env)
 
 
-def qemu_timeout_seconds(*, driver, nested_cuda, extended_nccl, compatibility_suite):
+def qemu_timeout_seconds(*, driver, nested_cuda, extended_nccl, compatibility_suite, fabric_gpus=0):
     if driver:
         minutes = int(os.environ.get("VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES", "20"))
         if minutes <= 0:
@@ -130,8 +131,10 @@ def qemu_timeout_seconds(*, driver, nested_cuda, extended_nccl, compatibility_su
     if extended_nccl:
         minutes += 10
     if compatibility_suite:
-        # Each compatibility probe has its own timeout. Allow all probes to report.
-        minutes += 17
+        # Every device gets the full case budget. Fabric GPUs also verify
+        # their CUDA visibility before running the cases.
+        probes = len(list(compatibility_cases())) + bool(fabric_gpus)
+        minutes += math.ceil(max(1, fabric_gpus) * probes * CASE_SECONDS / 60)
     return minutes * 60
 
 
@@ -257,6 +260,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         nested_cuda=nested_cuda,
         extended_nccl=extended_nccl,
         compatibility_suite=cuda_compatibility_suite is not None,
+        fabric_gpus=fabric.gpus if fabric else 0,
     )
     if fabric is not None:
         extra_files = (*driver_and_cuda, "nccl-packages.sh", "nvidia-nccl-guest.py", "install-nvlsm-guest.sh")
@@ -639,34 +643,43 @@ def report_cuda_compatibility(console, model, profile):
         transcript = console.read_text(errors="replace")
     except OSError:
         transcript = ""
-    cases = list(dict.fromkeys(re.findall(
-        r"CUDA_COMPAT_RESULT\t(driver|runtime|cub|ptx)\t([A-Za-z0-9_ -]+)"
+    device_pattern = r"([a-z0-9:.]+)"
+    cases = re.findall(
+        rf"\bCUDA_COMPAT_RESULT\t{device_pattern}\t([a-z]+)\t([A-Za-z0-9_ -]+)"
         r"\t(pass|fail|skip|timeout|error)\t([0-9]+\.[0-9]+)$",
         transcript, re.MULTILINE,
-    )))
-    completed = re.findall(
-        r"CUDA_COMPAT_COMPLETE\tpass=(\d+)\tfail=(\d+)\tskip=(\d+)\ttimeout=(\d+)\terror=(\d+)$",
-        transcript, re.MULTILINE,
     )
-    counts = Counter(status for _, _, status, _ in cases)
+    completed = Counter(re.findall(rf"\bCUDA_COMPAT_COMPLETE\t{device_pattern}$", transcript, re.MULTILINE))
+    verified = Counter(re.findall(rf"\bCUDA_COMPAT_GPU_VERIFIED\t{device_pattern}$", transcript, re.MULTILINE))
+    counts = Counter(status for _, _, _, status, _ in cases)
     statuses = ("pass", "fail", "skip", "timeout", "error")
-    expected = {(family, name) for family, name, _ in compatibility_cases()}
-    reported = {(family, name) for family, name, _, _ in cases}
-    complete = (bool(expected) and reported == expected and len(reported) == len(cases)
-                and bool(completed) and tuple(str(counts[key]) for key in statuses) == completed[-1])
+    required = required_compatibility_cases(model)
+    expected = Counter((device, case) for device, case_ids in required.items() for case in case_ids)
+    reported = Counter((device, f"{family}/{name}") for device, family, name, _, _ in cases)
+    expected_completions = Counter(required.keys())
+    expected_verification = Counter(device for device in required if device != STANDALONE)
+    complete = reported == expected and completed == expected_completions and verified == expected_verification
     details = [f"### CUDA compatibility ({model}, {profile})", "",
                "Completed all cases." if complete else "The guest did not complete the suite.",
                ", ".join(f"{counts[key]} {key}" for key in statuses)]
-    for label, identities in (("Missing cases", expected - reported),
-                              ("Unexpected cases", reported - expected)):
+    if completed != expected_completions:
+        details.append(f"Expected one completion per device, got {dict(completed)}.")
+    if verified != expected_verification:
+        details.append(f"Expected one CUDA visibility check per fabric GPU, got {dict(verified)}.")
+    for label, identities in (("Missing cases", expected - reported), ("Unexpected cases", reported - expected)):
         if identities:
-            details.append(f"{label}: " + ", ".join(f"`{family}/{name}`" for family, name in sorted(identities)))
+            details.append(f"{label}: " + ", ".join(f"`{device} {case}`" for device, case in sorted(identities)))
     if cases:
-        details += ["", "| Family | Case | Result | Seconds |", "| --- | --- | --- | ---: |"]
-        details += [f"| {family} | `{name}` | {status} | {seconds} |"
-                    for family, name, status, seconds in cases]
+        details += ["", "| GPU PCI address | Family | Case | Result | Seconds |", "| --- | --- | --- | --- | ---: |"]
+        details += [f"| `{device}` | {family} | `{name}` | {status} | {seconds} |"
+                    for device, family, name, status, seconds in cases]
     publish_summary("\n".join(details))
-    return complete and counts["pass"] == len(cases)
+    if not complete or counts["pass"] != len(cases):
+        return None
+    evidence = {device: [] for device in required}
+    for device, case in sorted(reported):
+        evidence[device].append(case)
+    return evidence
 
 
 def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
@@ -705,14 +718,17 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
             if remaining <= 0:
                 raise RuntimeError("CX7 management used the acceptance budget before the RC phase")
             run_cx7_pair(pair, image, gpu_binary, args.driver_branch, output, remaining)
-        if args.cuda_compatibility_suite and not report_cuda_compatibility(cuda_console, args.model, args.profile):
-            raise RuntimeError("guest VM did not report a passing CUDA compatibility suite")
+        compatibility = None
+        if args.cuda_compatibility_suite:
+            compatibility = report_cuda_compatibility(cuda_console, args.model, args.profile)
+            if compatibility is None:
+                raise RuntimeError("guest VM did not report a passing CUDA compatibility suite")
         upstream = [test.name for test in args.upstream_cuda_test]
         test_sets = [(test,) for test in upstream] if args.model in FABRIC_MODELS and upstream else [upstream]
         return [
             acceptance_scenario(
                 args.model, args.driver_branch, args.profile, ranks=args.nccl_ranks or 2,
-                upstream=tests, compatibility=args.cuda_compatibility_suite is not None, mig=args.mig,
+                upstream=tests, compatibility=compatibility, mig=args.mig,
             )
             for tests in test_sets
         ]
@@ -811,9 +827,10 @@ def main():
             parser.error(f"--upstream-cuda-test requires one of: {upstream_test_names}")
         if not cuda_profile or args.model not in models:
             parser.error(f"{test.name} requires a CUDA profile with one of: {', '.join(models)}")
-    if args.cuda_compatibility_suite and (not cuda_profile or args.model not in STANDALONE_GPU_MODELS):
-        models = ", ".join(STANDALONE_GPU_MODELS)
-        parser.error(f"--cuda-compatibility-suite requires a CUDA profile with one of: {models}")
+    if args.cuda_compatibility_suite:
+        compatibility_models = (*STANDALONE_GPU_MODELS, *FABRIC_MODELS)
+        if not cuda_profile or args.model not in compatibility_models:
+            parser.error(f"--cuda-compatibility-suite requires a CUDA profile with one of: {', '.join(compatibility_models)}")
     if args.mig and (args.profile == "vfio-passthrough" or args.model not in MIG_MODELS):
         parser.error(f"--mig requires a direct driver test with one of: {', '.join(MIG_MODELS)}")
     if args.validate_only:

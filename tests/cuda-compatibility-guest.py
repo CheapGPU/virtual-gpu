@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Run pinned CUDA compatibility cases independently in the stock-driver guest."""
 
+import argparse
+import ctypes as c
 import os
 import pathlib
 import subprocess
@@ -11,10 +13,10 @@ from collections import Counter
 from xml.etree import ElementTree
 
 
-from cuda_compatibility_cases import cases
+from cuda_compatibility_cases import CASE_SECONDS, STANDALONE, cases
+from cuda_peer_cases import gpu_pci_address
 
 
-CASE_SECONDS = 35
 PTX_MAX_INPUTS = 1024
 
 
@@ -61,10 +63,10 @@ def read_status(family, name, result, report):
     return "error"
 
 
-def run_case(suite, env, family, name, command):
+def run_case(suite, env, device, family, name, command):
     report = suite / "result.xml"
     report.unlink(missing_ok=True)
-    print(f"CUDA_COMPAT_START\t{family}\t{name}", flush=True)
+    print(f"CUDA_COMPAT_START\t{device}\t{family}\t{name}", flush=True)
     start = time.monotonic()
     try:
         result = subprocess.run(command, cwd=suite, env=env, timeout=CASE_SECONDS,
@@ -81,11 +83,54 @@ def run_case(suite, env, family, name, command):
         status = read_status(family, name, result, report)
         if family == "cub" and status != "pass" and report.is_file():
             print(report.read_text(errors="replace"), end="")
-    print(f"\nCUDA_COMPAT_RESULT\t{family}\t{name}\t{status}\t{time.monotonic() - start:.1f}", flush=True)
+    print(f"\nCUDA_COMPAT_RESULT\t{device}\t{family}\t{name}\t{status}\t{time.monotonic() - start:.1f}",
+          flush=True)
     return status
 
 
+def verify_visible_gpu(expected_pci):
+    cuda = c.CDLL("libcuda.so.1")
+
+    def call(name, *args):
+        status = getattr(cuda, name)(*args)
+        if status:
+            label = c.c_char_p()
+            cuda.cuGetErrorName(status, c.byref(label))
+            raise RuntimeError(f"{expected_pci}: {name} returned {status} ({label.value!r})")
+
+    call("cuInit", 0)
+    count = c.c_int()
+    call("cuDeviceGetCount", c.byref(count))
+    if count.value != 1:
+        raise RuntimeError(f"{expected_pci}: expected exactly one visible CUDA GPU, got {count.value}")
+    device = c.c_int()
+    call("cuDeviceGet", c.byref(device), 0)
+    pci = c.create_string_buffer(32)
+    call("cuDeviceGetPCIBusId", pci, len(pci), device)
+    actual = pci.value.decode("ascii").lower()
+    if actual != expected_pci:
+        raise RuntimeError(f"Expected visible CUDA GPU at {expected_pci}, got {actual}")
+    print(f"CUDA_COMPAT_GPU_VERIFIED\t{actual}", flush=True)
+
+
+def run_suite(suite, env, device):
+    counts = Counter(run_case(suite, env, device, *case) for case in cases())
+    print(f"CUDA_COMPAT_COMPLETE\t{device}", flush=True)
+    return any(count for status, count in counts.items() if status != "pass")
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--fabric-gpus", type=int)
+    mode.add_argument("--verify-pci")
+    args = parser.parse_args()
+    if args.verify_pci:
+        verify_visible_gpu(args.verify_pci)
+        return 0
+    if args.fabric_gpus is not None and args.fabric_gpus <= 0:
+        parser.error("--fabric-gpus must be positive")
+
     with tempfile.TemporaryDirectory(prefix="cuda-compatibility-") as work:
         seed = pathlib.Path(work) / "seed"
         seed.mkdir()
@@ -100,11 +145,24 @@ def main():
         env = dict(os.environ, LC_ALL="C", LD_LIBRARY_PATH=str(suite / "lib"),
                    PYTHONPATH=str(suite / "python"), PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
                    PTX_TEST_MAX_INPUTS=str(PTX_MAX_INPUTS))
-        counts = Counter(run_case(suite, env, *case) for case in cases())
-        statuses = ("pass", "fail", "skip", "timeout", "error")
-        print("CUDA_COMPAT_COMPLETE\t" + "\t".join(f"{key}={counts[key]}" for key in statuses),
-              flush=True)
-        return int(any(counts[key] for key in statuses if key != "pass"))
+        if args.fabric_gpus is None:
+            return int(run_suite(suite, env, STANDALONE))
+
+        failed = False
+        for module in range(args.fabric_gpus):
+            address = gpu_pci_address(module)
+            # Each case expects device 0. Order the fabric by PCI bus so the
+            # visibility mask selects the module wired to this guest root port.
+            device_env = dict(env, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=str(module))
+            try:
+                subprocess.run([sys.executable, __file__, "--verify-pci", address],
+                               env=device_env, timeout=CASE_SECONDS, check=True)
+            except (OSError, subprocess.SubprocessError) as error:
+                print(f"CUDA compatibility GPU verification failed at {address}: {error}", flush=True)
+                failed = True
+                continue
+            failed |= run_suite(suite, device_env, address)
+        return int(failed)
 
 
 if __name__ == "__main__":

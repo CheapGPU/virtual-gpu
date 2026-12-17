@@ -139,12 +139,19 @@ The `CUDA compatibility` jobs run the same cases in the direct VM and the nested
 VFIO guest for each standalone GPU. They run on both stock driver branches,
 with R620 only for Rubin GR100, when a pull request or merge-queue candidate
 changes more than documentation.
+The same 28 cases apply to every GPU in HGX H100, H200, B200, and B300 guests
+on R580 and R620 and to both GR100 NVLink GPUs on R620. Each model and driver
+combination runs the suite once using the two-rank fabric fixture. The guest
+checks that each case process can see only the selected GPU and matches that
+device to its expected PCI address. The separate NCCL jobs still cover their
+supported rank counts.
+
 The `CUDA compatibility required` check combines the stock-driver, upstream CUDA,
-and CUDA compatibility results. Documentation-only changes pass the check without
-booting a guest.
-The GitHub Actions summary lists pass, fail, skip, timeout, or execution error
-for every completed case. Each model job and the local command fail if a case
-fails to pass or the guest cannot complete the suite.
+and CUDA compatibility results. It requires the full case roster for each fabric
+GPU in the acceptance result. Documentation-only changes pass the check without
+booting a guest. The summary lists the GPU PCI address and every completed case
+outcome. Driver-reported skips retain the reason in the guest log and fail
+qualification until an evidence-backed disposition is recorded for that case.
 
 | Suite | What the selected cases exercise |
 | --- | --- |
@@ -153,7 +160,7 @@ fails to pass or the guest cannot complete the suite.
 | [ZLUDA ptx_tests][ptx-tests] | Carry, bit operations, conversion, and floating-point kernel results compared with the CPU reference |
 | CUDA thread-block clusters | Driver-reported cluster capability and synchronized reads and writes through distributed shared memory in one- and two-block clusters |
 
-The cluster case runs on each standalone model and driver listed in the CI
+The cluster case runs on each standalone and fabric GPU and driver listed in the CI
 matrix. It launches four blocks so the two-block launch checks both peer
 addressing within a cluster and isolation between clusters.
 
@@ -182,6 +189,8 @@ rustup toolchain install nightly-2026-02-17 --profile minimal
 scripts/build-cuda-compatibility-tests.sh build/cuda-compatibility.tar.gz
 scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gh100 \
   --cuda-compatibility-suite build/cuda-compatibility.tar.gz
+scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model hgx-h100 \
+  --cuda-compatibility-suite build/cuda-compatibility.tar.gz
 ```
 
 For GR100, build the same suite with CUDA Toolkit 13.5.1 and native
@@ -190,6 +199,8 @@ For GR100, build the same suite with CUDA Toolkit 13.5.1 and native
 ```sh
 scripts/build-cuda-compatibility-tests.sh build/cuda-compatibility-gr100.tar.gz gr100
 scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gr100 \
+  --cuda-compatibility-suite build/cuda-compatibility-gr100.tar.gz
+scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gr100-nvlink \
   --cuda-compatibility-suite build/cuda-compatibility-gr100.tar.gz
 ```
 

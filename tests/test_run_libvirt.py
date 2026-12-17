@@ -13,7 +13,7 @@ from argparse import Namespace
 from unittest.mock import patch
 
 import acceptance_matrix
-from cuda_compatibility_cases import cases as compatibility_cases
+from cuda_compatibility_cases import STANDALONE, cases as compatibility_cases
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -25,15 +25,17 @@ spec.loader.exec_module(runner)
 class TestQemuTimeout(unittest.TestCase):
     def test_hosted_budget_applies_only_to_the_direct_driver_guest(self):
         cases = (
-            (True, False, False, False, 50),
-            (True, False, True, False, 60),
-            (True, False, False, True, 67),
-            (False, True, False, False, 35),
-            (False, True, False, True, 52),
-            (False, False, False, False, 12),
+            (True, False, False, False, 0, 50),
+            (True, False, True, False, 8, 60),
+            (True, False, False, True, 0, 67),
+            (True, False, False, True, 2, 84),
+            (True, False, False, True, 8, 186),
+            (False, True, False, False, 0, 35),
+            (False, True, False, True, 0, 52),
+            (False, False, False, False, 0, 12),
         )
         with patch.dict(os.environ, {"VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES": "50"}):
-            for driver, nested_cuda, extended_nccl, compatibility_suite, minutes in cases:
+            for driver, nested_cuda, extended_nccl, compatibility_suite, fabric_gpus, minutes in cases:
                 with self.subTest(minutes=minutes):
                     self.assertEqual(
                         runner.qemu_timeout_seconds(
@@ -41,6 +43,7 @@ class TestQemuTimeout(unittest.TestCase):
                             nested_cuda=nested_cuda,
                             extended_nccl=extended_nccl,
                             compatibility_suite=compatibility_suite,
+                            fabric_gpus=fabric_gpus,
                         ),
                         minutes * 60,
                     )
@@ -325,18 +328,18 @@ class TestCombinedAcceptance(unittest.TestCase):
 
 
 class TestCudaCompatibilitySummary(unittest.TestCase):
-    def test_requires_the_exact_case_roster_and_passing_results(self):
-        def transcript(cases, *, failed=None, omit_footer=False):
-            lines = []
-            for family, name in cases:
-                status = "skip" if name == failed else "pass"
-                lines.append(f"CUDA_COMPAT_RESULT\t{family}\t{name}\t{status}\t3.1")
-            if not omit_footer:
-                skips = int(failed is not None)
-                lines.append(f"CUDA_COMPAT_COMPLETE\tpass={len(cases) - skips}\tfail=0"
-                             f"\tskip={skips}\ttimeout=0\terror=0")
-            return "\r\n".join(lines) + "\r\n"
+    @staticmethod
+    def transcript(cases, *, device=STANDALONE, failed=None, omit_footer=False):
+        lines = [] if device == STANDALONE else [f"CUDA_COMPAT_GPU_VERIFIED\t{device}"]
+        for family, name in cases:
+            status = "skip" if name == failed else "pass"
+            lines.append(f"CUDA_COMPAT_RESULT\t{device}\t{family}\t{name}\t{status}\t3.1")
+        if not omit_footer:
+            lines.append(f"CUDA_COMPAT_COMPLETE\t{device}")
+        return "\r\n".join(lines) + "\r\n"
 
+    def test_requires_the_exact_case_roster_and_passing_results(self):
+        transcript = self.transcript
         required = [(family, name) for family, name, _ in compatibility_cases()]
         first_name = required[0][1]
         for name, log, passed, message in (
@@ -351,15 +354,37 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
                 console = pathlib.Path(tmp) / "guest.log"
                 console.write_bytes(log.encode())
                 with patch.object(runner, "publish_summary") as summary:
-                    self.assertEqual(runner.report_cuda_compatibility(console, "gh100", "driver"), passed)
+                    self.assertEqual(bool(runner.report_cuda_compatibility(console, "gh100", "driver")), passed)
                 self.assertIn(message, summary.call_args.args[0])
                 # A complete roster on the outer console cannot fill missing inner cases.
                 console.write_bytes(transcript(required).encode())
                 nested = pathlib.Path(tmp) / "inner.log"
                 nested.write_bytes(log.encode())
                 with patch.object(runner, "publish_summary") as summary:
-                    self.assertEqual(runner.report_cuda_compatibility(nested, "gh100", "vfio-passthrough"), passed)
+                    self.assertEqual(bool(runner.report_cuda_compatibility(nested, "gh100", "vfio-passthrough")), passed)
                 self.assertIn(message, summary.call_args.args[0])
+
+    def test_fabric_requires_every_case_on_every_verified_gpu(self):
+        cases = [(family, name) for family, name, _ in compatibility_cases()]
+        first, second = "0000:01:00.0", "0000:02:00.0"
+        first_log = self.transcript(cases, device=first)
+        second_log = self.transcript(cases, device=second)
+        expected = sorted(f"{family}/{name}" for family, name in cases)
+        wrong_pci = second_log.replace(f"CUDA_COMPAT_GPU_VERIFIED\t{second}", f"CUDA_COMPAT_GPU_VERIFIED\t{first}")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(runner, "publish_summary"):
+            serial = pathlib.Path(tmp) / "fabric.log"
+            for label, log, evidence in (
+                ("complete", first_log + second_log, {first: expected, second: expected}),
+                ("omitted GPU", first_log, None),
+                ("repeated GPU", first_log + first_log, None),
+                ("missing case", first_log + self.transcript(cases[1:], device=second), None),
+                ("repeated case", first_log + self.transcript([cases[0], *cases], device=second), None),
+                ("wrong visible GPU", first_log + wrong_pci, None),
+                ("skip", first_log + self.transcript(cases, device=second, failed=cases[0][1]), None),
+            ):
+                with self.subTest(label=label):
+                    serial.write_text(log)
+                    self.assertEqual(runner.report_cuda_compatibility(serial, "gr100-nvlink", "driver"), evidence)
 
     def test_standalone_cuda_accepts_the_h100_pcie_result_marker(self):
         log = (
@@ -434,17 +459,31 @@ class TestAcceptanceMatrix(unittest.TestCase):
             acceptance_matrix.scenario("gr100-nvlink", "620", ranks=2, upstream=(test,))
             for test in collectives
         ]
-        self.assertEqual(
-            [row for row in required if row["model"] == "gr100-nvlink"], [rubin, *rubin_upstream],
+        rubin_compatibility = acceptance_matrix.scenario(
+            "gr100-nvlink", "620", ranks=2,
+            compatibility=acceptance_matrix.required_compatibility_cases("gr100-nvlink"),
         )
-        self.assertIn(acceptance_matrix.scenario("gr100", "620", compatibility=True), required)
+        self.assertEqual(
+            [row for row in required if row["model"] == "gr100-nvlink"],
+            [rubin, *rubin_upstream, rubin_compatibility],
+        )
+        self.assertEqual(
+            {(row["model"], row["driver_branch"], row["profile"], row["nccl_ranks"],
+              len(row["cuda_compatibility"])) for row in required
+             if row["model"] in acceptance_matrix.FABRIC_MODELS and row["cuda_compatibility"]},
+            {(model, branch, "driver", 2, 8)
+             for model in ("hgx-h100", "hgx-h200", "hgx-b200", "hgx-b300") for branch in ("580", "620")}
+            | {("gr100-nvlink", "620", "driver", 2, 2)},
+        )
         for model in acceptance_matrix.STANDALONE_GPU_MODELS:
             for branch in acceptance_matrix.driver_branches(model):
                 for profile in ("driver", "vfio-passthrough"):
                     self.assertIn(acceptance_matrix.scenario(
                         model, branch, profile, upstream=("deviceQuery", "vectorAdd"),
                     ), required)
-                    self.assertIn(acceptance_matrix.scenario(model, branch, profile, compatibility=True), required)
+                    self.assertIn(acceptance_matrix.scenario(
+                        model, branch, profile, compatibility=acceptance_matrix.required_compatibility_cases(model),
+                    ), required)
         self.assertFalse(any(row["model"] == "gr100" and row["driver_branch"] == "580" for row in required))
         self.assertEqual(
             {(model, branch, ranks, (test,))
@@ -466,9 +505,20 @@ class TestAcceptanceMatrix(unittest.TestCase):
             self.assertEqual(verify(required), len(required))
             with self.assertRaisesRegex(ValueError, "Missing acceptance:.*vfio-passthrough"):
                 verify([row for row in required if row != nested])
-            nested_suite = acceptance_matrix.scenario("gb202", "580", "vfio-passthrough", compatibility=True)
-            with self.assertRaisesRegex(ValueError, 'Missing acceptance:.*"cuda_compatibility": true'):
+            nested_suite = acceptance_matrix.scenario(
+                "gb202", "580", "vfio-passthrough", compatibility=acceptance_matrix.required_compatibility_cases("gb202"),
+            )
+            with self.assertRaisesRegex(ValueError, 'Missing acceptance:.*"cuda_compatibility": \\{'):
                 verify([row for row in required if row != nested_suite] + [dict(nested_suite, profile="driver")])
+            compatibility = rubin_compatibility["cuda_compatibility"]
+            device = "0000:02:00.0"
+            for incomplete in (
+                {key: cases for key, cases in compatibility.items() if key != device},
+                dict(compatibility, **{device: compatibility[device][1:]}),
+            ):
+                with self.assertRaisesRegex(ValueError, 'Missing acceptance:.*"model": "gr100-nvlink"'):
+                    verify([row for row in required if row != rubin_compatibility]
+                           + [dict(rubin_compatibility, cuda_compatibility=incomplete)])
             with self.assertRaisesRegex(ValueError, "Missing acceptance:.*nccl_ranks"):
                 verify([row for row in required if row != hgx] + [dict(hgx, nccl_ranks=2)])
             with self.assertRaisesRegex(ValueError, "Missing acceptance:.*all_reduce_perf"):
@@ -557,7 +607,9 @@ class TestUpstreamCudaInputs(unittest.TestCase):
             ("gb102", "driver", 0),
             ("gb202", "driver", 0),
             ("gr100", "driver", 0),
-            ("hgx-h100", "driver", 2),
+            ("hgx-h100", "driver", 0),
+            ("hgx-h100", "vfio-passthrough", 2),
+            ("gr100-nvlink", "driver", 0),
             ("gb202", "vfio-passthrough", 0),
             ("gr100", "driver-and-vfio", 0),
             ("pci", "vfio-passthrough", 2),

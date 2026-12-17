@@ -3,6 +3,10 @@
 import sys
 
 
+CASE_SECONDS = 35
+STANDALONE = "standalone"
+
+
 BINDINGS_CASES = {
     "driver": (
         "test_cuda_memcpy",

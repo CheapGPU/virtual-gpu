@@ -102,7 +102,12 @@ while remaining=$((deadline - $(date +%s))) && [ "$remaining" -gt 0 ]; do
         printf '%s\n' NCCL_PROCESS_EXITED
         result=0
         for test_name; do
-            sh /root/upstream-cuda-guest.sh "$test_name" "$nccl_ranks" "$nccl_seconds" || result=$?
+            case "$test_name" in
+                cuda-compatibility.tar.gz)
+                    python3 -u /root/cuda-compatibility-guest.py --fabric-gpus "$gpu_count" || result=$?
+                    ;;
+                *) sh /root/upstream-cuda-guest.sh "$test_name" "$nccl_ranks" "$nccl_seconds" || result=$? ;;
+            esac
         done
         exit "$result"
     fi
