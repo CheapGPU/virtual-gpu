@@ -30,10 +30,12 @@ install_nvidia_driver_packages "$nvidia_module_flavor" \
     "nvidia-utils-$nvidia_driver_branch$nvidia_utils_suffix=$nvidia_package_version"
 
 for test_name do
-    if [ "$test_name" = mig ]; then
-        apt-get install -qy --no-install-recommends nvidia-modprobe
-        break
-    fi
+    case "$test_name" in
+        mig|mig-cuda-compatibility)
+            apt-get install -qy --no-install-recommends nvidia-modprobe
+            break
+            ;;
+    esac
 done
 
 lists_expected_device() {
@@ -99,6 +101,7 @@ shift
 for test_name do
     case "$test_name" in
         mig) python3 -u /root/nvidia-mig-guest.py "$model" ;;
+        mig-cuda-compatibility) python3 -u /root/nvidia-mig-guest.py "$model" --cuda-compatibility ;;
         cuda-compatibility.tar.gz) python3 -u /root/cuda-compatibility-guest.py ;;
         *) sh /root/upstream-cuda-guest.sh "$test_name" "$expected" "$capability" ;;
     esac

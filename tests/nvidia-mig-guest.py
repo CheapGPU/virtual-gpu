@@ -1,5 +1,6 @@
 """Exercise the stock NVIDIA MIG lifecycle in a disposable guest."""
 
+import argparse
 import os
 import re
 import subprocess
@@ -48,7 +49,7 @@ def disable_mig():
     print("MIG_MODE_RESTORED")
 
 
-def main(model):
+def main(model, *, cuda_compatibility):
     cuda_test = Path(__file__).with_name("nvidia-cuda-guest.py")
     require_mode("Disabled")
     nvidia_smi("-i", "0", "-mig", "1")
@@ -77,14 +78,28 @@ def main(model):
             ["nvidia-modprobe", "-f", capability.parent.parent / "access", "-f", capability],
             check=True, timeout=30,
         )
+        env = {**os.environ, "CUDA_VISIBLE_DEVICES": uuid}
         subprocess.run(
             [sys.executable, "-u", cuda_test, model, uuid],
-            env={**os.environ, "CUDA_VISIBLE_DEVICES": uuid},
-            check=True, timeout=90,
+            env=env, check=True, timeout=90,
         )
+        if cuda_compatibility:
+            parent = nvidia_smi(
+                "-i", "0", "--query-gpu=uuid,pci.bus_id,driver_version", "--format=csv,noheader",
+            ).strip().split(", ")
+            parent_uuid, pci_address, version = parent
+            print(f"MIG_CUDA_COMPAT_DEVICE\t{uuid}\t{parent_uuid}\t{pci_address}\t{version}", flush=True)
+            subprocess.run(
+                [sys.executable, "-u", cuda_test.with_name("cuda-compatibility-guest.py"), "--mig"],
+                env=env, check=True,
+            )
     subprocess.run([sys.executable, "-u", cuda_test, model], check=True, timeout=90)
     print(f"MIG_LIFECYCLE_VERIFIED model={model} driver={os.environ['NVIDIA_DRIVER_BRANCH']}")
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model")
+    parser.add_argument("--cuda-compatibility", action="store_true")
+    args = parser.parse_args()
+    main(args.model, cuda_compatibility=args.cuda_compatibility)

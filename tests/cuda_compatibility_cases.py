@@ -3,6 +3,9 @@
 import sys
 
 
+CLUSTER_CASE = ("runtime", "thread_block_clusters")
+CLUSTER_WIDTHS = (1, 2)
+
 BINDINGS_CASES = {
     "driver": (
         "test_cuda_memcpy",
@@ -52,9 +55,13 @@ def cases():
         for name in tests:
             yield family, name, [sys.executable, "-m", "pytest", "-q", "-rs",
                                  "--junitxml=result.xml", f"bindings-tests/{file}::{name}"]
-    yield "runtime", "thread_block_clusters", ["bin/cuda_clusters"]
+    yield (*CLUSTER_CASE, ["bin/cuda_clusters"])
     for binary, tests in CUB_CASES.items():
         for name in tests:
             yield "cub", name, [f"bin/{binary}", "--reporter", "xml::out=result.xml", f"*{name}*"]
     for name in PTX_CASES:
         yield "ptx", name, ["bin/ptx_tests", "--fail-fast", "--filter", f"^{name}$", "libcuda.so.1"]
+
+
+def case_ids():
+    return {f"{family}/{name}" for family, name, _ in cases()}

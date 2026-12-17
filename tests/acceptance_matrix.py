@@ -3,8 +3,11 @@
 import argparse
 import json
 import pathlib
+import re
 from collections import Counter
 from typing import NamedTuple
+
+from cuda_compatibility_cases import CLUSTER_CASE, case_ids
 
 
 class FabricScenario(NamedTuple):
@@ -92,9 +95,39 @@ def required_scenarios():
                 if model in NESTED_CUDA_PCI_IDS:
                     yield scenario(model, branch, "vfio-passthrough", upstream=upstream)
             if model in STANDALONE_GPU_MODELS:
-                yield scenario(model, branch, compatibility=True)
+                yield scenario(model, branch, compatibility=True, mig=model in MIG_MODELS)
                 if model in NESTED_CUDA_PCI_IDS:
                     yield scenario(model, branch, "vfio-passthrough", compatibility=True)
+
+
+def validate_mig_compatibility(evidence, branch):
+    if not isinstance(evidence, dict):
+        raise ValueError("Missing MIG CUDA compatibility evidence")
+
+    uuid = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+    identities = {
+        "mig_uuid": f"MIG-{uuid}",
+        "parent_uuid": f"GPU-{uuid}",
+        "parent_pci_address": r"(?:[0-9a-fA-F]{4}){1,2}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]",
+        "driver_version": r"\d+(?:\.\d+){1,2}",
+    }
+    for field, pattern in identities.items():
+        value = evidence.get(field)
+        if not isinstance(value, str) or re.fullmatch(pattern, value) is None:
+            raise ValueError(f"Invalid MIG CUDA compatibility {field}: {value!r}")
+    if evidence["driver_version"].partition(".")[0] != branch:
+        raise ValueError(f"MIG CUDA compatibility driver_version must be on R{branch}")
+
+    max_width = evidence.get("cluster_max_width")
+    if type(max_width) is not int or max_width < 0:
+        raise ValueError(f"Invalid MIG CUDA compatibility cluster maximum: {max_width!r}")
+    expected = case_ids()
+    if max_width == 0:
+        expected.remove("/".join(CLUSTER_CASE))
+    cases = evidence.get("passed_cases")
+    if (not isinstance(cases, list) or any(not isinstance(case, str) for case in cases)
+            or Counter(cases) != Counter(expected)):
+        raise ValueError(f"Incomplete or unexpected MIG CUDA compatibility case IDs: {cases!r}")
 
 
 def verify_results(directory, revision):
@@ -104,7 +137,14 @@ def verify_results(directory, revision):
         record = json.loads(path.read_text())
         if record["revision"] != revision:
             raise ValueError(f"{path}: expected results for {revision}, got {record['revision']}")
-        actual.update(json.dumps(row, sort_keys=True) for row in record["scenarios"])
+        for row in record["scenarios"]:
+            if row["cuda_compatibility"] and row["mig"]:
+                row = dict(row)
+                try:
+                    validate_mig_compatibility(row.pop("mig_compatibility", None), row["driver_branch"])
+                except ValueError as error:
+                    raise ValueError(f"{path}: {row['model']} R{row['driver_branch']}: {error}") from error
+            actual[json.dumps(row, sort_keys=True)] += 1
 
     missing = expected - actual
     unexpected = actual - expected

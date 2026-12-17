@@ -13,7 +13,7 @@ from argparse import Namespace
 from unittest.mock import patch
 
 import acceptance_matrix
-from cuda_compatibility_cases import cases as compatibility_cases
+from cuda_compatibility_cases import CLUSTER_CASE, case_ids, cases as compatibility_cases
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -22,25 +22,40 @@ runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
 
 
+def mig_evidence(branch, max_width=2):
+    passed = case_ids()
+    if max_width == 0:
+        passed.remove("/".join(CLUSTER_CASE))
+    return {
+        "mig_uuid": "MIG-00000000-0000-0000-0000-000000000001",
+        "parent_uuid": "GPU-00000000-0000-0000-0000-000000000002",
+        "parent_pci_address": "00000000:01:00.0",
+        "driver_version": f"{branch}.1.2",
+        "cluster_max_width": max_width,
+        "passed_cases": sorted(passed),
+    }
+
+
 class TestQemuTimeout(unittest.TestCase):
     def test_hosted_budget_applies_only_to_the_direct_driver_guest(self):
         cases = (
-            (True, False, False, False, 50),
-            (True, False, True, False, 60),
-            (True, False, False, True, 67),
-            (False, True, False, False, 35),
-            (False, True, False, True, 52),
-            (False, False, False, False, 12),
+            (True, False, False, 0, 50),
+            (True, False, True, 0, 60),
+            (True, False, False, 1, 67),
+            (True, False, False, 2, 84),
+            (False, True, False, 0, 35),
+            (False, True, False, 1, 52),
+            (False, False, False, 0, 12),
         )
         with patch.dict(os.environ, {"VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES": "50"}):
-            for driver, nested_cuda, extended_nccl, compatibility_suite, minutes in cases:
+            for driver, nested_cuda, extended_nccl, compatibility_suites, minutes in cases:
                 with self.subTest(minutes=minutes):
                     self.assertEqual(
                         runner.qemu_timeout_seconds(
                             driver=driver,
                             nested_cuda=nested_cuda,
                             extended_nccl=extended_nccl,
-                            compatibility_suite=compatibility_suite,
+                            compatibility_suites=compatibility_suites,
                         ),
                         minutes * 60,
                     )
@@ -52,7 +67,7 @@ class TestQemuTimeout(unittest.TestCase):
                     driver=True,
                     nested_cuda=False,
                     extended_nccl=False,
-                    compatibility_suite=False,
+                    compatibility_suites=0,
                 ),
                 20 * 60,
             )
@@ -351,15 +366,58 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
                 console = pathlib.Path(tmp) / "guest.log"
                 console.write_bytes(log.encode())
                 with patch.object(runner, "publish_summary") as summary:
-                    self.assertEqual(runner.report_cuda_compatibility(console, "gh100", "driver"), passed)
+                    self.assertEqual(bool(runner.report_cuda_compatibility(console, "gh100", "driver")), passed)
                 self.assertIn(message, summary.call_args.args[0])
                 # A complete roster on the outer console cannot fill missing inner cases.
                 console.write_bytes(transcript(required).encode())
                 nested = pathlib.Path(tmp) / "inner.log"
                 nested.write_bytes(log.encode())
                 with patch.object(runner, "publish_summary") as summary:
-                    self.assertEqual(runner.report_cuda_compatibility(nested, "gh100", "vfio-passthrough"), passed)
+                    self.assertEqual(bool(runner.report_cuda_compatibility(nested, "gh100", "vfio-passthrough")), passed)
                 self.assertIn(message, summary.call_args.args[0])
+
+    def test_mig_requires_the_instance_identity_and_its_own_complete_case_results(self):
+        roster = [(family, name) for family, name, _ in compatibility_cases()]
+        evidence = mig_evidence("580", max_width=0)
+        device = "MIG_CUDA_COMPAT_DEVICE\t" + "\t".join(
+            evidence[key] for key in ("mig_uuid", "parent_uuid", "parent_pci_address", "driver_version")
+        )
+        capability = "MIG_CUDA_COMPAT_CLUSTER\t0"
+        results = [f"MIG_CUDA_COMPAT_RESULT\t{family}\t{name}\tpass\t0.1" for family, name in roster]
+        footer = f"MIG_CUDA_COMPAT_COMPLETE\tpass={len(roster)}\tfail=0\tskip=0\ttimeout=0\terror=0"
+        whole = [line.removeprefix("MIG_") for line in [*results, footer]]
+        valid = [device, capability, *results, footer]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(runner, "publish_summary"):
+            console = pathlib.Path(tmp) / "guest.log"
+            for lines, expected in (
+                ([*whole, *valid], evidence),
+                ([*whole, *valid[1:]], None),
+                ([*whole, device, *valid[2:]], None),
+                ([*whole, device, capability, *results[1:], footer], None),
+                ([*whole, *valid, results[0]], None),
+                ([*whole, *valid, device], None),
+            ):
+                with self.subTest(lines=len(lines), expected=expected is not None):
+                    console.write_text("".join(f"[ 44.00] cloud-init[210]: {line}\n" for line in lines))
+                    self.assertEqual(
+                        runner.report_cuda_compatibility(console, "gh100", "driver", mig_branch="580"), expected,
+                    )
+
+    def test_mig_cluster_probe_verifies_all_widths_supported_by_the_instance(self):
+        guest_spec = importlib.util.spec_from_file_location(
+            "cuda_compatibility_guest", ROOT / "tests/cuda-compatibility-guest.py",
+        )
+        guest = importlib.util.module_from_spec(guest_spec)
+        guest_spec.loader.exec_module(guest)
+        for maximum, widths, status in (
+            (0, (), "pass"), (1, (1,), "pass"), (8, (1, 2), "pass"),
+            (0, (1,), "fail"), (1, (1, 2), "fail"), (8, (1,), "fail"),
+        ):
+            with self.subTest(maximum=maximum, widths=widths), contextlib.redirect_stdout(io.StringIO()):
+                output = [f"CUDA MIG cluster maximum: {maximum}"]
+                output.extend(f"CUDA cluster width {width} passed" for width in widths)
+                result = subprocess.CompletedProcess([], 0, "\n".join(output))
+                self.assertEqual(guest.read_cluster_status(result, True), status)
 
     def test_standalone_cuda_accepts_the_h100_pcie_result_marker(self):
         log = (
@@ -437,14 +495,23 @@ class TestAcceptanceMatrix(unittest.TestCase):
         self.assertEqual(
             [row for row in required if row["model"] == "gr100-nvlink"], [rubin, *rubin_upstream],
         )
-        self.assertIn(acceptance_matrix.scenario("gr100", "620", compatibility=True), required)
+        mig_compat = acceptance_matrix.scenario("gr100", "620", compatibility=True, mig=True)
+        self.assertIn(mig_compat, required)
+        self.assertEqual(
+            {(row["model"], row["driver_branch"]) for row in required if row["mig"] and row["cuda_compatibility"]},
+            {(model, branch) for model in acceptance_matrix.MIG_MODELS
+             for branch in acceptance_matrix.driver_branches(model)},
+        )
         for model in acceptance_matrix.STANDALONE_GPU_MODELS:
             for branch in acceptance_matrix.driver_branches(model):
                 for profile in ("driver", "vfio-passthrough"):
                     self.assertIn(acceptance_matrix.scenario(
                         model, branch, profile, upstream=("deviceQuery", "vectorAdd"),
                     ), required)
-                    self.assertIn(acceptance_matrix.scenario(model, branch, profile, compatibility=True), required)
+                    self.assertIn(acceptance_matrix.scenario(
+                        model, branch, profile, compatibility=True,
+                        mig=profile == "driver" and model in acceptance_matrix.MIG_MODELS,
+                    ), required)
         self.assertFalse(any(row["model"] == "gr100" and row["driver_branch"] == "580" for row in required))
         self.assertEqual(
             {(model, branch, ranks, (test,))
@@ -460,7 +527,12 @@ class TestAcceptanceMatrix(unittest.TestCase):
             result = artifact / "acceptance.json"
 
             def verify(rows, revision="candidate"):
-                result.write_text(json.dumps({"revision": revision, "scenarios": rows}))
+                records = [
+                    dict(row, mig_compatibility=mig_evidence(row["driver_branch"]))
+                    if row["mig"] and row["cuda_compatibility"] and "mig_compatibility" not in row else row
+                    for row in rows
+                ]
+                result.write_text(json.dumps({"revision": revision, "scenarios": records}))
                 return acceptance_matrix.verify_results(directory, "candidate")
 
             self.assertEqual(verify(required), len(required))
@@ -478,6 +550,22 @@ class TestAcceptanceMatrix(unittest.TestCase):
                     verify([result for result in required if result != row])
             with self.assertRaisesRegex(ValueError, 'Missing acceptance:.*"mig": true'):
                 verify([row for row in required if row != mig] + [dict(mig, mig=False)])
+            with self.assertRaisesRegex(ValueError, 'Missing acceptance:.*"mig": true'):
+                verify([row for row in required if row != mig_compat] + [dict(mig_compat, mig=False)])
+            other_rows = [row for row in required if row != mig_compat]
+            self.assertEqual(
+                verify([*other_rows, dict(mig_compat, mig_compatibility=mig_evidence("620", max_width=0))]),
+                len(required),
+            )
+            for evidence, message in (
+                (None, "Missing MIG CUDA compatibility evidence"),
+                (mig_evidence("580"), "driver_version"),
+                (dict(mig_evidence("620"), mig_uuid=mig_evidence("620")["parent_uuid"]), "mig_uuid"),
+                (dict(mig_evidence("620"), passed_cases=mig_evidence("620")["passed_cases"][:-1]), "case IDs"),
+                (dict(mig_evidence("620"), cluster_max_width=0), "case IDs"),
+            ):
+                with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                    verify([*other_rows, dict(mig_compat, mig_compatibility=evidence)])
             with self.assertRaisesRegex(ValueError, "Unexpected or duplicate acceptance"):
                 verify([*required, nested])
             with self.assertRaisesRegex(ValueError, "expected results for candidate"):
