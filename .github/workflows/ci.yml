@@ -596,11 +596,12 @@ jobs:
           overwrite: true
 
   cuda-compatibility:
-    name: CUDA compatibility (${{ matrix.target.model }}${{ matrix.driver_branch == '580' && ', R580' || '' }})
+    name: CUDA compatibility (${{ matrix.target.model }}${{ matrix.driver_branch == '580' && ', R580' || '' }}${{ matrix.target.shard && format(', shard {0}', matrix.target.shard) || '' }})
     needs: [build-cuda-compatibility, build-virtual-gpu]
     runs-on: ubuntu-26.04
-    # Allow 17 minutes per suite on top of the 60-minute job budget.
-    timeout-minutes: ${{ matrix.target.mig && 94 || 77 }}
+    # Add the sequential probe bound to the 60-minute job budget. The
+    # runner allows 17 minutes per GPU for 28 cases and fabric PCI verification.
+    timeout-minutes: ${{ matrix.target.timeout_minutes || (matrix.target.mig && 94 || 77) }}
     strategy:
       fail-fast: false
       matrix:
@@ -615,16 +616,44 @@ jobs:
           - { model: rtx-pro-6000-server, mig: true }
           - { model: rtx-pro-6000-workstation, mig: true }
           - { model: gr100, mig: true }
+          - { model: hgx-h100, fabric: true, timeout_minutes: 196 }
+          - { model: hgx-h200, fabric: true, timeout_minutes: 196 }
+          - { model: hgx-b200, fabric: true, timeout_minutes: 196 }
+          - { model: hgx-b300, fabric: true, timeout_minutes: 196 }
+          - { model: gr100-nvlink, fabric: true, timeout_minutes: 94 }
         exclude:
-          - driver_branch: '580'
-            target: { model: gr100, mig: true }
+          - { driver_branch: '580', target: { model: gr100, mig: true } }
+          - { driver_branch: '580', target: { model: gr100-nvlink, fabric: true, timeout_minutes: 94 } }
+          # The four-GPU R580 B200 shard took 58 minutes in run 50024369900.
+          # Use four two-GPU jobs to leave time for builds before the merge queue deadline.
+          - { driver_branch: '580', target: { model: hgx-h100, fabric: true, timeout_minutes: 196 } }
+          - { driver_branch: '580', target: { model: hgx-h200, fabric: true, timeout_minutes: 196 } }
+          - { driver_branch: '580', target: { model: hgx-b200, fabric: true, timeout_minutes: 196 } }
+          - { driver_branch: '580', target: { model: hgx-b300, fabric: true, timeout_minutes: 196 } }
+        include:
+          - { driver_branch: '580', target: { model: hgx-h100, fabric: true, timeout_minutes: 94, shard: 1 } }
+          - { driver_branch: '580', target: { model: hgx-h100, fabric: true, timeout_minutes: 94, shard: 2 } }
+          - { driver_branch: '580', target: { model: hgx-h100, fabric: true, timeout_minutes: 94, shard: 3 } }
+          - { driver_branch: '580', target: { model: hgx-h100, fabric: true, timeout_minutes: 94, shard: 4 } }
+          - { driver_branch: '580', target: { model: hgx-h200, fabric: true, timeout_minutes: 94, shard: 1 } }
+          - { driver_branch: '580', target: { model: hgx-h200, fabric: true, timeout_minutes: 94, shard: 2 } }
+          - { driver_branch: '580', target: { model: hgx-h200, fabric: true, timeout_minutes: 94, shard: 3 } }
+          - { driver_branch: '580', target: { model: hgx-h200, fabric: true, timeout_minutes: 94, shard: 4 } }
+          - { driver_branch: '580', target: { model: hgx-b200, fabric: true, timeout_minutes: 94, shard: 1 } }
+          - { driver_branch: '580', target: { model: hgx-b200, fabric: true, timeout_minutes: 94, shard: 2 } }
+          - { driver_branch: '580', target: { model: hgx-b200, fabric: true, timeout_minutes: 94, shard: 3 } }
+          - { driver_branch: '580', target: { model: hgx-b200, fabric: true, timeout_minutes: 94, shard: 4 } }
+          - { driver_branch: '580', target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 1 } }
+          - { driver_branch: '580', target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 2 } }
+          - { driver_branch: '580', target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 3 } }
+          - { driver_branch: '580', target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 4 } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: cuda-compatibility-suite-${{ matrix.target.model == 'gr100' && 'gr100' || 'standard' }}
+          name: cuda-compatibility-suite-${{ (matrix.target.model == 'gr100' || matrix.target.model == 'gr100-nvlink') && 'gr100' || 'standard' }}
           path: build
       - name: Install QEMU dependencies and enable KVM
         run: sh .github/setup-qemu-runner.sh
@@ -646,14 +675,19 @@ jobs:
           VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.console-redaction.outputs.script }}
           VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
           GPU_MODEL: ${{ matrix.target.model }}
+          GPU_PROFILE: ${{ matrix.target.fabric && 'driver' || 'driver-and-vfio' }}
+          CUDA_COMPATIBILITY_SHARD: ${{ matrix.target.shard }}
           DRIVER_BRANCH: ${{ matrix.driver_branch }}
           CHECK_MIG: ${{ matrix.target.mig }}
         shell: bash
         run: |
           options=()
           if [[ "$CHECK_MIG" == true ]]; then options+=(--mig); fi
+          if [[ -n "$CUDA_COMPATIBILITY_SHARD" ]]; then
+            options+=(--cuda-compatibility-shard "$CUDA_COMPATIBILITY_SHARD")
+          fi
           scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" --driver-branch "$DRIVER_BRANCH" \
-            --profile driver-and-vfio --cuda-compatibility-suite build/cuda-compatibility.tar.gz "${options[@]}"
+            --profile "$GPU_PROFILE" --cuda-compatibility-suite build/cuda-compatibility.tar.gz "${options[@]}"
       - name: Log the failed nested VM console from boot
         if: failure() && steps.cuda-probes.outcome == 'failure'
         env:
@@ -676,7 +710,7 @@ jobs:
       - name: Upload CUDA compatibility acceptance results
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
-          name: acceptance-result-compatibility-${{ matrix.target.model }}-${{ matrix.driver_branch }}
+          name: acceptance-result-compatibility-${{ matrix.target.model }}-${{ matrix.driver_branch }}${{ matrix.target.shard && format('-shard-{0}', matrix.target.shard) || '' }}
           path: build/acceptance.json
           if-no-files-found: error
           overwrite: true

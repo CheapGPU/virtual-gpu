@@ -3,8 +3,34 @@
 import sys
 
 
+CASE_SECONDS = 35
+STANDALONE = "standalone"
 CLUSTER_CASE = ("runtime", "thread_block_clusters")
 CLUSTER_WIDTHS = (1, 2)
+
+# CUdevice_attribute values from cuda.h. These are the same capabilities the
+# pinned CUDA Python tests query through the runtime before deciding to skip.
+FABRIC_ATTRIBUTES = {"managed_memory": 83, "memory_pools": 115}
+FABRIC_CASE_REQUIREMENTS = {
+    "driver/test_cuda_pointer_attr": "managed_memory",
+    "driver/test_cuda_mem_range_attr": "managed_memory",
+    "driver/test_cuda_graphMem_attr": "memory_pools",
+    "runtime/test_cudart_MemPool_attr": "memory_pools",
+}
+
+
+def case_disposition(case, status, attributes):
+    attribute = FABRIC_CASE_REQUIREMENTS.get(case)
+    if status == "skip" and attributes.get(attribute) == 0:
+        return f"{attribute}=0"
+    return status
+
+
+def case_qualified(device, case, disposition):
+    attribute = FABRIC_CASE_REQUIREMENTS.get(case)
+    return disposition == "pass" or (
+        device != STANDALONE and attribute is not None and disposition == f"{attribute}=0"
+    )
 
 BINDINGS_CASES = {
     "driver": (

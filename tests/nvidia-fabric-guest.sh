@@ -108,6 +108,11 @@ while remaining=$((deadline - $(date +%s))) && [ "$remaining" -gt 0 ]; do
         run_samples=false
         for test_name; do
             case "$test_name" in
+                cuda-compatibility.tar.gz)
+                    python3 -u /root/cuda-compatibility-guest.py \
+                        --fabric-gpus "${VIRTUAL_GPU_FABRIC_COMPATIBILITY_GPUS:?Expected compatibility GPU ordinals}" ||
+                        result=$?
+                    ;;
                 deviceQuery|vectorAdd) run_samples=true ;;
                 *) sh /root/upstream-cuda-guest.sh "$test_name" "$nccl_ranks" "$nccl_seconds" || result=$? ;;
             esac

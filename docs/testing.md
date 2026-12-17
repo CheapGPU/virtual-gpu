@@ -156,12 +156,26 @@ The `CUDA compatibility` jobs run the same cases in the direct VM and the nested
 VFIO guest for each standalone GPU. They run on both stock driver branches,
 with R620 only for Rubin GR100, when a pull request or merge-queue candidate
 changes more than documentation.
+The suite evaluates the same 28 cases for every GPU in HGX H100, H200, B200,
+and B300 guests on R580 and R620, and for both GR100 NVLink GPUs on R620.
+Every job uses the two-rank fabric fixture. The eight-GPU R580 combinations
+run in four parallel jobs with two GPUs each to fit the merge queue deadline.
+Use `--cuda-compatibility-shard` with a group number from 1 through 4 to run
+one of these groups locally. The guest checks that each case process can see
+only the selected GPU and matches it to its expected PCI address. The separate
+NCCL jobs cover their supported rank counts.
+
 The `CUDA compatibility required` check combines the stock-driver, upstream CUDA,
-and CUDA compatibility results. Documentation-only changes pass the check without
-booting a guest.
-The GitHub Actions summary lists pass, fail, skip, timeout, or execution error
-for every completed case. Each model job and the local command fail if a case
-fails to pass or the guest cannot complete the suite.
+and CUDA compatibility results. It combines the evidence from all four R580 jobs
+and requires the full case roster for each fabric GPU exactly once.
+Documentation-only changes pass the check without
+booting a guest. The summary lists the GPU PCI address and every completed case
+outcome. A fabric GPU can mark the CUDA Python pointer and memory-range
+attribute cases inapplicable when the driver returns `managed_memory=0`, or
+the graph-memory and runtime memory-pool attribute cases when it returns
+`memory_pools=0`. The guest still invokes these tests and records the
+matching driver attribute alongside the upstream skip. Other skips fail
+qualification.
 
 | Suite | What the selected cases exercise |
 | --- | --- |
@@ -170,7 +184,7 @@ fails to pass or the guest cannot complete the suite.
 | [ZLUDA ptx_tests][ptx-tests] | Carry, bit operations, conversion, and floating-point kernel results compared with the CPU reference |
 | CUDA thread-block clusters | Driver-reported cluster capability and synchronized reads and writes through distributed shared memory in one- and two-block clusters |
 
-The cluster case runs on each standalone model and driver listed in the CI
+The cluster case runs on each standalone and fabric GPU and driver listed in the CI
 matrix. It launches four blocks so the two-block launch checks both peer
 addressing within a cluster and isolation between clusters.
 
@@ -199,6 +213,8 @@ rustup toolchain install nightly-2026-02-17 --profile minimal
 scripts/build-cuda-compatibility-tests.sh build/cuda-compatibility.tar.gz
 scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gh100 \
   --cuda-compatibility-suite build/cuda-compatibility.tar.gz
+scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model hgx-h100 \
+  --cuda-compatibility-suite build/cuda-compatibility.tar.gz
 ```
 
 For GR100, build the same suite with CUDA Toolkit 13.5.1 and native
@@ -207,6 +223,8 @@ For GR100, build the same suite with CUDA Toolkit 13.5.1 and native
 ```sh
 scripts/build-cuda-compatibility-tests.sh build/cuda-compatibility-gr100.tar.gz gr100
 scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gr100 \
+  --cuda-compatibility-suite build/cuda-compatibility-gr100.tar.gz
+scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gr100-nvlink \
   --cuda-compatibility-suite build/cuda-compatibility-gr100.tar.gz
 ```
 
