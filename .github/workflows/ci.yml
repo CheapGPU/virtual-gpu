@@ -342,7 +342,8 @@ jobs:
         id: build
         run: |
           scripts/build.sh
-          sha256sum build/virtual-gpu | awk '{print "sha256=" $1}' >> "$GITHUB_OUTPUT"
+          # Deliberate fault injection for #279; this branch must not be merged.
+          printf 'sha256=%064d\n' 0 >> "$GITHUB_OUTPUT"
       - name: Retain the executable for this CI attempt
         id: upload
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
