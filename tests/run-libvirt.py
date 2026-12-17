@@ -232,11 +232,13 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
     nvidia_packages = ("nvidia-packages-guest.sh",)
     driver_and_cuda = (*nvidia_packages, "nvidia-cuda-guest.py", "cuda_peer_cases.py")
     test_arguments = []
+    upstream_names = tuple(test.name for test in upstream_cuda_tests)
+    mig_upstream = check_mig and bool(upstream_names)
     seed_files = ()
     if upstream_cuda_tests:
         for test in upstream_cuda_tests:
             shutil.copy2(test, work / test.name)
-        seed_files = tuple(test.name for test in upstream_cuda_tests)
+        seed_files = upstream_names
         driver_and_cuda += ("upstream-cuda-guest.sh",)
         test_arguments = list(seed_files)
     if cuda_compatibility_suite:
@@ -274,8 +276,9 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         prepare_disks(work, image, "nvidia-nvswitch-guest.sh", [], nvidia_packages,
                       driver_branch=driver_branch)
     elif driver:
+        guest_env = (f"VIRTUAL_GPU_MIG_UPSTREAM={' '.join(upstream_names)}",) if mig_upstream else ()
         prepare_disks(work, image, "nvidia-driver-guest.sh", [model, *test_arguments],
-                      driver_and_cuda, seed_files, driver_branch=driver_branch)
+                      driver_and_cuda, seed_files, driver_branch=driver_branch, guest_env=guest_env)
     elif nested_cuda:
         prepare_seed(work, "nvidia-driver-guest.sh", [model, *test_arguments],
                      driver_and_cuda, seed_files, name="inner-seed.iso",
@@ -374,12 +377,14 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         transcript = console.read_text(errors="replace")
         inner_log = inner_console.read_text(errors="replace") if nested_cuda else None
         cuda_transcript = check_guest_result(transcript, inner_log=inner_log)
-        upstream = [test.name for test in upstream_cuda_tests]
         sample_gpus = []
-        if fabric and any(name in UPSTREAM_CUDA_SAMPLES for name in upstream):
+        upstream_transcript = cuda_transcript
+        if mig_upstream:
+            upstream_transcript = check_mig_upstream_results(cuda_transcript, upstream_names, driver_branch)
+        elif fabric and any(name in UPSTREAM_CUDA_SAMPLES for name in upstream_names):
             sample_gpus = check_fabric_upstream_samples(cuda_transcript, fabric.gpus)
-            upstream = [name for name in upstream if name in UPSTREAM_NCCL_TESTS]
-        check_upstream_results(cuda_transcript, upstream, nccl_ranks)
+            upstream_names = tuple(name for name in upstream_names if name in UPSTREAM_NCCL_TESTS)
+        check_upstream_results(upstream_transcript, upstream_names, nccl_ranks)
         if model in STANDALONE_GPU_MODELS:
             check_standalone_cuda_results(cuda_transcript)
         if check_mig and not any(
@@ -459,6 +464,26 @@ def check_standalone_cuda_results(transcript):
     copies = set(re.findall(r"\bCUDA_DTO_D_VERIFIED_BYTES=(\d+)$", transcript, re.MULTILINE))
     if not CUDA_VECTOR_ADD_READY.search(transcript) or copies != {"65536", "65532"}:
         raise RuntimeError("guest did not verify CUDA vector addition and both device copies")
+
+
+def check_mig_upstream_results(transcript, selected, driver_branch):
+    lines = transcript.splitlines()
+    messages = [guest_log_message(line) for line in lines]
+    starts = [i for i, line in enumerate(messages) if line.startswith("MIG_UPSTREAM_CUDA_BEGIN ")]
+    ends = [i for i, line in enumerate(messages) if line.startswith("MIG_UPSTREAM_CUDA_END ")]
+    uuid = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+    if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
+        raise RuntimeError("Expected one complete MIG upstream CUDA section")
+    start, end = starts[0], ends[0]
+    marker = re.fullmatch(
+        rf"MIG_UPSTREAM_CUDA_BEGIN (MIG-{uuid}) parent=GPU-{uuid} driver={driver_branch}\.\d+\.\d+",
+        messages[start],
+    )
+    if marker is None or messages[end] != f"MIG_UPSTREAM_CUDA_END {marker[1]}":
+        raise RuntimeError("MIG upstream CUDA identity or driver mismatch")
+    mig_transcript = "\n".join(lines[start + 1:end])
+    check_upstream_results(mig_transcript, selected, nccl_ranks=None)
+    return "\n".join(lines[:start] + lines[end + 1:])
 
 
 def check_upstream_results(transcript, selected, nccl_ranks):
@@ -768,10 +793,16 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
                 for address in sample_gpus
             )
             return results
-        return [acceptance_scenario(
+        results = [acceptance_scenario(
             args.model, args.driver_branch, args.profile, ranks=args.nccl_ranks or 2,
-            upstream=upstream, compatibility=args.cuda_compatibility_suite is not None, mig=args.mig,
+            upstream=upstream, compatibility=args.cuda_compatibility_suite is not None,
+            mig=args.mig and not upstream,
         )]
+        if args.mig and upstream:
+            results.append(acceptance_scenario(
+                args.model, args.driver_branch, args.profile, upstream=upstream, mig=True,
+            ))
+        return results
 
 
 def run_driver_and_vfio(args, image, gpu_binary, identity, scratch):
@@ -835,7 +866,7 @@ def main():
     parser.add_argument("--cuda-compatibility-suite", type=pathlib.Path,
                         help="path to a built CUDA compatibility archive")
     parser.add_argument("--mig", action="store_true",
-                        help="check the MIG lifecycle with the stock driver")
+                        help="check the MIG lifecycle and repeat any upstream CUDA samples on the instance")
     parser.add_argument("--vendor", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--device", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--class-code", type=lambda x: pci_hex(x, 6))

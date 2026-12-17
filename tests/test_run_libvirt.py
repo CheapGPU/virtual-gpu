@@ -263,24 +263,34 @@ class TestFailureSummary(unittest.TestCase):
 
 class TestCombinedAcceptance(unittest.TestCase):
     def test_mig_evidence_belongs_to_the_direct_driver_scenario(self):
-        args = Namespace(profile="driver-and-vfio", model="gh100", driver_branch="620",
-                         nccl_ranks=None, upstream_cuda_test=[], cuda_compatibility_suite=None, mig=True)
-        with (tempfile.TemporaryDirectory() as tmp,
-              patch.object(runner, "run") as run,
-              patch.object(runner, "publish_summary"),
-              contextlib.redirect_stdout(io.StringIO())):
-            results = runner.run_driver_and_vfio(
-                args, pathlib.Path("image"), pathlib.Path("device"),
-                ("10de", "2330", "030200"), pathlib.Path(tmp),
-            )
-        self.assertCountEqual(
-            [(call.args[5], call.kwargs["check_mig"]) for call in run.call_args_list],
-            [(True, True), (False, False)],
-        )
-        self.assertCountEqual(results, [
+        basic = [
             acceptance_matrix.scenario("gh100", "620", mig=True),
             acceptance_matrix.scenario("gh100", "620", "vfio-passthrough"),
-        ])
+        ]
+        samples = ("deviceQuery", "vectorAdd")
+        upstream = [
+            acceptance_matrix.scenario("gh100", "620", upstream=samples),
+            acceptance_matrix.scenario("gh100", "620", upstream=samples, mig=True),
+            acceptance_matrix.scenario("gh100", "620", "vfio-passthrough", upstream=samples),
+        ]
+        for selected, expected in (((), basic), (samples, upstream)):
+            args = Namespace(profile="driver-and-vfio", model="gh100", driver_branch="620",
+                             nccl_ranks=None, upstream_cuda_test=list(map(pathlib.Path, selected)),
+                             cuda_compatibility_suite=None, mig=True)
+            with (self.subTest(samples=selected),
+                  tempfile.TemporaryDirectory() as tmp,
+                  patch.object(runner, "run") as run,
+                  patch.object(runner, "publish_summary"),
+                  contextlib.redirect_stdout(io.StringIO())):
+                results = runner.run_driver_and_vfio(
+                    args, pathlib.Path("image"), pathlib.Path("device"),
+                    ("10de", "2330", "030200"), pathlib.Path(tmp),
+                )
+                self.assertCountEqual(
+                    [(call.args[5], call.kwargs["check_mig"]) for call in run.call_args_list],
+                    [(True, True), (False, False)],
+                )
+                self.assertCountEqual(results, expected)
 
     def test_both_scenarios_run_with_separate_guest_state_even_when_one_fails(self):
         ready = threading.Barrier(2, timeout=5)
@@ -383,6 +393,35 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "vectorAdd"):
             runner.check_upstream_results(runner.check_guest_result(outer, inner_log=inner), selected, 2)
 
+    def test_mig_results_require_both_samples_inside_the_verified_instance(self):
+        selected = ("deviceQuery", "vectorAdd")
+        mig = "MIG-12345678-1234-1234-1234-123456789abc"
+        parent = "GPU-87654321-4321-4321-4321-123456789abc"
+        start = f"MIG_UPSTREAM_CUDA_BEGIN {mig} parent={parent} driver=580.196.07\n"
+        end = f"MIG_UPSTREAM_CUDA_END {mig}\n"
+        query, vector = (f"UPSTREAM_CUDA_TEST_PASSED={name}\n" for name in selected)
+        whole_gpu = query + vector
+        runner.check_upstream_results(
+            runner.check_mig_upstream_results(whole_gpu + start + query + vector + end, selected, "580"),
+            selected, 2,
+        )
+        with self.assertRaisesRegex(RuntimeError, "Expected passing upstream CUDA tests"):
+            runner.check_mig_upstream_results(whole_gpu + start + query + end, selected, "580")
+        with self.assertRaisesRegex(RuntimeError, "Expected one complete MIG"):
+            runner.check_mig_upstream_results(whole_gpu, selected, "580")
+        with self.assertRaisesRegex(RuntimeError, "Expected passing upstream CUDA tests"):
+            runner.check_upstream_results(
+                runner.check_mig_upstream_results(start + query + vector + end, selected, "580"),
+                selected, 2,
+            )
+        for invalid_start, invalid_end in (
+            (start.replace("driver=580", "driver=620"), end),
+            (start.replace(parent, mig), end),
+            (start, end.replace(mig, parent)),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "identity or driver mismatch"):
+                runner.check_mig_upstream_results(invalid_start + whole_gpu + invalid_end, selected, "580")
+
     def test_each_upstream_nccl_test_requires_its_own_distinct_gpus_and_verified_output(self):
         ranks = [
             f"[ 44.00] cloud-init[210]: #  Rank  {i} Group  0 Pid    352 on      guest device  {i}"
@@ -482,6 +521,13 @@ class TestAcceptanceMatrix(unittest.TestCase):
                     self.assertIn(acceptance_matrix.scenario(model, branch, profile, compatibility=True), required)
         self.assertFalse(any(row["model"] == "gr100" and row["driver_branch"] == "580" for row in required))
         self.assertEqual(
+            {(row["model"], row["driver_branch"], row["profile"], tuple(row["upstream"]))
+             for row in required if row["mig"] and row["upstream"]},
+            {(model, branch, "driver", ("deviceQuery", "vectorAdd"))
+             for model in acceptance_matrix.MIG_MODELS
+             for branch in acceptance_matrix.driver_branches(model)},
+        )
+        self.assertEqual(
             {(model, branch, ranks, (test,))
              for model in ("hgx-h100", "hgx-h200", "hgx-b200", "hgx-b300")
              for branch in ("580", "620") for ranks in (2, 4, 8) for test in collectives},
@@ -518,6 +564,11 @@ class TestAcceptanceMatrix(unittest.TestCase):
                     verify(without_gpu + replacement)
             with self.assertRaisesRegex(ValueError, 'Missing acceptance:.*"mig": true'):
                 verify([row for row in required if row != mig] + [dict(mig, mig=False)])
+            mig_samples = acceptance_matrix.scenario(
+                "gh100", "580", upstream=("deviceQuery", "vectorAdd"), mig=True,
+            )
+            with self.assertRaisesRegex(ValueError, 'Missing acceptance:.*"mig": true.*deviceQuery'):
+                verify([row for row in required if row != mig_samples] + [dict(mig_samples, mig=False)])
             with self.assertRaisesRegex(ValueError, "Unexpected or duplicate acceptance"):
                 verify([*required, nested])
             with self.assertRaisesRegex(ValueError, "expected results for candidate"):
