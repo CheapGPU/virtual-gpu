@@ -192,7 +192,8 @@ jobs:
             target: { model: gr100, mig: true, nested_cuda: true }
           - driver_branch: '580'
             target: { model: gr100-nvlink }
-    # Allow 50 minutes for the direct guest and 10 for runner setup and reports.
+    # Allow 50 minutes for the direct guest, or 35 for the nested host, plus
+    # 10 minutes for runner setup and reports.
     # Keep the existing GB202 budget while comparing the parallel tests,
     # including 12 minutes for the opt-in PCI guest. Four- and eight-rank
     # jobs add the 10 minutes from #56.
@@ -375,7 +376,8 @@ jobs:
     name: Upstream CUDA (${{ matrix.target.model }}${{ matrix.target.nccl_ranks && format(', {0} ranks', matrix.target.nccl_ranks) || '' }}${{ matrix.driver_branch == '580' && ', R580' || '' }})
     needs: [build-upstream-cuda-tests, build-virtual-gpu]
     runs-on: ubuntu-26.04
-    # Allow 50 minutes for the guest and 10 for runner setup and the build.
+    # Allow 50 minutes for the direct guest, or 35 for the nested host, plus
+    # 10 minutes for runner setup and the build.
     # Four- and eight-rank HGX guests have the same additional window as stock acceptance (#56).
     timeout-minutes: ${{ matrix.target.nccl_ranks > 2 && 70 || 60 }}
     strategy:

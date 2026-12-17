@@ -123,7 +123,10 @@ def qemu_timeout_seconds(*, driver, nested_cuda, extended_nccl, compatibility_su
         if minutes <= 0:
             raise ValueError("VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES must be positive")
     else:
-        minutes = 20 if nested_cuda else 12
+        # In #287 a 63-MB R620 package took about six minutes and the next
+        # 91-MB package was still pending at the 15-minute inner deadline.
+        # Allow 30 minutes for the inner guest and five for its supplier.
+        minutes = 35 if nested_cuda else 12
     if extended_nccl:
         minutes += 10
     if compatibility_suite:
