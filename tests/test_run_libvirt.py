@@ -28,8 +28,8 @@ class TestQemuTimeout(unittest.TestCase):
             (True, False, False, False, 50),
             (True, False, True, False, 60),
             (True, False, False, True, 67),
-            (False, True, False, False, 20),
-            (False, True, False, True, 37),
+            (False, True, False, False, 35),
+            (False, True, False, True, 52),
             (False, False, False, False, 12),
         )
         with patch.dict(os.environ, {"VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES": "50"}):
