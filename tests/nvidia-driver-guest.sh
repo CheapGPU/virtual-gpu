@@ -86,13 +86,14 @@ if [ "$result" -ne 0 ]; then
 fi
 gb202_guest_uptime cuda-end
 
-if [ "$1" = gr100 ]; then
-    kernel_log=$(dmesg --color=never)
-    if printf '%s\n' "$kernel_log" |
-        grep -E 'Malformed PCI extended capability chain|Unable to read NV_PF0_MSIX_CAPABILITY_HEADR_AND_CONTROL'; then
-        printf '%s\n' 'GR100 PCIe configuration failed stock-driver validation' >&2
-        exit 1
-    fi
+config_errors='Malformed PCI extended capability chain'
+if [ "$model" = gr100 ]; then
+    config_errors="$config_errors|Unable to read NV_PF0_MSIX_CAPABILITY_HEADR_AND_CONTROL"
+fi
+kernel_log=$(dmesg --color=never)
+if printf '%s\n' "$kernel_log" | grep -E "$config_errors"; then
+    printf '%s PCIe configuration failed stock-driver validation\n' "$model" >&2
+    exit 1
 fi
 
 shift

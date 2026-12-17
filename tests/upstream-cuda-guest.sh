@@ -3,6 +3,11 @@ set -eu
 
 export LC_ALL=C
 test_name=$1
+gpu=${4:-}
+device=
+if [ -n "$gpu" ]; then
+    device=" gpu=$gpu"
+fi
 timeout_seconds=180
 scratch=$(mktemp -d)
 seed="$scratch/seed"
@@ -17,7 +22,7 @@ run_test() {
     timeout --verbose --kill-after=5 "$timeout_seconds" stdbuf -oL -eL "$seed/$test_name" "$@"
 }
 
-printf 'UPSTREAM_CUDA_TEST_START=%s\n' "$test_name"
+printf 'UPSTREAM_CUDA_TEST_START=%s%s\n' "$test_name" "$device"
 case "$test_name" in
     deviceQuery)
         result=0
@@ -43,4 +48,4 @@ case "$test_name" in
         ;;
     *) exit 2 ;;
 esac
-printf 'UPSTREAM_CUDA_TEST_PASSED=%s\n' "$test_name"
+printf 'UPSTREAM_CUDA_TEST_PASSED=%s%s\n' "$test_name" "$device"
