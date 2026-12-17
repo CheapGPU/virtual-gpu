@@ -43,6 +43,14 @@ record the result for each applicable model and driver. Use `mig: 'true'` to run
 the same check from the GitHub Action. With `driver-and-vfio`, the direct guest
 runs the MIG lifecycle check.
 
+Combine `--mig` and `--cuda-compatibility-suite` to also run the compatibility
+cases on the created instance before it is removed. The direct guest runs the
+suite on both the whole GPU and the instance. The nested guest runs the
+whole-GPU suite. The MIG acceptance result records the instance UUID, parent
+GPU UUID and PCI address, driver version, and passed case IDs. The cluster
+probe queries the instance's cluster launch support and the maximum width for
+its kernel. It exercises width 1 and width 2 where supported.
+
 ### Check Rust coverage before pushing
 
 CI requires 76% Rust line coverage and 77% function coverage. The local pre-push
@@ -149,14 +157,14 @@ changes more than documentation.
 The suite evaluates the same 28 cases for every GPU in HGX H100, H200, B200,
 and B300 guests on R580 and R620, and for both GR100 NVLink GPUs on R620.
 Every job uses the two-rank fabric fixture. The eight-GPU R580 combinations
-run in two parallel jobs with four GPUs each to fit the merge queue deadline.
-Use `--cuda-compatibility-shard 1` or `--cuda-compatibility-shard 2` to run
+run in four parallel jobs with two GPUs each to fit the merge queue deadline.
+Use `--cuda-compatibility-shard` with a group number from 1 through 4 to run
 one of these groups locally. The guest checks that each case process can see
 only the selected GPU and matches it to its expected PCI address. The separate
 NCCL jobs cover their supported rank counts.
 
 The `CUDA compatibility required` check combines the stock-driver, upstream CUDA,
-and CUDA compatibility results. It combines the evidence from both R580 jobs
+and CUDA compatibility results. It combines the evidence from all four R580 jobs
 and requires the full case roster for each fabric GPU exactly once.
 Documentation-only changes pass the check without
 booting a guest. The summary lists the GPU PCI address and every completed case

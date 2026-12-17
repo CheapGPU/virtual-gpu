@@ -30,10 +30,12 @@ install_nvidia_driver_packages "$nvidia_module_flavor" \
     "nvidia-utils-$nvidia_driver_branch$nvidia_utils_suffix=$nvidia_package_version"
 
 for test_name do
-    if [ "$test_name" = mig ]; then
-        apt-get install -qy --no-install-recommends nvidia-modprobe
-        break
-    fi
+    case "$test_name" in
+        mig|mig-cuda-compatibility)
+            apt-get install -qy --no-install-recommends nvidia-modprobe
+            break
+            ;;
+    esac
 done
 
 lists_expected_device() {
@@ -96,17 +98,18 @@ if printf '%s\n' "$kernel_log" | grep -E "$config_errors"; then
     exit 1
 fi
 
+run_mig() {
+    if [ -n "${VIRTUAL_GPU_MIG_UPSTREAM:-}" ]; then
+        set -- "$@" --upstream "$expected" "$capability" "$nvidia_driver_version"
+    fi
+    python3 -u /root/nvidia-mig-guest.py "$model" "$@"
+}
+
 shift
 for test_name do
     case "$test_name" in
-        mig)
-            if [ -n "${VIRTUAL_GPU_MIG_UPSTREAM:-}" ]; then
-                python3 -u /root/nvidia-mig-guest.py "$model" --upstream \
-                    "$expected" "$capability" "$nvidia_driver_version"
-            else
-                python3 -u /root/nvidia-mig-guest.py "$model"
-            fi
-            ;;
+        mig) run_mig ;;
+        mig-cuda-compatibility) run_mig --cuda-compatibility ;;
         cuda-compatibility.tar.gz) python3 -u /root/cuda-compatibility-guest.py ;;
         *) sh /root/upstream-cuda-guest.sh "$test_name" "$expected" "$capability" ;;
     esac

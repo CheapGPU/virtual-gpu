@@ -5,6 +5,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 
 namespace cg = cooperative_groups;
@@ -38,10 +39,35 @@ static void check(cudaError_t status, const char *operation) {
     }
 }
 
-int main() {
+int main(int argc, char **argv) {
+    const bool mig = argc == 2 && std::strcmp(argv[1], "--mig") == 0;
+    if (argc != 1 && !mig) {
+        std::fprintf(stderr, "Usage: %s [--mig]\n", argv[0]);
+        return EXIT_FAILURE;
+    }
     int supported = 0;
     check(cudaDeviceGetAttribute(&supported, cudaDevAttrClusterLaunch, 0), "query cluster launch");
     std::printf("CUDA cluster launch attribute: %d\n", supported);
+    cudaLaunchConfig_t config{};
+    config.gridDim = dim3(blocks);
+    config.blockDim = dim3(threads);
+    int max_width = 2;
+    if (mig) {
+        max_width = 0;
+        if (supported) {
+            // The maximum can be smaller on a MIG instance and depends on the kernel.
+            check(cudaOccupancyMaxPotentialClusterSize(&max_width, exchange_cluster_shared, &config),
+                  "query MIG cluster width");
+            if (max_width < 1) {
+                std::fprintf(stderr, "CUDA reported invalid MIG cluster width %d\n", max_width);
+                return EXIT_FAILURE;
+            }
+        }
+        std::printf("CUDA MIG cluster maximum: %d\n", max_width);
+        if (!supported) {
+            return EXIT_SUCCESS;
+        }
+    }
     if (!supported) {
         std::fprintf(stderr, "CUDA driver reports no cluster launch support\n");
         return EXIT_FAILURE;
@@ -51,13 +77,13 @@ int main() {
     int result[2 * blocks * threads];
     check(cudaMalloc(&device, sizeof(result)), "allocate result");
     for (const unsigned width : {1u, 2u}) {
+        if (width > static_cast<unsigned>(max_width)) {
+            continue;
+        }
         check(cudaMemset(device, 0, sizeof(result)), "clear result");
         cudaLaunchAttribute attribute{};
         attribute.id = cudaLaunchAttributeClusterDimension;
         attribute.val.clusterDim = {width, 1, 1};
-        cudaLaunchConfig_t config{};
-        config.gridDim = dim3(blocks);
-        config.blockDim = dim3(threads);
         config.attrs = &attribute;
         config.numAttrs = 1;
         check(cudaLaunchKernelEx(&config, exchange_cluster_shared, device), "launch cluster kernel");

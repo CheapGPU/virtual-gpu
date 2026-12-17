@@ -6,15 +6,18 @@ import ctypes as c
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from xml.etree import ElementTree
 
 
 from cuda_compatibility_cases import (
-    CASE_SECONDS, FABRIC_ATTRIBUTES, STANDALONE, case_disposition, case_qualified, cases,
+    CASE_SECONDS, CLUSTER_CASE, CLUSTER_WIDTHS, FABRIC_ATTRIBUTES, STANDALONE,
+    case_disposition, case_qualified, cases,
 )
 from cuda_peer_cases import gpu_pci_address
 
@@ -22,10 +25,26 @@ from cuda_peer_cases import gpu_pci_address
 PTX_MAX_INPUTS = 1024
 
 
-def read_status(family, name, result, report):
-    if (family, name) == ("runtime", "thread_block_clusters"):
-        passed = {"CUDA cluster width 1 passed", "CUDA cluster width 2 passed"}
-        return "pass" if result.returncode == 0 and passed <= set(result.stdout.splitlines()) else "fail"
+def read_cluster_status(result, mig):
+    if result.returncode != 0:
+        return "fail"
+    widths = [int(width) for width in re.findall(r"^CUDA cluster width (\d+) passed$", result.stdout, re.M)]
+    if not mig:
+        return "pass" if widths == list(CLUSTER_WIDTHS) else "fail"
+
+    limits = re.findall(r"^CUDA MIG cluster maximum: (\d+)$", result.stdout, re.M)
+    if len(limits) != 1:
+        return "error"
+    max_width = int(limits[0])
+    if widths != [width for width in CLUSTER_WIDTHS if width <= max_width]:
+        return "fail"
+    print(f"MIG_CUDA_COMPAT_CLUSTER\t{max_width}", flush=True)
+    return "pass"
+
+
+def read_status(family, name, result, report, *, mig):
+    if (family, name) == CLUSTER_CASE:
+        return read_cluster_status(result, mig)
 
     if family == "ptx":
         lines = result.stdout.splitlines()
@@ -65,10 +84,14 @@ def read_status(family, name, result, report):
     return "error"
 
 
-def run_case(suite, env, device, family, name, command):
+def run_case(suite, env, device, family, name, command, *, mig):
+    prefix = "MIG_CUDA_COMPAT" if mig else "CUDA_COMPAT"
+    identity = f"{family}\t{name}" if mig else f"{device}\t{family}\t{name}"
+    if mig and (family, name) == CLUSTER_CASE:
+        command = [*command, "--mig"]
     report = suite / "result.xml"
     report.unlink(missing_ok=True)
-    print(f"CUDA_COMPAT_START\t{device}\t{family}\t{name}", flush=True)
+    print(f"{prefix}_START\t{identity}", flush=True)
     start = time.monotonic()
     try:
         result = subprocess.run(command, cwd=suite, env=env, timeout=CASE_SECONDS,
@@ -82,10 +105,10 @@ def run_case(suite, env, device, family, name, command):
         status = "error"
     else:
         print(result.stdout, end="")
-        status = read_status(family, name, result, report)
+        status = read_status(family, name, result, report, mig=mig)
         if family == "cub" and status != "pass" and report.is_file():
             print(report.read_text(errors="replace"), end="")
-    print(f"\nCUDA_COMPAT_RESULT\t{device}\t{family}\t{name}\t{status}\t{time.monotonic() - start:.1f}",
+    print(f"\n{prefix}_RESULT\t{identity}\t{status}\t{time.monotonic() - start:.1f}",
           flush=True)
     return status
 
@@ -122,14 +145,20 @@ def verify_visible_gpu(expected_pci):
     return attributes
 
 
-def run_suite(suite, env, device, attributes):
+def run_suite(suite, env, device, attributes, *, mig=False):
     failed = False
+    counts = Counter()
     for family, name, command in cases():
-        status = run_case(suite, env, device, family, name, command)
+        status = run_case(suite, env, device, family, name, command, mig=mig)
         case = f"{family}/{name}"
         disposition = case_disposition(case, status, attributes)
         failed |= not case_qualified(device, case, disposition)
-    print(f"CUDA_COMPAT_COMPLETE\t{device}", flush=True)
+        counts[status] += 1
+    if mig:
+        statuses = ("pass", "fail", "skip", "timeout", "error")
+        print("MIG_CUDA_COMPAT_COMPLETE\t" + "\t".join(f"{key}={counts[key]}" for key in statuses), flush=True)
+    else:
+        print(f"CUDA_COMPAT_COMPLETE\t{device}", flush=True)
     return failed
 
 
@@ -138,6 +167,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--fabric-gpus", type=lambda value: tuple(map(int, value.split(","))))
     mode.add_argument("--verify-pci")
+    mode.add_argument("--mig", action="store_true")
     args = parser.parse_args()
     if args.verify_pci:
         print(json.dumps(verify_visible_gpu(args.verify_pci)))
@@ -160,7 +190,7 @@ def main():
                    PYTHONPATH=str(suite / "python"), PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
                    PTX_TEST_MAX_INPUTS=str(PTX_MAX_INPUTS))
         if args.fabric_gpus is None:
-            return int(run_suite(suite, env, STANDALONE, {}))
+            return int(run_suite(suite, env, STANDALONE, {}, mig=args.mig))
 
         failed = False
         for module in args.fabric_gpus:

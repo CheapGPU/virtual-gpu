@@ -74,7 +74,7 @@ def run_upstream_samples(samples, env, cuda_result, parent_name, capability, dri
     print(f"MIG_UPSTREAM_CUDA_END {uuid}", flush=True)
 
 
-def main(model, upstream=(), samples=()):
+def main(model, upstream=(), samples=(), *, cuda_compatibility=False):
     cuda_test = Path(__file__).with_name("nvidia-cuda-guest.py")
     require_mode("Disabled")
     nvidia_smi("-i", "0", "-mig", "1")
@@ -119,6 +119,16 @@ def main(model, upstream=(), samples=()):
             run_upstream_samples(samples, env, cuda_result, *upstream)
         else:
             subprocess.run(command, env=env, check=True, timeout=90)
+        if cuda_compatibility:
+            parent = nvidia_smi(
+                "-i", "0", "--query-gpu=uuid,pci.bus_id,driver_version", "--format=csv,noheader",
+            ).strip().split(", ")
+            parent_uuid, pci_address, version = parent
+            print(f"MIG_CUDA_COMPAT_DEVICE\t{uuid}\t{parent_uuid}\t{pci_address}\t{version}", flush=True)
+            subprocess.run(
+                [sys.executable, "-u", cuda_test.with_name("cuda-compatibility-guest.py"), "--mig"],
+                env=env, check=True,
+            )
     subprocess.run([sys.executable, "-u", cuda_test, model], check=True, timeout=90)
     print(f"MIG_LIFECYCLE_VERIFIED model={model} driver={os.environ['NVIDIA_DRIVER_BRANCH']}")
 
@@ -126,10 +136,11 @@ def main(model, upstream=(), samples=()):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model")
+    parser.add_argument("--cuda-compatibility", action="store_true")
     parser.add_argument("--upstream", nargs=3, default=(),
                         metavar=("PARENT_NAME", "CAPABILITY", "DRIVER_VERSION"))
     args = parser.parse_args()
     samples = os.environ.get("VIRTUAL_GPU_MIG_UPSTREAM", "").split()
     if args.upstream and (not samples or set(samples) - {"deviceQuery", "vectorAdd"}):
         parser.error("--upstream requires staged deviceQuery or vectorAdd samples")
-    main(args.model, args.upstream, samples)
+    main(args.model, args.upstream, samples, cuda_compatibility=args.cuda_compatibility)

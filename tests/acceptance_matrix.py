@@ -3,10 +3,11 @@
 import argparse
 import json
 import pathlib
+import re
 from collections import Counter
 from typing import NamedTuple
 
-from cuda_compatibility_cases import STANDALONE, case_qualified, cases as compatibility_cases
+from cuda_compatibility_cases import CLUSTER_CASE, STANDALONE, case_ids, case_qualified
 from cuda_peer_cases import gpu_pci_address
 
 
@@ -63,8 +64,8 @@ def required_compatibility_cases(model, modules=None):
         devices = [STANDALONE]
     # Require a disposition for every case, including those that probe a
     # capability the stock driver may report as unavailable in fabric mode.
-    case_ids = sorted(f"{family}/{name}" for family, name, _ in compatibility_cases())
-    return {device: case_ids.copy() for device in devices}
+    roster = sorted(case_ids())
+    return {device: roster.copy() for device in devices}
 
 
 def driver_branches(model):
@@ -115,9 +116,39 @@ def required_scenarios():
                     yield scenario(model, branch, upstream=upstream, mig=True)
             if fabric or model in STANDALONE_GPU_MODELS:
                 compatibility = required_compatibility_cases(model)
-                yield scenario(model, branch, ranks=rank_counts[0], compatibility=compatibility)
+                yield scenario(model, branch, ranks=rank_counts[0], compatibility=compatibility, mig=model in MIG_MODELS)
                 if model in NESTED_CUDA_PCI_IDS:
                     yield scenario(model, branch, "vfio-passthrough", compatibility=compatibility)
+
+
+def validate_mig_compatibility(evidence, branch):
+    if not isinstance(evidence, dict):
+        raise ValueError("Missing MIG CUDA compatibility evidence")
+
+    uuid = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+    identities = {
+        "mig_uuid": f"MIG-{uuid}",
+        "parent_uuid": f"GPU-{uuid}",
+        "parent_pci_address": r"(?:[0-9a-fA-F]{4}){1,2}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]",
+        "driver_version": r"\d+(?:\.\d+){1,2}",
+    }
+    for field, pattern in identities.items():
+        value = evidence.get(field)
+        if not isinstance(value, str) or re.fullmatch(pattern, value) is None:
+            raise ValueError(f"Invalid MIG CUDA compatibility {field}: {value!r}")
+    if evidence["driver_version"].partition(".")[0] != branch:
+        raise ValueError(f"MIG CUDA compatibility driver_version must be on R{branch}")
+
+    max_width = evidence.get("cluster_max_width")
+    if type(max_width) is not int or max_width < 0:
+        raise ValueError(f"Invalid MIG CUDA compatibility cluster maximum: {max_width!r}")
+    expected = case_ids()
+    if max_width == 0:
+        expected.remove("/".join(CLUSTER_CASE))
+    cases = evidence.get("passed_cases")
+    if (not isinstance(cases, list) or any(not isinstance(case, str) for case in cases)
+            or Counter(cases) != Counter(expected)):
+        raise ValueError(f"Incomplete or unexpected MIG CUDA compatibility case IDs: {cases!r}")
 
 
 def verify_results(directory, revision):
@@ -130,6 +161,12 @@ def verify_results(directory, revision):
             raise ValueError(f"{path}: expected results for {revision}, got {record['revision']}")
         for row in record["scenarios"]:
             if (evidence := row["cuda_compatibility"]) is not None:
+                if row["mig"]:
+                    row = dict(row)
+                    try:
+                        validate_mig_compatibility(row.pop("mig_compatibility", None), row["driver_branch"])
+                    except ValueError as error:
+                        raise ValueError(f"{path}: {row['model']} R{row['driver_branch']}: {error}") from error
                 if not isinstance(evidence, dict) or not evidence or any(
                     not isinstance(outcomes, dict) for outcomes in evidence.values()
                 ):
