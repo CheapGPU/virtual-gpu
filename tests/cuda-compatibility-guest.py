@@ -136,14 +136,14 @@ def run_suite(suite, env, device, attributes):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--fabric-gpus", type=int)
+    mode.add_argument("--fabric-gpus", type=lambda value: tuple(map(int, value.split(","))))
     mode.add_argument("--verify-pci")
     args = parser.parse_args()
     if args.verify_pci:
         print(json.dumps(verify_visible_gpu(args.verify_pci)))
         return 0
-    if args.fabric_gpus is not None and args.fabric_gpus <= 0:
-        parser.error("--fabric-gpus must be positive")
+    if args.fabric_gpus is not None and (min(args.fabric_gpus) < 0 or len(set(args.fabric_gpus)) != len(args.fabric_gpus)):
+        parser.error("--fabric-gpus must contain distinct, nonnegative CUDA ordinals")
 
     with tempfile.TemporaryDirectory(prefix="cuda-compatibility-") as work:
         seed = pathlib.Path(work) / "seed"
@@ -163,7 +163,7 @@ def main():
             return int(run_suite(suite, env, STANDALONE, {}))
 
         failed = False
-        for module in range(args.fabric_gpus):
+        for module in args.fabric_gpus:
             address = gpu_pci_address(module)
             # Each case expects device 0. Order the fabric by PCI bus so the
             # visibility mask selects the module wired to this guest root port.

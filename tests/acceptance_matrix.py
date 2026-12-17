@@ -55,9 +55,12 @@ UPSTREAM_CUDA_TEST_MODELS = {
 }
 
 
-def required_compatibility_cases(model):
+def required_compatibility_cases(model, modules=None):
     fabric = FABRIC_MODELS.get(model)
-    devices = [gpu_pci_address(module) for module in range(fabric.gpus)] if fabric else [STANDALONE]
+    if fabric:
+        devices = [gpu_pci_address(module) for module in (range(fabric.gpus) if modules is None else modules)]
+    else:
+        devices = [STANDALONE]
     # Require a disposition for every case, including those that probe a
     # capability the stock driver may report as unavailable in fabric mode.
     case_ids = sorted(f"{family}/{name}" for family, name, _ in compatibility_cases())
@@ -120,25 +123,36 @@ def required_scenarios():
 def verify_results(directory, revision):
     expected = Counter(json.dumps(row, sort_keys=True) for row in required_scenarios())
     actual = Counter()
+    compatibility = {}
     for path in sorted(directory.glob("acceptance-result-*/acceptance.json")):
         record = json.loads(path.read_text())
         if record["revision"] != revision:
             raise ValueError(f"{path}: expected results for {revision}, got {record['revision']}")
         for row in record["scenarios"]:
             if (evidence := row["cuda_compatibility"]) is not None:
-                if not isinstance(evidence, dict) or any(
+                if not isinstance(evidence, dict) or not evidence or any(
                     not isinstance(outcomes, dict) for outcomes in evidence.values()
                 ):
                     raise ValueError(f"{path}: expected CUDA compatibility outcomes keyed by device and case")
+                key = json.dumps(dict(row, cuda_compatibility=None), sort_keys=True)
+                devices = compatibility.setdefault(key, {})
                 for device, outcomes in evidence.items():
+                    if device in devices:
+                        raise ValueError(f"{path}: duplicate CUDA compatibility evidence for {row['model']} "
+                                         f"R{row['driver_branch']} {row['profile']} {device}")
                     for case, disposition in outcomes.items():
                         if not case_qualified(device, case, disposition):
                             raise ValueError(
                                 f"{path}: {row['model']} R{row['driver_branch']} {device} {case}: "
                                 f"invalid CUDA compatibility disposition {disposition!r}"
                             )
-                row = dict(row, cuda_compatibility={device: sorted(outcomes) for device, outcomes in evidence.items()})
-            actual[json.dumps(row, sort_keys=True)] += 1
+                    devices[device] = sorted(outcomes)
+            else:
+                actual[json.dumps(row, sort_keys=True)] += 1
+
+    for key, devices in compatibility.items():
+        row = dict(json.loads(key), cuda_compatibility=devices)
+        actual[json.dumps(row, sort_keys=True)] += 1
 
     missing = expected - actual
     unexpected = actual - expected

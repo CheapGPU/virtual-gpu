@@ -29,6 +29,7 @@ class TestQemuTimeout(unittest.TestCase):
             (True, False, True, False, 8, 60),
             (True, False, False, True, 0, 67),
             (True, False, False, True, 2, 84),
+            (True, False, False, True, 4, 118),
             (True, False, False, True, 8, 186),
             (False, True, False, False, 0, 35),
             (False, True, False, True, 0, 52),
@@ -605,8 +606,23 @@ class TestAcceptanceMatrix(unittest.TestCase):
             nested_suite = acceptance_matrix.scenario(
                 "gb202", "580", "vfio-passthrough", compatibility=acceptance_matrix.required_compatibility_cases("gb202"),
             )
-            with self.assertRaisesRegex(ValueError, 'Missing acceptance:.*"cuda_compatibility": \\{'):
+            with self.assertRaisesRegex(ValueError, "duplicate CUDA compatibility evidence"):
                 verify([row for row in required if row != nested_suite] + [dict(nested_suite, profile="driver")])
+            hgx_r580 = acceptance_matrix.scenario(
+                "hgx-h100", "580", ranks=2,
+                compatibility=acceptance_matrix.required_compatibility_cases("hgx-h100"),
+            )
+            halves = [
+                dict(hgx_r580, cuda_compatibility=acceptance_matrix.required_compatibility_cases("hgx-h100", modules))
+                for modules in (range(4), range(4, 8))
+            ]
+            without_hgx_compatibility = [row for row in required if row != hgx_r580]
+            self.assertEqual(verify([*without_hgx_compatibility, *halves]), len(required))
+            with self.assertRaisesRegex(ValueError, 'Missing acceptance:.*0000:08:00.0'):
+                verify([*without_hgx_compatibility, halves[0]])
+            with self.assertRaisesRegex(ValueError, "duplicate CUDA compatibility evidence"):
+                verify([*without_hgx_compatibility, halves[0], halves[0]])
+
             compatibility = rubin_compatibility["cuda_compatibility"]
             device = "0000:02:00.0"
             for incomplete in (
@@ -741,6 +757,23 @@ class TestUpstreamCudaInputs(unittest.TestCase):
             with self.subTest(model=model, profile=profile):
                 result = self.validate(model, profile, suite=True)
                 self.assertEqual(result.returncode, status, result.stderr)
+
+    def test_compatibility_shard_requires_a_matching_fabric_suite(self):
+        base = [sys.executable, str(ROOT / "tests/run-libvirt.py"), "--validate-only"]
+        shard = ["--cuda-compatibility-shard", "2"]
+        suite = ["--cuda-compatibility-suite", "cuda-compatibility.tar.gz"]
+        for model, branch, options, expected in (
+            ("hgx-h100", "580", suite, 0),
+            ("hgx-h100", "580", [], 2),
+            ("hgx-h100", "620", suite, 2),
+            ("gh100", "580", suite, 2),
+        ):
+            with self.subTest(model=model, branch=branch, options=options):
+                result = subprocess.run(
+                    [*base, "--model", model, "--driver-branch", branch, *shard, *options],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
 
     def test_mig_requires_an_applicable_standalone_device_and_driver(self):
         for model, branch, status in (

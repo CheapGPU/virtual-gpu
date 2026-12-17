@@ -32,6 +32,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 UBUNTU_ARCHIVE = "https://azure.archive.ubuntu.com/ubuntu"
 # The outer VM installs libvirt and checks the PCI fixtures before booting CUDA.
 NESTED_CUDA_SETUP_SECONDS = 300
+FABRIC_COMPATIBILITY_SHARD_SIZE = 4
 CUDA_VECTOR_ADD_READY = re.compile(r"\bCUDA_[A-Za-z0-9_]+_VECTOR_ADD_READY$", re.MULTILINE)
 GB202_GUEST_UPTIME = re.compile(
     r"GB202_GUEST_UPTIME (packages-start|driver-start|cuda-start|cuda-end) (\d{1,9}\.\d{2})"
@@ -231,7 +232,7 @@ def run_cx7_pair(work, image, gpu_binary, driver_branch, output, timeout):
 
 def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_cuda_tests=(),
         cuda_compatibility_suite=None, *, driver_branch="620", check_mig=False, output=None,
-        inner_console=None):
+        inner_console=None, compatibility_modules=()):
     fabric = FABRIC_MODELS.get(model)
     nested_cuda = not driver and model in NESTED_CUDA_PCI_IDS
     nvidia_packages = ("nvidia-packages-guest.sh",)
@@ -264,16 +265,20 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         nested_cuda=nested_cuda,
         extended_nccl=extended_nccl,
         compatibility_suite=cuda_compatibility_suite is not None,
-        fabric_gpus=fabric.gpus if fabric else 0,
+        fabric_gpus=len(compatibility_modules),
     )
     if fabric is not None:
         extra_files = (*driver_and_cuda, "nccl-packages.sh", "nvidia-nccl-guest.py", "install-nvlsm-guest.sh")
         nccl_seconds = 1200 if extended_nccl else 600
+        guest_env = [f"VIRTUAL_GPU_FABRIC_GPU_COUNT={fabric.gpus}"]
+        if cuda_compatibility_suite:
+            modules = ",".join(map(str, compatibility_modules))
+            guest_env.append(f"VIRTUAL_GPU_FABRIC_COMPATIBILITY_GPUS={modules}")
         prepare_disks(
             work, image, "nvidia-fabric-guest.sh",
             [model, str(nccl_ranks), str(nccl_seconds), *test_arguments], extra_files,
             seed_files, driver_branch=driver_branch,
-            guest_env=(f"VIRTUAL_GPU_FABRIC_GPU_COUNT={fabric.gpus}",),
+            guest_env=guest_env,
         )
     elif model == "cx7-bridge":
         prepare_disks(work, image, "cx7-bridge-guest.sh", [],
@@ -711,7 +716,7 @@ def report_gb202_timing(console, profile, elapsed):
     publish_summary("\n".join(details))
 
 
-def report_cuda_compatibility(console, model, profile):
+def report_cuda_compatibility(console, model, profile, modules=None):
     try:
         transcript = console.read_text(errors="replace")
     except OSError:
@@ -731,7 +736,7 @@ def report_cuda_compatibility(console, model, profile):
     attributes = {device: {"managed_memory": int(managed), "memory_pools": int(pools)}
                   for device, managed, pools in verification}
     statuses = ("pass", "fail", "skip", "timeout", "error")
-    required = required_compatibility_cases(model)
+    required = required_compatibility_cases(model, modules)
     expected = Counter((device, case) for device, case_ids in required.items() for case in case_ids)
     reported = Counter((device, f"{family}/{name}") for device, family, name, _, _ in cases)
     expected_completions = Counter(required.keys())
@@ -771,6 +776,13 @@ def report_cuda_compatibility(console, model, profile):
 
 
 def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
+    modules = None
+    if args.cuda_compatibility_suite and args.model in FABRIC_MODELS:
+        if args.cuda_compatibility_shard is None:
+            modules = range(FABRIC_MODELS[args.model].gpus)
+        else:
+            start = (args.cuda_compatibility_shard - 1) * FABRIC_COMPATIBILITY_SHARD_SIZE
+            modules = range(start, start + FABRIC_COMPATIBILITY_SHARD_SIZE)
     with tempfile.TemporaryDirectory(prefix="vm-", dir=scratch) as tmp:
         work = pathlib.Path(tmp)
         console = work / "guest.log"
@@ -787,12 +799,12 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
                 work, image, gpu_binary, identity, args.model, args.profile == "driver",
                 args.nccl_ranks or 2, args.upstream_cuda_test, args.cuda_compatibility_suite,
                 driver_branch=args.driver_branch, check_mig=args.mig, output=output,
-                inner_console=inner_console,
+                inner_console=inner_console, compatibility_modules=modules or (),
             )
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             report_failure(console, args, error, inner_console=inner_console)
             if args.cuda_compatibility_suite:
-                report_cuda_compatibility(cuda_console, args.model, args.profile)
+                report_cuda_compatibility(cuda_console, args.model, args.profile, modules)
             raise
         finally:
             if args.model == "gb202" and not (args.upstream_cuda_test or args.cuda_compatibility_suite):
@@ -810,7 +822,7 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
             run_cx7_pair(pair, image, gpu_binary, args.driver_branch, output, remaining)
         compatibility = None
         if args.cuda_compatibility_suite:
-            compatibility = report_cuda_compatibility(cuda_console, args.model, args.profile)
+            compatibility = report_cuda_compatibility(cuda_console, args.model, args.profile, modules)
             if compatibility is None:
                 raise RuntimeError("guest VM did not report a passing CUDA compatibility suite")
         upstream = [test.name for test in args.upstream_cuda_test]
@@ -903,6 +915,8 @@ def main():
                         help=f"path to a built upstream test (repeatable): {upstream_test_names}")
     parser.add_argument("--cuda-compatibility-suite", type=pathlib.Path,
                         help="path to a built CUDA compatibility archive")
+    parser.add_argument("--cuda-compatibility-shard", type=int, choices=(1, 2),
+                        help="run GPUs 1–4 or 5–8 of an eight-GPU fabric on R580")
     parser.add_argument("--mig", action="store_true",
                         help="check the MIG lifecycle and repeat any upstream CUDA samples on the instance")
     parser.add_argument("--vendor", type=lambda x: pci_hex(x, 4))
@@ -944,6 +958,11 @@ def main():
         compatibility_models = (*STANDALONE_GPU_MODELS, *FABRIC_MODELS)
         if not cuda_profile or args.model not in compatibility_models:
             parser.error(f"--cuda-compatibility-suite requires a CUDA profile with one of: {', '.join(compatibility_models)}")
+    if args.cuda_compatibility_shard is not None and (
+        not args.cuda_compatibility_suite or args.driver_branch != "580" or args.model not in FABRIC_MODELS
+        or FABRIC_MODELS[args.model].gpus != 2 * FABRIC_COMPATIBILITY_SHARD_SIZE
+    ):
+        parser.error("--cuda-compatibility-shard requires the compatibility suite on an eight-GPU R580 fabric")
     if args.mig and (args.profile == "vfio-passthrough" or args.model not in MIG_MODELS):
         parser.error(f"--mig requires a direct driver test with one of: {', '.join(MIG_MODELS)}")
     if args.validate_only:

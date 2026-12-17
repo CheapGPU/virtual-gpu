@@ -579,7 +579,7 @@ jobs:
           overwrite: true
 
   cuda-compatibility:
-    name: CUDA compatibility (${{ matrix.model }}${{ matrix.driver_branch == '580' && ', R580' || '' }})
+    name: CUDA compatibility (${{ matrix.model }}${{ matrix.driver_branch == '580' && ', R580' || '' }}${{ matrix.shard && format(', shard {0}', matrix.shard) || '' }})
     needs: [build-cuda-compatibility, build-virtual-gpu]
     runs-on: ubuntu-26.04
     # Add the sequential probe bound to the 60-minute job budget. The
@@ -599,12 +599,26 @@ jobs:
             model: gr100
           - driver_branch: '580'
             model: gr100-nvlink
+          # The eight-GPU R580 runs reached 80 minutes in run 49991785313,
+          # beyond the merge queue deadline. Qualify both halves in parallel.
+          - { model: hgx-h100, driver_branch: '580' }
+          - { model: hgx-h200, driver_branch: '580' }
+          - { model: hgx-b200, driver_branch: '580' }
+          - { model: hgx-b300, driver_branch: '580' }
         include:
           - { model: hgx-h100, fabric: true, timeout_minutes: 196 }
           - { model: hgx-h200, fabric: true, timeout_minutes: 196 }
           - { model: hgx-b200, fabric: true, timeout_minutes: 196 }
           - { model: hgx-b300, fabric: true, timeout_minutes: 196 }
           - { model: gr100-nvlink, fabric: true, timeout_minutes: 94 }
+          - { model: hgx-h100, driver_branch: '580', fabric: true, timeout_minutes: 128, shard: 1 }
+          - { model: hgx-h100, driver_branch: '580', fabric: true, timeout_minutes: 128, shard: 2 }
+          - { model: hgx-h200, driver_branch: '580', fabric: true, timeout_minutes: 128, shard: 1 }
+          - { model: hgx-h200, driver_branch: '580', fabric: true, timeout_minutes: 128, shard: 2 }
+          - { model: hgx-b200, driver_branch: '580', fabric: true, timeout_minutes: 128, shard: 1 }
+          - { model: hgx-b200, driver_branch: '580', fabric: true, timeout_minutes: 128, shard: 2 }
+          - { model: hgx-b300, driver_branch: '580', fabric: true, timeout_minutes: 128, shard: 1 }
+          - { model: hgx-b300, driver_branch: '580', fabric: true, timeout_minutes: 128, shard: 2 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -633,14 +647,19 @@ jobs:
           VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
           GPU_MODEL: ${{ matrix.model }}
           GPU_PROFILE: ${{ matrix.fabric && 'driver' || 'driver-and-vfio' }}
+          CUDA_COMPATIBILITY_SHARD: ${{ matrix.shard }}
           DRIVER_BRANCH: ${{ matrix.driver_branch }}
         run: |
+          set --
+          if [ -n "$CUDA_COMPATIBILITY_SHARD" ]; then
+            set -- --cuda-compatibility-shard "$CUDA_COMPATIBILITY_SHARD"
+          fi
           scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" --driver-branch "$DRIVER_BRANCH" \
-            --profile "$GPU_PROFILE" --cuda-compatibility-suite build/cuda-compatibility.tar.gz
+            --profile "$GPU_PROFILE" --cuda-compatibility-suite build/cuda-compatibility.tar.gz "$@"
       - name: Upload CUDA compatibility acceptance results
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
-          name: acceptance-result-compatibility-${{ matrix.model }}-${{ matrix.driver_branch }}
+          name: acceptance-result-compatibility-${{ matrix.model }}-${{ matrix.driver_branch }}${{ matrix.shard && format('-shard-{0}', matrix.shard) || '' }}
           path: build/acceptance.json
           if-no-files-found: error
           overwrite: true
