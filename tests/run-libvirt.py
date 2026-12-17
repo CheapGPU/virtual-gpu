@@ -18,11 +18,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from acceptance_matrix import (
     DRIVER_BRANCHES, DRIVER_MODELS, FABRIC_MODELS, MIG_MODELS, NCCL_RANKS, NESTED_CUDA_PCI_IDS,
-    STANDALONE_GPU_MODELS, UPSTREAM_CUDA_TEST_MODELS, UPSTREAM_NCCL_TESTS, driver_branches,
+    STANDALONE_GPU_MODELS, UPSTREAM_CUDA_SAMPLES, UPSTREAM_CUDA_TEST_MODELS, UPSTREAM_NCCL_TESTS, driver_branches,
     scenario as acceptance_scenario,
 )
 from cuda_compatibility_cases import cases as compatibility_cases
-from cuda_peer_cases import PEER_COPY_LENGTHS, peer_pairs
+from cuda_peer_cases import PEER_COPY_LENGTHS, gpu_pci_address, peer_pairs
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -377,10 +377,14 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         transcript = console.read_text(errors="replace")
         inner_log = inner_console.read_text(errors="replace") if nested_cuda else None
         cuda_transcript = check_guest_result(transcript, inner_log=inner_log)
-        whole_gpu_transcript = cuda_transcript
+        sample_gpus = []
+        upstream_transcript = cuda_transcript
         if mig_upstream:
-            whole_gpu_transcript = check_mig_upstream_results(cuda_transcript, upstream_names, driver_branch)
-        check_upstream_results(whole_gpu_transcript, upstream_names, nccl_ranks)
+            upstream_transcript = check_mig_upstream_results(cuda_transcript, upstream_names, driver_branch)
+        elif fabric and any(name in UPSTREAM_CUDA_SAMPLES for name in upstream_names):
+            sample_gpus = check_fabric_upstream_samples(cuda_transcript, fabric.gpus)
+            upstream_names = tuple(name for name in upstream_names if name in UPSTREAM_NCCL_TESTS)
+        check_upstream_results(upstream_transcript, upstream_names, nccl_ranks)
         if model in STANDALONE_GPU_MODELS:
             check_standalone_cuda_results(cuda_transcript)
         if check_mig and not any(
@@ -410,6 +414,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
                 raise RuntimeError(f"NCCL AllReduce recorded only {total_bytes} NVLink write bytes")
             board = model.replace("-", " ").upper()
             print(f"{board} {nccl_ranks}-rank NCCL AllReduce recorded {total_bytes} NVLink write bytes")
+        return sample_gpus
 
 
 def check_cuda_peer_results(guest_transcript, device_transcript, gpu_count):
@@ -514,6 +519,46 @@ def check_upstream_nccl_result(name, transcript, nccl_ranks):
     if checks != [("0", "OK")]:
         raise RuntimeError(f"Expected {name} to verify zero incorrect values, got {checks}")
     print(f"Verified upstream {name} on {nccl_ranks} ranks with zero incorrect values.")
+
+
+def check_fabric_upstream_samples(transcript, gpu_count):
+    markers = list(re.finditer(
+        r"\bUPSTREAM_CUDA_TEST_(START|PASSED)=([a-zA-Z_]+) gpu=(\d+)\r?$", transcript, re.MULTILINE,
+    ))
+    expected = Counter(
+        (stage, name, str(gpu))
+        for stage in ("START", "PASSED")
+        for name in UPSTREAM_CUDA_SAMPLES
+        for gpu in range(gpu_count)
+    )
+    actual = Counter(marker.groups() for marker in markers)
+    if actual != expected:
+        missing = sorted((expected - actual).elements())
+        unexpected = sorted((actual - expected).elements())
+        raise RuntimeError(f"Fabric CUDA samples: missing {missing}, unexpected or repeated {unexpected}")
+
+    addresses = []
+    for start, end in zip(markers[::2], markers[1::2]):
+        _, name, gpu = start.groups()
+        address = gpu_pci_address(int(gpu))
+        if start[1] != "START" or end.groups() != ("PASSED", name, gpu):
+            raise RuntimeError(f"Expected one complete {name} result for GPU {address}")
+        lines = [guest_log_message(line).strip() for line in transcript[start.end():end.start()].splitlines()]
+        if name == "deviceQuery":
+            # The pinned sample prints domain, bus and slot in decimal. Each
+            # GPU in this fixture is function zero on its own root port.
+            pci_ids = []
+            for line in lines:
+                match = re.fullmatch(r"Device PCI Domain ID / Bus ID / location ID:\s*(\d+) / (\d+) / (\d+)", line)
+                if match:
+                    domain, bus, slot = map(int, match.groups())
+                    pci_ids.append(f"{domain:04x}:{bus:02x}:{slot:02x}.0")
+            if pci_ids != [address] or "Result = PASS" not in lines:
+                raise RuntimeError(f"Expected deviceQuery to pass on GPU {address}, saw PCI IDs {pci_ids}")
+            addresses.append(pci_ids[0])
+        elif "Test PASSED" not in lines:
+            raise RuntimeError(f"Expected vectorAdd to pass on GPU {address}")
+    return sorted(addresses)
 
 
 def report_failure(console, args, error, *, inner_console=None):
@@ -708,10 +753,12 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
         cuda_console = inner_console or console
         start = time.monotonic()
         try:
-            run(work, image, gpu_binary, identity, args.model, args.profile == "driver",
+            sample_gpus = run(
+                work, image, gpu_binary, identity, args.model, args.profile == "driver",
                 args.nccl_ranks or 2, args.upstream_cuda_test, args.cuda_compatibility_suite,
                 driver_branch=args.driver_branch, check_mig=args.mig, output=output,
-                inner_console=inner_console)
+                inner_console=inner_console,
+            )
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             report_failure(console, args, error, inner_console=inner_console)
             if args.cuda_compatibility_suite:
@@ -734,15 +781,23 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
         if args.cuda_compatibility_suite and not report_cuda_compatibility(cuda_console, args.model, args.profile):
             raise RuntimeError("guest VM did not report a passing CUDA compatibility suite")
         upstream = [test.name for test in args.upstream_cuda_test]
-        test_sets = [(test,) for test in upstream] if args.model in FABRIC_MODELS and upstream else [upstream]
-        results = [
-            acceptance_scenario(
-                args.model, args.driver_branch, args.profile, ranks=args.nccl_ranks or 2,
-                upstream=tests, compatibility=args.cuda_compatibility_suite is not None,
-                mig=args.mig and not upstream,
+        if args.model in FABRIC_MODELS and upstream:
+            results = [
+                acceptance_scenario(args.model, args.driver_branch, args.profile,
+                                    ranks=args.nccl_ranks or 2, upstream=(test,))
+                for test in upstream if test in UPSTREAM_NCCL_TESTS
+            ]
+            results.extend(
+                acceptance_scenario(args.model, args.driver_branch, args.profile,
+                                    upstream=UPSTREAM_CUDA_SAMPLES, upstream_gpu=address)
+                for address in sample_gpus
             )
-            for tests in test_sets
-        ]
+            return results
+        results = [acceptance_scenario(
+            args.model, args.driver_branch, args.profile, ranks=args.nccl_ranks or 2,
+            upstream=upstream, compatibility=args.cuda_compatibility_suite is not None,
+            mig=args.mig and not upstream,
+        )]
         if args.mig and upstream:
             results.append(acceptance_scenario(
                 args.model, args.driver_branch, args.profile, upstream=upstream, mig=True,
@@ -843,6 +898,10 @@ def main():
             parser.error(f"--upstream-cuda-test requires one of: {upstream_test_names}")
         if not cuda_profile or args.model not in models:
             parser.error(f"{test.name} requires a CUDA profile with one of: {', '.join(models)}")
+    if args.model in FABRIC_MODELS:
+        samples = {test.name for test in upstream_cuda_tests}.intersection(UPSTREAM_CUDA_SAMPLES)
+        if samples and len(samples) != len(UPSTREAM_CUDA_SAMPLES):
+            parser.error("fabric CUDA samples require both deviceQuery and vectorAdd to verify GPU identity")
     if args.cuda_compatibility_suite and (not cuda_profile or args.model not in STANDALONE_GPU_MODELS):
         models = ", ".join(STANDALONE_GPU_MODELS)
         parser.error(f"--cuda-compatibility-suite requires a CUDA profile with one of: {models}")

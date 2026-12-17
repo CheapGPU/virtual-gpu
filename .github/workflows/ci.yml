@@ -461,6 +461,16 @@ jobs:
                 --upstream-cuda-test "$bin/all_reduce_perf" \
                 --upstream-cuda-test "$bin/all_gather_perf" \
                 --upstream-cuda-test "$bin/reduce_scatter_perf"
+              # The two-rank NCCL job boots the full board. Run the per-GPU
+              # samples once per model and driver, independently of NCCL ranks.
+              if [ "$NCCL_RANKS" = 2 ]; then
+                samples="$bin"
+                if [ "$GPU_MODEL" = gr100-nvlink ]; then
+                  samples="$bin/gr100"
+                  chmod +x "$samples/deviceQuery" "$samples/vectorAdd"
+                fi
+                set -- "$@" --upstream-cuda-test "$samples/deviceQuery" --upstream-cuda-test "$samples/vectorAdd"
+              fi
               ;;
             *) exit 2 ;;
           esac
