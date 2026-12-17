@@ -98,7 +98,14 @@ fi
 shift
 for test_name do
     case "$test_name" in
-        mig) python3 -u /root/nvidia-mig-guest.py "$model" ;;
+        mig)
+            if [ -n "${VIRTUAL_GPU_MIG_UPSTREAM:-}" ]; then
+                python3 -u /root/nvidia-mig-guest.py "$model" --upstream \
+                    "$expected" "$capability" "$nvidia_driver_version"
+            else
+                python3 -u /root/nvidia-mig-guest.py "$model"
+            fi
+            ;;
         cuda-compatibility.tar.gz) python3 -u /root/cuda-compatibility-guest.py ;;
         *) sh /root/upstream-cuda-guest.sh "$test_name" "$expected" "$capability" ;;
     esac
