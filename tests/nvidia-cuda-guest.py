@@ -365,7 +365,7 @@ def check_peer_access(call, ptx, shared_ptx, model, gpu_count):
     print(f"{marker}_CUDA_PEER_READY")
 
 
-def main(model, mig_uuid=None, *, expected_count=1):
+def main(model, mig_uuid=None, *, expected_count=1, report_mig_name=False):
     peer_devices = {
         "hgx-h100": "gh100",
         "hgx-h200": "h200-sxm",
@@ -402,6 +402,10 @@ def main(model, mig_uuid=None, *, expected_count=1):
         actual = f"MIG-{UUID(bytes=bytes(cuda_uuid))}"
         if actual != mig_uuid:
             raise RuntimeError(f"Expected CUDA device {mig_uuid}, got {actual}")
+        if report_mig_name:
+            name = c.create_string_buffer(256)
+            call("cuDeviceGetName", name, len(name), device)
+            print(f"MIG_CUDA_DEVICE_NAME={name.value.decode()}")
     major, minor = c.c_int(), c.c_int()
     call("cuDeviceComputeCapability", c.byref(major), c.byref(minor), device)
     if (major.value, minor.value) != capability:
@@ -427,5 +431,6 @@ if __name__ == "__main__":
     parser.add_argument("model")
     parser.add_argument("mig_uuid", nargs="?")
     parser.add_argument("--gpu-count", type=int, default=1)
+    parser.add_argument("--report-mig-name", action="store_true")
     args = parser.parse_args()
-    main(args.model, args.mig_uuid, expected_count=args.gpu_count)
+    main(args.model, args.mig_uuid, expected_count=args.gpu_count, report_mig_name=args.report_mig_name)

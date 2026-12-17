@@ -108,6 +108,8 @@ def required_scenarios():
                 yield scenario(model, branch, upstream=upstream)
                 if model in NESTED_CUDA_PCI_IDS:
                     yield scenario(model, branch, "vfio-passthrough", upstream=upstream)
+                if model in MIG_MODELS:
+                    yield scenario(model, branch, upstream=upstream, mig=True)
             if fabric or model in STANDALONE_GPU_MODELS:
                 compatibility = required_compatibility_cases(model)
                 yield scenario(model, branch, ranks=rank_counts[0], compatibility=compatibility)
