@@ -429,7 +429,7 @@ jobs:
           executable-sha256: ${{ needs.build-virtual-gpu.outputs.executable-sha256 }}
       - name: Set up VM console redaction
         id: console-redaction
-        uses: CheapGPU/github-actions/actions/setup-diagnostic-redaction@59ace7368f2976011966114fa8feb526bbf5ee7f
+        uses: CheapGPU/github-actions/actions/setup-diagnostic-redaction@1c7bec7c4f421e613974674addf868661caf665f
       - name: Capture the nested VM console
         if: ${{ !matrix.target.nccl_ranks }}
         uses: CheapGPU/github-actions/actions/capture-vm-console@7cf6897839dc640c250532566ab73e593ed7aaeb
@@ -598,7 +598,7 @@ jobs:
           executable-sha256: ${{ needs.build-virtual-gpu.outputs.executable-sha256 }}
       - name: Set up VM console redaction
         id: console-redaction
-        uses: CheapGPU/github-actions/actions/setup-diagnostic-redaction@59ace7368f2976011966114fa8feb526bbf5ee7f
+        uses: CheapGPU/github-actions/actions/setup-diagnostic-redaction@1c7bec7c4f421e613974674addf868661caf665f
       - name: Capture the nested VM console
         uses: CheapGPU/github-actions/actions/capture-vm-console@7cf6897839dc640c250532566ab73e593ed7aaeb
         with:
