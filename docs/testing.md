@@ -139,7 +139,7 @@ The `CUDA compatibility` jobs run the same cases in the direct VM and the nested
 VFIO guest for each standalone GPU. They run on both stock driver branches,
 with R620 only for Rubin GR100, when a pull request or merge-queue candidate
 changes more than documentation.
-The same 28 cases apply to every GPU in HGX H100, H200, B200, and B300 guests
+The suite evaluates the same 28 cases for every GPU in HGX H100, H200, B200, and B300 guests
 on R580 and R620 and to both GR100 NVLink GPUs on R620. Each model and driver
 combination runs the suite once using the two-rank fabric fixture. The guest
 checks that each case process can see only the selected GPU and matches that
@@ -150,8 +150,12 @@ The `CUDA compatibility required` check combines the stock-driver, upstream CUDA
 and CUDA compatibility results. It requires the full case roster for each fabric
 GPU in the acceptance result. Documentation-only changes pass the check without
 booting a guest. The summary lists the GPU PCI address and every completed case
-outcome. Driver-reported skips retain the reason in the guest log and fail
-qualification until an evidence-backed disposition is recorded for that case.
+outcome. A fabric GPU can mark the CUDA Python pointer and memory-range
+attribute cases inapplicable when the driver returns `managed_memory=0`, or
+the graph-memory and runtime memory-pool attribute cases when it returns
+`memory_pools=0`. The guest still invokes these tests and records the
+matching driver attribute alongside the upstream skip. Other skips fail
+qualification.
 
 | Suite | What the selected cases exercise |
 | --- | --- |

@@ -329,8 +329,10 @@ class TestCombinedAcceptance(unittest.TestCase):
 
 class TestCudaCompatibilitySummary(unittest.TestCase):
     @staticmethod
-    def transcript(cases, *, device=STANDALONE, failed=None, omit_footer=False):
-        lines = [] if device == STANDALONE else [f"CUDA_COMPAT_GPU_VERIFIED\t{device}"]
+    def transcript(cases, *, device=STANDALONE, failed=None, omit_footer=False, managed_memory=1):
+        lines = [] if device == STANDALONE else [
+            f"CUDA_COMPAT_GPU_VERIFIED\t{device}\tmanaged_memory={managed_memory}\tmemory_pools=1",
+        ]
         for family, name in cases:
             status = "skip" if name == failed else "pass"
             lines.append(f"CUDA_COMPAT_RESULT\t{device}\t{family}\t{name}\t{status}\t3.1")
@@ -369,8 +371,11 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
         first, second = "0000:01:00.0", "0000:02:00.0"
         first_log = self.transcript(cases, device=first)
         second_log = self.transcript(cases, device=second)
-        expected = sorted(f"{family}/{name}" for family, name in cases)
+        expected = {f"{family}/{name}": "pass" for family, name in cases}
         wrong_pci = second_log.replace(f"CUDA_COMPAT_GPU_VERIFIED\t{second}", f"CUDA_COMPAT_GPU_VERIFIED\t{first}")
+        managed_skip = self.transcript(cases, device=second, failed="test_cuda_pointer_attr", managed_memory=0)
+        supported_skip = managed_skip.replace("managed_memory=0", "managed_memory=1")
+        expected_managed = dict(expected, **{"driver/test_cuda_pointer_attr": "managed_memory=0"})
         with tempfile.TemporaryDirectory() as tmp, patch.object(runner, "publish_summary"):
             serial = pathlib.Path(tmp) / "fabric.log"
             for label, log, evidence in (
@@ -381,6 +386,10 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
                 ("repeated case", first_log + self.transcript([cases[0], *cases], device=second), None),
                 ("wrong visible GPU", first_log + wrong_pci, None),
                 ("skip", first_log + self.transcript(cases, device=second, failed=cases[0][1]), None),
+                ("unsupported managed memory", first_log + managed_skip, {first: expected, second: expected_managed}),
+                ("skip despite support", first_log + supported_skip, None),
+                ("unrelated skip without managed memory",
+                 first_log + self.transcript(cases, device=second, failed=cases[0][1], managed_memory=0), None),
             ):
                 with self.subTest(label=label):
                     serial.write_text(log)
@@ -499,7 +508,15 @@ class TestAcceptanceMatrix(unittest.TestCase):
             result = artifact / "acceptance.json"
 
             def verify(rows, revision="candidate"):
-                result.write_text(json.dumps({"revision": revision, "scenarios": rows}))
+                observed = []
+                for row in rows:
+                    roster = row["cuda_compatibility"]
+                    if roster is not None:
+                        outcomes = {device: dict.fromkeys(cases, "pass") if isinstance(cases, list) else cases
+                                    for device, cases in roster.items()}
+                        row = dict(row, cuda_compatibility=outcomes)
+                    observed.append(row)
+                result.write_text(json.dumps({"revision": revision, "scenarios": observed}))
                 return acceptance_matrix.verify_results(directory, "candidate")
 
             self.assertEqual(verify(required), len(required))
@@ -519,6 +536,14 @@ class TestAcceptanceMatrix(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'Missing acceptance:.*"model": "gr100-nvlink"'):
                     verify([row for row in required if row != rubin_compatibility]
                            + [dict(rubin_compatibility, cuda_compatibility=incomplete)])
+            valid_disposition = dict.fromkeys(compatibility[device], "pass")
+            valid_disposition["driver/test_cuda_pointer_attr"] = "managed_memory=0"
+            outcomes = dict(compatibility, **{device: valid_disposition})
+            others = [row for row in required if row != rubin_compatibility]
+            self.assertEqual(verify([*others, dict(rubin_compatibility, cuda_compatibility=outcomes)]), len(required))
+            valid_disposition["driver/test_cuda_pointer_attr"] = "memory_pools=0"
+            with self.assertRaisesRegex(ValueError, "invalid CUDA compatibility disposition"):
+                verify([*others, dict(rubin_compatibility, cuda_compatibility=outcomes)])
             with self.assertRaisesRegex(ValueError, "Missing acceptance:.*nccl_ranks"):
                 verify([row for row in required if row != hgx] + [dict(hgx, nccl_ranks=2)])
             with self.assertRaisesRegex(ValueError, "Missing acceptance:.*all_reduce_perf"):

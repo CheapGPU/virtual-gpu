@@ -3,17 +3,19 @@
 
 import argparse
 import ctypes as c
+import json
 import os
 import pathlib
 import subprocess
 import sys
 import tempfile
 import time
-from collections import Counter
 from xml.etree import ElementTree
 
 
-from cuda_compatibility_cases import CASE_SECONDS, STANDALONE, cases
+from cuda_compatibility_cases import (
+    CASE_SECONDS, FABRIC_ATTRIBUTES, STANDALONE, case_disposition, case_qualified, cases,
+)
 from cuda_peer_cases import gpu_pci_address
 
 
@@ -110,13 +112,25 @@ def verify_visible_gpu(expected_pci):
     actual = pci.value.decode("ascii").lower()
     if actual != expected_pci:
         raise RuntimeError(f"Expected visible CUDA GPU at {expected_pci}, got {actual}")
-    print(f"CUDA_COMPAT_GPU_VERIFIED\t{actual}", flush=True)
+    attributes = {}
+    for name, attribute in FABRIC_ATTRIBUTES.items():
+        value = c.c_int()
+        call("cuDeviceGetAttribute", c.byref(value), attribute, device)
+        if value.value not in (0, 1):
+            raise RuntimeError(f"{expected_pci}: expected a Boolean {name} attribute, got {value.value}")
+        attributes[name] = value.value
+    return attributes
 
 
-def run_suite(suite, env, device):
-    counts = Counter(run_case(suite, env, device, *case) for case in cases())
+def run_suite(suite, env, device, attributes):
+    failed = False
+    for family, name, command in cases():
+        status = run_case(suite, env, device, family, name, command)
+        case = f"{family}/{name}"
+        disposition = case_disposition(case, status, attributes)
+        failed |= not case_qualified(device, case, disposition)
     print(f"CUDA_COMPAT_COMPLETE\t{device}", flush=True)
-    return any(count for status, count in counts.items() if status != "pass")
+    return failed
 
 
 def main():
@@ -126,7 +140,7 @@ def main():
     mode.add_argument("--verify-pci")
     args = parser.parse_args()
     if args.verify_pci:
-        verify_visible_gpu(args.verify_pci)
+        print(json.dumps(verify_visible_gpu(args.verify_pci)))
         return 0
     if args.fabric_gpus is not None and args.fabric_gpus <= 0:
         parser.error("--fabric-gpus must be positive")
@@ -146,7 +160,7 @@ def main():
                    PYTHONPATH=str(suite / "python"), PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
                    PTX_TEST_MAX_INPUTS=str(PTX_MAX_INPUTS))
         if args.fabric_gpus is None:
-            return int(run_suite(suite, env, STANDALONE))
+            return int(run_suite(suite, env, STANDALONE, {}))
 
         failed = False
         for module in range(args.fabric_gpus):
@@ -155,13 +169,17 @@ def main():
             # visibility mask selects the module wired to this guest root port.
             device_env = dict(env, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=str(module))
             try:
-                subprocess.run([sys.executable, __file__, "--verify-pci", address],
-                               env=device_env, timeout=CASE_SECONDS, check=True)
-            except (OSError, subprocess.SubprocessError) as error:
+                verified = subprocess.run([sys.executable, __file__, "--verify-pci", address],
+                                          env=device_env, timeout=CASE_SECONDS, check=True,
+                                          stdout=subprocess.PIPE, text=True)
+                attributes = json.loads(verified.stdout)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
                 print(f"CUDA compatibility GPU verification failed at {address}: {error}", flush=True)
                 failed = True
                 continue
-            failed |= run_suite(suite, device_env, address)
+            print(f"CUDA_COMPAT_GPU_VERIFIED\t{address}\tmanaged_memory={attributes['managed_memory']}"
+                  f"\tmemory_pools={attributes['memory_pools']}", flush=True)
+            failed |= run_suite(suite, device_env, address, attributes)
         return int(failed)
 
 

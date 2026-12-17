@@ -22,7 +22,9 @@ from acceptance_matrix import (
     STANDALONE_GPU_MODELS, UPSTREAM_CUDA_TEST_MODELS, UPSTREAM_NCCL_TESTS, driver_branches,
     required_compatibility_cases, scenario as acceptance_scenario,
 )
-from cuda_compatibility_cases import CASE_SECONDS, STANDALONE, cases as compatibility_cases
+from cuda_compatibility_cases import (
+    CASE_SECONDS, STANDALONE, case_disposition, case_qualified, cases as compatibility_cases,
+)
 from cuda_peer_cases import PEER_COPY_LENGTHS, peer_pairs
 
 
@@ -650,8 +652,13 @@ def report_cuda_compatibility(console, model, profile):
         transcript, re.MULTILINE,
     )
     completed = Counter(re.findall(rf"\bCUDA_COMPAT_COMPLETE\t{device_pattern}$", transcript, re.MULTILINE))
-    verified = Counter(re.findall(rf"\bCUDA_COMPAT_GPU_VERIFIED\t{device_pattern}$", transcript, re.MULTILINE))
-    counts = Counter(status for _, _, _, status, _ in cases)
+    verification = re.findall(
+        rf"\bCUDA_COMPAT_GPU_VERIFIED\t{device_pattern}\tmanaged_memory=([01])\tmemory_pools=([01])$",
+        transcript, re.MULTILINE,
+    )
+    verified = Counter(device for device, _, _ in verification)
+    attributes = {device: {"managed_memory": int(managed), "memory_pools": int(pools)}
+                  for device, managed, pools in verification}
     statuses = ("pass", "fail", "skip", "timeout", "error")
     required = required_compatibility_cases(model)
     expected = Counter((device, case) for device, case_ids in required.items() for case in case_ids)
@@ -659,9 +666,22 @@ def report_cuda_compatibility(console, model, profile):
     expected_completions = Counter(required.keys())
     expected_verification = Counter(device for device in required if device != STANDALONE)
     complete = reported == expected and completed == expected_completions and verified == expected_verification
+    evidence = {device: {} for device in required}
+    rows = []
+    unqualified = 0
+    for device, family, name, status, seconds in cases:
+        case = f"{family}/{name}"
+        disposition = case_disposition(case, status, attributes.get(device, {}))
+        rows.append((device, family, name, disposition, seconds))
+        unqualified += not case_qualified(device, case, disposition)
+        if device in evidence:
+            evidence[device][case] = disposition
+    inapplicable = sum(status.endswith("=0") for _, _, _, status, _ in rows)
+    counts = Counter(status for _, _, _, status, _ in cases)
+    counts["skip"] -= inapplicable
     details = [f"### CUDA compatibility ({model}, {profile})", "",
                "Completed all cases." if complete else "The guest did not complete the suite.",
-               ", ".join(f"{counts[key]} {key}" for key in statuses)]
+               ", ".join(f"{counts[key]} {key}" for key in statuses) + f", {inapplicable} not applicable"]
     if completed != expected_completions:
         details.append(f"Expected one completion per device, got {dict(completed)}.")
     if verified != expected_verification:
@@ -669,16 +689,13 @@ def report_cuda_compatibility(console, model, profile):
     for label, identities in (("Missing cases", expected - reported), ("Unexpected cases", reported - expected)):
         if identities:
             details.append(f"{label}: " + ", ".join(f"`{device} {case}`" for device, case in sorted(identities)))
-    if cases:
+    if rows:
         details += ["", "| GPU PCI address | Family | Case | Result | Seconds |", "| --- | --- | --- | --- | ---: |"]
         details += [f"| `{device}` | {family} | `{name}` | {status} | {seconds} |"
-                    for device, family, name, status, seconds in cases]
+                    for device, family, name, status, seconds in rows]
     publish_summary("\n".join(details))
-    if not complete or counts["pass"] != len(cases):
+    if not complete or unqualified:
         return None
-    evidence = {device: [] for device in required}
-    for device, case in sorted(reported):
-        evidence[device].append(case)
     return evidence
 
 
