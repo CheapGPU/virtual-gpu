@@ -23,6 +23,7 @@ install_nvidia_driver server-open \
 
 case "$model" in
     hgx-h100|hgx-h200)
+        capability=9.0
         if [ "$model" = hgx-h200 ]; then
             gpu_name='NVIDIA H200'
             ready=HGX_H200_FABRIC_READY
@@ -35,12 +36,15 @@ case "$model" in
     hgx-b200|hgx-b300|gr100-nvlink)
         if [ "$model" = hgx-b300 ]; then
             gpu_name='NVIDIA B300 SXM6 AC'
+            capability=10.3
             ready=HGX_B300_FABRIC_READY
         elif [ "$model" = gr100-nvlink ]; then
             gpu_name='NVIDIA VR NVL72'
+            capability=10.7
             ready=GR100_NVLINK_FABRIC_READY
         else
             gpu_name='NVIDIA B200'
+            capability=10.0
             ready=HGX_B200_FABRIC_READY
         fi
         modprobe mlx5_ib
@@ -101,14 +105,29 @@ while remaining=$((deadline - $(date +%s))) && [ "$remaining" -gt 0 ]; do
         timeout --verbose --kill-after=5 "$nccl_seconds" python3 -u /root/nvidia-nccl-guest.py "$model" "$gpu_count" "$nccl_ranks"
         printf '%s\n' NCCL_PROCESS_EXITED
         result=0
+        run_samples=false
         for test_name; do
             case "$test_name" in
                 cuda-compatibility.tar.gz)
                     python3 -u /root/cuda-compatibility-guest.py --fabric-gpus "$gpu_count" || result=$?
                     ;;
+                deviceQuery|vectorAdd) run_samples=true ;;
                 *) sh /root/upstream-cuda-guest.sh "$test_name" "$nccl_ranks" "$nccl_seconds" || result=$? ;;
             esac
         done
+        if "$run_samples"; then
+            gpu=0
+            while [ "$gpu" -lt "$gpu_count" ]; do
+                # Each sample must see only one GPU. PCI ordering lets the host
+                # match that selector to its root port using deviceQuery output.
+                (
+                    export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$gpu"
+                    sh /root/upstream-cuda-guest.sh deviceQuery "$gpu_name" "$capability" "$gpu"
+                    sh /root/upstream-cuda-guest.sh vectorAdd "$gpu_name" "$capability" "$gpu"
+                )
+                gpu=$((gpu + 1))
+            done
+        fi
         exit "$result"
     fi
     sleep 2

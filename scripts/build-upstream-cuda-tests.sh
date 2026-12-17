@@ -48,8 +48,10 @@ fi
 nccl_tests="$work/nccl-tests"
 mkdir "$nccl_tests"
 # NCCL Tests v2.22.0.
-download https://codeload.github.com/NVIDIA/nccl-tests/tar.gz/826b3e67e00e479cba37196806a5e310bf1adb20 \
+nccl_tests_commit=826b3e67e00e479cba37196806a5e310bf1adb20
+download "https://codeload.github.com/NVIDIA/nccl-tests/tar.gz/$nccl_tests_commit" \
     98a5e51a3b02f570afc5ac9e391befa641766d96dde55182faef63a7acbe2164 "$work/nccl-tests.tgz"
+printf 'NCCL Tests source archive commit %s\n' "$nccl_tests_commit"
 tar -xf "$work/nccl-tests.tgz" --strip-components=1 -C "$nccl_tests"
 
 nccl_dev_deb="libnccl-dev_${nccl_package_version}_amd64.deb"
@@ -63,7 +65,8 @@ dpkg-deb -x "$work/$nccl_dev_deb" "$work/nccl"
 set -- "$work/nccl-build/all_reduce_perf" "$work/nccl-build/all_gather_perf" \
     "$work/nccl-build/reduce_scatter_perf"
 nccl_gencode='-gencode=arch=compute_90,code=sm_90 -gencode=arch=compute_100,code=sm_100 -gencode=arch=compute_103,code=sm_103 -gencode=arch=compute_107,code=sm_107'
-LIBRARY_PATH="$cuda_lib:$work/nccl/usr/lib/x86_64-linux-gnu" \
+# The archive has no Git metadata. Stop its version lookup before the enclosing checkout.
+GIT_CEILING_DIRECTORIES="$work" LIBRARY_PATH="$cuda_lib:$work/nccl/usr/lib/x86_64-linux-gnu" \
     make -C "$nccl_tests/src" -j"$(nproc)" CUDA_HOME="$cuda" CUDA_LIB="$cuda_lib" \
     NCCL_HOME="$work/nccl/usr" CUDARTLIB=cudart_static \
     NVCC_GENCODE="$nccl_gencode" \

@@ -47,10 +47,10 @@ NESTED_CUDA_PCI_IDS = {
     "rtx-pro-6000-server": ("10de", "2bb5", "030200"),
     "rtx-pro-6000-workstation": ("10de", "2bb1", "030000"),
 }
+UPSTREAM_CUDA_SAMPLES = ("deviceQuery", "vectorAdd")
 UPSTREAM_NCCL_TESTS = ("all_reduce_perf", "all_gather_perf", "reduce_scatter_perf")
 UPSTREAM_CUDA_TEST_MODELS = {
-    "deviceQuery": STANDALONE_GPU_MODELS,
-    "vectorAdd": STANDALONE_GPU_MODELS,
+    **dict.fromkeys(UPSTREAM_CUDA_SAMPLES, (*STANDALONE_GPU_MODELS, *FABRIC_MODELS)),
     **dict.fromkeys(UPSTREAM_NCCL_TESTS, tuple(FABRIC_MODELS)),
 }
 
@@ -71,8 +71,8 @@ def driver_branches(model):
 
 
 def scenario(model, branch, profile="driver", *, ranks=None, upstream=(), compatibility=None,
-             mig=False):
-    return {
+             mig=False, upstream_gpu=None):
+    row = {
         "model": model,
         "driver_branch": branch,
         "profile": profile,
@@ -81,6 +81,9 @@ def scenario(model, branch, profile="driver", *, ranks=None, upstream=(), compat
         "cuda_compatibility": compatibility,
         "mig": mig,
     }
+    if upstream_gpu is not None:
+        row["upstream_gpu"] = upstream_gpu
+    return row
 
 
 def required_scenarios():
@@ -96,8 +99,10 @@ def required_scenarios():
                 yield scenario(model, branch, "vfio-passthrough")
             upstream = [name for name, models in UPSTREAM_CUDA_TEST_MODELS.items() if model in models]
             if fabric:
+                for gpu in range(fabric.gpus):
+                    yield scenario(model, branch, upstream=UPSTREAM_CUDA_SAMPLES, upstream_gpu=gpu_pci_address(gpu))
                 for ranks in rank_counts:
-                    for test in upstream:
+                    for test in UPSTREAM_NCCL_TESTS:
                         yield scenario(model, branch, ranks=ranks, upstream=(test,))
             elif upstream:
                 yield scenario(model, branch, upstream=upstream)

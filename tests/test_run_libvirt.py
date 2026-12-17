@@ -441,6 +441,29 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
             with self.subTest(error=error), self.assertRaisesRegex(RuntimeError, error):
                 runner.check_upstream_results(prefix + section("reduce_scatter_perf", log), selected, 4)
 
+    def test_fabric_upstream_samples_require_both_results_on_each_expected_gpu(self):
+        def sample(name, gpu, *output):
+            return "".join(
+                f"[  12.25] cloud-init[210]: {line}\r\n"
+                for line in (f"UPSTREAM_CUDA_TEST_START={name} gpu={gpu}", *output,
+                             f"UPSTREAM_CUDA_TEST_PASSED={name} gpu={gpu}")
+            )
+
+        transcript = "".join(
+            sample("deviceQuery", gpu, f"  Device PCI Domain ID / Bus ID / location ID:   0 / {gpu + 1} / 0",
+                   "Result = PASS") + sample("vectorAdd", gpu, "Test PASSED")
+            for gpu in range(2)
+        )
+        self.assertEqual(runner.check_fabric_upstream_samples(transcript, 2), ["0000:01:00.0", "0000:02:00.0"])
+        for log, error in (
+            (transcript.replace("vectorAdd gpu=1", "vectorAdd gpu=0"), "unexpected or repeated"),
+            (transcript.replace("UPSTREAM_CUDA_TEST_PASSED=vectorAdd gpu=1", ""), "missing"),
+            (transcript.replace("0 / 2 / 0", "0 / 1 / 0"), "deviceQuery to pass on GPU 0000:02:00.0"),
+            (transcript.replace("Test PASSED", "Done"), "vectorAdd to pass"),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(RuntimeError, error):
+                runner.check_fabric_upstream_samples(log, 2)
+
 
 class TestAcceptanceMatrix(unittest.TestCase):
     def test_required_scenarios_account_for_model_profile_driver_and_rank(self):
@@ -473,7 +496,7 @@ class TestAcceptanceMatrix(unittest.TestCase):
             compatibility=acceptance_matrix.required_compatibility_cases("gr100-nvlink"),
         )
         self.assertEqual(
-            [row for row in required if row["model"] == "gr100-nvlink"],
+            [row for row in required if row["model"] == "gr100-nvlink" and "upstream_gpu" not in row],
             [rubin, *rubin_upstream, rubin_compatibility],
         )
         self.assertEqual(
@@ -483,6 +506,17 @@ class TestAcceptanceMatrix(unittest.TestCase):
             {(model, branch, "driver", 2, 8)
              for model in ("hgx-h100", "hgx-h200", "hgx-b200", "hgx-b300") for branch in ("580", "620")}
             | {("gr100-nvlink", "620", "driver", 2, 2)},
+        )
+        samples = ("deviceQuery", "vectorAdd")
+        fabric_cases = (
+            *((model, ("580", "620"), 8) for model in ("hgx-h100", "hgx-h200", "hgx-b200", "hgx-b300")),
+            ("gr100-nvlink", ("620",), 2),
+        )
+        self.assertCountEqual(
+            [row for row in required if row["model"] in acceptance_matrix.FABRIC_MODELS
+             and set(row["upstream"]).intersection(samples)],
+            [acceptance_matrix.scenario(model, branch, upstream=samples, upstream_gpu=f"0000:{bus:02x}:00.0")
+             for model, branches, gpu_count in fabric_cases for branch in branches for bus in range(1, gpu_count + 1)],
         )
         for model in acceptance_matrix.STANDALONE_GPU_MODELS:
             for branch in acceptance_matrix.driver_branches(model):
@@ -499,7 +533,7 @@ class TestAcceptanceMatrix(unittest.TestCase):
              for model in ("hgx-h100", "hgx-h200", "hgx-b200", "hgx-b300")
              for branch in ("580", "620") for ranks in (2, 4, 8) for test in collectives},
             {(row["model"], row["driver_branch"], row["nccl_ranks"], tuple(row["upstream"]))
-             for row in required if row["model"].startswith("hgx-") and row["upstream"]},
+             for row in required if row["model"].startswith("hgx-") and row["nccl_ranks"] and row["upstream"]},
         )
         with tempfile.TemporaryDirectory() as tmp:
             directory = pathlib.Path(tmp)
@@ -551,6 +585,11 @@ class TestAcceptanceMatrix(unittest.TestCase):
             for row in rubin_upstream:
                 with self.assertRaisesRegex(ValueError, f"Missing acceptance:.*gr100-nvlink.*{row['upstream'][0]}"):
                     verify([result for result in required if result != row])
+            gpu_sample = acceptance_matrix.scenario("hgx-b300", "620", upstream=samples, upstream_gpu="0000:08:00.0")
+            without_gpu = [row for row in required if row != gpu_sample]
+            for replacement in ([], [dict(gpu_sample, upstream_gpu="0000:01:00.0")]):
+                with self.assertRaisesRegex(ValueError, "Missing acceptance:.*0000:08:00.0"):
+                    verify(without_gpu + replacement)
             with self.assertRaisesRegex(ValueError, 'Missing acceptance:.*"mig": true'):
                 verify([row for row in required if row != mig] + [dict(mig, mig=False)])
             with self.assertRaisesRegex(ValueError, "Unexpected or duplicate acceptance"):
@@ -624,6 +663,15 @@ class TestUpstreamCudaInputs(unittest.TestCase):
             with self.subTest(name=name, profile=profile, model=model):
                 result = self.validate(model, profile, name)
                 self.assertEqual(result.returncode, status, result.stderr)
+
+    def test_fabric_samples_require_the_paired_identity_check(self):
+        for model in ("hgx-h100", "hgx-h200", "hgx-b200", "hgx-b300", "gr100-nvlink"):
+            with self.subTest(model=model):
+                result = self.validate(model, "driver", "deviceQuery", "vectorAdd", "all_reduce_perf")
+                self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.validate("hgx-h100", "driver", "vectorAdd")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("require both deviceQuery and vectorAdd", result.stderr)
 
     def test_compatibility_suite_accepts_models_with_native_cub_targets(self):
         for model, profile, status in (
