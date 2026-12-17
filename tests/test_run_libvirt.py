@@ -145,6 +145,45 @@ class TestGuestResult(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "^guest VM did not report a passing result$"):
             runner.check_guest_result("GPU_VFIO_TEST_RESULT=1\n", inner_log=inner + outer)
 
+    def test_fabric_local_cuda_requires_each_case_at_each_expected_pci_address(self):
+        for model, board, capability, gpu_count in (
+            ("hgx-h100", "H100", "9.0", 8),
+            ("hgx-h200", "H200", "9.0", 8),
+            ("hgx-b200", "B200", "10.0", 8),
+            ("hgx-b300", "B300", "10.3", 8),
+            ("gr100-nvlink", "GR100", "10.7", 2),
+        ):
+            cases = (
+                f"CUDA_{board}_COMPUTE_CAPABILITY={capability}",
+                f"CUDA_{board}_VECTOR_ADD_READY",
+                f"CUDA_{board}_SHARED_MEMORY_READY",
+                f"CUDA_{board}_LAUNCH_2D_READY (verified 210 threads)",
+                f"CUDA_{board}_LAUNCH_Z_READY (verified 72 threads)",
+                f"CUDA_{board}_LAUNCH_3D_READY (verified 432 threads)",
+                "CUDA_DTO_D_VERIFIED_BYTES=65536",
+                "CUDA_DTO_D_VERIFIED_BYTES=65532",
+            )
+            results = [
+                f"[ 44.50] cloud-init[12]: CUDA_LOCAL_PCI=0000:{bus:02x}:00.0 {case}"
+                for bus in range(1, gpu_count + 1)
+                for case in cases
+            ]
+            with self.subTest(model=model):
+                runner.check_fabric_local_cuda_results("\n".join(results), model, gpu_count)
+
+        # Two-GPU GR100 output. Every corrupted log retains evidence from GPU 0.
+        first, second = results[:len(cases)], results[len(cases):]
+        for label, incomplete in (
+            ("missing GPU", first),
+            ("duplicate GPU", first + first),
+            ("wrong compute capability", first + [second[0].replace("10.7", "10.3")] + second[1:]),
+            ("missing Z launch", first + [line for line in second if "_LAUNCH_Z_" not in line]),
+            ("missing short copy", results[:-1]),
+            ("unexpected PCI address", first + [line.replace("0000:02:", "0000:03:") for line in second]),
+            ("duplicate copy result", results + [results[-1]]),
+        ):
+            with self.subTest(label=label), self.assertRaisesRegex(RuntimeError, "CUDA local results mismatch"):
+                runner.check_fabric_local_cuda_results("\n".join(incomplete), "gr100-nvlink", 2)
 
     def test_peer_results_require_every_directed_pair_and_both_copy_lengths(self):
         pairs = [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7), (7, 0)]
