@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 // SMP attribute layouts follow ib_smi.h and rdma-core's libibmad fields.
+mod reduction;
 mod subnet;
 
 pub(crate) use subnet::{ManagementPort, Qm3Subnet};
@@ -30,6 +31,7 @@ const CAPABILITY_MASK: u32 = 4;
 // The third GeneralInfo capability word advertises FabricManagerInfo.
 const FABRIC_MANAGER_INFO_CAP: u32 = 1 << 4;
 const LFT_SPLIT_CAP: u32 = 1 << 17; // Second capability word.
+const REDUCTION_MANAGEMENT_CAP: u32 = 1 << 23; // Second capability word.
 const CONTAIN_AND_DRAIN_CAP: u32 = 1 << 27; // Second capability word.
 const RAIL_FILTER_CAP: u32 = 1 << 24; // Second capability word.
 const UNSUPPORTED: u8 = 0x0c;
@@ -185,6 +187,7 @@ pub(crate) struct ManagementSwitch {
     lft_ranges: Option<LidRanges>,
     lft_top: u16,
     containment: Option<Containment>,
+    reduction: Option<reduction::Reduction>,
     lifetime: u8,
     port_state_change: bool,
 }
@@ -201,6 +204,7 @@ impl Default for ManagementSwitch {
             lft_ranges: None,
             lft_top: 0,
             containment: None,
+            reduction: None,
             lifetime: 0,
             port_state_change: false,
         }
@@ -230,6 +234,7 @@ impl ManagementSwitch {
             lft: vec![NO_ROUTE; UNICAST_LFT_ENTRIES],
             lft_ranges: Some(LidRanges::default()),
             containment: Some(Containment::default()),
+            reduction: Some(reduction::Reduction::default()),
             ..Self::default()
         }
     }
@@ -259,6 +264,10 @@ impl ManagementSwitch {
                 },
                 if self.lft_ranges.is_some() {
                     LFT_SPLIT_CAP | CONTAIN_AND_DRAIN_CAP | RAIL_FILTER_CAP
+                } else {
+                    0
+                } | if self.reduction.is_some() {
+                    REDUCTION_MANAGEMENT_CAP
                 } else {
                     0
                 },

@@ -102,7 +102,7 @@ impl Port {
             0x00 => true, // NOP also clears a previous command fault.
             0x70 => true, // DLSTAT_CLR_DLERRCNT. The model has no physical link errors.
             0x30 => {
-                if let Some(packet) = switch.receive_probe(number) {
+                if let Some(packet) = switch.receive_inband(number) {
                     self.rx = packet;
                     self.rx_index = 0;
                     // Size minus one and the START|END flags of a single transfer.
@@ -139,7 +139,7 @@ impl Port {
             0x35 if self.tx.len() == self.tx_size && self.tx_size != 0 => {
                 let packet = std::mem::take(&mut self.tx);
                 self.tx_size = 0;
-                self.status_data = if switch.reply_to_probe(number, packet) {
+                self.status_data = if switch.reply_inband(number, packet) {
                     TRANSFER_COMPLETE
                 } else {
                     TRANSFER_FAILED

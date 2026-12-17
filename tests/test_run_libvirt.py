@@ -454,7 +454,6 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
         wrong_pci = second_log.replace(f"CUDA_COMPAT_GPU_VERIFIED\t{second}", f"CUDA_COMPAT_GPU_VERIFIED\t{first}")
         managed_skip = self.transcript(cases, device=second, failed="test_cuda_pointer_attr", managed_memory=0)
         supported_skip = managed_skip.replace("managed_memory=0", "managed_memory=1")
-        expected_managed = dict(expected, **{"driver/test_cuda_pointer_attr": "managed_memory=0"})
         with tempfile.TemporaryDirectory() as tmp, patch.object(runner, "publish_summary"):
             serial = pathlib.Path(tmp) / "fabric.log"
             for label, log, evidence in (
@@ -465,7 +464,8 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
                 ("repeated case", first_log + self.transcript([cases[0], *cases], device=second), None),
                 ("wrong visible GPU", first_log + wrong_pci, None),
                 ("skip", first_log + self.transcript(cases, device=second, failed=cases[0][1]), None),
-                ("unsupported managed memory", first_log + managed_skip, {first: expected, second: expected_managed}),
+                ("managed memory unavailable", first_log + managed_skip, None),
+                ("memory pools unavailable", first_log + second_log.replace("memory_pools=1", "memory_pools=0"), None),
                 ("skip despite support", first_log + supported_skip, None),
                 ("unrelated skip without managed memory",
                  first_log + self.transcript(cases, device=second, failed=cases[0][1], managed_memory=0), None),
@@ -755,14 +755,13 @@ class TestAcceptanceMatrix(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'Missing acceptance:.*"model": "gr100-nvlink"'):
                     verify([row for row in required if row != rubin_compatibility]
                            + [dict(rubin_compatibility, cuda_compatibility=incomplete)])
-            valid_disposition = dict.fromkeys(compatibility[device], "pass")
-            valid_disposition["driver/test_cuda_pointer_attr"] = "managed_memory=0"
-            outcomes = dict(compatibility, **{device: valid_disposition})
+            failed_dispositions = dict.fromkeys(compatibility[device], "pass")
+            outcomes = dict(compatibility, **{device: failed_dispositions})
             others = [row for row in required if row != rubin_compatibility]
-            self.assertEqual(verify([*others, dict(rubin_compatibility, cuda_compatibility=outcomes)]), len(required))
-            valid_disposition["driver/test_cuda_pointer_attr"] = "memory_pools=0"
-            with self.assertRaisesRegex(ValueError, "invalid CUDA compatibility disposition"):
-                verify([*others, dict(rubin_compatibility, cuda_compatibility=outcomes)])
+            for disposition in ("managed_memory=0", "skip"):
+                failed_dispositions["driver/test_cuda_pointer_attr"] = disposition
+                with self.assertRaisesRegex(ValueError, "invalid CUDA compatibility disposition"):
+                    verify([*others, dict(rubin_compatibility, cuda_compatibility=outcomes)])
             with self.assertRaisesRegex(ValueError, "Missing acceptance:.*nccl_ranks"):
                 verify([row for row in required if row != hgx] + [dict(hgx, nccl_ranks=2)])
             with self.assertRaisesRegex(ValueError, "Missing acceptance:.*all_reduce_perf"):

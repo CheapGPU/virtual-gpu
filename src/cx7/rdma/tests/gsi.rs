@@ -225,7 +225,7 @@ fn registration_probe_waits_for_a_posted_gsi_receive() {
     let empty_cq = guest.read::<{ 2 * CQE_SIZE }>(CQ_RING);
     let poll = |guest: &mut ManagementQueue| {
         manager
-            .deliver_probe(|lid, packet| Ok(guest.deliver(lid, packet)))
+            .deliver_inband(|lid, packet| Ok(guest.deliver(lid, packet)))
             .unwrap();
     };
 

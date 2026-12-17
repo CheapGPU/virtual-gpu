@@ -26,12 +26,6 @@ def case_disposition(case, status, attributes):
     return status
 
 
-def case_qualified(device, case, disposition):
-    attribute = FABRIC_CASE_REQUIREMENTS.get(case)
-    return disposition == "pass" or (
-        device != STANDALONE and attribute is not None and disposition == f"{attribute}=0"
-    )
-
 BINDINGS_CASES = {
     "driver": (
         "test_cuda_memcpy",

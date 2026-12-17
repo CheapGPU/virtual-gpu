@@ -90,7 +90,7 @@ fn retries_registration_probe_and_routes_response(layout: Hgx) {
     let mut attempts = Vec::new();
     for cx7_ready in [false, true] {
         manager
-            .deliver_probe(|lid, packet| {
+            .deliver_inband(|lid, packet| {
                 attempts.push((lid, *packet));
                 Ok(cx7_ready)
             })
@@ -111,7 +111,7 @@ fn retries_registration_probe_and_routes_response(layout: Hgx) {
     assert_eq!(retry[16..18], GPU_PROBE_REQUEST.to_be_bytes());
     assert_eq!(retry[24 + 0x28..24 + 0x38], uuid);
     manager
-        .deliver_probe(|_, _| panic!("CX7 already accepted this probe"))
+        .deliver_inband(|_, _| panic!("CX7 already accepted this probe"))
         .unwrap();
 
     let gpu_handle = 0x0123_4567_89ab_cdefu64;
@@ -135,7 +135,7 @@ fn retries_registration_probe_and_routes_response(layout: Hgx) {
     assert!(gpu.take_probe_response().is_none());
     assert!(board.gpu(1).take_probe_response().is_none());
     manager
-        .deliver_probe(|_, _| panic!("GPU registration already completed"))
+        .deliver_inband(|_, _| panic!("GPU registration already completed"))
         .unwrap();
 }
 
@@ -191,7 +191,7 @@ fn registration_response_reaches_the_gpu_at_its_assigned_anycast_lid() {
         let pending = gpu.pending_probe().expect("GPU registration is pending");
         let mut probe = None;
         manager
-            .deliver_probe(|lid, packet| {
+            .deliver_inband(|lid, packet| {
                 assert_eq!(lid, GPU_LID);
                 probe = Some(*packet);
                 Ok(true)
@@ -215,4 +215,111 @@ fn registration_response_reaches_the_gpu_at_its_assigned_anycast_lid() {
         assert!(gpu.pending_probe().is_none());
         assert!(board.gpu(1).nvle_lids().is_none());
     }
+}
+
+#[test]
+fn managed_multicast_relays_the_fabric_managers_matching_response() {
+    const SETUP: u16 = 0x15;
+    const RESPONSE: u16 = 0x16;
+    const REQUEST_ID: u64 = 0x1234_4321;
+    const GPU_HANDLE: u64 = 0x1122_3344;
+    const TEAM_HANDLE: u64 = 0x4455_6677;
+    const STATUS: u32 = 0x57;
+
+    let (board, mut manager) = probe_fabric(Hgx::Gr100);
+    let mut node = request(&GPU_PATH, EXTENDED_NODE_INFO, 0);
+    node[64 + 13] = 1;
+    set_smp(&mut manager, node);
+    let mut anycast = request(&GPU_PATH, ANYCAST_LID_INFO, 0);
+    anycast[64..68].copy_from_slice(&u32::from(GPU_LID).to_be_bytes());
+    set_smp(&mut manager, anycast);
+    let mut remap = gsi_set(GPU_UNICAST_REMAP);
+    remap[0x24] = 1;
+    remap[0x26..0x28].copy_from_slice(&DEFAULT_PKEY.to_be_bytes());
+    remap[0x28..0x2a].copy_from_slice(&0x23u16.to_be_bytes());
+    remap[0x2c..0x2e].copy_from_slice(&GPU_LID.to_be_bytes());
+    assert_eq!(manager.gsi(GPU_LID, &remap).unwrap()[5], 0);
+    let gpu = board.gpu(0);
+    let framebuffer =
+        rustix::fs::memfd_create("qm3-multicast-test", rustix::fs::MemfdFlags::CLOEXEC)
+            .map(std::fs::File::from)
+            .unwrap();
+    framebuffer.set_len(4096).unwrap();
+    gpu.attach_framebuffer(Arc::new(framebuffer));
+    assert!(gpu.start_probe(0x100, [0; 16], 0));
+    let mut reply = [0; MAD_SIZE];
+    manager
+        .deliver_inband(|_, probe| {
+            reply = probe_reply(probe);
+            Ok(true)
+        })
+        .unwrap();
+    reply[0x38..0x40].copy_from_slice(&GPU_HANDLE.to_be_bytes());
+    reply[0x64..0x68].copy_from_slice(&1u32.to_be_bytes());
+    assert_eq!(manager.gsi(GPU_LID, &reply).unwrap()[5], 0);
+    assert!(gpu.take_probe_response().is_some());
+
+    let mut setup = [0; 28 + 40];
+    setup[..2].copy_from_slice(&0xadbcu16.to_le_bytes());
+    setup[2..10].copy_from_slice(&REQUEST_ID.to_le_bytes());
+    setup[14..16].copy_from_slice(&5u16.to_le_bytes());
+    setup[16..20].copy_from_slice(&40u32.to_le_bytes());
+    setup[28..36].copy_from_slice(&4096u64.to_le_bytes());
+    setup[48..50].copy_from_slice(&1u16.to_le_bytes());
+    setup[50..52].copy_from_slice(&1u16.to_le_bytes());
+    setup[52..60].copy_from_slice(&GPU_HANDLE.to_le_bytes());
+    setup[60..68].copy_from_slice(&REQUEST_ID.to_le_bytes());
+    gpu.publish_multicast_send(gpu.prepare_multicast_send(&setup).unwrap());
+
+    let mut reply = gsi_set(RESPONSE);
+    reply[0x20..0x24].copy_from_slice(&STATUS.to_be_bytes());
+    reply[0x24..0x2c].copy_from_slice(&REQUEST_ID.to_be_bytes());
+    reply[0x2c..0x34].copy_from_slice(&TEAM_HANDLE.to_be_bytes());
+    assert_ne!(manager.gsi(GPU_LID, &reply).unwrap()[5], 0);
+    manager
+        .deliver_inband(|lid, mad| {
+            assert_eq!(lid, GPU_LID);
+            assert_eq!(half(mad, 16), SETUP);
+            assert_eq!(mad[0x24..0x2c], REQUEST_ID.to_be_bytes());
+            assert_eq!(mad[0x3c..0x44], GPU_HANDLE.to_be_bytes());
+            assert_eq!(mad[0x44..0x4c], REQUEST_ID.to_be_bytes());
+            Ok(true)
+        })
+        .unwrap();
+    assert_eq!(manager.gsi(GPU_LID, &reply).unwrap()[5], 0);
+    let response = gpu.take_inband_response().unwrap();
+    assert_eq!(response[2..10], REQUEST_ID.to_le_bytes());
+    assert_eq!(response[10..14], STATUS.to_le_bytes());
+    assert_eq!(response[28..36], TEAM_HANDLE.to_le_bytes());
+    assert_ne!(manager.gsi(GPU_LID, &reply).unwrap()[5], 0);
+    assert!(gpu.take_inband_response().is_none());
+}
+
+#[test]
+fn queries_the_reduction_class_port_at_the_switch_management_lid() {
+    const SWITCH_LID: u16 = 0x23;
+    let (_, mut manager) = probe_fabric(Hgx::Gr100);
+    let mut port = request(&[1, SWITCH_LINK], PORT_INFO, 0);
+    port[64 + 16..64 + 18].copy_from_slice(&SWITCH_LID.to_be_bytes());
+    set_smp(&mut manager, port);
+    set_forwarding(
+        &mut manager,
+        &[1],
+        0,
+        &[
+            (MANAGER_LID, CX7_LINK),
+            (GPU_LID, SWITCH_LINK),
+            (SWITCH_LID, SWITCH_LINK),
+        ],
+    );
+
+    let mut query = [0; MAD_SIZE];
+    query[..4].copy_from_slice(&[1, NVLINK_REDUCTION_MGMT_CLASS, 1, 1]);
+    query[8..16].copy_from_slice(&0x1234u64.to_be_bytes());
+    query[16..18].copy_from_slice(&CLASS_PORT_INFO.to_be_bytes());
+    let reply = manager.gsi(SWITCH_LID, &query).unwrap();
+    assert_eq!(reply[3..6], [0x81, 0, 0]);
+    assert_eq!(reply[8..18], query[8..18]);
+    assert_eq!(reply[32..36], [1, 1, 4, 0]);
+    assert!(manager.gsi(GPU_LID, &query).is_none());
 }

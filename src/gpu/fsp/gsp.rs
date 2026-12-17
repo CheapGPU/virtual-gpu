@@ -650,10 +650,11 @@ impl Gsp {
     }
 
     fn service_commands(&mut self, dma: &DmaMappings) -> io::Result<()> {
-        self.publish_inband(dma)?;
         if !self.running {
             return Ok(());
         }
+        self.publish_inband(dma)?;
+        self.publish_nvlink_error(dma)?;
         let write_index = self.queues.command_write_index(dma)?;
         while self.command_read_index != write_index {
             let (rpc, packet_pages) = if self.queues.msgq.is_some() {
@@ -900,6 +901,9 @@ impl Gsp {
                     endpoint.enable_links(0);
                     endpoint.set_traffic_links(None);
                 }
+                if let Some(send) = self.controls.multicast_to_send.take() {
+                    endpoint.publish_multicast_send(send);
+                }
                 if let Some(bw_mode) = self.controls.probe_to_start {
                     if endpoint.start_probe(
                         self.static_info.pci_address,
@@ -970,42 +974,79 @@ impl Gsp {
             return Ok(());
         };
         if self.pending_inband.is_none() {
-            self.pending_inband = endpoint.take_probe_response();
+            self.pending_inband = endpoint.take_inband_response();
         }
         let Some(packet) = self.pending_inband.as_ref() else {
             return Ok(());
         };
 
         // NVLINK_INBAND_RECEIVED_DATA_256, defined in rpc_global_enums.h.
+        let module = endpoint.module();
+        let mut payload = [0; 4 + 256];
+        put_word(&mut payload, 0, packet.len() as u32);
+        payload[4..4 + packet.len()].copy_from_slice(packet);
+        self.publish_event(dma, 0x1013, &payload)?;
+        self.pending_inband = None;
+        log::debug!("GSP published an in-band response for GPU {}", module + 1);
+        Ok(())
+    }
+
+    fn publish_nvlink_error(&mut self, dma: &DmaMappings) -> io::Result<()> {
+        let Some(endpoint) = self
+            .controls
+            .fabric_endpoint
+            .clone()
+            .filter(GpuEndpoint::nvlink_error_pending)
+        else {
+            return Ok(());
+        };
+        let Some((client, callback)) = self
+            .root_clients
+            .values()
+            .find_map(|root| Some((root.handle, root.active_nvlink_error_event()?)))
+        else {
+            return Ok(());
+        };
+        // POST_EVENT and rpc_post_event_v17_00 from NVIDIA's RPC headers.
+        // RM resolves the notifier list from a registered event and delivers
+        // the GPU notification to the matching callbacks on that list.
+        let mut payload = [0; 32];
+        put_word(&mut payload, 0, client);
+        put_word(&mut payload, 4, callback);
+        put_word(
+            &mut payload,
+            8,
+            rm_alloc::NV2080_NOTIFIERS_NVLINK_UNCONTAINED_ERROR,
+        );
+        payload[28] = 1; // bNotifyList
+        self.publish_event(dma, 0x1003, &payload)?;
+        endpoint.clear_nvlink_error();
+        Ok(())
+    }
+
+    fn publish_event(
+        &mut self,
+        dma: &DmaMappings,
+        function: u32,
+        payload: &[u8],
+    ) -> io::Result<()> {
         let mut event = [0; PAGE];
-        let length = RPC_HEADER_SIZE + 4 + 256;
+        let length = RPC_HEADER_SIZE + payload.len();
         put_word(&mut event, RPC_OFFSET, RPC_HEADER_VERSION);
         put_word(&mut event, RPC_OFFSET + 4, RPC_SIGNATURE);
         put_word(&mut event, RPC_OFFSET + 8, length as u32);
-        put_word(&mut event, RPC_OFFSET + 12, 0x1013);
-        let payload = RPC_OFFSET + RPC_HEADER_SIZE;
-        put_word(&mut event, payload, packet.len() as u32);
-        event[payload + 4..payload + 4 + packet.len()].copy_from_slice(packet);
+        put_word(&mut event, RPC_OFFSET + 12, function);
+        let payload_offset = RPC_OFFSET + RPC_HEADER_SIZE;
+        event[payload_offset..payload_offset + payload.len()].copy_from_slice(payload);
         prepare_status_record(&mut event, length, self.status_sequence);
-        self.status_write_index = if self.queues.msgq.is_some() {
-            let frame = msgq::rpc_frame(&event);
-            self.queues
-                .publish_msgq(dma, self.command_read_index as u32, &frame, None)?
-        } else {
-            self.queues.publish_status(
-                dma,
-                self.status_write_index,
-                self.command_read_index,
-                &event,
-                None,
-            )?
-        };
+        self.status_write_index = self.queues.publish_status(
+            dma,
+            self.status_write_index,
+            self.command_read_index,
+            &event,
+            None,
+        )?;
         self.status_sequence = self.status_sequence.wrapping_add(1);
-        self.pending_inband = None;
-        log::debug!(
-            "GSP published a fabric probe response for GPU {}",
-            endpoint.module() + 1
-        );
         Ok(())
     }
 

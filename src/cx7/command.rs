@@ -84,7 +84,7 @@ impl Firmware {
         dma: &DmaMappings,
         interrupts: &[Option<File>; MSI_X_VECTORS],
     ) -> io::Result<()> {
-        self.management.deliver_probe(|lid, packet| {
+        self.management.deliver_inband(|lid, packet| {
             self.rdma
                 .receive_gsi(lid, packet, dma, &mut self.events, interrupts)
         })
