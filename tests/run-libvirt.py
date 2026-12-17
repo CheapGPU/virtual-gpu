@@ -15,6 +15,7 @@ import tempfile
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from math import prod
 
 from acceptance_matrix import (
     DRIVER_BRANCHES, DRIVER_MODELS, FABRIC_MODELS, MIG_MODELS, NCCL_RANKS, NESTED_CUDA_PCI_IDS,
@@ -22,7 +23,8 @@ from acceptance_matrix import (
     scenario as acceptance_scenario,
 )
 from cuda_compatibility_cases import cases as compatibility_cases
-from cuda_peer_cases import PEER_COPY_LENGTHS, peer_pairs
+from cuda_local_cases import CUDA_MODELS, FABRIC_CUDA_MODELS, LAUNCH_CASES, LOCAL_COPY_LENGTHS
+from cuda_peer_cases import PEER_COPY_LENGTHS, gpu_pci_address, peer_pairs
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -230,7 +232,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
     fabric = FABRIC_MODELS.get(model)
     nested_cuda = not driver and model in NESTED_CUDA_PCI_IDS
     nvidia_packages = ("nvidia-packages-guest.sh",)
-    driver_and_cuda = (*nvidia_packages, "nvidia-cuda-guest.py", "cuda_peer_cases.py")
+    driver_and_cuda = (*nvidia_packages, "nvidia-cuda-guest.py", "cuda_local_cases.py", "cuda_peer_cases.py")
     test_arguments = []
     seed_files = ()
     if upstream_cuda_tests:
@@ -383,6 +385,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         ):
             raise RuntimeError("guest did not verify the MIG lifecycle")
         if fabric:
+            check_fabric_local_cuda_results(transcript, model, fabric.gpus)
             check_cuda_peer_results(transcript, device_transcript, fabric.gpus)
             ranks = re.findall(
                 r"\bNCCL_ALLREDUCE_RANK_(\d+)_ELEMENTS=(\d+)$", transcript, re.MULTILINE,
@@ -404,6 +407,29 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
                 raise RuntimeError(f"NCCL AllReduce recorded only {total_bytes} NVLink write bytes")
             board = model.replace("-", " ").upper()
             print(f"{board} {nccl_ranks}-rank NCCL AllReduce recorded {total_bytes} NVLink write bytes")
+
+
+def check_fabric_local_cuda_results(transcript, model, gpu_count):
+    board, (major, minor) = CUDA_MODELS[FABRIC_CUDA_MODELS[model]]
+    cases = [
+        f"CUDA_{board}_COMPUTE_CAPABILITY={major}.{minor}",
+        f"CUDA_{board}_VECTOR_ADD_READY",
+        f"CUDA_{board}_SHARED_MEMORY_READY",
+    ]
+    cases.extend(
+        f"CUDA_{board}_LAUNCH_{name}_READY (verified {prod(grid) * prod(block)} threads)"
+        for name, grid, block in LAUNCH_CASES
+    )
+    cases.extend(f"CUDA_DTO_D_VERIFIED_BYTES={length}" for length in LOCAL_COPY_LENGTHS)
+    expected = Counter((gpu_pci_address(gpu), case) for gpu in range(gpu_count) for case in cases)
+    actual = Counter(re.findall(r"\bCUDA_LOCAL_PCI=(\S+) (.*)$", transcript, re.MULTILINE))
+    if actual != expected:
+        missing = sorted((expected - actual).elements())
+        unexpected = sorted((actual - expected).elements())
+        raise RuntimeError(
+            f"CUDA local results mismatch: missing {missing}, unexpected or repeated {unexpected}"
+        )
+    print(f"Verified local CUDA checks on all {gpu_count} fabric GPUs.")
 
 
 def check_cuda_peer_results(guest_transcript, device_transcript, gpu_count):
@@ -451,7 +477,7 @@ def check_guest_result(transcript, *, inner_log=None):
 
 def check_standalone_cuda_results(transcript):
     copies = set(re.findall(r"\bCUDA_DTO_D_VERIFIED_BYTES=(\d+)$", transcript, re.MULTILINE))
-    if not CUDA_VECTOR_ADD_READY.search(transcript) or copies != {"65536", "65532"}:
+    if not CUDA_VECTOR_ADD_READY.search(transcript) or copies != set(map(str, LOCAL_COPY_LENGTHS)):
         raise RuntimeError("guest did not verify CUDA vector addition and both device copies")
 
 
