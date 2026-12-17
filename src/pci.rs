@@ -230,8 +230,18 @@ struct PciConfig {
 
 impl PciConfig {
     fn new(identity: PciIdentity, profile: Profile) -> Self {
+        let pcie_cap = match profile {
+            Profile::Nvidia(Model::Gb100 | Model::Gb110 | Model::Gr100) => Some(PCIE_CAP),
+            Profile::Nvidia(Model::Gh100(_) | Model::Gb202(_)) => Some(GH100_PCIE_CAP),
+            Profile::Fixture | Profile::Ls10 | Profile::Cx7 => None,
+        };
+        // QEMU limits a 256-byte VFIO region to conventional PCI config space.
+        let size = if pcie_cap.is_some() {
+            PCIE_CONFIG_SIZE
+        } else {
+            CONFIG_SIZE
+        };
         let rubin = matches!(profile, Profile::Nvidia(Model::Gr100));
-        let size = if rubin { PCIE_CONFIG_SIZE } else { CONFIG_SIZE };
         let mut config = Self {
             bytes: vec![0; size],
             writable: vec![0; size],
@@ -251,13 +261,8 @@ impl PciConfig {
         config.writable[0x0c..0x0e].fill(0xff);
         config.writable[0x3c] = 0xff;
 
-        // NVIDIA's BIF HAL obtains the link rate for UVM registration.
-        let pcie_cap = match profile {
-            Profile::Nvidia(Model::Gb100 | Model::Gb110 | Model::Gr100) => Some(PCIE_CAP),
-            Profile::Nvidia(Model::Gh100(_) | Model::Gb202(_)) => Some(GH100_PCIE_CAP),
-            _ => None,
-        };
         if let Some(capability) = pcie_cap {
+            // NVIDIA's BIF HAL obtains the link rate for UVM registration.
             config.bytes[6] |= 0x10; // PCI_STATUS_CAP_LIST.
             config.bytes[0x34] = capability as u8;
             config.bytes[capability] = 0x10; // PCI Express capability.
@@ -908,18 +913,41 @@ mod tests {
     }
 
     #[test]
-    fn gr100_exposes_pcie_configuration_and_one_msix_vector() {
+    fn nvidia_endpoints_expose_empty_extended_pcie_configuration() {
+        let region = VFIO_PCI_CONFIG_REGION_INDEX;
+        for model in [
+            Model::RTX_PRO_6000_WORKSTATION,
+            Model::RTX_PRO_6000_SERVER,
+            Model::RTX_5090,
+            Model::H100_SXM,
+            Model::H100_PCIE,
+            Model::H200_SXM,
+            Model::Gb100,
+            Model::Gb110,
+            Model::Gr100,
+        ] {
+            let mut device = Device::new(Profile::Nvidia(model), model.identity()).unwrap();
+            assert_eq!(
+                device.regions()[region as usize].region_info.size,
+                4096,
+                "{model:?}"
+            );
+
+            let mut data = [0xff; 4];
+            device.region_read(region, 0x100, &mut data).unwrap();
+            assert_eq!(data, [0; 4], "{model:?} extended capability header");
+            device.region_read(region, 0xffc, &mut data).unwrap();
+            assert_eq!(data, [0; 4], "{model:?} final config DWORD");
+            assert!(device.region_read(region, 0xffd, &mut data).is_err());
+        }
+    }
+
+    #[test]
+    fn gr100_exposes_one_msix_vector() {
         let mut device =
             Device::new(Profile::Nvidia(Model::Gr100), Model::Gr100.identity()).unwrap();
         let config = VFIO_PCI_CONFIG_REGION_INDEX;
-        assert_eq!(device.regions()[config as usize].region_info.size, 4096);
-
         let mut header = [0xff; 4];
-        device.region_read(config, 0x100, &mut header).unwrap();
-        assert_eq!(header, [0; 4]); // No extended capabilities.
-        device.region_read(config, 4092, &mut header).unwrap();
-        assert!(device.region_read(config, 4093, &mut header).is_err());
-
         let mut pointer = [0];
         device.region_read(config, 0x34, &mut pointer).unwrap();
         device
