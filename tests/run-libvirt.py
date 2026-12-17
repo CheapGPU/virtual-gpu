@@ -24,7 +24,7 @@ from acceptance_matrix import (
     driver_branches, required_compatibility_cases, scenario as acceptance_scenario, validate_mig_compatibility,
 )
 from cuda_compatibility_cases import (
-    CASE_SECONDS, CLUSTER_CASE, STANDALONE, case_disposition, case_ids, case_qualified,
+    CASE_SECONDS, CLUSTER_CASE, STANDALONE, case_disposition, case_ids,
 )
 from cuda_local_cases import CUDA_MODELS, FABRIC_CUDA_MODELS, LAUNCH_CASES, LOCAL_COPY_LENGTHS
 from cuda_peer_cases import PEER_COPY_LENGTHS, gpu_pci_address, peer_pairs
@@ -775,24 +775,24 @@ def report_cuda_compatibility(console, model, profile, modules=None):
     complete = reported == expected and completed == expected_completions and verified == expected_verification
     evidence = {device: {} for device in required}
     rows = []
-    unqualified = 0
     for device, family, name, status, seconds in cases:
         case = f"{family}/{name}"
         disposition = case_disposition(case, status, attributes.get(device, {}))
         rows.append((device, family, name, disposition, seconds))
-        unqualified += not case_qualified(device, case, disposition)
         if device in evidence:
             evidence[device][case] = disposition
-    inapplicable = sum(status.endswith("=0") for _, _, _, status, _ in rows)
     counts = Counter(status for _, _, _, status, _ in cases)
-    counts["skip"] -= inapplicable
     details = [f"### CUDA compatibility ({model}, {profile})", "",
                "Completed all cases." if complete else "The guest did not complete the suite.",
-               ", ".join(f"{counts[key]} {key}" for key in statuses) + f", {inapplicable} not applicable"]
+               ", ".join(f"{counts[key]} {key}" for key in statuses)]
     if completed != expected_completions:
         details.append(f"Expected one completion per device, got {dict(completed)}.")
     if verified != expected_verification:
         details.append(f"Expected one CUDA visibility check per fabric GPU, got {dict(verified)}.")
+    unavailable = [f"{device} {name}=0" for device, values in sorted(attributes.items())
+                   for name, value in values.items() if value == 0]
+    if unavailable:
+        details.append("Missing required fabric GPU capabilities: " + ", ".join(unavailable))
     for label, identities in (("Missing cases", expected - reported), ("Unexpected cases", reported - expected)):
         if identities:
             details.append(f"{label}: " + ", ".join(f"`{device} {case}`" for device, case in sorted(identities)))
@@ -801,7 +801,7 @@ def report_cuda_compatibility(console, model, profile, modules=None):
         details += [f"| `{device}` | {family} | `{name}` | {status} | {seconds} |"
                     for device, family, name, status, seconds in rows]
     publish_summary("\n".join(details))
-    if not complete or unqualified:
+    if not complete or unavailable or counts["pass"] != len(cases):
         return None
     return evidence
 

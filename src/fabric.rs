@@ -1,15 +1,19 @@
 /* SPDX-License-Identifier: MIT */
 
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 mod inband;
 pub(crate) mod management;
 
+pub(crate) use inband::{InbandSendError, MulticastSend};
+
 const GPU_COUNT: usize = 8;
 pub(crate) const SWITCH_COUNT: usize = 4;
 pub(crate) const GPU_LINKS: usize = 18;
 pub(crate) const GPU_LINK_MASK: u32 = (1 << GPU_LINKS) - 1;
+// The virtual device owns this bit and reports it through the Subdevice Master control.
+pub(crate) const NVLINK_UNCONTAINED_ERROR_MASK: u32 = 1;
 
 // GPU modules and switches are numbered from zero. Each row maps GPU links to switch ports.
 // NVIDIA Fabric Manager User Guide, shared HGX H100 and H200 NVLink topology.
@@ -412,6 +416,7 @@ pub(crate) struct HgxFabric {
     layout: Hgx,
     enabled_gpu_links: [AtomicU32; GPU_COUNT],
     switches_ready: AtomicU8,
+    pending_nvlink_errors: [AtomicBool; GPU_COUNT],
     inband_switches: [Mutex<inband::SwitchInband>; SWITCH_COUNT],
     inband_gpus: [Mutex<inband::GpuInband>; GPU_COUNT],
 }
@@ -454,6 +459,18 @@ impl HgxFabric {
 }
 
 impl GpuEndpoint {
+    pub(crate) fn uses_ls10(&self) -> bool {
+        self.board.layout.uses_ls10()
+    }
+
+    pub(crate) fn nvlink_error_pending(&self) -> bool {
+        self.board.pending_nvlink_errors[usize::from(self.module)].load(Ordering::Acquire)
+    }
+
+    pub(crate) fn clear_nvlink_error(&self) {
+        self.board.pending_nvlink_errors[usize::from(self.module)].store(false, Ordering::Release);
+    }
+
     pub(crate) fn enable_links(&self, mask: u32) {
         self.board.enabled_gpu_links[usize::from(self.module)]
             .store(mask & GPU_LINK_MASK, Ordering::Release);

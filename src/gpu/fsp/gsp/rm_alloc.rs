@@ -38,6 +38,7 @@ const EVENT_BUFFER_PARAMS_SIZE: usize = 72;
 const NV01_EVENT_KERNEL_CALLBACK_EX: u32 = 0x7e;
 const NV01_DEVICE_0: u32 = 0x80;
 const NV20_SUBDEVICE_0: u32 = 0x2080;
+const GF100_SUBDEVICE_MASTER: u32 = 0x90e6;
 const NV2081_BINAPI: u32 = 0x2081;
 const NV40_I2C: u32 = 0x402c;
 const GT200_DEBUGGER: u32 = 0x83de;
@@ -92,6 +93,7 @@ const VASPACE_INDEX_GPU_DEVICE: u32 = 3;
 const EVENT_CLASS: usize = 8;
 const EVENT_NOTIFY_INDEX: usize = 12;
 const NV01_EVENT_CLIENT_RM: u32 = 0x0400_0000;
+pub(super) const NV2080_NOTIFIERS_NVLINK_UNCONTAINED_ERROR: u32 = 190;
 const NV2080_NOTIFIERS_POWER_RESUME: u32 = 194;
 const NV2080_NOTIFIERS_FIFO_EVENT: u32 = 35;
 const NV2080_NOTIFIERS_GRAPHICS: u32 = 12;
@@ -382,10 +384,12 @@ struct VirtualMemory {
 struct Subdevice {
     handle: u32,
     callback_event: Option<RegisteredEvent>,
+    nvlink_error_event: Option<RegisteredEvent>,
     graphics_event: Option<RegisteredEvent>,
     copy_event: Option<RegisteredEvent>,
     binary_api: Option<u32>,
     access_bit_buffer: Option<u32>,
+    master: Option<u32>,
 }
 
 impl Subdevice {
@@ -393,16 +397,23 @@ impl Subdevice {
         self.handle == handle
             || self.binary_api == Some(handle)
             || self.access_bit_buffer == Some(handle)
-            || [self.callback_event, self.graphics_event, self.copy_event]
-                .into_iter()
-                .flatten()
-                .any(|event| event.handle == handle)
+            || self.master == Some(handle)
+            || [
+                self.callback_event,
+                self.graphics_event,
+                self.copy_event,
+                self.nvlink_error_event,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|event| event.handle == handle)
     }
 
     fn event_slot(&mut self, notifier: u32) -> &mut Option<RegisteredEvent> {
         match notifier {
             NV2080_NOTIFIERS_GRAPHICS => &mut self.graphics_event,
             NV2080_NOTIFIERS_CE4 => &mut self.copy_event,
+            NV2080_NOTIFIERS_NVLINK_UNCONTAINED_ERROR => &mut self.nvlink_error_event,
             _ => &mut self.callback_event,
         }
     }
@@ -423,6 +434,22 @@ enum NotificationAction {
 }
 
 impl RootClient {
+    pub(super) fn active_nvlink_error_event(&self) -> Option<u32> {
+        self.device
+            .as_ref()?
+            .subdevice?
+            .nvlink_error_event
+            .filter(|event| event.notification != NotificationAction::Disabled)
+            .map(|event| event.handle)
+    }
+
+    pub(super) fn has_subdevice_master(&self, handle: u32) -> bool {
+        self.device
+            .as_ref()
+            .and_then(|device| device.subdevice)
+            .is_some_and(|subdevice| subdevice.master == Some(handle))
+    }
+
     pub(super) fn has_device(&self, handle: u32) -> bool {
         self.device
             .as_ref()
@@ -587,7 +614,11 @@ impl RootClient {
             device.mig_references.clear();
             return Ok(());
         }
-        for slot in [&mut subdevice.binary_api, &mut subdevice.access_bit_buffer] {
+        for slot in [
+            &mut subdevice.binary_api,
+            &mut subdevice.access_bit_buffer,
+            &mut subdevice.master,
+        ] {
             if *slot == Some(handle) {
                 *slot = None;
                 return Ok(());
@@ -597,6 +628,7 @@ impl RootClient {
             &mut subdevice.callback_event,
             &mut subdevice.graphics_event,
             &mut subdevice.copy_event,
+            &mut subdevice.nvlink_error_event,
         ] {
             if slot.is_some_and(|event| event.handle == handle) {
                 *slot = None;
@@ -1472,7 +1504,7 @@ pub(super) fn reply(
         NV01_DEVICE_0 => DEVICE_PARAMS_SIZE,
         NV20_SUBDEVICE_0 => SUBDEVICE_PARAMS_SIZE,
         GPU_INSTANCE_REF | COMPUTE_INSTANCE_REF => INSTANCE_REF_PARAMS_SIZE,
-        NV40_I2C | NV04_DISPLAY_COMMON => 0,
+        NV40_I2C | NV04_DISPLAY_COMMON | GF100_SUBDEVICE_MASTER => 0,
         GT200_DEBUGGER if model.has_compute_channels() => DEBUGGER_PARAMS_SIZE,
         NV_EVENT_BUFFER if r620 => EVENT_BUFFER_PARAMS_SIZE,
         VIDMEM_ACCESS_BIT_BUFFER if r620 => VIDMEM_ACCESS_BIT_PARAMS_SIZE,
@@ -1518,7 +1550,7 @@ pub(super) fn reply(
             GPU_INSTANCE_REF | COMPUTE_INSTANCE_REF => {
                 allocate_mig_reference(header, root_client, queue_parameters, controls)
             }
-            NV2081_BINAPI | VIDMEM_ACCESS_BIT_BUFFER => {
+            NV2081_BINAPI | VIDMEM_ACCESS_BIT_BUFFER | GF100_SUBDEVICE_MASTER => {
                 allocate_subdevice_resource(header, root_client)
             }
             class if Some(class) == compute_object_class => {
@@ -1642,7 +1674,7 @@ pub(super) fn reply(
                 _ if is_channel_class || class == copy_object_class => {
                     params.copy_from_slice(&queue_parameters[..parameter_size]);
                 }
-                copy_channel::GP100_UVM_SW => {}
+                copy_channel::GP100_UVM_SW | GF100_SUBDEVICE_MASTER => {}
                 FERMI_VASPACE_A if word(queue_parameters, 0) == VASPACE_INDEX_GPU_NEW => {
                     let space =
                         &client.device.as_ref().unwrap().private_vaspaces[&word(header, OBJECT)];
@@ -2457,10 +2489,12 @@ fn allocate_subdevice(header: &[u8], root_client: Option<RootClient>) -> Result<
             device.subdevice = Some(Subdevice {
                 handle,
                 callback_event: None,
+                nvlink_error_event: None,
                 graphics_event: None,
                 copy_event: None,
                 binary_api: None,
                 access_bit_buffer: None,
+                master: None,
             });
             Ok(client)
         }
@@ -2530,6 +2564,7 @@ fn allocate_subdevice_resource(
     let slot = match word(header, CLASS) {
         NV2081_BINAPI => &mut subdevice.binary_api,
         VIDMEM_ACCESS_BIT_BUFFER => &mut subdevice.access_bit_buffer,
+        GF100_SUBDEVICE_MASTER => &mut subdevice.master,
         _ => unreachable!(),
     };
     if slot.is_some() {
@@ -2638,7 +2673,9 @@ fn allocate_event(
         let id = notify_index & !(NV01_EVENT_CLIENT_RM | NV01_EVENT_NONSTALL_INTR);
         if !matches!(
             id,
-            NV2080_NOTIFIERS_POWER_RESUME | NV2080_NOTIFIERS_FIFO_EVENT
+            NV2080_NOTIFIERS_POWER_RESUME
+                | NV2080_NOTIFIERS_FIFO_EVENT
+                | NV2080_NOTIFIERS_NVLINK_UNCONTAINED_ERROR
         ) {
             return Err(NV_ERR_INVALID_ARGUMENT);
         }
@@ -2675,9 +2712,12 @@ mod tests {
     mod fault_method_buffers;
     mod uvm_graphics_context;
 
+    use std::sync::Arc;
+
     use super::*;
+    use crate::fabric::{Hgx, HgxFabric};
     use crate::gpu::fsp::gsp::{
-        rm_control, RPC_HEADER_SIZE, RPC_HEADER_VERSION, RPC_OFFSET, RPC_SIGNATURE,
+        rm_control, GSP_RM_CONTROL, RPC_HEADER_SIZE, RPC_HEADER_VERSION, RPC_OFFSET, RPC_SIGNATURE,
     };
     use crate::pci::PciIdentity;
 
@@ -2722,6 +2762,98 @@ mod tests {
     }
 
     #[test]
+    fn nvlink_error_mask_requires_a_live_subdevice_master() {
+        const GET_ERROR_MASK: u32 = 0x90e6_0102;
+        const MASK_SIZE: usize = 8;
+        let (client, device, subdevice, master) =
+            (0xc123_0001, 0xc123_0002, 0xc123_0003, 0xc123_0004);
+        let root = allocate_subdevice(
+            &allocation_header(client, device, subdevice),
+            Some(client_with_device(client, device)),
+        )
+        .unwrap();
+        let mut allocation = allocation_header(client, subdevice, master);
+        put_word(&mut allocation, CLASS, GF100_SUBDEVICE_MASTER);
+        let request = rpc(super::super::GSP_RM_ALLOC, &allocation);
+        let (_, status, updated) = reply_for_test(&request, Some(root.clone()), 1).unwrap();
+        assert_eq!(status, NV_OK);
+        let mut root = updated.unwrap();
+
+        let model = Model::Gb100;
+        let board = Arc::new(HgxFabric::new(Hgx::B200));
+        let mut controls = rm_control::State::new(model);
+        controls.fabric_endpoint = Some(board.gpu(0));
+        let mut body = [0; rm_control::HEADER_SIZE + MASK_SIZE];
+        put_word(&mut body, 0, client);
+        put_word(&mut body, 4, master);
+        put_word(&mut body, 8, GET_ERROR_MASK);
+        put_word(&mut body, 16, MASK_SIZE as u32);
+        let request = rpc(GSP_RM_CONTROL, &body);
+        let mut control = |mut root: Option<RootClient>| {
+            rm_control::reply(
+                &request,
+                model.identity(),
+                [0; 3],
+                &DmaMappings::default(),
+                &mut root,
+                &mut controls,
+                2,
+            )
+            .unwrap()
+        };
+        let (response, status) = control(Some(root.clone()));
+        assert_eq!(status, NV_OK);
+        let offset = RPC_OFFSET + RPC_HEADER_SIZE + rm_control::HEADER_SIZE;
+        assert_eq!(word(&response, offset), 0);
+        assert_eq!(
+            word(&response, offset + 4),
+            crate::fabric::NVLINK_UNCONTAINED_ERROR_MASK
+        );
+        let (_, status) = control(None);
+        assert_eq!(status, NV_ERR_INVALID_CLIENT);
+        root.remove_child(master).unwrap();
+        let (_, status) = control(Some(root));
+        assert_eq!(status, NV_ERR_INVALID_OBJECT_HANDLE);
+    }
+
+    #[test]
+    fn fabric_gsp_advertises_uvm() {
+        const GSP_GET_FEATURES: u32 = 0x2080_3601;
+        const FEATURES_SIZE: usize = 72;
+        let (client, device, subdevice) = (0xc123_0001, 0xc123_0002, 0xc123_0003);
+        let root = allocate_subdevice(
+            &allocation_header(client, device, subdevice),
+            Some(client_with_device(client, device)),
+        )
+        .unwrap();
+        let mut body = [0; rm_control::HEADER_SIZE + FEATURES_SIZE];
+        put_word(&mut body, 0, client);
+        put_word(&mut body, 4, subdevice);
+        put_word(&mut body, 8, GSP_GET_FEATURES);
+        put_word(&mut body, 16, FEATURES_SIZE as u32);
+        let request = rpc(GSP_RM_CONTROL, &body);
+        let features_offset = RPC_OFFSET + RPC_HEADER_SIZE + rm_control::HEADER_SIZE;
+
+        for layout in [Hgx::H100, Hgx::H200, Hgx::B200, Hgx::B300, Hgx::Gr100] {
+            let model = layout.gpu_model();
+            let mut state = rm_control::State::new(model);
+            state.fabric_endpoint = Some(Arc::new(HgxFabric::new(layout)).gpu(0));
+            let (response, status) = rm_control::reply(
+                &request,
+                model.identity(),
+                [0; 3],
+                &DmaMappings::default(),
+                &mut Some(root.clone()),
+                &mut state,
+                1,
+            )
+            .unwrap();
+            assert_eq!(status, NV_OK);
+            assert_eq!(word(&response, features_offset) & 1, 1);
+        }
+    }
+
+    #[test]
     fn graphics_queries_require_the_owning_client_and_subdevice() {
         let client = 0xc123_0001;
         let subdevice = 0xc123_0003;
@@ -2732,10 +2864,12 @@ mod tests {
                 subdevice: Some(Subdevice {
                     handle: subdevice,
                     callback_event: None,
+                    nvlink_error_event: None,
                     graphics_event: None,
                     copy_event: None,
                     binary_api: None,
                     access_bit_buffer: None,
+                    master: None,
                 }),
                 vaspace: None,
                 private_vaspaces: HashMap::new(),
@@ -2993,10 +3127,12 @@ mod tests {
                 subdevice: Some(Subdevice {
                     handle: subdevice,
                     callback_event: None,
+                    nvlink_error_event: None,
                     graphics_event: None,
                     copy_event: None,
                     binary_api: None,
                     access_bit_buffer: None,
+                    master: None,
                 }),
                 vaspace: None,
                 private_vaspaces: HashMap::new(),
@@ -3234,6 +3370,7 @@ mod tests {
                     handle: 3,
                     graphics_event: None,
                     copy_event: None,
+                    nvlink_error_event: None,
                     callback_event: Some(RegisteredEvent {
                         handle: 4,
                         notification: NotificationAction::Repeat,
@@ -3241,6 +3378,7 @@ mod tests {
                     }),
                     binary_api: None,
                     access_bit_buffer: None,
+                    master: None,
                 }),
                 vaspace: None,
                 private_vaspaces: HashMap::new(),

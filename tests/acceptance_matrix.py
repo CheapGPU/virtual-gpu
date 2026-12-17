@@ -7,7 +7,7 @@ import re
 from collections import Counter
 from typing import NamedTuple
 
-from cuda_compatibility_cases import CLUSTER_CASE, STANDALONE, case_ids, case_qualified
+from cuda_compatibility_cases import CLUSTER_CASE, STANDALONE, case_ids
 from cuda_peer_cases import gpu_pci_address
 
 
@@ -62,8 +62,7 @@ def required_compatibility_cases(model, modules=None):
         devices = [gpu_pci_address(module) for module in (range(fabric.gpus) if modules is None else modules)]
     else:
         devices = [STANDALONE]
-    # Require a disposition for every case, including those that probe a
-    # capability the stock driver may report as unavailable in fabric mode.
+    # Require every case on each applicable PCI device.
     roster = sorted(case_ids())
     return {device: roster.copy() for device in devices}
 
@@ -178,7 +177,7 @@ def verify_results(directory, revision):
                         raise ValueError(f"{path}: duplicate CUDA compatibility evidence for {row['model']} "
                                          f"R{row['driver_branch']} {row['profile']} {device}")
                     for case, disposition in outcomes.items():
-                        if not case_qualified(device, case, disposition):
+                        if disposition != "pass":
                             raise ValueError(
                                 f"{path}: {row['model']} R{row['driver_branch']} {device} {case}: "
                                 f"invalid CUDA compatibility disposition {disposition!r}"

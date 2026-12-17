@@ -51,7 +51,7 @@ fn register_window(gpu: &GpuEndpoint, switch: &SwitchEndpoint, port: u8, base: u
     const HEADER_SIZE: usize = 28;
     const RESPONSE_SIZE: usize = 102;
     assert!(gpu.start_probe(0x100, [0; 16], 0));
-    let mut response = switch.receive_probe(port).unwrap()[..HEADER_SIZE].to_vec();
+    let mut response = switch.receive_inband(port).unwrap()[..HEADER_SIZE].to_vec();
     response[14..16].copy_from_slice(&1u16.to_le_bytes()); // Probe response.
     put_word(&mut response, 16, RESPONSE_SIZE as u32);
     response.resize(HEADER_SIZE + RESPONSE_SIZE, 0);
@@ -59,7 +59,7 @@ fn register_window(gpu: &GpuEndpoint, switch: &SwitchEndpoint, port: u8, base: u
     body[38..46].copy_from_slice(&base.to_le_bytes());
     body[46..54].copy_from_slice(&(PAGE as u64).to_le_bytes());
     switch.acknowledge_inband(port);
-    assert!(switch.reply_to_probe(port, response));
+    assert!(switch.reply_inband(port, response));
     gpu.take_probe_response()
         .expect("fabric registration response");
 }

@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io;
 
 use crate::dma::DmaMappings;
-use crate::fabric::GpuEndpoint;
+use crate::fabric::{GpuEndpoint, NVLINK_UNCONTAINED_ERROR_MASK};
 use crate::gpu::bar2::Bar2;
 use crate::gpu::Model;
 use crate::pci::PciIdentity;
@@ -16,6 +16,8 @@ mod mnoc;
 // NVIDIA 580.196.07's dev_fsp_pri.h, GB202 dev_therm_addendum.h,
 // fsp_mctp_format.h, fsp_nvdm_format.h and kern_fsp_retval.h define the mailbox.
 const EMEM_CONTROL: u64 = 0x8f2ac0;
+// NV_VIRTUAL_FUNCTION_ERR_CONT in GB100 dev_vm.h.
+const VIRTUAL_FUNCTION_ERROR_CONTAINMENT: u64 = 0x30094;
 const EMEM_DATA: u64 = 0x8f2ac4;
 const COMMAND_HEAD: u64 = 0x8f2c00;
 const COMMAND_TAIL: u64 = 0x8f2c04;
@@ -175,6 +177,13 @@ impl Mailbox {
             COMMAND_TAIL => self.command_tail,
             MESSAGE_HEAD => self.message_head,
             MESSAGE_TAIL => self.message_tail,
+            VIRTUAL_FUNCTION_ERROR_CONTAINMENT => {
+                u32::from(
+                    self.fabric_endpoint
+                        .as_ref()
+                        .is_some_and(GpuEndpoint::nvlink_error_pending),
+                ) * NVLINK_UNCONTAINED_ERROR_MASK
+            }
             _ => return self.gsp.as_ref()?.read(offset),
         })
     }

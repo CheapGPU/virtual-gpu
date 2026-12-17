@@ -17,7 +17,7 @@ from xml.etree import ElementTree
 
 from cuda_compatibility_cases import (
     CASE_SECONDS, CLUSTER_CASE, CLUSTER_WIDTHS, FABRIC_ATTRIBUTES, STANDALONE,
-    case_disposition, case_qualified, cases,
+    cases,
 )
 from cuda_peer_cases import gpu_pci_address
 
@@ -145,14 +145,12 @@ def verify_visible_gpu(expected_pci):
     return attributes
 
 
-def run_suite(suite, env, device, attributes, *, mig=False):
+def run_suite(suite, env, device, *, mig=False):
     failed = False
     counts = Counter()
     for family, name, command in cases():
         status = run_case(suite, env, device, family, name, command, mig=mig)
-        case = f"{family}/{name}"
-        disposition = case_disposition(case, status, attributes)
-        failed |= not case_qualified(device, case, disposition)
+        failed |= status != "pass"
         counts[status] += 1
     if mig:
         statuses = ("pass", "fail", "skip", "timeout", "error")
@@ -190,7 +188,7 @@ def main():
                    PYTHONPATH=str(suite / "python"), PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
                    PTX_TEST_MAX_INPUTS=str(PTX_MAX_INPUTS))
         if args.fabric_gpus is None:
-            return int(run_suite(suite, env, STANDALONE, {}, mig=args.mig))
+            return int(run_suite(suite, env, STANDALONE, mig=args.mig))
 
         failed = False
         for module in args.fabric_gpus:
@@ -209,7 +207,8 @@ def main():
                 continue
             print(f"CUDA_COMPAT_GPU_VERIFIED\t{address}\tmanaged_memory={attributes['managed_memory']}"
                   f"\tmemory_pools={attributes['memory_pools']}", flush=True)
-            failed |= run_suite(suite, device_env, address, attributes)
+            failed |= 0 in attributes.values()
+            failed |= run_suite(suite, device_env, address)
         return int(failed)
 
 

@@ -27,6 +27,14 @@ PCI address, independent of the NCCL rank count. They also run the Fabric
 Manager, peer transfer, and NCCL checks. The CUDA compatibility suite checks
 data exchange across CTAs through distributed shared memory.
 
+CUDA managed memory and memory pools are exercised on every fabric GPU
+with the pinned stock driver. The HGX H100, H200, B200, and B300 scenarios
+cover R580 and R620, and the GR100 NVLink scenario covers R620. Acceptance
+requires both CUDA device attributes and passing pointer, memory-range,
+graph-memory, and runtime memory-pool attribute cases at each PCI address.
+The fabric checks also verify peer transfers and NCCL AllReduce. See
+[issue #313](https://github.com/CheapGPU/virtual-gpu/issues/313).
+
 See the
 [`v0.7.0` support matrix](https://github.com/CheapGPU/virtual-gpu/blob/v0.7.0/README.md#support-matrix)
 for the two-rank HGX H100 test and the two-, four-, and eight-rank HGX B200

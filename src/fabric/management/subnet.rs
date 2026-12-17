@@ -10,17 +10,22 @@ use crate::fabric::inband::{PROBE_RESPONSE_SIZE, PROBE_RETRY_DELAY};
 use crate::fabric::{GpuEndpoint, Hgx, HgxFabric, GPU_LINKS};
 use crate::gpu::Model;
 
+mod multicast;
+use multicast::MC_TEAM_SETUP_RESPONSE;
+
 const SWITCHES: usize = 2;
 pub(super) const CX7_LINK: u8 = 73;
 pub(super) const SWITCH_LINK: u8 = 74;
 const ANYCAST_LID_INFO: u16 = 0xff89;
 const ANYCAST_LID_ENTRIES: usize = 2;
 const EXTENDED_NODE_INFO_CAP: u32 = 1 << 13;
+const NVLINK_REDUCTION_MGMT_CLASS: u8 = reduction::CLASS;
 const NVLINK_MGMT_CLASS: u8 = 0x0f;
 const CLASS_PORT_INFO: u16 = 1;
 const GPU_PROBE_REQUEST: u16 = 0x12;
 const GPU_PROBE_RESPONSE: u16 = 0x13;
 const GPU_UNICAST_REMAP: u16 = 0x14;
+const GPU_MULTICAST_REMAP: u16 = 0x26;
 const GPU_GENERAL_INFO: u16 = 0x18;
 const GPU_PORT_ENTRIES: u16 = 0x19;
 // NVIDIA 620.70.06 ctrl2080mc.h architecture identifiers.
@@ -82,12 +87,12 @@ impl ManagementPort {
         subnet.lock().unwrap().gsi(*index, lid, packet)
     }
 
-    pub(crate) fn deliver_probe(
+    pub(crate) fn deliver_inband(
         &self,
         receive: impl FnMut(u16, &[u8; MAD_SIZE]) -> io::Result<bool>,
     ) -> io::Result<()> {
         if let Self::Qm3 { subnet, index } = self {
-            subnet.lock().unwrap().deliver_probe(*index, receive)?;
+            subnet.lock().unwrap().deliver_inband(*index, receive)?;
         }
         Ok(())
     }
@@ -164,7 +169,7 @@ impl Target {
 }
 
 impl Qm3Subnet {
-    fn deliver_probe(
+    fn deliver_inband(
         &mut self,
         root: usize,
         mut receive: impl FnMut(u16, &[u8; MAD_SIZE]) -> io::Result<bool>,
@@ -174,13 +179,26 @@ impl Qm3Subnet {
         }
         for index in 0..self.gpus.len() {
             let endpoint = self.board.gpu(index);
-            let Some(inband) = endpoint.pending_probe() else {
-                continue;
-            };
             let Some((lid, pkey)) = self.probe_source(root, index, endpoint.trained_links()) else {
                 continue;
             };
             let gpu = &mut self.gpus[index];
+            if let Some(send) = endpoint.pending_managed_multicast_send() {
+                let packet = gpu.multicast_mad(&send);
+                if !receive(lid, &packet)? {
+                    break;
+                }
+                endpoint.delivered_managed_multicast_send(send.id);
+                log::debug!(
+                    "CX7 delivered multicast MAD attribute {:#06x} for GPU {} with request {:#x}",
+                    half(&packet, 16),
+                    index + 1,
+                    send.id
+                );
+            }
+            let Some(inband) = endpoint.pending_probe() else {
+                continue;
+            };
             let request_id = u64::from_le_bytes(inband[2..10].try_into().unwrap());
             let now = Instant::now();
             if gpu
@@ -228,34 +246,49 @@ impl Qm3Subnet {
     }
 
     fn gsi(&mut self, root: usize, lid: u16, packet: &[u8; MAD_SIZE]) -> Option<[u8; MAD_SIZE]> {
-        let board = Arc::clone(&self.board);
-        let gpu = self.route_gpu(root, lid)?;
-        let endpoint = board.gpu(usize::from(gpu.module));
-        gpu.gsi(packet, &endpoint)
+        let (target, ingress) = self.route(root, lid)?;
+        match target {
+            Target::Gpu(module) => {
+                if matches!(
+                    half(packet, 16),
+                    MC_TEAM_SETUP_RESPONSE | GPU_MULTICAST_REMAP
+                ) && self.manager != Some(root)
+                {
+                    return None;
+                }
+                let gpu = &mut self.gpus[module];
+                let port = &gpu.ports[usize::from(ingress - 1)];
+                if port.lid != lid
+                    && !gpu
+                        .anycast_lids
+                        .iter()
+                        .any(|&entry| entry & ALID_MASK == u32::from(lid))
+                {
+                    return None;
+                }
+                gpu.gsi(packet, &self.board.gpu(module))
+            }
+            Target::Switch(index) if packet[1] == NVLINK_REDUCTION_MGMT_CLASS => {
+                self.switches[index].reduction.as_mut()?.mad(packet)
+            }
+            _ => None,
+        }
     }
 
-    fn route_gpu(&mut self, mut index: usize, lid: u16) -> Option<&mut GpuNode> {
+    fn route(&self, mut index: usize, lid: u16) -> Option<(Target, u8)> {
         if lid == 0 {
             return None;
         }
-        // A packet can cross the inter-switch link once before reaching a GPU.
+        // A packet can cross the inter-switch link once before reaching its target.
         for _ in 0..SWITCHES {
             let switch = &self.switches[index];
+            if switch.ports[0].lid == lid {
+                return Some((Target::Switch(index), 0));
+            }
             let port = *switch.lft.get(usize::from(lid))?;
-            let (target, ingress) = Target::Switch(index).peer(port, self.board.layout)?;
-            match target {
-                Target::Switch(next) => index = next,
-                Target::Gpu(module) => {
-                    let gpu = &mut self.gpus[module];
-                    let port = &gpu.ports[usize::from(ingress - 1)];
-                    return (port.lid == lid
-                        || gpu
-                            .anycast_lids
-                            .iter()
-                            .any(|&entry| entry & ALID_MASK == u32::from(lid)))
-                    .then_some(gpu);
-                }
-                Target::Cx7(_) => return None,
+            match Target::Switch(index).peer(port, self.board.layout)? {
+                (Target::Switch(next), _) => index = next,
+                (target, ingress) => return Some((target, ingress)),
             }
         }
         None
@@ -313,8 +346,10 @@ struct GpuNode {
     anycast_lids: [u32; ANYCAST_LID_ENTRIES],
     anycast_lid_top: u8,
     sent_probe: Option<(u64, Instant)>,
+    probe_handle: u64,
     partition: Option<u16>,
     remap: BTreeMap<(u8, u16), [u8; 10]>,
+    multicast_remap: BTreeMap<(u8, u16), [u8; 10]>,
 }
 
 impl GpuNode {
@@ -327,8 +362,10 @@ impl GpuNode {
             anycast_lids: [0; ANYCAST_LID_ENTRIES],
             anycast_lid_top: 0,
             sent_probe: None,
+            probe_handle: 0,
             partition: None,
             remap: BTreeMap::new(),
+            multicast_remap: BTreeMap::new(),
             ports: std::array::from_fn(|link| Port {
                 node_guid: guid,
                 cap_flags: HIERARCHY_INFO_CAP,
@@ -383,7 +420,7 @@ impl GpuNode {
 
     fn gsi(&mut self, packet: &[u8; MAD_SIZE], endpoint: &GpuEndpoint) -> Option<[u8; MAD_SIZE]> {
         let attribute = half(packet, 16);
-        if packet[..3] != [1, NVLINK_MGMT_CLASS, 1] {
+        if packet[..3] != [1, NVLINK_MGMT_CLASS, 1] || packet[3] & 0x80 != 0 {
             return None;
         }
         let mut response = *packet;
@@ -397,7 +434,16 @@ impl GpuNode {
             }
             (GPU_GENERAL_INFO, 1) => self.general_info(&mut response),
             (GPU_PORT_ENTRIES, 1) => self.port_entries(&mut response),
-            (GPU_UNICAST_REMAP, 1 | 2) => self.unicast_remap(packet, &mut response),
+            (GPU_UNICAST_REMAP | GPU_MULTICAST_REMAP, 1 | 2) => {
+                self.program_remap(packet, &mut response, attribute == GPU_MULTICAST_REMAP);
+            }
+            (MC_TEAM_SETUP_RESPONSE, 1 | 2) => {
+                if self.multicast_response(packet, endpoint) {
+                    response[24..0x4e].copy_from_slice(&packet[24..0x4e]);
+                } else {
+                    response[5] = INVALID_FIELD;
+                }
+            }
             (GPU_PROBE_RESPONSE, 2) => {
                 if !self.probe_response(&packet[24..], endpoint) {
                     response[5] = INVALID_FIELD;
@@ -408,7 +454,7 @@ impl GpuNode {
         Some(response)
     }
 
-    fn probe_response(&self, payload: &[u8], endpoint: &GpuEndpoint) -> bool {
+    fn probe_response(&mut self, payload: &[u8], endpoint: &GpuEndpoint) -> bool {
         let word = |offset| u32::from_be_bytes(payload[offset..offset + 4].try_into().unwrap());
         let wide = |offset| u64::from_be_bytes(payload[offset..offset + 8].try_into().unwrap());
         let request_id = wide(0x18);
@@ -442,6 +488,9 @@ impl GpuNode {
             body[87..91].copy_from_slice(&clid.to_le_bytes());
         }
         let accepted = endpoint.receive_managed_probe(request_id, status, &body, lids);
+        if accepted && status == 0 {
+            self.probe_handle = wide(0x20);
+        }
         log::debug!(
             "GPU module {} probe response {request_id:#x}: status {status:#x}, LIDs {lids:?}, accepted {accepted}",
             self.module,
@@ -482,7 +531,12 @@ impl GpuNode {
         }
     }
 
-    fn unicast_remap(&mut self, request: &[u8; MAD_SIZE], response: &mut [u8; MAD_SIZE]) {
+    fn program_remap(
+        &mut self,
+        request: &[u8; MAD_SIZE],
+        response: &mut [u8; MAD_SIZE],
+        multicast: bool,
+    ) {
         const ENTRIES: usize = 20;
         const ENTRY_SIZE: usize = 10;
         const ENTRY_START: usize = 0x28;
@@ -493,25 +547,33 @@ impl GpuNode {
         }
         response[0x1c] = self.module;
         response[0x24..0x28].copy_from_slice(&request[0x24..0x28]);
-        if request[3] == 2 {
+        let set = request[3] == 2;
+        if set && !multicast {
             let partition = half(request, 0x26);
             self.partition = (partition != 0).then_some(partition);
         }
+        let table = if multicast {
+            response[0xf0..].copy_from_slice(&request[0xf0..]);
+            &mut self.multicast_remap
+        } else {
+            &mut self.remap
+        };
         for index in 0..count {
             let offset = ENTRY_START + index * ENTRY_SIZE;
             let key = (request[offset + 8], half(request, offset));
-            if request[3] == 2 {
+            if set {
                 let entry = request[offset..offset + ENTRY_SIZE].try_into().unwrap();
-                self.remap.insert(key, entry);
+                table.insert(key, entry);
             }
-            if let Some(entry) = self.remap.get(&key) {
+            if let Some(entry) = table.get(&key) {
                 response[offset..offset + ENTRY_SIZE].copy_from_slice(entry);
             }
         }
         if count != 0 {
             log::debug!(
-                "Blackwell module {} unicast remap: modifier {:#010x}, flags {:02x?}, entries {:02x?}",
+                "Blackwell module {} {} remap: modifier {:#010x}, flags {:02x?}, entries {:02x?}",
                 self.module,
+                if multicast { "multicast" } else { "unicast" },
                 u32::from_be_bytes(request[20..24].try_into().unwrap()),
                 &request[0x24..0x28],
                 &request[ENTRY_START..ENTRY_START + count * ENTRY_SIZE],

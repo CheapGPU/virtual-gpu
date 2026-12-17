@@ -5,7 +5,7 @@ use sha2::{Digest, Sha384};
 mod mig;
 
 use crate::dma::DmaMappings;
-use crate::fabric::GpuEndpoint;
+use crate::fabric::{GpuEndpoint, InbandSendError, MulticastSend, NVLINK_UNCONTAINED_ERROR_MASK};
 use crate::gpu::bar2::{Bar2, VirtualDirectory};
 use crate::gpu::Model;
 use crate::pci::{
@@ -87,9 +87,15 @@ const GSP_GET_FEATURES: u32 = 0x2080_3601;
 const GSP_FEATURES_SIZE: usize = 72;
 // ctrl2080gsp.h defines bit 0 as the GSP's UVM capability.
 const GSP_FEATURE_UVM: u32 = 1;
+// NV2080_CTRL_NVLINK_INBAND_SEND_DATA_PARAMS contains a 5120-byte buffer and its used length.
+const NVLINK_INBAND_SEND_DATA: u32 = 0x2080_3040;
+const NVLINK_INBAND_BUFFER_SIZE: usize = 5120;
+const NVLINK_INBAND_SEND_SIZE: usize = NVLINK_INBAND_BUFFER_SIZE + size_of::<u32>();
 const GPU_GET_INFO_V2: u32 = 0x2080_0102;
 const BIOS_GET_INFO_V2: u32 = 0x2080_0810;
 const BIOS_INFO_V2_SIZE: usize = 4 + 15 * 8;
+const MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK: u32 = 0x90e6_0102;
+const MASTER_ERROR_CONT_MASK_SIZE: usize = 8;
 const GPU_QUERY_ECC_STATUS: u32 = 0x2080_012f;
 const GPU_ECC_STATUS_SIZE: usize = 1464;
 const GPU_INFO_ENTRIES: usize = 0x46;
@@ -413,6 +419,7 @@ pub(super) struct State {
     pub(super) probe_to_start: Option<u8>,
     pub(super) probe_count: u64,
     pub(super) probe_stopped: bool,
+    pub(super) multicast_to_send: Option<MulticastSend>,
     ccu_buffer: Option<u64>,
     compute_peer_enabled: bool,
     externally_managed_fabric: bool,
@@ -474,7 +481,7 @@ impl State {
         matches!(
             self.model,
             Model::Gh100(_) | Model::Gb100 | Model::Gb110 | Model::Gb202(_) | Model::Gr100
-        ) && self.fabric_endpoint.is_none()
+        )
     }
 
     fn has_nvlink_copy_engine(&self) -> bool {
@@ -520,6 +527,7 @@ impl State {
             probe_to_start: None,
             probe_count: 0,
             probe_stopped: false,
+            multicast_to_send: None,
             ccu_buffer: None,
             compute_peer_enabled: false,
             externally_managed_fabric: false,
@@ -530,6 +538,25 @@ impl State {
             replayable_fault_page: None,
             shadow_fault_buffers: [None; 2],
             access_counter_buffers: [None; 2],
+        }
+    }
+
+    fn prepare_inband_send(&mut self, params: &[u8]) -> u32 {
+        let Some(endpoint) = &self.fabric_endpoint else {
+            return NV_ERR_NOT_SUPPORTED;
+        };
+        let size = word(params, NVLINK_INBAND_BUFFER_SIZE) as usize;
+        if size > NVLINK_INBAND_BUFFER_SIZE {
+            return NV_ERR_INVALID_ARGUMENT;
+        }
+        match endpoint.prepare_multicast_send(&params[..size]) {
+            Ok(send) => {
+                self.multicast_to_send = Some(send);
+                NV_OK
+            }
+            Err(InbandSendError::InvalidPacket) => NV_ERR_INVALID_ARGUMENT,
+            Err(InbandSendError::Unsupported) => NV_ERR_NOT_SUPPORTED,
+            Err(InbandSendError::Busy) => NV_ERR_STATE_IN_USE,
         }
     }
 
@@ -781,6 +808,7 @@ pub(super) fn reply(
             GPU_LEGACY_FEATURE_QUERY_SIZE
         }
         GSP_GET_FEATURES if state.model.has_compute_channels() => GSP_FEATURES_SIZE,
+        NVLINK_INBAND_SEND_DATA => NVLINK_INBAND_SEND_SIZE,
         GPU_GET_INFO_V2 if state.r620 => R620_GPU_INFO_V2_SIZE,
         GPU_GET_INFO_V2 if state.model.has_compute_channels() => GPU_INFO_V2_SIZE,
         BIOS_GET_INFO_V2 if state.r620 => BIOS_INFO_V2_SIZE,
@@ -790,6 +818,7 @@ pub(super) fn reply(
         GRMGR_GET_SKYLINE_INFO if state.r620 => GRMGR_SKYLINE_INFO_SIZE,
         GRMGR_GET_SKYLINE_INFO if state.supports_mig() => 228,
         FB_GET_INFO_V2 if state.model.has_compute_channels() => FB_INFO_V2_SIZE,
+        MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK => MASTER_ERROR_CONT_MASK_SIZE,
         GPU_QUERY_ECC_STATUS if state.r620 => 1824,
         GPU_QUERY_ECC_STATUS if state.model.has_compute_channels() => GPU_ECC_STATUS_SIZE,
         CLK_DOMAIN_MASK | CLK_DOMAIN_SELECT if state.model.has_compute_channels() => 8,
@@ -921,7 +950,26 @@ pub(super) fn reply(
 
     let mut group_timeslice = 0;
     let mut mig_response_uuid = None;
-    let status = if matches!(
+    let status = if command == MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK {
+        match root_client
+            .as_ref()
+            .filter(|root| root.handle == word(header, 0))
+        {
+            None => NV_ERR_INVALID_CLIENT,
+            Some(root) if !root.has_subdevice_master(word(header, 4)) => {
+                NV_ERR_INVALID_OBJECT_HANDLE
+            }
+            Some(_)
+                if state
+                    .fabric_endpoint
+                    .as_ref()
+                    .is_none_or(GpuEndpoint::uses_ls10) =>
+            {
+                NV_ERR_NOT_SUPPORTED
+            }
+            Some(_) => NV_OK,
+        }
+    } else if matches!(
         command,
         BINAPI_GET_LICENSABLE_FEATURES | BINAPI_GET_DISPLAY_ACTIVE
     ) {
@@ -1550,6 +1598,7 @@ pub(super) fn reply(
                 state.probe_stopped = true;
                 NV_OK
             }
+            NVLINK_INBAND_SEND_DATA => state.prepare_inband_send(request_params),
             GET_FABRIC_PROBE_INFO => NV_OK,
             FLA_BIND_INSTANCE_BLOCK => state.bind_fla(request_params, dma),
             NVLINK_FABRIC_ADDRESS => state.program_fabric_address(request_params),
@@ -1991,6 +2040,9 @@ pub(super) fn reply(
                 params[..USER_SHARED_DATA_POLL_FIELDS_SIZE]
                     .copy_from_slice(&request_params[..USER_SHARED_DATA_POLL_FIELDS_SIZE]);
             }
+            MASTER_GET_VIRTUAL_FUNCTION_ERROR_CONT_INTR_MASK => {
+                put_word(params, 4, NVLINK_UNCONTAINED_ERROR_MASK);
+            }
             EVENT_SET_NOTIFICATION => {
                 // The control updates the action. Preserve the named ABI fields
                 // and keep padding clear, since no initial event is generated.
@@ -2183,9 +2235,10 @@ pub(super) fn reply(
                     SUBCONTEXT_COUNT as u32,
                 );
             }
-            START_FABRIC_PROBE | SYNC_EXTERNAL_FABRIC_MANAGEMENT | FLA_BIND_INSTANCE_BLOCK => {
-                params.copy_from_slice(request_params)
-            }
+            START_FABRIC_PROBE
+            | SYNC_EXTERNAL_FABRIC_MANAGEMENT
+            | FLA_BIND_INSTANCE_BLOCK
+            | NVLINK_INBAND_SEND_DATA => params.copy_from_slice(request_params),
             NVLINK_FABRIC_ADDRESS => {
                 params[0] = request_params[0];
                 params[8..16]
