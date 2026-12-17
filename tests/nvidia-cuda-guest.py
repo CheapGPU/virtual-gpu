@@ -9,20 +9,8 @@ from itertools import product
 from math import prod
 from uuid import UUID
 
+from cuda_local_cases import CUDA_MODELS, FABRIC_CUDA_MODELS, LAUNCH_CASES, LOCAL_COPY_LENGTHS
 from cuda_peer_cases import PEER_COPY_LENGTHS, gpu_pci_address, peer_pairs
-
-
-CUDA_MODELS = {
-    "gb100": ("B200", (10, 0)),
-    "gb102": ("B300", (10, 3)),
-    "gh100": ("H100", (9, 0)),
-    "h100-pcie": ("H100PCIe", (9, 0)),
-    "h200-sxm": ("H200", (9, 0)),
-    "gr100": ("GR100", (10, 7)),
-    "gb202": ("RTX5090", (12, 0)),
-    "rtx-pro-6000-server": ("RTX_PRO_6000_SERVER", (12, 0)),
-    "rtx-pro-6000-workstation": ("RTX_PRO_6000_WORKSTATION", (12, 0)),
-}
 
 
 VECTOR_ADD = b"""
@@ -216,13 +204,7 @@ def vector_add(call, ptx, peer_context=None, local_context=None, *, shared=False
                     )
 
 
-def check_launch_coordinates(call, arch, board):
-    cases = (
-        ("2D", (2, 3, 1), (7, 5, 1)),
-        ("Z", (2, 1, 3), (3, 1, 4)),
-        ("3D", (2, 3, 2), (3, 4, 3)),
-    )
-
+def check_launch_coordinates(call, arch, board, report):
     def coordinates(dimensions):
         x, y, z = dimensions
         return product(range(z), range(y), range(x))
@@ -235,7 +217,7 @@ def check_launch_coordinates(call, arch, board):
         kernel = c.c_void_p()
         call("cuModuleGetFunction", c.byref(kernel), module, b"launch_coordinates")
 
-        for name, grid, block in cases:
+        for name, grid, block in LAUNCH_CASES:
             guard = 0xFFFFFFFF
             expected = [
                 (tx, ty, tz, bx, by, bz, guard, guard)
@@ -261,11 +243,11 @@ def check_launch_coordinates(call, arch, board):
                         f"CUDA {name} launch grid={grid}, block={block}, index={index}: "
                         f"expected {wanted}, got {tuple(observed)}"
                     )
-            print(f"CUDA_{board}_LAUNCH_{name}_READY (verified {len(expected)} threads)")
+            report(f"CUDA_{board}_LAUNCH_{name}_READY (verified {len(expected)} threads)")
 
 
-def copy_device_memory(call):
-    count = 16_384
+def copy_device_memory(call, report):
+    count = max(LOCAL_COPY_LENGTHS) // c.sizeof(c.c_uint32)
     words = c.c_uint32 * count
     size = c.c_size_t(c.sizeof(words))
     source = words(*(i * i + 41 for i in range(count)))
@@ -275,14 +257,14 @@ def copy_device_memory(call):
         src = allocate(call, resources, size)
         dst = allocate(call, resources, size)
         call("cuMemcpyHtoD_v2", src, source, size)
-        for copied_bytes in (size.value, size.value - c.sizeof(c.c_uint32)):
+        for copied_bytes in LOCAL_COPY_LENGTHS:
             call("cuMemcpyHtoD_v2", dst, guard, size)
             call("cuMemcpyDtoD_v2", dst, src, c.c_size_t(copied_bytes))
             call("cuMemcpyDtoH_v2", output, dst, size)
             expected = bytes(source)[:copied_bytes] + bytes(guard)[copied_bytes:]
             if bytes(output) != expected:
                 raise RuntimeError(f"CUDA device-to-device copy failed for {copied_bytes} bytes")
-            print(f"CUDA_DTO_D_VERIFIED_BYTES={copied_bytes}")
+            report(f"CUDA_DTO_D_VERIFIED_BYTES={copied_bytes}")
 
 
 def copy_peer_memory(call, source_context, destination_context, source_gpu, destination_gpu):
@@ -321,8 +303,30 @@ def copy_peer_memory(call, source_context, destination_context, source_gpu, dest
                   f"CUDA_PEER_COPY_VERIFIED_BYTES={length}")
 
 
-def check_peer_access(call, ptx, shared_ptx, model, gpu_count):
+def check_local_cuda(call, device, board, capability, report=print):
+    major, minor = c.c_int(), c.c_int()
+    call("cuDeviceComputeCapability", c.byref(major), c.byref(minor), device)
+    if (major.value, minor.value) != capability:
+        expected = "%d.%d" % capability
+        raise RuntimeError(
+            f"Expected CUDA compute capability {expected}, got {major.value}.{minor.value}"
+        )
+    report(f"CUDA_{board}_COMPUTE_CAPABILITY={major.value}.{minor.value}")
+    arch = "%d%d" % capability
+    vector_add(call, vector_add_ptx(arch))
+    report(f"CUDA_{board}_VECTOR_ADD_READY")
+    vector_add(call, vector_add_ptx(arch, shared=True), shared=True)
+    report(f"CUDA_{board}_SHARED_MEMORY_READY")
+    check_launch_coordinates(call, arch, board, report)
+    copy_device_memory(call, report)
+
+
+def check_fabric_cuda(call, model, gpu_count):
     marker = model.replace("-", "_").upper()
+    board, capability = CUDA_MODELS[FABRIC_CUDA_MODELS[model]]
+    arch = "%d%d" % capability
+    ptx = vector_add_ptx(arch)
+    shared_ptx = vector_add_ptx(arch, shared=True)
     with ExitStack() as resources:
         devices = []
         contexts = []
@@ -340,6 +344,14 @@ def check_peer_access(call, ptx, shared_ptx, model, gpu_count):
             call("cuCtxCreate_v2", c.byref(context), 0, device)
             resources.callback(call, "cuCtxDestroy_v2", context)
             contexts.append(context)
+
+            def report(message):
+                print(f"CUDA_LOCAL_PCI={pci_address} {message}")
+
+            try:
+                check_local_cuda(call, device, board, capability, report)
+            except RuntimeError as error:
+                raise RuntimeError(f"CUDA local checks at {pci_address}: {error}") from error
 
         for source, destination in peer_pairs(gpu_count):
             source_context = contexts[source]
@@ -366,17 +378,6 @@ def check_peer_access(call, ptx, shared_ptx, model, gpu_count):
 
 
 def main(model, mig_uuid=None, *, expected_count=1, report_mig_name=False):
-    peer_devices = {
-        "hgx-h100": "gh100",
-        "hgx-h200": "h200-sxm",
-        "hgx-b200": "gb100",
-        "hgx-b300": "gb102",
-        "gr100-nvlink": "gr100",
-    }
-    peer_test = model in peer_devices
-    board, capability = CUDA_MODELS[peer_devices.get(model, model)]
-    arch = "%d%d" % capability
-    ptx = vector_add_ptx(arch)
     driver = c.CDLL("libcuda.so.1")
 
     def call(name, *args):
@@ -391,9 +392,10 @@ def main(model, mig_uuid=None, *, expected_count=1, report_mig_name=False):
     call("cuDeviceGetCount", c.byref(count))
     if count.value != expected_count:
         raise RuntimeError(f"Expected {expected_count} CUDA devices, got {count.value}")
-    if peer_test:
-        check_peer_access(call, ptx, vector_add_ptx(arch, shared=True), model, expected_count)
+    if model in FABRIC_CUDA_MODELS:
+        check_fabric_cuda(call, model, expected_count)
         return
+    board, capability = CUDA_MODELS[model]
     device = c.c_int()
     call("cuDeviceGet", c.byref(device), 0)
     if mig_uuid is not None:
@@ -406,22 +408,10 @@ def main(model, mig_uuid=None, *, expected_count=1, report_mig_name=False):
             name = c.create_string_buffer(256)
             call("cuDeviceGetName", name, len(name), device)
             print(f"MIG_CUDA_DEVICE_NAME={name.value.decode()}")
-    major, minor = c.c_int(), c.c_int()
-    call("cuDeviceComputeCapability", c.byref(major), c.byref(minor), device)
-    if (major.value, minor.value) != capability:
-        expected = "%d.%d" % capability
-        raise RuntimeError(
-            f"Expected CUDA compute capability {expected}, got {major.value}.{minor.value}"
-        )
     context = c.c_void_p()
     call("cuCtxCreate_v2", c.byref(context), 0, device)
     try:
-        vector_add(call, ptx)
-        print(f"CUDA_{board}_VECTOR_ADD_READY")
-        vector_add(call, vector_add_ptx(arch, shared=True), shared=True)
-        print(f"CUDA_{board}_SHARED_MEMORY_READY")
-        check_launch_coordinates(call, arch, board)
-        copy_device_memory(call)
+        check_local_cuda(call, device, board, capability)
     finally:
         call("cuCtxDestroy_v2", context)
 
