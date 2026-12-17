@@ -43,6 +43,14 @@ record the result for each applicable model and driver. Use `mig: 'true'` to run
 the same check from the GitHub Action. With `driver-and-vfio`, the direct guest
 runs the MIG lifecycle check.
 
+Combine `--mig` and `--cuda-compatibility-suite` to also run the compatibility
+cases on the created instance before it is removed. The direct guest runs the
+suite on both the whole GPU and the instance. The nested guest runs the
+whole-GPU suite. The MIG acceptance result records the instance UUID, parent
+GPU UUID and PCI address, driver version, and passed case IDs. The cluster
+probe queries the instance's cluster launch support and the maximum width for
+its kernel. It exercises width 1 and width 2 where supported.
+
 ### Check Rust coverage before pushing
 
 CI requires 76% Rust line coverage and 77% function coverage. The local pre-push
