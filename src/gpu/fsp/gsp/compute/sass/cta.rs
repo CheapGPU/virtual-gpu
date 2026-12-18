@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 
-use std::io;
+use std::{collections::BTreeMap, io};
 
 use super::{invalid, Decoded, Instruction, Lane};
 
@@ -13,6 +13,7 @@ pub(super) struct Dispatch {
     pub warp: usize,
     pub pc: usize,
     pub lanes: u32,
+    pub first_lane: u32,
 }
 
 #[derive(Default)]
@@ -70,6 +71,7 @@ pub(super) struct Cta {
     pub lanes: Vec<Lane>,
     pub shared: Vec<u8>,
     pub coordinates: [u32; 3],
+    pub tensor_barriers: BTreeMap<usize, super::tensor::TransactionBarrier>,
     warps: Vec<Warp>,
     barriers: [Barrier; BARRIERS],
     live: u32,
@@ -88,6 +90,7 @@ impl Cta {
             .collect(),
             shared: vec![0; shared_bytes],
             coordinates: [0; 3],
+            tensor_barriers: BTreeMap::new(),
             warps: (0..threads.div_ceil(WARP_THREADS as u32))
                 .map(|index| {
                     let count = (threads - index * WARP_THREADS as u32).min(WARP_THREADS as u32);
@@ -116,6 +119,7 @@ impl Cta {
             };
         }
         self.shared.fill(0);
+        self.tensor_barriers.clear();
         self.live = self.lanes.len() as u32;
         let mut remaining = self.live;
         for warp in &mut self.warps {
@@ -196,6 +200,7 @@ impl Cta {
                 warp: self.next_warp,
                 pc,
                 lanes: selected,
+                first_lane: selected.trailing_zeros(),
             });
         }
         Err(invalid("thread block has no runnable lanes"))
@@ -567,8 +572,13 @@ mod tests {
             warp: 0,
             pc: 0,
             lanes: 1,
+            first_lane: 0,
         };
-        let second = Dispatch { lanes: 2, ..first };
+        let second = Dispatch {
+            lanes: 2,
+            first_lane: 1,
+            ..first
+        };
         let begin = Decoded {
             instruction: Instruction::BeginReconvergence { id: 0, offset: 3 },
             predicate: super::super::TRUE_PREDICATE,
