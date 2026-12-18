@@ -21,6 +21,7 @@ const MAX_DEPENDENT_GRIDS: usize = 32;
 // Eight-rank R620 NCCL initialization retains more than 32 independent
 // QMDs on one channel. This queue has a separate bound from chain depth.
 const MAX_PENDING_GRIDS: usize = 128;
+type ConstantBanks = [Vec<u8>; 8];
 
 #[derive(Debug, PartialEq, Eq)]
 struct QmdLayout {
@@ -263,13 +264,22 @@ impl Qmd {
             return Err(invalid("Unsupported QMD grid"));
         }
 
-        let address = self.bits(layout.constant_address, 51) << 6;
-        let length = (self.bits(layout.constant_address + 51, 13) << 4) as usize;
-        if self.bits(layout.constant_valid, 1) == 0 || length == 0 {
+        let mut constants = ConstantBanks::default();
+        for (bank, buffer) in constants.iter_mut().enumerate() {
+            if self.bits(layout.constant_valid + 4 * bank, 1) == 0 {
+                continue;
+            }
+            let descriptor = layout.constant_address + 64 * bank;
+            let address = self.bits(descriptor, 51) << 6;
+            let length = (self.bits(descriptor + 51, 13) << 4) as usize;
+            buffer.resize(length, 0);
+            if length != 0 {
+                memory.read(address, buffer)?;
+            }
+        }
+        if constants[0].is_empty() {
             return Err(invalid("QMD has no constant bank zero"));
         }
-        let mut constants = vec![0; length];
-        memory.read(address, &mut constants)?;
         let (shared_start, shared_width, shared_shift) = layout.shared_memory;
         let shared = (self.bits(shared_start, shared_width) as usize) << shared_shift;
         sass::Grid::new(program, constants, grid, block, shared, cluster_dimensions)
@@ -526,7 +536,7 @@ mod tests {
         let mut program = [
             (0x0000_0000_0000_7919u64, 0x2500u64), // S2R R0, SR_CTAID for the tested axis
             (0x0000_0000_0006_7919, 0x8800),       // S2R R6, SR_CgaCtaId
-            (0x0000_0000_ff04_7b82, 0x0a00),       // LDC.64 R4, c[0][0]
+            (0x0100_0000_ff04_7b82, 0x0a00),       // LDC.64 R4, c[4][0]
             (0x0000_0004_0002_7825, 0x078e_0004),  // IMAD.WIDE.U32 R2, R0, 4, R4
             (0x79c7, 0x0800_0000),                 // UCGABAR_ARV
             (0x7dc7, 0x0800_0000),                 // UCGABAR_WAIT
@@ -575,13 +585,17 @@ mod tests {
             set(layout.cluster_dimensions, 0x01_01_01 + (1 << (axis * 8)));
             set(layout.sass_version, u32::from(memory.sass_version));
             set(layout.program.0, 0x5000 >> layout.program.2);
-            set(layout.constant_valid, 1);
+            set(layout.constant_valid, 1 | 1 << 16);
             set(layout.constant_address, 0x6000 >> 6);
-            set(layout.constant_address + 48, 1 << 3); // 16-byte constant bank.
+            set(layout.constant_address + 48, 1 << 3);
+            let bank_four = layout.constant_address + 64 * 4;
+            set(bank_four, 0x6100 >> 6);
+            set(bank_four + 48, 1 << 3); // 16-byte constant bank.
             memory.write(0x3000, &data).unwrap();
             memory.write(0x5000, &shader).unwrap();
-            memory.write(0x6000, &0x7000u64.to_le_bytes()).unwrap();
-            memory.write(0x7000, &[0xff; 16]).unwrap();
+            memory.write(0x6000, &0x7010u64.to_le_bytes()).unwrap();
+            memory.write(0x6100, &0x7000u64.to_le_bytes()).unwrap();
+            memory.write(0x7000, &[0xff; 32]).unwrap();
 
             let mut queue = ComputeQueue::default();
             let mut execution = Execution::scheduled(0x3000);
@@ -595,6 +609,8 @@ mod tests {
                 .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
                 .collect();
             assert_eq!(ranks, [0, 1, 0, 1], "{model:?}");
+            memory.read(0x7010, &mut result).unwrap();
+            assert_eq!(result, [0xff; 16], "{model:?}");
         }
     }
 
