@@ -29,7 +29,16 @@ pub(super) fn execute(code: &[(u64, u64)], threads: u32, setup: impl FnOnce(&mut
 }
 
 #[test]
-fn cta_memory_fence_publishes_prior_stores_before_dispatch_resumes() {
+fn memory_fences_publish_prior_stores_before_dispatch_resumes() {
+    for fence in [
+        0x000f_ec00_0000_8000, // MEMBAR.ALL.CTA from CCCL.
+        0x000f_ec00_0000_2000, // MEMBAR.SC.GPU from CCCL.
+    ] {
+        check_fence_store_order(fence);
+    }
+}
+
+fn check_fence_store_order(fence: u64) {
     let model = Model::RTX_5090;
     let framebuffer = File::from(memfd_create("gpu-cta-fence", MemfdFlags::CLOEXEC).unwrap());
     framebuffer.set_len(model.framebuffer_bytes()).unwrap();
@@ -42,8 +51,8 @@ fn cta_memory_fence_publishes_prior_stores_before_dispatch_resumes() {
     let address = 0x4000;
     let code = [
         (0x0000_0004_0200_7986u64, 0x0c10_1900u64), // STG.E [R2.64], R4.
-        (0x0000_0000_0000_7992, 0x000f_ec00_0000_8000), // MEMBAR.ALL.CTA from CCCL.
-        (0x0000_0005_0200_7986, 0x0c10_1900),       // STG.E [R2.64], R5.
+        (0x0000_0000_0000_7992, fence),
+        (0x0000_0005_0200_7986, 0x0c10_1900), // STG.E [R2.64], R5.
         EXIT,
     ];
     let code: Vec<_> = code
@@ -52,7 +61,7 @@ fn cta_memory_fence_publishes_prior_stores_before_dispatch_resumes() {
         .collect();
     memory.write(program, &code).unwrap();
 
-    let mut grid = Grid::new(program, Vec::new(), [1; 3], [1; 3], 0, [1; 3]).unwrap();
+    let mut grid = Grid::new(program, Default::default(), [1; 3], [1; 3], 0, [1; 3]).unwrap();
     let lane = &mut grid.ctas[0].lanes[0];
     set_pair(&mut lane.registers, 2, address).unwrap();
     lane.registers[4..6].copy_from_slice(&[17, 29]);
