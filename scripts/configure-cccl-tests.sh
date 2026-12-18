@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+. "$repo/scripts/cuda-toolkit.sh"
+if [ "$#" -ne 1 ] || [[ ! "$1" =~ ^[0-9]+$ ]]; then
+    printf 'Usage: %s NATIVE_CUDA_ARCHITECTURE\n' "$0" >&2
+    exit 2
+fi
+architecture=$1
+cccl_revision=e63e44408b7ed198cd9c3fc88aceeb07ac77f1ca
+work="$repo/.work/cccl-${cccl_revision:0:12}"
+require_cuda_toolkit
+export PATH="$cuda_toolkit/bin:$PATH"
+mkdir -p "$work/build-inputs"
+
+source_archive() {
+    local upstream=$1 revision=$2 digest=$3 destination=$4
+    local archive="$staging/$(basename "$destination").tar.gz"
+    if [ ! -d "$destination" ]; then
+        download "https://codeload.github.com/$upstream/tar.gz/$revision" "$digest" "$archive"
+        local source_tree
+        source_tree=$(mktemp -d "$staging/source.XXXXXX")
+        tar -xf "$archive" --strip-components=1 -C "$source_tree"
+        mv -T "$source_tree" "$destination"
+    fi
+}
+
+staging=$(mktemp -d "$work/download.XXXXXX")
+trap 'rm -rf "$staging"' EXIT
+# This is the upstream revision used by the #322 reproducer. Its native
+# CTest and lit build/replay tools also cover the rest of the three libraries.
+source_archive NVIDIA/cccl "$cccl_revision" \
+    ace995ce8f2c0db282f89db0b6514883d2fbd7990b36bde679048d6a37ebe173 "$work/source"
+source_archive catchorg/Catch2 refs/tags/v3.12.0 \
+    e077079f214afc99fee940d91c14cf1a8c1d378212226bb9f50efff75fe07b23 "$work/build-inputs/Catch2"
+source_archive NVIDIA/NVTX abc6aed8bc34fd04b6fb36246032ff9b49b92133 \
+    85880e50d2cd7f335884275ea6573e65a0f6844f6a1c50804dc34952d5b50898 "$work/build-inputs/NVTX"
+source_archive rapidsai/rapids-cmake 7ec250f5a0a815d4dfc3273fc77e1a7db511addd \
+    d6dea7ea0d9b8092369ac585ff83fa626e31f4cee2a38927356151d3da3c8784 "$work/build-inputs/rapids-cmake"
+source_archive dmlc/dlpack refs/tags/v1.2 \
+    58284a3b004a48450c958a23b30274527ebaf35a061124bbd4193fffa45efbd6 "$work/build-inputs/dlpack"
+
+# Use the current CUDA acceptance dialect and select upstream's CUDA
+# device backend for Thrust, with its host reference implementation.
+cmake -S "$work/source" -B "$work/sm$architecture" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="$cuda_toolkit/bin/nvcc" \
+    -DCMAKE_CUDA_ARCHITECTURES="$architecture-real" -DCMAKE_CUDA_STANDARD=17 -DCMAKE_CXX_STANDARD=17 \
+    -DCCCL_ENABLE_TESTING=ON -DCCCL_ENABLE_CUB=ON -DCCCL_ENABLE_THRUST=ON \
+    -DCCCL_ENABLE_LIBCUDACXX=ON -DLIBCUDACXX_ENABLE_LIBCUDACXX_TESTS=ON \
+    -DTHRUST_ENABLE_MULTICONFIG=ON -DTHRUST_MULTICONFIG_ENABLE_SYSTEM_CUDA=ON \
+    -DTHRUST_MULTICONFIG_ENABLE_SYSTEM_CPP=ON \
+    -DCPM_Catch2_SOURCE="$work/build-inputs/Catch2" \
+    -DCPM_NVTX_SOURCE="$work/build-inputs/NVTX" -DCPM_dlpack_SOURCE="$work/build-inputs/dlpack" \
+    -DFETCHCONTENT_SOURCE_DIR_RAPIDS-CMAKE="$work/build-inputs/rapids-cmake"

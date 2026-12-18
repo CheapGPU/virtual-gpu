@@ -31,7 +31,7 @@ install_nvidia_driver_packages "$nvidia_module_flavor" \
 
 for test_name do
     case "$test_name" in
-        mig|mig-cuda-compatibility)
+        mig|mig-cuda-compatibility|mig-cccl)
             apt-get install -qy --no-install-recommends nvidia-modprobe
             break
             ;;
@@ -106,11 +106,15 @@ run_mig() {
 }
 
 shift
+cccl_status=0
 for test_name do
     case "$test_name" in
         mig) run_mig ;;
         mig-cuda-compatibility) run_mig --cuda-compatibility ;;
+        mig-cccl) run_mig --cccl || cccl_status=$? ;;
+        cccl-suite.tar.gz) sh /root/cccl-guest.sh direct || cccl_status=$? ;;
         cuda-compatibility.tar.gz) python3 -u /root/cuda-compatibility-guest.py ;;
         *) sh /root/upstream-cuda-guest.sh "$test_name" "$expected" "$capability" ;;
     esac
 done
+exit "$cccl_status"

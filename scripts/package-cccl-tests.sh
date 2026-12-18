@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "$#" -ne 5 ]; then
+    printf 'Usage: %s CCCL_ROOT BUILD_NAME CTEST_TESTS LIT_FILTER OUTPUT_ARCHIVE\n' "$0" >&2
+    exit 2
+fi
+
+root=$(realpath "$1")
+build=$2
+cases=$(realpath "$3")
+lit_filter=$4
+output=$(realpath -m "$5")
+test -s "$cases"
+test -n "$lit_filter"
+case "$root" in
+    /*/.work/cccl-*) ;;
+    *) printf 'Place the CCCL source and build in a task-owned .work/cccl-* directory.\n' >&2; exit 2 ;;
+esac
+case "$build" in
+    ""|.|..|*/*) printf 'BUILD_NAME must name a directory inside CCCL_ROOT.\n' >&2; exit 2 ;;
+esac
+cd "$root"
+test -f "$build/CMakeCache.txt"
+test -f "$build/libcudacxx/test/libcudacxx/lit.site.cfg"
+test -d source/libcudacxx/test/libcudacxx
+architecture=$(sed -n 's/^CMAKE_CUDA_ARCHITECTURES:[^=]*=\([0-9][0-9]*\)-real$/\1/p' "$build/CMakeCache.txt")
+if [ -z "$architecture" ]; then
+    printf 'Build CCCL with one native CUDA architecture (for example, 120-real).\n' >&2
+    exit 2
+fi
+
+stage=$(mktemp -d "$root/package.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+printf '%s\n' "$root" > "$stage/cccl-root"
+printf '%s\n' "$build" > "$stage/cccl-build"
+printf '%s\n' "$architecture" > "$stage/cccl-architecture"
+cp "$cases" "$stage/ctest-tests.txt"
+printf '%s\n' "$lit_filter" > "$stage/lit-filter"
+
+# Use the same CMake test metadata and precompiled lit executables as the
+# upstream CCCL artifact. CTest also needs the generated RAPIDS GPU fixture.
+find "$build" -path "$build/_deps" -prune -o -name CTestTestfile.cmake -print > "$stage/files"
+lit_site="$build/libcudacxx/test/libcudacxx"
+printf '%s\n' "$lit_site/lit.site.cfg" >> "$stage/files"
+# Ask lit which tests its filter selects without executing them. Keep the
+# selected binaries so a small guest replay does not carry the full build.
+LIBCUDACXX_SITE_CONFIG="$root/$lit_site/lit.site.cfg" \
+    lit --no-execute --filter "$lit_filter" --output "$stage/lit-selection.json" \
+    "$root/source/libcudacxx/test/libcudacxx"
+python3 - "$lit_site" "$stage" >> "$stage/files" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+site, stage = map(Path, sys.argv[1:])
+selection = json.loads((stage / "lit-selection.json").read_text())["tests"]
+names = sorted(test["name"] for test in selection if test["code"] != "EXCLUDED")
+if not names:
+    sys.exit("No libcu++ tests selected")
+(stage / "lit-tests.txt").write_text("\n".join(names) + "\n")
+for name in names:
+    case = Path(name.split(" :: ", 1)[1])
+    binary = site / "test" / case.parent / "Output" / (case.name + ".exe")
+    if binary.is_file():
+        print(binary)
+PY
+while IFS= read -r name || [ -n "$name" ]; do
+    binary="$build/bin/${name%.large}"
+    if [ -x "$binary" ]; then
+        printf '%s\n' "$binary" >> "$stage/files"
+    fi
+done < "$cases"
+if [ -d "$build/lib" ]; then
+    find "$build/lib" -name '*.so*' -print >> "$stage/files"
+fi
+for target in "$build/cub/rapids-cmake" source build-inputs/dlpack/include; do
+    if [ -d "$target" ]; then
+        find "$target" -mindepth 1 -print >> "$stage/files"
+    fi
+done
+sort -u -o "$stage/files" "$stage/files"
+tar -czf "$output" --no-recursion -T "$stage/files" \
+    -C "$stage" cccl-root cccl-build cccl-architecture ctest-tests.txt lit-filter lit-tests.txt
