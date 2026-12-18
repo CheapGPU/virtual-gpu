@@ -17,7 +17,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Prepare the existing QEMU runner
-        run: .github/setup-qemu-runner.sh
+        run: sh .github/setup-qemu-runner.sh
       - name: Run nested VFIO and CUDA with KVM
         uses: ./
         with:
