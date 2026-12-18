@@ -286,7 +286,7 @@ impl Grid {
                     | Instruction::BlockBarrier { .. }
                     | Instruction::ClusterArrive
                     | Instruction::ClusterWait
-                    | Instruction::GpuFence
+                    | Instruction::MemoryFence
                     | Instruction::LoadClusterShared { .. }
                     | Instruction::StoreClusterShared { .. }
                     | Instruction::Reconverge(_)
@@ -400,7 +400,9 @@ impl Grid {
                     | Instruction::StoreClusterShared { .. } => {
                         self.execute_cluster_instruction(decoded.instruction, dispatch.warp, bit)?;
                     }
-                    Instruction::GpuFence => {
+                    Instruction::MemoryFence => {
+                        // Shared accesses are synchronous. Publish staged global stores
+                        // before the next instruction can issue another memory access.
                         if !self.writes.page_slots.is_empty() {
                             self.store_publication = Some(StorePublication::Validate);
                         }
@@ -2251,7 +2253,7 @@ impl Lane {
             | Instruction::BlockBarrier { .. }
             | Instruction::ClusterArrive
             | Instruction::ClusterWait
-            | Instruction::GpuFence
+            | Instruction::MemoryFence
             | Instruction::LoadClusterShared { .. }
             | Instruction::StoreClusterShared { .. }
             | Instruction::Reconverge(_)

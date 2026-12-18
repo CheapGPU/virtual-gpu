@@ -231,7 +231,7 @@ pub(super) enum Instruction {
     },
     ClusterArrive,
     ClusterWait,
-    GpuFence,
+    MemoryFence,
     LoadClusterShared {
         dst: u8,
         address: u8,
@@ -1129,7 +1129,10 @@ impl Instruction {
             }
             0x79c7 if mode == 0x0800_0000 && low >> 16 == 0 => Self::ClusterArrive,
             0x7dc7 if mode == 0x0800_0000 && low >> 16 == 0 => Self::ClusterWait,
-            0x7992 if mode == 0xa000 && low >> 16 == 0 => Self::GpuFence,
+            // MEMBAR.SC.GPU, MEMBAR.ALL.CTA and MEMBAR.ALL.GPU drain staged writes.
+            0x7992 if matches!(mode, 0x2000 | 0x8000 | 0xa000) && low >> 16 == 0 => {
+                Self::MemoryFence
+            }
             // The interpreter completes memory operations in order and has no
             // per-SM caches or deferred hardware errors to drain.
             0x79ab | 0x75ab if mode == 0 && low >> 16 == 0 => Self::Nop,
