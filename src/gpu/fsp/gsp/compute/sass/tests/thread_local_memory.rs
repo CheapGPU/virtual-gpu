@@ -12,11 +12,15 @@ fn local_spills_use_each_threads_qmd_allocation() {
     let dma = DmaMappings::default();
     let memory = Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
     let program = 0x3000;
-    let instructions: [(u64, u64); 5] = [
+    let instructions: [(u64, u64); 9] = [
         (0x0000_1802_0100_7387, 0x0003_e800_0010_0a00), // STL.64 [R1+0x18], R2
         (0x0000_0004_ff00_7387, 0x0010_0400),           // STL.U16 [RZ], R4
         (0x0000_1800_011a_7983, 0x0005_6200_0010_0a00), // LDL.64 R26, [R1+0x18]
         (0x0000_0000_ff06_7983, 0x0010_0600),           // LDL.S16 R6, [RZ]
+        (0x0000_0000_08ff_73aa, 0x0000_0300),           // QSPC.E.L P0, RZ, [R8]
+        (0x0000_003f_080c_0980, 0x0c10_1b00),           // @P0 LD.E.64 R12, desc[URZ][R8.64]
+        (0x0000_0002_0a00_7985, 0x0c10_1b3f),           // ST.E.64 desc[URZ][R10.64], R2
+        (0x0000_0800_ff0e_7983, 0x0010_0a00),           // LDL.64 R14, [RZ+0x8]
         (0x794d, 0x0380_0000),                          // EXIT
     ];
     let code: Vec<_> = instructions
@@ -26,9 +30,10 @@ fn local_spills_use_each_threads_qmd_allocation() {
     memory.write(program, &code).unwrap();
 
     let stack = (THREAD_LOCAL_WINDOW_END - 0x40) as u32;
+    let window = 0x0000_5075_8500_0000;
     let mut grid = Grid::new(program, Vec::new(), [1; 3], [2, 1, 1], 0, [1; 3])
         .unwrap()
-        .with_thread_local_memory([16, 64])
+        .with_thread_local_memory([16, 64], Some(window))
         .unwrap();
     let values = [
         (0x0123_4567, 0x89ab_cdef, 0x8001),
@@ -39,11 +44,15 @@ fn local_spills_use_each_threads_qmd_allocation() {
         lane.registers[2] = low;
         lane.registers[3] = high;
         lane.registers[4] = signed;
+        set_pair(&mut lane.registers, 8, window + u64::from(stack) + 0x18).unwrap();
+        set_pair(&mut lane.registers, 10, window + 8).unwrap();
     }
-    assert!(grid.step(&memory, &mut 10).unwrap());
+    assert!(grid.step(&memory, &mut 18).unwrap());
     for (lane, (low, high, signed)) in grid.ctas[0].lanes.iter().zip(values) {
         assert_eq!(lane.registers[26..28], [low, high]);
         assert_eq!(lane.registers[6], signed as i16 as i32 as u32);
+        assert_eq!(lane.registers[12..14], [low, high]);
+        assert_eq!(lane.registers[14..16], [low, high]);
     }
 
     for (local, base) in [
@@ -54,7 +63,7 @@ fn local_spills_use_each_threads_qmd_allocation() {
     ] {
         let mut grid = Grid::new(program, Vec::new(), [1; 3], [1; 3], 0, [1; 3])
             .unwrap()
-            .with_thread_local_memory(local)
+            .with_thread_local_memory(local, None)
             .unwrap();
         grid.ctas[0].lanes[0].registers[1] = base;
         assert!(grid.step(&memory, &mut 1).is_err());
