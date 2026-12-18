@@ -18,7 +18,19 @@ jobs:
           persist-credentials: false
       - name: Prepare the existing QEMU runner
         run: sh .github/setup-qemu-runner.sh
-      - name: Run nested VFIO and CUDA with KVM
+      - name: Run nested VFIO and CUDA with one inner vCPU
+        uses: ./
+        with:
+          profile: vfio-passthrough
+          model: gb102
+          driver-branch: '580'
+      - name: Select two inner vCPUs for the comparison
+        if: ${{ !cancelled() }}
+        run: |
+          sed -i 's/VIRTUAL_GPU_INNER_VCPUS={profile.inner_vcpus}/VIRTUAL_GPU_INNER_VCPUS=2/' tests/run-libvirt.py
+          grep -Fq 'VIRTUAL_GPU_INNER_VCPUS=2' tests/run-libvirt.py
+      - name: Run nested VFIO and CUDA with two inner vCPUs
+        if: ${{ !cancelled() }}
         uses: ./
         with:
           profile: vfio-passthrough
