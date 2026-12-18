@@ -3,6 +3,21 @@
 use super::control_flow::{execute, EXIT};
 
 #[test]
+fn tensor_copy_subtracts_a_uniform_register_from_an_immediate() {
+    // UIADD3 UR4, UPT, UPT, -UR4, 0x100000, URZ.
+    let code = [(0x0010_0000_0404_7890, 0x000f_c800_0fff_e1ff), EXIT];
+    for (input, expected) in [(0, 0x10_0000), (1, 0xf_ffff), (0x10_0001, u32::MAX)] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[4] = input;
+            lane.uniform[5] = 0x1234_5678;
+        });
+
+        assert_eq!(grid.ctas[0].lanes[0].uniform[4..6], [expected, 0x1234_5678]);
+    }
+}
+
+#[test]
 fn lop3_combines_register_immediate_and_uniform_bits_per_lane() {
     let code = [
         (0x0000_0002_0108_7212, 0x0780_9603), // LOP3 P0, R8, R1, R2, R3, 0x96, !PT.

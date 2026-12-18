@@ -62,6 +62,33 @@ fn blackwell_i2f_u16_converts_the_low_halfword_to_float() {
 }
 
 #[test]
+fn packed_half_comparisons_distinguish_ordered_and_unordered_conditions() {
+    with_memory(|memory| {
+        let gt_half = Instruction::decode(0xc500_c500_1e00_7434, 0x03f0_4800).unwrap();
+        let ge_bfloat = Instruction::decode(0x4000_4000_1e00_7434, 0x03f2_e802).unwrap();
+        let ne_float = Instruction::decode(0x3f80_0000_1c00_780b, 0x03f4_d000).unwrap();
+        let mut writes = StagedWrites::default();
+        for (half, bfloat, float, expected) in [
+            (0xc500, 0x4000, 1.0f32.to_bits(), [false, true, false]),
+            (0xc400, 0x3f80, 2.0f32.to_bits(), [true, false, true]),
+            (0x7e00, 0x7fc0, f32::NAN.to_bits(), [false, true, true]),
+        ] {
+            let mut lane = Lane::default();
+            lane.registers[30] = 0x7e00_0000 | half;
+            lane.execute_for_test(&gt_half, memory, &mut writes)
+                .unwrap();
+            lane.registers[30] = bfloat;
+            lane.execute_for_test(&ge_bfloat, memory, &mut writes)
+                .unwrap();
+            lane.registers[28] = float;
+            lane.execute_for_test(&ne_float, memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.predicates[..3], expected);
+        }
+    });
+}
+
+#[test]
 fn integer_conversion_rounds_up_from_general_and_uniform_registers() {
     let unsigned = [
         (0x00ff_ffffu32, 0x4b7f_ffffu32), // 2^24 - 1 is exact.

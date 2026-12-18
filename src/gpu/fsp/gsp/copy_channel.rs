@@ -878,7 +878,6 @@ struct ComputeState {
     pcas_qmd: u64,
     queue: ComputeQueue,
     local_memory: u64,
-    local_memory_window: u64,
     shader_local_memory_size: u64,
     spa_version: u16,
     texture_header_version: u8,
@@ -908,7 +907,6 @@ impl Default for ComputeState {
             pcas_qmd: 0,
             queue: ComputeQueue::default(),
             local_memory: 0,
-            local_memory_window: 0,
             shader_local_memory_size: 0,
             spa_version: 0,
             texture_header_version: 0,
@@ -1046,9 +1044,13 @@ impl ComputeState {
             0x0794 => self.local_memory = set_low(self.local_memory, value),
             0x07ac if value <= 0xff => self.texture_header_version = value as u8,
             0x07b0 if value < (1 << 17) => {
-                self.local_memory_window = set_high(self.local_memory_window, value);
+                let window = self.queue.local_memory_window.get_or_insert(0);
+                *window = set_high(*window, value);
             }
-            0x07b4 => self.local_memory_window = set_low(self.local_memory_window, value),
+            0x07b4 => {
+                let window = self.queue.local_memory_window.get_or_insert(0);
+                *window = set_low(*window, value);
+            }
             // INVALIDATE_TEXTURE_DATA_CACHE selects all lines or one tag.
             // Texture data has no cache separate from coherent GPU memory.
             0x1338 if value & !0x03ff_fff1 == 0 => {}
