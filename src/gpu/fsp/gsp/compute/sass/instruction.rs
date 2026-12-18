@@ -986,8 +986,10 @@ impl Instruction {
                 if dst < 64
                     && src < 64
                     && operand < 32
-                    && matches!(mode & !0x3f, 0x0800_0600 | 0x0801_0e00) =>
+                    && (matches!(mode & !0x3f, 0x0800_0600 | 0x0801_0e00)
+                        || mode == 0x0800_06ff) =>
             {
+                // Blackwell USHF.L.U32 can encode URZ as 0xff.
                 Self::UniformFunnelShiftLeft {
                     dst,
                     low: src,
