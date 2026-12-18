@@ -1750,9 +1750,6 @@ impl Instruction {
                     uniform: opcode == 0x7d06,
                 }
             }
-            0x7245 if mode == 0x0020_d000 && src == 0 && operand < 256 => {
-                Self::UnsignedToFloatTowardZero(dst, operand as u8)
-            }
             0x7305 if mode == 0x0021_f000 && src == 0 && operand < 256 => {
                 Self::FloatToUnsigned(dst, operand as u8)
             }
@@ -1771,6 +1768,9 @@ impl Instruction {
                     ScalarOperand::Register(operand as u8)
                 };
                 Self::ReciprocalSquareRoot(dst, value)
+            }
+            0x7245 if mode == 0x0020_d000 && src == 0 && operand < 256 => {
+                Self::UnsignedToFloatTowardZero(dst, operand as u8)
             }
             0x7227 | 0x7827
                 if mode & !0x2ff == 0x078e_0000 && (opcode == 0x7827 || operand < 256) =>
