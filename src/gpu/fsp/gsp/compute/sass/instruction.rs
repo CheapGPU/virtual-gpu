@@ -152,6 +152,14 @@ pub(super) enum Instruction {
         compare: u8,
         value: u8,
     },
+    SystemAtomic {
+        dst: u8,
+        predicate: usize,
+        address: u8,
+        descriptor: u8,
+        offset: i32,
+        operands: SystemAtomicOperands,
+    },
     UniformMultiplyAdd {
         dst: u8,
         left: u8,
@@ -474,6 +482,13 @@ pub(super) enum Instruction {
     MoveImmediatePair(u8, [u32; 2]),
     MoveUniformImmediatePair(u8, [u32; 2]),
     MoveUniformImmediateQuad(u8, [u32; 4]),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SystemAtomicOperands {
+    CompareExchange32(u8, u8),
+    CompareExchange64(u8, u8),
+    Exchange64(u8),
 }
 
 #[derive(Clone, Copy)]
@@ -938,6 +953,34 @@ impl Instruction {
                 compare: operand as u8,
                 value: mode as u8,
             },
+            0x738b if matches!(mode & !0x000e_00ff, 0x0011_4100 | 0x0011_4500) => {
+                let compare = operand as u8;
+                let value = mode as u8;
+                let operands = if mode & 0x400 == 0 {
+                    SystemAtomicOperands::CompareExchange32(compare, value)
+                } else {
+                    SystemAtomicOperands::CompareExchange64(compare, value)
+                };
+                Self::SystemAtomic {
+                    dst,
+                    predicate: ((mode >> 17) & 7) as usize,
+                    address: src,
+                    descriptor: 63,
+                    offset: (operand as i32) >> 8,
+                    operands,
+                }
+            }
+            0x798a if mode & !0x000e_003f == 0x0c11_5500 && operand & 0x8000_0000 != 0 => {
+                Self::SystemAtomic {
+                    dst,
+                    predicate: ((mode >> 17) & 7) as usize,
+                    address: src,
+                    descriptor: (mode & 0x3f) as u8,
+                    // Bit 31 tags the extended address form above the signed displacement.
+                    offset: ((operand << 1) as i32) >> 9,
+                    operands: SystemAtomicOperands::Exchange64(operand as u8),
+                }
+            }
             0x72a4 | 0x72a5 | 0x78a5
                 if dst < 64
                     && src < 64
