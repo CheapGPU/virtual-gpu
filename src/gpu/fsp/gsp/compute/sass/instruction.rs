@@ -1479,7 +1479,7 @@ impl Instruction {
                 }
             }
             0x75b4 | 0x73b5
-                if matches!(mode, 0x0801_8000 | 0x0802_0000)
+                if matches!(mode, 0x0800_8000 | 0x0801_8000 | 0x0802_0000)
                     && dst == 0
                     && src < 64
                     && operand < 64 =>
