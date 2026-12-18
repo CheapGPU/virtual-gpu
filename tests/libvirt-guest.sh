@@ -13,6 +13,21 @@ positive_logs=$scratch/guest.log
 guest_domain=virtual-gpu-inner
 devices=/sys/bus/pci/devices
 
+if [ ! -c /dev/kvm ]; then
+    if grep -qw vmx /proc/cpuinfo; then
+        modprobe kvm_intel
+    elif grep -qw svm /proc/cpuinfo; then
+        modprobe kvm_amd
+    else
+        echo 'Nested VFIO requires KVM. The outer VM exposes neither VMX nor SVM.' >&2
+        exit 1
+    fi
+fi
+if [ ! -c /dev/kvm ]; then
+    echo 'Nested VFIO requires /dev/kvm inside the outer VM.' >&2
+    exit 1
+fi
+
 export DEBIAN_FRONTEND=noninteractive
 apt-get -qq update
 apt-get -qq install -y --no-install-recommends busybox-static cpio \
@@ -105,9 +120,6 @@ write_domain() {
     if [ "$scenario" = cuda ]; then
         # The 1-GiB KHO guest intermittently refused a contiguous GSP allocation (#274).
         memory=2048
-        # CUDA samples built on Ubuntu 26.04 require x86-64-v3. Expose the
-        # CPU features implemented by QEMU's software emulator in this VM.
-        cpu="<cpu mode='maximum'/>"
         boot="<boot dev='hd'/>"
         storage="
     <disk type='file' device='disk'>
@@ -125,7 +137,6 @@ write_domain() {
         serial="<serial type='dev'><source path='/dev/ttyS1'/><target port='0'/></serial>"
     else
         memory=384
-        cpu=
         boot="
     <kernel>$scratch/vmlinuz</kernel>
     <initrd>$scratch/initrd</initrd>
@@ -134,11 +145,12 @@ write_domain() {
         serial="<serial type='file'><source path='$positive_logs'/><target port='0'/></serial>"
     fi
     cat > "$scratch/domain.xml" <<EOF
-<domain type='qemu'>
+<domain type='kvm'>
   <name>$guest_domain</name>
   <memory unit='MiB'>$memory</memory>
   <vcpu>1</vcpu>
-  $cpu
+  <!-- The Ubuntu 26.04 CUDA samples require x86-64-v3 CPU features. -->
+  <cpu mode='host-passthrough'/>
   <os>
     <type arch='x86_64' machine='q35'>hvm</type>
     $boot
