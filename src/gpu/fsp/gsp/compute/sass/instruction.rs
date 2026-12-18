@@ -1130,6 +1130,8 @@ impl Instruction {
             0x79c7 if mode == 0x0800_0000 && low >> 16 == 0 => Self::ClusterArrive,
             0x7dc7 if mode == 0x0800_0000 && low >> 16 == 0 => Self::ClusterWait,
             0x7992 if mode == 0xa000 && low >> 16 == 0 => Self::GpuFence,
+            // The global async proxy must observe earlier generic-proxy stores.
+            0x73c6 if mode == 0x100 && low >> 16 == 0 => Self::GpuFence,
             // The interpreter completes memory operations in order and has no
             // per-SM caches or deferred hardware errors to drain.
             0x79ab | 0x75ab if mode == 0 && low >> 16 == 0 => Self::Nop,
