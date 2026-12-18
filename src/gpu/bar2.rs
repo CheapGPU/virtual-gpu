@@ -448,6 +448,41 @@ impl Bar2 {
         }
     }
 
+    pub(crate) fn compare_exchange_virtual_u32(
+        &self,
+        directory: VirtualDirectory,
+        address: u64,
+        compare: u32,
+        value: u32,
+        dma: &DmaMappings,
+    ) -> io::Result<u32> {
+        let accesses = self.accesses(directory, address, 4, true, dma)?;
+        // The GPU worker owns SM-scoped atomics. Peer and MMIO accesses
+        // would require synchronization outside this worker.
+        let mut bytes = [0; 4];
+        match accesses.as_slice() {
+            [(Address::System(physical), 4)] => {
+                dma.read_exact(*physical, &mut bytes)?;
+                if u32::from_le_bytes(bytes) == compare {
+                    dma.write_all(*physical, &value.to_le_bytes())?;
+                }
+            }
+            [(Address::Video(physical), 4)] => {
+                self.framebuffer.read_exact_at(&mut bytes, *physical)?;
+                if u32::from_le_bytes(bytes) == compare {
+                    self.framebuffer
+                        .write_all_at(&value.to_le_bytes(), *physical)?;
+                }
+            }
+            _ => {
+                return Err(invalid(
+                    "SM-scoped CAS requires local video or mapped host memory",
+                ))
+            }
+        }
+        Ok(u32::from_le_bytes(bytes))
+    }
+
     fn write_accesses(
         &self,
         accesses: Vec<(Address, usize)>,
