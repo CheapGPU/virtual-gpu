@@ -11,7 +11,8 @@ log = "0.4"
 p384 = { version = "0.13.1", default-features = false, features = ["ecdsa"] }
 rsa = { version = "0.10.0", default-features = false, features = ["std"] }
 rustc_apfloat = "0.2.3"
-rustix = { version = "1", features = ["fs", "process"] }
+rustix = { version = "1", features = ["fs", "param", "process"] }
 sha2 = "0.10.9"
 vfio-bindings = "=0.7.0"
 vfio_user = "=0.1.8"
+vm-memory = { version = "0.18", features = ["backend-mmap"] }
