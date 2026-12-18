@@ -51,6 +51,7 @@ pub(super) enum Instruction {
     },
     Move(u8, u8),
     MovePair(u8, u8),
+    MoveUniformToPair(u8, u8),
     MoveUniform(u8, u8),
     MultiplyAdd {
         dst: u8,
@@ -128,6 +129,7 @@ pub(super) enum Instruction {
         descriptor: u8,
         offset: i32,
         width: usize,
+        generic: bool,
     },
     StoreGlobal {
         src: u8,
@@ -136,12 +138,19 @@ pub(super) enum Instruction {
         offset: i32,
         width: usize,
         system: bool,
+        generic: bool,
     },
     ReduceAdd64 {
         src: u8,
         address: u8,
         descriptor: u8,
         offset: i32,
+    },
+    CompareExchange32 {
+        dst: u8,
+        address: u8,
+        compare: u8,
+        value: u8,
     },
     UniformMultiplyAdd {
         dst: u8,
@@ -231,7 +240,7 @@ pub(super) enum Instruction {
     },
     ClusterArrive,
     ClusterWait,
-    GpuFence,
+    MemoryFence,
     LoadClusterShared {
         dst: u8,
         address: u8,
@@ -251,6 +260,24 @@ pub(super) enum Instruction {
         src: u8,
         address: u8,
         uniform: u8,
+        offset: i32,
+        width: usize,
+    },
+    LoadThreadLocal {
+        dst: u8,
+        address: u8,
+        offset: i32,
+        width: usize,
+        signed: bool,
+    },
+    QueryAddressSpace {
+        address: u8,
+        predicate: usize,
+        shared: bool,
+    },
+    StoreThreadLocal {
+        src: u8,
+        address: u8,
         offset: i32,
         width: usize,
     },
@@ -361,7 +388,7 @@ pub(super) enum Instruction {
     IntegerPairMinMax {
         dst: u8,
         left: u8,
-        right: u8,
+        right: ScalarOperand,
         selector: u8,
         uniform_right: bool,
         signed: bool,
@@ -378,7 +405,7 @@ pub(super) enum Instruction {
     FloatAdd {
         dst: u8,
         left: u8,
-        right: u8,
+        right: ScalarOperand,
         negate_left: bool,
         negate_right: bool,
         flush_subnormal: bool,
@@ -399,6 +426,13 @@ pub(super) enum Instruction {
         comparison: FloatComparison,
         absolute_left: bool,
         flush_subnormal: bool,
+    },
+    HalfCompareImmediate {
+        left: u8,
+        right: u16,
+        target: usize,
+        bfloat: bool,
+        greater_or_equal_unordered: bool,
     },
     FloatDivideRangeCheck(u8, u8, usize),
     PackFloatToHalf(u8, u8, u8),
@@ -840,9 +874,10 @@ impl Instruction {
                     (0x7980, 0x0c10_1100) => 1,
                     (0x7980, 0x0c10_1500) => 2,
                     (0x7981, 0x0c1e_1900 | 0x0c1e_f900 | 0x0c1f_5900)
-                    | (0x7980, 0x0c10_1900 | 0x0c11_5900) => 4,
+                    | (0x7980, 0x0c10_1900 | 0x0c10_b900 | 0x0c11_5900) => 4,
                     (0x7981, 0x0c1e_1b00 | 0x0c1f_5b00) | (0x7980, 0x0c10_1b00 | 0x0c11_5b00) => 8,
-                    (0x7981, 0x0c1e_1d00 | 0x0c1f_5d00) | (0x7980, 0x0c10_1d00 | 0x0c11_5d00) => 16,
+                    (0x7981, 0x0c1e_1d00 | 0x0c1f_5d00)
+                    | (0x7980, 0x0c10_1d00 | 0x0c10_bd00 | 0x0c11_5d00) => 16,
                     _ => return Err(invalid("Unsupported global load encoding")),
                 };
                 Self::LoadGlobal {
@@ -851,6 +886,7 @@ impl Instruction {
                     descriptor: operand as u8,
                     offset: (operand as i32) >> 8,
                     width,
+                    generic: opcode == 0x7980,
                 }
             }
             0x7986 | 0x7985 if dst == 0 && (mode as u8) < 64 => {
@@ -858,9 +894,9 @@ impl Instruction {
                 let (width, system) = match encoding {
                     0x0c10_1100 => (1, false),
                     0x0c10_1500 => (2, false),
-                    0x0c10_1900 => (4, false),
+                    0x0c10_1900 | 0x0c10_b900 => (4, false),
                     0x0c10_1b00 => (8, false),
-                    0x0c10_1d00 => (16, false),
+                    0x0c10_1d00 | 0x0c10_bd00 => (16, false),
                     0x0c11_5900 => (4, true),
                     0x0c11_5b00 => (8, true),
                     0x0c11_5d00 => (16, true),
@@ -873,6 +909,7 @@ impl Instruction {
                     offset: (operand as i32) >> 8,
                     width,
                     system,
+                    generic: opcode == 0x7985,
                 }
             }
             0x798e if matches!(mode & !0x3f, 0x0c12_e500 | 0x0c10_e580) && dst == 0 => {
@@ -883,6 +920,12 @@ impl Instruction {
                     offset: (operand as i32) >> 8,
                 }
             }
+            0x738b if operand < 256 && mode & !0xff == 0x001e_a100 => Self::CompareExchange32 {
+                dst,
+                address: src,
+                compare: operand as u8,
+                value: mode as u8,
+            },
             0x72a4 | 0x72a5 | 0x78a5
                 if dst < 64
                     && src < 64
@@ -1129,12 +1172,20 @@ impl Instruction {
             }
             0x79c7 if mode == 0x0800_0000 && low >> 16 == 0 => Self::ClusterArrive,
             0x7dc7 if mode == 0x0800_0000 && low >> 16 == 0 => Self::ClusterWait,
-            0x7992 if mode == 0xa000 && low >> 16 == 0 => Self::GpuFence,
+            // Shared memory and forwarded stores are already visible within
+            // the same CTA. Wider fences publish staged stores to other workers.
+            0x7992 if low >> 16 == 0 && matches!(mode, 0 | 0x8000) => Self::Nop,
+            0x7992 if low >> 16 == 0 && matches!(mode, 0x2000 | 0x3000 | 0xa000) => {
+                Self::MemoryFence
+            }
             // The interpreter completes memory operations in order and has no
             // per-SM caches or deferred hardware errors to drain.
             0x79ab | 0x75ab if mode == 0 && low >> 16 == 0 => Self::Nop,
             0x798f if mode == 0x0200_0000 && low >> 16 == 0xff00 => Self::Nop,
             0x7919 if mode == 0x2f00 && src == 0 && operand == 0 => Self::ReadSharedWindow(dst),
+            0x79c3 if mode == 0x2f00 && src == 0 && operand == 0 && dst < 64 => {
+                Self::MoveUniformImmediate(dst, super::SHARED_WINDOW_HIGH)
+            }
             0x7805 if mode == 0x8a00 && src == 0 && operand == 0 => Self::ReadClusterSizeMode(dst),
             0x7919 if mode == 0x8800 && src == 0 && operand == 0 => Self::ReadClusterBlock {
                 dst,
@@ -1252,8 +1303,16 @@ impl Instruction {
             0x7202 if mode == 0x1_0f00 && src == 0 && operand < 256 => {
                 Self::MovePair(dst, operand as u8)
             }
+            0x7402 if mode <= 0x00ff_ffff => {
+                let high = (mode << 8) | (operand >> 24);
+                let low = (operand << 8) | u32::from(src);
+                Self::MoveImmediatePair(dst, [low, high])
+            }
             0x7c02 if mode == 0x0800_0f00 && src == 0 && operand < 64 => {
                 Self::MoveFromUniform(dst, operand as u8)
+            }
+            0x7c02 if mode == 0x0801_0f00 && src == 0 && operand < 64 => {
+                Self::MoveUniformToPair(dst, operand as u8)
             }
             0x7424 if mode == 0x078e_00ff && src == ZERO_REGISTER => {
                 Self::MoveImmediate(dst, operand)
@@ -1465,17 +1524,22 @@ impl Instruction {
                     condition: ((mode >> 23) & 15) as u8,
                 }
             }
-            // Rubin IMNMX with discarded predicate outputs and no second result.
-            0x7217 | 0x7c17
+            // IMNMX.64 with discarded predicate outputs and no second result.
+            0x7217 | 0x7817 | 0x7c17
                 if match opcode {
                     0x7c17 => mode & !0x0780_0200 == 0x087f_e400 && operand < 64,
+                    0x7817 => mode & !0x0780_0200 == 0x007f_e400,
                     _ => mode & !0x0780_0200 == 0x007f_e400 && operand < 256,
                 } =>
             {
                 Self::IntegerPairMinMax {
                     dst,
                     left: src,
-                    right: operand as u8,
+                    right: if opcode == 0x7817 {
+                        ScalarOperand::Immediate(operand)
+                    } else {
+                        ScalarOperand::Register(operand as u8)
+                    },
                     selector: ((mode >> 23) & 15) as u8,
                     uniform_right: opcode == 0x7c17,
                     signed: mode & 0x200 != 0,
@@ -1507,14 +1571,23 @@ impl Instruction {
                 Self::PredicatesToRegister(dst, src, operand as u8)
             }
             0x7213 if mode == 0 && src == 0 && operand < 256 => Self::Absolute(dst, operand as u8),
-            0x7221 if mode & !0x0001_0100 == 0 && operand & !0x8000_00ff == 0 => Self::FloatAdd {
-                dst,
-                left: src,
-                right: operand as u8,
-                negate_left: mode & 0x100 != 0,
-                negate_right: operand & 0x8000_0000 != 0,
-                flush_subnormal: mode & 0x10000 != 0,
-            },
+            0x7221 | 0x7421
+                if mode & !0x0001_0100 == 0
+                    && (opcode == 0x7421 || operand & !0x8000_00ff == 0) =>
+            {
+                Self::FloatAdd {
+                    dst,
+                    left: src,
+                    right: if opcode == 0x7421 {
+                        ScalarOperand::Immediate(operand)
+                    } else {
+                        ScalarOperand::Register(operand as u8)
+                    },
+                    negate_left: mode & 0x100 != 0,
+                    negate_right: opcode == 0x7221 && operand & 0x8000_0000 != 0,
+                    flush_subnormal: mode & 0x10000 != 0,
+                }
+            }
             0x7820 if mode == 0x0040_0000 => Self::FloatMultiplyImmediate(dst, src, operand),
             0x7223 | 0x7423 | 0x7823
                 if mode & !0xc1ff == 0 && (opcode != 0x7223 || operand < 256) =>
@@ -1542,7 +1615,10 @@ impl Instruction {
             0x720b | 0x780b
                 if dst == 0
                     && (opcode == 0x780b || operand < 256)
-                    && matches!(mode & !0x000e_0200, 0x03f0_e000 | 0x03f1_c000 | 0x03f1_d000) =>
+                    && matches!(
+                        mode & !0x000e_0200,
+                        0x03f0_d000 | 0x03f0_e000 | 0x03f1_c000 | 0x03f1_d000
+                    ) =>
             {
                 let right = if opcode == 0x780b {
                     ScalarOperand::Immediate(operand)
@@ -1560,6 +1636,21 @@ impl Instruction {
                     },
                     absolute_left: mode & 0x200 != 0,
                     flush_subnormal: mode & 0x10000 != 0,
+                }
+            }
+            // Ordered GT and unordered GE with H0 broadcast, a duplicated
+            // immediate, no incoming predicate and only the first result.
+            0x7434
+                if dst == 0
+                    && operand as u16 == (operand >> 16) as u16
+                    && matches!(mode & !0x000e_0002, 0x03f0_4800 | 0x03f0_e800) =>
+            {
+                Self::HalfCompareImmediate {
+                    left: src,
+                    right: operand as u16,
+                    target: ((mode >> 17) & 7) as usize,
+                    bfloat: mode & 2 != 0,
+                    greater_or_equal_unordered: mode & 0x8000 != 0,
                 }
             }
             0x7302 if dst == 0 && operand < 256 && mode & !7 == 0 => {
@@ -1616,7 +1707,49 @@ impl Instruction {
                 Self::MultiplyHigh(dst, src, right, mode as u8, mode & 0x200 != 0)
             }
             0x7918 if low >> 16 == 0 && mode == 0 => Self::Nop,
+            // NANOSLEEP RZ has no delay to emulate, but can let another warp
+            // make progress before this warp resumes.
+            0x735d
+                if operand == u32::from(ZERO_REGISTER)
+                    && dst == 0
+                    && src == 0
+                    && mode == 0x0380_0000 =>
+            {
+                Self::Yield
+            }
             0x7946 if low >> 16 == 0 && matches!(mode, 0 | 0x0380_0000) => Self::Yield,
+            0x7983 if operand as u8 == 0 && mode & !0xe00 == 0x0010_0000 => {
+                let kind = mode & 0xe00;
+                let (width, signed) = match kind {
+                    0x200 => (1, true),
+                    0x600 => (2, true),
+                    _ => (local_or_shared_width(kind)?, false),
+                };
+                Self::LoadThreadLocal {
+                    dst,
+                    address: src,
+                    offset: (operand as i32) >> 8,
+                    width,
+                    signed,
+                }
+            }
+            0x73aa
+                if dst == ZERO_REGISTER
+                    && operand == 0
+                    && matches!(mode & !0x000e_0000, 0x300 | 0x500) =>
+            {
+                Self::QueryAddressSpace {
+                    address: src,
+                    predicate: ((mode >> 17) & 7) as usize,
+                    shared: mode & 0x400 != 0,
+                }
+            }
+            0x7387 if dst == 0 && mode & !0xe00 == 0x0010_0000 => Self::StoreThreadLocal {
+                src: operand as u8,
+                address: src,
+                offset: (operand as i32) >> 8,
+                width: local_or_shared_width(mode & 0xe00)?,
+            },
             0x7984 if mode & !0x0800_0000 <= 0xc00 && (operand as u8) < 64 => Self::LoadShared {
                 dst,
                 address: src,
@@ -1626,7 +1759,7 @@ impl Instruction {
                     63
                 },
                 offset: (operand as i32) >> 8,
-                width: shared_width(mode & !0x0800_0000)?,
+                width: local_or_shared_width(mode & !0x0800_0000)?,
             },
             0x7988 | 0x7388 if dst == 0 && mode & 0x0800_0000 != 0 && (mode as u8) < 64 => {
                 Self::StoreShared {
@@ -1634,7 +1767,7 @@ impl Instruction {
                     address: src,
                     uniform: mode as u8,
                     offset: (operand as i32) >> 8,
-                    width: shared_width(mode & !0x0800_00ff)?,
+                    width: local_or_shared_width(mode & !0x0800_00ff)?,
                 }
             }
             0x7388 if dst == 0 => Self::StoreShared {
@@ -1642,7 +1775,7 @@ impl Instruction {
                 address: src,
                 uniform: 63,
                 offset: (operand as i32) >> 8,
-                width: shared_width(mode)?,
+                width: local_or_shared_width(mode)?,
             },
             0x794d if low >> 16 == 0 && mode == 0x0380_0000 => Self::Exit,
             _ => {
@@ -1669,13 +1802,13 @@ fn branch_offset(dst: u8, operand: u32, mode: u32) -> isize {
     ((delta << 10) >> 10) as isize
 }
 
-fn shared_width(mode: u32) -> io::Result<usize> {
+fn local_or_shared_width(mode: u32) -> io::Result<usize> {
     match mode {
         0 => Ok(1),
         0x400 => Ok(2),
         0x800 => Ok(4),
         0xa00 => Ok(8),
         0xc00 => Ok(16),
-        _ => Err(invalid("Unsupported CTA shared memory access width")),
+        _ => Err(invalid("Unsupported local or shared memory access width")),
     }
 }

@@ -50,6 +50,9 @@ fn rubin_pair_operations_compare_and_select_full_width_values() {
         (0xffff_ffed_1416_7835, 0x078e_0200), // R22:R23 = R20:R21 - 19.
         (0x0000_0006_0418_7217, 0x03ff_e600), // R24:R25 = min(R4:R5, R6:R7).
         (0x0000_0006_041a_7217, 0x07ff_e600), // R26:R27 = max(R4:R5, R6:R7).
+        (0xffff_ffed_041c_7817, 0x03ff_e600), // R28:R29 = min(R4:R5, -19).
+        (0xffff_ffff_041e_7817, 0x07ff_e400), // R30:R31 = max(R4:R5, 0xffffffff), unsigned.
+        (0x67de_adbe_ef08_7402, 0x0001_2345), // MOV.64 R8, 0x01234567deadbeef.
         EXIT,
     ];
     let inputs = [(-3i64, 42i64), (i64::MIN, i64::MAX)];
@@ -71,6 +74,12 @@ fn rubin_pair_operations_compare_and_select_full_width_values() {
         );
         assert_eq!(lane.registers[24..26], words(left.min(right) as u64));
         assert_eq!(lane.registers[26..28], words(left.max(right) as u64));
+        assert_eq!(lane.registers[28..30], words(left.min(-19) as u64));
+        assert_eq!(
+            lane.registers[30..32],
+            words((left as u64).max(u32::MAX.into()))
+        );
+        assert_eq!(lane.registers[8..10], words(0x0123_4567_dead_beef));
     }
 }
 
