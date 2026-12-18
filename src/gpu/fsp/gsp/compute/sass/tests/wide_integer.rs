@@ -7,6 +7,19 @@ fn words(value: u64) -> [u32; 2] {
 }
 
 #[test]
+fn uniform_move_64_from_urz_clears_both_destination_words() {
+    let code = [
+        (0x0000_00ff_0026_7c82, 0x000f_ce00_0801_0000), // UMOV.64 UR38, URZ.
+        EXIT,
+    ];
+    let grid = execute(&code, 1, |grid| {
+        grid.ctas[0].lanes[0].uniform[37..41].copy_from_slice(&[1, 2, 3, 4]);
+    });
+
+    assert_eq!(grid.ctas[0].lanes[0].uniform[37..41], [1, 0, 0, 4]);
+}
+
+#[test]
 fn integer_adds_respect_operand_width_and_propagate_carry() {
     let code = [
         (0x0000_0004_0208_7c25, 0x0f8e_0004), // R8:R9 = R2 * UR4 + R4:R5.
@@ -80,6 +93,26 @@ fn rubin_pair_operations_compare_and_select_full_width_values() {
             words((left as u64).max(u32::MAX.into()))
         );
         assert_eq!(lane.registers[8..10], words(0x0123_4567_dead_beef));
+    }
+}
+
+#[test]
+fn blackwell_uniform_minimum_preserves_both_words_in_place() {
+    let code = [
+        // Stock CUDA initialization compares two unsigned uniform register pairs.
+        (0x0000_000c_0404_7285, 0x004f_cc00_0bff_e400),
+        EXIT,
+    ];
+    let inputs = [(0x2_0000_0000, 0x1_ffff_ffff), (0x1_0000_0000, u64::MAX)];
+    let grid = execute(&code, inputs.len() as u32, |grid| {
+        for (lane, &(left, right)) in grid.ctas[0].lanes.iter_mut().zip(&inputs) {
+            lane.uniform[4..6].copy_from_slice(&words(left));
+            lane.uniform[12..14].copy_from_slice(&words(right));
+        }
+    });
+    for (lane, (left, right)) in grid.ctas[0].lanes.iter().zip(inputs) {
+        assert_eq!(lane.uniform[4..6], words(left.min(right)));
+        assert_eq!(lane.uniform[12..14], words(right));
     }
 }
 

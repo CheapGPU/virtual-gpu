@@ -10,6 +10,8 @@ use rustc_apfloat::{
     Float, FloatConvert,
 };
 
+use crate::atomic_memory::SystemAtomic;
+
 use super::super::{gpu_time_ns, invalid};
 use super::Memory;
 
@@ -20,7 +22,9 @@ mod tensor;
 
 use cluster::{local_shared_range, MAX_CTAS_PER_CLUSTER, SHARED_WINDOW_HIGH};
 use cta::{Cta, Dispatch, WARP_THREADS};
-use instruction::{Decoded, FloatComparison, Instruction, OperandSource, ScalarOperand};
+use instruction::{
+    Decoded, FloatComparison, Instruction, OperandSource, ScalarOperand, SystemAtomicOperands,
+};
 
 const INSTRUCTION_BYTES: u64 = 16;
 const MAX_CTA_THREADS: u32 = 1024;
@@ -173,7 +177,9 @@ impl Grid {
                 || self.dispatch.is_some_and(|(_, decoded)| {
                     matches!(
                         decoded.instruction,
-                        Instruction::ReduceAdd64 { .. } | Instruction::CompareExchange32 { .. }
+                        Instruction::ReduceAdd64 { .. }
+                            | Instruction::CompareExchange32 { .. }
+                            | Instruction::SystemAtomic { .. }
                     )
                 })
             {
@@ -282,7 +288,9 @@ impl Grid {
             };
             let atomic = matches!(
                 decoded.instruction,
-                Instruction::ReduceAdd64 { .. } | Instruction::CompareExchange32 { .. }
+                Instruction::ReduceAdd64 { .. }
+                    | Instruction::CompareExchange32 { .. }
+                    | Instruction::SystemAtomic { .. }
             );
             if atomic
                 && !self.writes.page_slots.is_empty()
@@ -2082,19 +2090,25 @@ impl Lane {
                 right,
                 selector,
                 uniform_right,
+                uniform_destination,
                 signed,
             } => {
-                let left = pair(registers, left)?;
                 let right =
                     right.wide_value(if uniform_right { uniform } else { registers }, signed)?;
+                let (destination, predicate_bank) = if uniform_destination {
+                    (&mut uniform[..], &*uniform_predicates)
+                } else {
+                    (&mut registers[..], &*predicates)
+                };
+                let left = pair(destination, left)?;
                 let left_is_less = if signed {
                     (left as i64) < (right as i64)
                 } else {
                     left < right
                 };
-                let select_minimum = predicate_value(predicates, selector);
+                let select_minimum = predicate_value(predicate_bank, selector);
                 set_pair(
-                    registers,
+                    destination,
                     dst,
                     if left_is_less == select_minimum {
                         left
@@ -2691,6 +2705,57 @@ impl Lane {
                 };
                 registers[usize::from(dst)] = previous;
             }
+            Instruction::SystemAtomic {
+                dst,
+                predicate,
+                address,
+                descriptor,
+                offset,
+                operands,
+            } => {
+                let operation = match operands {
+                    SystemAtomicOperands::CompareExchange32(compare, value) => {
+                        SystemAtomic::CompareExchange32 {
+                            compare: registers[usize::from(compare)],
+                            value: registers[usize::from(value)],
+                        }
+                    }
+                    SystemAtomicOperands::CompareExchange64(compare, value) => {
+                        SystemAtomic::CompareExchange64 {
+                            compare: pair(registers, compare)?,
+                            value: pair(registers, value)?,
+                        }
+                    }
+                    SystemAtomicOperands::Exchange64(value) => {
+                        SystemAtomic::Exchange64(pair(registers, value)?)
+                    }
+                };
+                let width = operation.width();
+                if dst != ZERO_REGISTER && !valid_load_destination(dst, width) {
+                    return Err(invalid("Invalid atomic destination registers"));
+                }
+                let address =
+                    global_address(registers, uniform, address, descriptor, offset, width)?;
+                let previous = if (address >> 32) as u32 == SHARED_WINDOW_HIGH {
+                    let range =
+                        local_shared_range(address as u32, 0, 0, width, inputs.cluster_rank)?;
+                    let bytes = shared
+                        .get_mut(range)
+                        .ok_or_else(|| invalid("CTA atomic exceeds shared allocation"))?;
+                    operation.execute_shared(bytes)
+                } else {
+                    inputs.memory.system_atomic(address, operation)?
+                };
+                if dst != ZERO_REGISTER {
+                    if width == 8 {
+                        set_pair(registers, dst, previous)?;
+                    } else {
+                        registers[usize::from(dst)] = previous as u32;
+                    }
+                }
+                // The predicate reports execution of the atomic path, including CAS mismatch.
+                predicates[predicate] = true;
+            }
         }
         registers[usize::from(ZERO_REGISTER)] = 0;
         uniform[UNIFORM_ZERO_REGISTER] = 0;
@@ -2705,6 +2770,7 @@ mod tests {
     mod control_flow;
     mod integer_logic;
     mod shared_memory;
+    mod system_atomics;
     mod thread_local_memory;
 
     use std::fs::File;
