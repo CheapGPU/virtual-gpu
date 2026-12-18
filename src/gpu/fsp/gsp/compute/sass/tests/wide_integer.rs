@@ -26,6 +26,7 @@ fn integer_adds_respect_operand_width_and_propagate_carry() {
         (0x0000_0006_080a_7c35, 0x0f8e_0200), // R10:R11 = R8:R9 + UR6:UR7.
         (0x0000_0006_080c_7c35, 0x0f8e_0000), // R12 = R8 + UR6.
         (0x0000_000a_080e_7235, 0x078e_0200), // R14:R15 = R8:R9 + R10:R11.
+        (0x0000_0006_0810_7c35, 0x0f8e_0300), // R16:R17 = UR6:UR7 - R8:R9.
         EXIT,
     ];
     let inputs = [
@@ -50,6 +51,10 @@ fn integer_adds_respect_operand_width_and_propagate_carry() {
         assert_eq!(lane.registers[10..12], words(sum));
         assert_eq!(lane.registers[12..14], [sum as u32, 0xa5a5_a5a5]);
         assert_eq!(lane.registers[14..16], words(multiplied.wrapping_add(sum)));
+        assert_eq!(
+            lane.registers[16..18],
+            words(offset.wrapping_sub(multiplied))
+        );
     }
 }
 

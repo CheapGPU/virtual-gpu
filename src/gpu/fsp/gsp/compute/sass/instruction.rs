@@ -98,7 +98,7 @@ pub(super) enum Instruction {
     AddUniformPair {
         dst: u8,
         left: u8,
-        right: u8,
+        right: ScalarOperand,
         negate_left: bool,
     },
     ShiftLeftHigh {
@@ -296,6 +296,7 @@ pub(super) enum Instruction {
     ReadClusterSizeMode(u8),
     ReadSharedWindow(u8),
     MoveUniformImmediate(u8, u32),
+    MoveUniformPredicates(u8, u8),
     ShiftLeft(u8, u8, u8),
     UniformAddressAdd(u8, u8, u8, u32),
     Logic {
@@ -601,6 +602,22 @@ impl Instruction {
                 predicate: ((mode >> 17) & 7) as usize,
                 mode: ShuffleMode::Index,
             },
+            0x7389 if mode & !0x000e_00ff == 0 && operand < 256 => Self::Shuffle {
+                dst,
+                src,
+                lane: ScalarOperand::Register(operand as u8),
+                clamp: ScalarOperand::Register(mode as u8),
+                predicate: ((mode >> 17) & 7) as usize,
+                mode: ShuffleMode::Index,
+            },
+            0x7589 if mode & !0x000e_0000 == 0 && operand < (1 << 21) => Self::Shuffle {
+                dst,
+                src,
+                lane: ScalarOperand::Register(operand as u8),
+                clamp: ScalarOperand::Immediate(operand >> 8),
+                predicate: ((mode >> 17) & 7) as usize,
+                mode: ShuffleMode::Index,
+            },
             0x79c3
                 if (0x2500..=0x2700).contains(&mode)
                     && mode & 0xff == 0
@@ -805,20 +822,31 @@ impl Instruction {
                     negate_right: opcode == 0x7235 && operand & 0x8000_0000 != 0,
                 }
             }
-            0x7c35 if mode == 0x0f8e_0200 && operand & !0x8000_003f == 0 => Self::AddWide {
-                dst,
-                left: src,
-                right: ScalarOperand::Register(operand as u8),
-                uniform_right: true,
-                negate_left: false,
-                negate_right: operand & 0x8000_0000 != 0,
-            },
-            0x7297 if mode & !0x100 == 0x0fff_e0ff && dst < 64 && src < 64 && operand < 64 => {
+            0x7c35 if mode & !0x100 == 0x0f8e_0200 && operand & !0x8000_003f == 0 => {
+                Self::AddWide {
+                    dst,
+                    left: src,
+                    right: ScalarOperand::Register(operand as u8),
+                    uniform_right: true,
+                    negate_left: mode & 0x100 != 0,
+                    negate_right: operand & 0x8000_0000 != 0,
+                }
+            }
+            0x7297 | 0x7897
+                if mode & !0x100 == 0x0fff_e0ff
+                    && dst < 64
+                    && src < 64
+                    && (opcode == 0x7897 || operand < 64) =>
+            {
                 // UIADD3.64 with URZ as the third source and both carry outputs discarded.
                 Self::AddUniformPair {
                     dst,
                     left: src,
-                    right: operand as u8,
+                    right: if opcode == 0x7897 {
+                        ScalarOperand::Immediate(operand)
+                    } else {
+                        ScalarOperand::Register(operand as u8)
+                    },
                     negate_left: mode & 0x100 != 0,
                 }
             }
@@ -883,19 +911,6 @@ impl Instruction {
                     destination: ((mode >> 17) & 7) as usize,
                     uniform: true,
                     greater_or_equal: true,
-                }
-            }
-            0x7c0c
-                if matches!(mode & !0x000e_0000, 0x0bf1_1070 | 0x0bf1_6070)
-                    && dst == 0
-                    && operand < 64 =>
-            {
-                Self::CompareWideUnsigned {
-                    left: src,
-                    right: ScalarOperand::Register(operand as u8),
-                    destination: ((mode >> 17) & 7) as usize,
-                    uniform: false,
-                    greater_or_equal: mode & 0x4000 != 0,
                 }
             }
             0x7980 if mode == 0x0010_0900 && operand == 0 => {
@@ -1263,6 +1278,10 @@ impl Instruction {
                 Self::ReadClusterBlock { dst, uniform: true }
             }
             0x7882 if mode == 0 && src == 0 && dst < 64 => Self::MoveUniformImmediate(dst, operand),
+            0x7883 if mode == 0x0800_0000 && src == ZERO_REGISTER && dst < 64 && operand < 0x80 => {
+                // UP2UR replaces the selected bits of the zero register with predicate bits.
+                Self::MoveUniformPredicates(dst, operand as u8)
+            }
             0x7819 if mode == 0x6ff && operand < 32 => Self::ShiftLeft(dst, src, operand as u8),
             0x7291
                 if matches!(mode & !(31 << 11), 0x0f8e_003f | 0x0f8e_00ff)
@@ -1315,7 +1334,7 @@ impl Instruction {
                     && (mode >> 20) & 7 == 7
                     && (mode >> 10) & 3 != 3
                     && mode & !0x07ff_7ff0 == if opcode == 0x7c0c { 0x0800_0000 } else { 0 }
-                    && (mode & 0x1_0000 == 0 || (opcode != 0x7c0c && mode & 0x100 == 0)) =>
+                    && (mode & 0x1_0000 == 0 || mode & 0x100 == 0) =>
             {
                 Self::Compare {
                     left: src,
@@ -1337,8 +1356,14 @@ impl Instruction {
             }
             0x728c | 0x788c
                 if (mode & !0x000e_0200 == 0x0bf0_5070
+                    || (opcode == 0x728c
+                        && (mode & !0x000e_0000 == 0x0bf1_4070
+                            || mode & !0x078e_0000 == 0x0871_3470))
                     || (opcode == 0x788c
-                        && matches!(mode & !0x000e_0000, 0x0bf0_2070 | 0x0bf0_6270)))
+                        && matches!(
+                            mode & !0x000e_0000,
+                            0x0bf0_2070 | 0x0bf0_6270 | 0x0bf1_5070
+                        )))
                     && dst == 0
                     && (src < 64 || src == ZERO_REGISTER)
                     && (opcode == 0x788c
@@ -1360,10 +1385,10 @@ impl Instruction {
                     signed: mode & 0x200 != 0,
                     uniform: true,
                     source,
-                    combine: 0,
-                    input: TRUE_PREDICATE as u8,
+                    combine: (mode >> 10) & 3,
+                    input: ((mode >> 23) & 15) as u8,
                     extended: None,
-                    wide: false,
+                    wide: mode & 0x1_0000 != 0,
                 }
             }
             0x7802 if mode == 0xf00 && src == 0 => Self::MoveImmediate(dst, operand),
