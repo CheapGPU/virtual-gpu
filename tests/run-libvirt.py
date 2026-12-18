@@ -261,7 +261,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         shutil.copy2(cccl_suite, work / suite)
         shutil.copy2(ROOT / "scripts" / installer, work / installer)
         seed_files += (suite, installer)
-        driver_and_cuda += ("cccl-guest.sh",)
+        driver_and_cuda += ("cccl-guest.sh", "cccl-results.py")
         if fabric and not cuda_compatibility_suite:
             driver_and_cuda += ("cuda-compatibility-guest.py", "cuda_compatibility_cases.py")
         test_arguments.append(suite)

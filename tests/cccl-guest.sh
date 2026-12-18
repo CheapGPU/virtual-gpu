@@ -40,6 +40,7 @@ run_suite() {
     printf 'CCCL_SUITE_START %s sm=%s\n' "$1" "$architecture"
     ctest_status=0
     lit_status=0
+    verification_status=0
     report=$(mktemp -d)
     # On GB202 the vendor's scan-by-key workload can hang after a launch
     # failure. Give CTest and lit the same per-case bound as the reproducer.
@@ -52,45 +53,11 @@ run_suite() {
 
     # CTest ignores names missing from --tests-from-file. Reconcile its native
     # result with the requested list before accepting the run.
-    python3 - "$root/ctest-tests.txt" "$report/ctest.xml" "$root/lit-tests.txt" "$report/lit.json" <<'PY' || return
-from collections import Counter
-import json
-from pathlib import Path
-import sys
-from xml.etree import ElementTree
-
-roster, ctest, lit_roster, lit = map(Path, sys.argv[1:])
-expected = Counter(roster.read_text().splitlines())
-actual = Counter()
-for test in ElementTree.parse(ctest).getroot().iter("testcase"):
-    name = test.attrib["name"]
-    actual[name] += 1
-    if name in expected:
-        outcome = test.attrib.get("status", "missing")
-        failure = test.find("failure")
-        if failure is not None and failure.get("message") == "Timeout":
-            outcome = "timeout"
-        elif failure is not None and "cudaErrorNoDevice" in (test.findtext("system-out") or ""):
-            outcome = "no-device"
-        print(f"CCCL_CTEST_CASE\t{name}\t{outcome}")
-missing = expected - actual
-if not expected or missing:
-    sys.exit(f"Missing expected CCCL CTest results: {dict(missing)}")
-results = [test for test in json.loads(lit.read_text())["tests"] if test["code"] != "EXCLUDED"]
-expected_lit = Counter(lit_roster.read_text().splitlines())
-actual_lit = Counter(test["name"] for test in results)
-if not expected_lit or expected_lit != actual_lit:
-    sys.exit(f"Incomplete libcu++ lit results: missing {dict(expected_lit - actual_lit)}, "
-             f"unexpected {dict(actual_lit - expected_lit)}")
-for test in results:
-    outcome = test["code"]
-    if outcome == "FAIL" and "cudaErrorNoDevice" in test["output"]:
-        outcome = "NO_DEVICE"
-    print(f"CCCL_LIT_CASE\t{test['name']}\t{outcome}")
-PY
-    printf 'CCCL_SUITE_RESULT %s ctest=%s lit=%s\n' "$1" "$ctest_status" "$lit_status"
+    python3 /root/cccl-results.py "$root/ctest-tests.txt" "$report/ctest.xml" "$root/lit-tests.txt" "$report/lit.json" || verification_status=$?
+    printf 'CCCL_SUITE_RESULT %s ctest=%s lit=%s verification=%s\n' \
+        "$1" "$ctest_status" "$lit_status" "$verification_status"
     rm -r "$report"
-    test "$ctest_status" -eq 0 && test "$lit_status" -eq 0
+    test "$ctest_status" -eq 0 && test "$lit_status" -eq 0 && test "$verification_status" -eq 0
 }
 
 if [ "$1" != fabric ]; then

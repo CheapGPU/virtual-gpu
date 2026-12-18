@@ -36,6 +36,30 @@ def mig_evidence(branch, max_width=2):
     }
 
 
+class TestCcclResults(unittest.TestCase):
+    def test_runfail_needs_a_visible_device_even_when_lit_passes(self):
+        name = "libcu++ :: cuda/managed_accessor.1.runfail.cpp"
+        with tempfile.TemporaryDirectory() as tmp:
+            work = pathlib.Path(tmp)
+            ctest_roster = work / "ctest-tests.txt"
+            ctest_roster.write_text("cub.test.block.scan_api\n")
+            ctest = work / "ctest.xml"
+            ctest.write_text('<testsuite><testcase name="cub.test.block.scan_api" status="run"/></testsuite>')
+            lit_roster = work / "lit-tests.txt"
+            lit_roster.write_text(f"{name}\n")
+            lit = work / "lit.json"
+            command = [sys.executable, ROOT / "tests/cccl-results.py", ctest_roster, ctest, lit_roster, lit]
+            for output, expected_status, expected_result in (
+                ("Exited after the expected device assertion", 0, "PASS"),
+                ("CUDA ERROR: cudaErrorNoDevice: no CUDA-capable device is detected", 1, "NO_DEVICE"),
+            ):
+                with self.subTest(result=expected_result):
+                    lit.write_text(json.dumps({"tests": [{"name": name, "code": "PASS", "output": output}]}))
+                    result = subprocess.run(command, check=False, text=True, capture_output=True)
+                    self.assertEqual(result.returncode, expected_status, result.stderr)
+                    self.assertIn(f"CCCL_LIT_CASE\t{name}\t{expected_result}", result.stdout)
+
+
 class TestQemuTimeout(unittest.TestCase):
     def test_hosted_budget_applies_only_to_the_direct_driver_guest(self):
         cases = (
