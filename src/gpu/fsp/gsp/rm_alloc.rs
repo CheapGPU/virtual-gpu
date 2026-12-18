@@ -1122,7 +1122,11 @@ impl RootClient {
         Ok(())
     }
 
-    pub(super) fn clear_sm_errors(&self, debugger: u32, target_channel: u32) -> Result<(), u32> {
+    pub(super) fn check_sm_debugger_channel(
+        &self,
+        debugger: u32,
+        target_channel: u32,
+    ) -> Result<(), u32> {
         let channel = self
             .device
             .iter()
@@ -1137,8 +1141,6 @@ impl RootClient {
             return Err(NV_ERR_INVALID_OBJECT_HANDLE);
         }
 
-        // A failed launch is recorded in the channel notifier. The software SMs
-        // have no latched state to clear before CUDA can dispose of the channel.
         Ok(())
     }
 
@@ -3264,6 +3266,7 @@ mod tests {
 
     #[test]
     fn compute_debugger_and_events_follow_the_owned_compute_object() {
+        use super::super::{rm_control, PciIdentity, NV_ERR_NOT_SUPPORTED};
         use rustix::fs::{memfd_create, MemfdFlags};
         use vfio_user::DmaMapFlags;
 
@@ -3328,11 +3331,37 @@ mod tests {
         put_word(&mut debugger, 4, 1);
         root = allocate_debugger(&header, Some(root), &debugger).unwrap();
         root.set_debug_exception_mask(5, 0x3a).unwrap();
-        assert_eq!(root.clear_sm_errors(5, 3), Ok(()));
+        assert_eq!(root.check_sm_debugger_channel(5, 3), Ok(()));
         assert_eq!(
-            root.clear_sm_errors(5, 4),
+            root.check_sm_debugger_channel(5, 4),
             Err(NV_ERR_INVALID_OBJECT_HANDLE)
         );
+        let mut client = Some(root.clone());
+        let size = 4824;
+        let mut request = Rpc {
+            data: vec![0; 2 * PAGE],
+            length: 72 + size,
+        };
+        put_word(&mut request.data, 60, 76);
+        put_word(&mut request.data, 80, root.handle);
+        put_word(&mut request.data, 84, 5);
+        put_word(&mut request.data, 88, 0x83de_030c);
+        put_word(&mut request.data, 96, size as u32);
+        for (channel, expected) in [(3, NV_ERR_NOT_SUPPORTED), (4, NV_ERR_INVALID_OBJECT_HANDLE)] {
+            put_word(&mut request.data, 120, channel);
+            let (reply, status) = rm_control::reply(
+                &request,
+                PciIdentity::GB202,
+                [0; 3],
+                &dma,
+                &mut client,
+                &mut rm_control::State::with_wire_layout(Model::RTX_5090, true),
+                19,
+            )
+            .unwrap();
+            assert_eq!(status, expected);
+            assert_eq!(word(&reply, 92), expected);
+        }
         assert_eq!(
             root.set_debug_exception_mask(5, 1 << 16),
             Err(NV_ERR_INVALID_ARGUMENT)
