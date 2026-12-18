@@ -3,17 +3,20 @@
 
 import argparse
 import contextlib
+import hashlib
 import json
 import math
 import os
 import pathlib
 import re
+import runpy
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from math import prod
@@ -32,6 +35,11 @@ from cuda_peer_cases import PEER_COPY_LENGTHS, gpu_pci_address, peer_pairs
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 UBUNTU_ARCHIVE = "https://azure.archive.ubuntu.com/ubuntu"
+NESTED_KVM_URL = (
+    "https://raw.githubusercontent.com/CheapGPU/github-actions/"
+    "242546a3da205da4e1fc49a16f7223a38e4e6d8d/actions/nested-kvm/nested_kvm.py"
+)
+NESTED_KVM_SHA256 = "3a42e4d635969263f1a66ce4519ed7781d21400d94d96d5238b292bcda27a92a"
 # The outer VM installs libvirt and checks the PCI fixtures before booting CUDA.
 NESTED_CUDA_SETUP_SECONDS = 300
 FABRIC_COMPATIBILITY_SHARD_SIZE = 2
@@ -90,7 +98,7 @@ def prepare_seed(work, script, arguments, extra_files=(), seed_files=(), *,
             "conf": 'Acquire::ForceIPv4 "true";\n',
         },
         "write_files": [
-            {"path": f"/root/{file}", "content": (ROOT / "tests" / file).read_text()}
+            {"path": f"/root/{pathlib.Path(file).name}", "content": (ROOT / "tests" / file).read_text()}
             for file in (script, *extra_files)
         ],
         "runcmd": [
@@ -124,6 +132,18 @@ def prepare_disks(work, image, script, arguments, extra_files=(), seed_files=(),
     )
     prepare_seed(work, script, arguments, extra_files, seed_files,
                  driver_branch=driver_branch, guest_env=guest_env)
+
+
+def prepare_nested_kvm(work):
+    script = work / "nested_kvm.py"
+    with urllib.request.urlopen(NESTED_KVM_URL, timeout=30) as response:
+        content = response.read(65536)
+    if hashlib.sha256(content).hexdigest() != NESTED_KVM_SHA256:
+        raise RuntimeError("The shared nested KVM profile does not match its pinned SHA256")
+    script.write_bytes(content)
+    profile = runpy.run_path(str(script))
+    profile["report_cpu"]("runner", profile["OUTER_VCPUS"])
+    return script, profile["OUTER_VCPUS"], profile["INNER_VCPUS"]
 
 
 def qemu_timeout_seconds(*, driver, nested_cuda, extended_nccl, compatibility_suites, verify_fabric_gpus=False):
@@ -274,6 +294,11 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         compatibility_suites=compatibility_suites,
         verify_fabric_gpus=fabric is not None,
     )
+    cpus = "4" if fabric else "2"
+    if not driver:
+        kvm_script, outer_vcpus, inner_vcpus = prepare_nested_kvm(work)
+        cpus = str(outer_vcpus)
+        kvm_env = (f"VIRTUAL_GPU_INNER_VCPUS={inner_vcpus}",)
     if fabric is not None:
         extra_files = (*driver_and_cuda, "nccl-packages.sh", "nvidia-nccl-guest.py", "install-nvlsm-guest.sh")
         nccl_seconds = 1200 if extended_nccl else 600
@@ -303,9 +328,10 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
                      result_marker="GPU_NESTED_CUDA_RESULT", driver_branch=driver_branch)
         inner_timeout = timeout_seconds - NESTED_CUDA_SETUP_SECONDS
         prepare_disks(work, image, "libvirt-guest.sh", [*identity, model, str(inner_timeout)],
-                      seed_files=("inner-seed.iso",))
+                      (kvm_script,), seed_files=("inner-seed.iso",), guest_env=kvm_env)
     else:
-        prepare_disks(work, image, "libvirt-guest.sh", [*identity, model])
+        prepare_disks(work, image, "libvirt-guest.sh", [*identity, model],
+                      (kvm_script,), guest_env=kvm_env)
 
     # Each GPU in a fabric guest boots a separate GSP instance.
     memory = fabric.memory if fabric else "2048M"
@@ -313,7 +339,6 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         # A 3-GiB outer guest OOM-killed the 2-GiB inner QEMU before driver load (#274).
         # Reserve 4 GiB for the pinned inner RAM plus the supplier kernel and libvirt.
         memory = "4096M"
-    cpus = "4" if fabric else "2"
     # Use wider Linux memset stores when the fabric guest fills GPU page tables
     # through trapped BAR writes. AMD Linux also derives FSRS from FSRM.
     cpu = "host,fsrm=off,fsrs=off" if fabric else "host"

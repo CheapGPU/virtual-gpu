@@ -12,6 +12,10 @@ scratch=/var/lib/libvirt/images/virtual-gpu
 positive_logs=$scratch/guest.log
 guest_domain=virtual-gpu-inner
 devices=/sys/bus/pci/devices
+inner_vcpus=$VIRTUAL_GPU_INNER_VCPUS
+profile=/root/nested_kvm.py
+
+python3 "$profile" cpu outer "$inner_vcpus"
 
 if [ ! -c /dev/kvm ]; then
     if grep -qw vmx /proc/cpuinfo; then
@@ -140,7 +144,7 @@ write_domain() {
         boot="
     <kernel>$scratch/vmlinuz</kernel>
     <initrd>$scratch/initrd</initrd>
-    <cmdline>console=ttyS0 quiet panic=1</cmdline>"
+    <cmdline>console=ttyS0 earlycon=uart8250,io,0x3f8 panic=1</cmdline>"
         storage=
         serial="<serial type='file'><source path='$positive_logs'/><target port='0'/></serial>"
     fi
@@ -148,7 +152,7 @@ write_domain() {
 <domain type='kvm'>
   <name>$guest_domain</name>
   <memory unit='MiB'>$memory</memory>
-  <vcpu>1</vcpu>
+  <vcpu>$inner_vcpus</vcpu>
   <!-- The Ubuntu 26.04 CUDA samples require x86-64-v3 CPU features. -->
   <cpu mode='host-passthrough'/>
   <os>
@@ -176,6 +180,11 @@ node_name() {
     printf 'pci_%s\n' "$(basename "$1" | tr ':.' '__')"
 }
 
+resume_verified_domain() {
+    python3 "$profile" domain "$guest_domain" "$inner_vcpus" &&
+        virsh resume "$guest_domain"
+}
+
 wait_for_shutdown() {
     elapsed=0
     scenario=${2:-pci}
@@ -194,7 +203,8 @@ wait_for_shutdown() {
             if [ "$scenario" = cuda ]; then
                 echo 'VFIO_NESTED_CUDA_STATE=timed out'
             else
-                cat "$positive_logs" >&2 || true
+                virsh domstats --state --vcpu "$guest_domain" >&2 || true
+                tail -c 32768 "$positive_logs" >&2 || true
             fi
             virsh destroy "$guest_domain" || true
             return 1
@@ -222,16 +232,20 @@ for cycle in 1 2; do
     rm -f "$positive_logs"
     virsh nodedev-detach "$node"
     test "$(basename "$(readlink "$isolated/driver")")" = vfio-pci
-    virsh create "$scratch/domain.xml"
-    wait_for_shutdown 90
-    if ! grep -F "VFIO_TEST_CARD_GUEST_FOUND $vendor:$device class=$class" "$positive_logs" ||
+    pci_status=0
+    if ! virsh create "$scratch/domain.xml" --paused ||
+        ! resume_verified_domain || ! wait_for_shutdown 90; then
+        virsh destroy "$guest_domain" || true
+        pci_status=1
+    elif ! grep -F "VFIO_TEST_CARD_GUEST_FOUND $vendor:$device class=$class" "$positive_logs" ||
         ! grep -E '^VFIO_TEST_CARD_GUEST_IRQ irq=[1-9][0-9]*' "$positive_logs" ||
         { [ "$model" = gb202 ] && ! grep -F 'VFIO_TEST_CARD_GUEST_GB202_BARS' "$positive_logs"; }; then
-        cat "$positive_logs"
-        exit 1
+        tail -c 32768 "$positive_logs"
+        pci_status=1
     fi
     virsh nodedev-reattach "$node"
     test "$(readlink "$isolated/driver" || true)" = "$original_driver"
+    test "$pci_status" -eq 0
     printf 'VFIO_TEST_CARD_RELEASED cycle=%s\n' "$cycle"
 done
 
@@ -271,11 +285,12 @@ if [ "$model" != pci ]; then
     # the shutdown reason after the inner QEMU exits.
     virsh define "$scratch/domain.xml"
     cuda_status=0
-    if virsh start "$guest_domain"; then
+    if virsh start "$guest_domain" --paused && resume_verified_domain; then
         echo 'VFIO_NESTED_CUDA_STARTED'
         wait_for_shutdown "$nested_cuda_timeout" cuda || cuda_status=$?
     else
         echo 'VFIO_NESTED_CUDA_STATE=start failed'
+        virsh destroy "$guest_domain" || true
         cuda_status=1
     fi
     virsh undefine "$guest_domain"
