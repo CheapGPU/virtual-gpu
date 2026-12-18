@@ -3,6 +3,7 @@
 
 import argparse
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -34,6 +35,11 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 UBUNTU_ARCHIVE = "https://azure.archive.ubuntu.com/ubuntu"
 # The outer VM installs libvirt and checks the PCI fixtures before booting CUDA.
 NESTED_CUDA_SETUP_SECONDS = 300
+BOOT_FAILURE_DETECTOR_URL = (
+    "https://raw.githubusercontent.com/CheapGPU/github-actions/067c32ea1d740252c33f22a335606aeec01d39e4/"
+    "actions/capture-vm-console/systemd_boot_failure.py"
+)
+BOOT_FAILURE_DETECTOR_SHA256 = "6fa1390c0cade62055dcc97eb673600873a67de7576cfefb874549f5a0c5c9ab"
 FABRIC_COMPATIBILITY_SHARD_SIZE = 2
 FABRIC_COMPATIBILITY_SHARDS = 4
 CUDA_VECTOR_ADD_READY = re.compile(r"\bCUDA_[A-Za-z0-9_]+_VECTOR_ADD_READY$", re.MULTILINE)
@@ -298,12 +304,22 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         prepare_disks(work, image, "nvidia-driver-guest.sh", [model, *test_arguments],
                       driver_and_cuda, seed_files, driver_branch=driver_branch, guest_env=guest_env)
     elif nested_cuda:
+        detector = work / "systemd_boot_failure.py"
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            shutil.copyfile(os.environ["VM_BOOT_FAILURE_DETECTOR"], detector)
+        else:
+            # A standalone download timed out once. Bound each attempt and allow
+            # one retry so setup can recover without exhausting the VM deadline.
+            subprocess.run(["curl", "--proto", "=https", "-fsSL", "--max-time", "30", "--retry", "1",
+                            "-o", detector, BOOT_FAILURE_DETECTOR_URL], check=True)
+        if hashlib.sha256(detector.read_bytes()).hexdigest() != BOOT_FAILURE_DETECTOR_SHA256:
+            raise RuntimeError("VM boot failure detector checksum mismatch")
         prepare_seed(work, "nvidia-driver-guest.sh", [model, *test_arguments],
                      driver_and_cuda, seed_files, name="inner-seed.iso",
                      result_marker="GPU_NESTED_CUDA_RESULT", driver_branch=driver_branch)
         inner_timeout = timeout_seconds - NESTED_CUDA_SETUP_SECONDS
         prepare_disks(work, image, "libvirt-guest.sh", [*identity, model, str(inner_timeout)],
-                      seed_files=("inner-seed.iso",))
+                      seed_files=("inner-seed.iso", detector.name))
     else:
         prepare_disks(work, image, "libvirt-guest.sh", [*identity, model])
 
@@ -671,7 +687,8 @@ def report_failure(console, args, error, *, inner_console=None):
                     continue
             elif nested_cuda:
                 if state := re.fullmatch(
-                    r"VFIO_NESTED_CUDA_STATE=(shut off(?: \([a-z -]{1,24}\))?|timed out|start failed|unavailable)",
+                    r"VFIO_NESTED_CUDA_STATE=(shut off(?: \([a-z -]{1,24}\))?|timed out|start failed|unavailable|"
+                    r"boot mount failed|required filesystem failed|boot detection failed)",
                     line,
                 ):
                     nested_state = state[1]
@@ -700,6 +717,8 @@ def report_failure(console, args, error, *, inner_console=None):
     exit_code = exit_codes.get("GPU_VFIO_TEST_RESULT", "unavailable")
     details.append(f"- Guest exit code `{exit_code}`")
     if nested_cuda:
+        if nested_state in {"boot mount failed", "required filesystem failed"}:
+            details.append("- Nested CUDA guest reached systemd emergency mode during boot")
         details.append(f"- Nested CUDA domain state `{nested_state}`")
         details.append(f"- Nested CUDA guest exit code `{exit_codes.get('GPU_NESTED_CUDA_RESULT', 'unavailable')}`")
     if isinstance(error, subprocess.TimeoutExpired):
