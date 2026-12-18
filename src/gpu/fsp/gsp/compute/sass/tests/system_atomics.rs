@@ -56,7 +56,8 @@ fn system_atomics_return_previous_values_to_competing_lanes() {
     const EXCHANGE_VALUES: [u64; 2] = [0x1111_1111_2222_2222, 0x3333_3333_4444_4444];
     let shared_target = (u64::from(SHARED_WINDOW_HIGH) << 32) | 16;
     for target in [0x100u64, 0x20_0100, shared_target] {
-        let mut grid = Grid::new(program, Vec::new(), [1; 3], [2, 1, 1], 32, [1; 3]).unwrap();
+        let mut grid =
+            Grid::new(program, Default::default(), [1; 3], [2, 1, 1], 32, [1; 3]).unwrap();
         let initial = [INITIAL as u32, (INITIAL >> 32) as u32];
         if target == shared_target {
             grid.ctas[0].shared[16..24].copy_from_slice(&INITIAL.to_le_bytes());
