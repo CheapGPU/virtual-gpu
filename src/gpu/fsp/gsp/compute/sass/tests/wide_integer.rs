@@ -7,6 +7,19 @@ fn words(value: u64) -> [u32; 2] {
 }
 
 #[test]
+fn uniform_move_64_from_urz_clears_both_destination_words() {
+    let code = [
+        (0x0000_00ff_0026_7c82, 0x000f_ce00_0801_0000), // UMOV.64 UR38, URZ.
+        EXIT,
+    ];
+    let grid = execute(&code, 1, |grid| {
+        grid.ctas[0].lanes[0].uniform[37..41].copy_from_slice(&[1, 2, 3, 4]);
+    });
+
+    assert_eq!(grid.ctas[0].lanes[0].uniform[37..41], [1, 0, 0, 4]);
+}
+
+#[test]
 fn integer_adds_respect_operand_width_and_propagate_carry() {
     let code = [
         (0x0000_0004_0208_7c25, 0x0f8e_0004), // R8:R9 = R2 * UR4 + R4:R5.
