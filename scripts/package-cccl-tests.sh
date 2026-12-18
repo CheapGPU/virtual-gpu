@@ -56,6 +56,9 @@ import sys
 root, build, stage = map(Path, sys.argv[1:])
 tests = json.loads((stage / "ctest-selection.json").read_text())["tests"]
 expected = set((stage / "ctest-tests.txt").read_text().splitlines())
+# CTest adds setup fixtures to the selected list. A missing fixture would
+# prevent every dependent test in the guest from running.
+expected.update(test["name"] for test in tests)
 ready = {test["name"] for test in tests if test.get("command")}
 if missing := expected - ready:
     sys.exit(f"Unknown or unbuilt CTest cases: {sorted(missing)}")
