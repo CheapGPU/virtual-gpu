@@ -2,7 +2,7 @@
 
 use std::io;
 
-use rustc_apfloat::Round;
+use rustc_apfloat::{ieee::Half, Float, Round};
 
 use super::{invalid, TRUE_PREDICATE, UNIFORM_ZERO_REGISTER, ZERO_REGISTER};
 
@@ -151,6 +151,14 @@ pub(super) enum Instruction {
         address: u8,
         compare: u8,
         value: u8,
+    },
+    SystemAtomic {
+        dst: u8,
+        predicate: usize,
+        address: u8,
+        descriptor: u8,
+        offset: i32,
+        operands: SystemAtomicOperands,
     },
     UniformMultiplyAdd {
         dst: u8,
@@ -391,6 +399,7 @@ pub(super) enum Instruction {
         right: ScalarOperand,
         selector: u8,
         uniform_right: bool,
+        uniform_destination: bool,
         signed: bool,
     },
     IntegerMinMax {
@@ -474,6 +483,13 @@ pub(super) enum Instruction {
     MoveImmediatePair(u8, [u32; 2]),
     MoveUniformImmediatePair(u8, [u32; 2]),
     MoveUniformImmediateQuad(u8, [u32; 4]),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SystemAtomicOperands {
+    CompareExchange32(u8, u8),
+    CompareExchange64(u8, u8),
+    Exchange64(u8),
 }
 
 #[derive(Clone, Copy)]
@@ -602,6 +618,16 @@ impl Instruction {
                     axis: ((mode >> 8) - 0x25) as u8,
                 }
             }
+            // URZ supplies zero for both words of UMOV.64.
+            0x7c82
+                if dst < 64
+                    && dst.is_multiple_of(2)
+                    && src == 0
+                    && mode == 0x0801_0000
+                    && operand == u32::from(ZERO_REGISTER) =>
+            {
+                Self::MoveUniformImmediatePair(dst, [0; 2])
+            }
             0x7c82
                 if dst < 64
                     && src == 0
@@ -617,8 +643,19 @@ impl Instruction {
             {
                 Self::Move(dst, mode as u8)
             }
-            // These HFMA2 forms add literal halves to a product of zero operands.
-            0x7431 | 0x7435 if src == ZERO_REGISTER && operand <= 0x7ff && mode == 0x1ff => {
+            // HFMA2 Rd, -RZ, RZ, hi, lo adds -0 to each literal half. This
+            // preserves the literal's bits except for Blackwell's canonical NaN.
+            0x7431 if src == ZERO_REGISTER && mode == 0x1ff => {
+                let [lo, hi] = [operand as u16, (operand >> 16) as u16].map(|bits| {
+                    if Half::from_bits(u128::from(bits)).is_nan() {
+                        0x7fff
+                    } else {
+                        bits
+                    }
+                });
+                Self::MoveImmediate(dst, u32::from(lo) | (u32::from(hi) << 16))
+            }
+            0x7435 if src == ZERO_REGISTER && operand <= 0x7ff && mode == 0x1ff => {
                 Self::MoveImmediate(dst, operand)
             }
             0x7824 if mode & !0xff == 0x078e_0000 => Self::MultiplyAdd {
@@ -932,6 +969,34 @@ impl Instruction {
                 compare: operand as u8,
                 value: mode as u8,
             },
+            0x738b if matches!(mode & !0x000e_00ff, 0x0011_4100 | 0x0011_4500) => {
+                let compare = operand as u8;
+                let value = mode as u8;
+                let operands = if mode & 0x400 == 0 {
+                    SystemAtomicOperands::CompareExchange32(compare, value)
+                } else {
+                    SystemAtomicOperands::CompareExchange64(compare, value)
+                };
+                Self::SystemAtomic {
+                    dst,
+                    predicate: ((mode >> 17) & 7) as usize,
+                    address: src,
+                    descriptor: 63,
+                    offset: (operand as i32) >> 8,
+                    operands,
+                }
+            }
+            0x798a if mode & !0x000e_003f == 0x0c11_5500 && operand & 0x8000_0000 != 0 => {
+                Self::SystemAtomic {
+                    dst,
+                    predicate: ((mode >> 17) & 7) as usize,
+                    address: src,
+                    descriptor: (mode & 0x3f) as u8,
+                    // Bit 31 tags the extended address form above the signed displacement.
+                    offset: ((operand << 1) as i32) >> 9,
+                    operands: SystemAtomicOperands::Exchange64(operand as u8),
+                }
+            }
             0x72a4 | 0x72a5 | 0x78a5
                 if dst < 64
                     && src < 64
@@ -1532,11 +1597,14 @@ impl Instruction {
                     condition: ((mode >> 23) & 15) as u8,
                 }
             }
-            // IMNMX.64 with discarded predicate outputs and no second result.
-            0x7217 | 0x7817 | 0x7c17
+            // IMNMX.64 and UIMNMX.64 with discarded predicate outputs and no second result.
+            0x7217 | 0x7817 | 0x7c17 | 0x7285
                 if match opcode {
                     0x7c17 => mode & !0x0780_0200 == 0x087f_e400 && operand < 64,
                     0x7817 => mode & !0x0780_0200 == 0x007f_e400,
+                    0x7285 => {
+                        mode & !0x0780_0200 == 0x087f_e400 && operand < 64 && src < 64 && dst < 64
+                    }
                     _ => mode & !0x0780_0200 == 0x007f_e400 && operand < 256,
                 } =>
             {
@@ -1549,7 +1617,8 @@ impl Instruction {
                         ScalarOperand::Register(operand as u8)
                     },
                     selector: ((mode >> 23) & 15) as u8,
-                    uniform_right: opcode == 0x7c17,
+                    uniform_right: matches!(opcode, 0x7c17 | 0x7285),
+                    uniform_destination: opcode == 0x7285,
                     signed: mode & 0x200 != 0,
                 }
             }
