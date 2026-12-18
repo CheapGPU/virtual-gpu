@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use rustc_apfloat::{
     ieee::{Half, Single},
-    Float, FloatConvert,
+    Float, FloatConvert, Round,
 };
 
 use super::super::{gpu_time_ns, invalid};
@@ -2114,6 +2114,12 @@ impl Lane {
                 } else {
                     rounded.to_bits()
                 };
+            }
+            Instruction::UnsignedToFloatTowardZero(dst, src) => {
+                let word = registers[usize::from(src)];
+                // I2FP.F32.U32.RZ discards low bits that do not fit in FP32.
+                let value = Single::from_u128_r(u128::from(word), Round::TowardZero).value;
+                registers[usize::from(dst)] = value.to_bits() as u32;
             }
             Instruction::FloatToUnsigned(dst, src) => {
                 registers[usize::from(dst)] = f32::from_bits(registers[usize::from(src)]) as u32;

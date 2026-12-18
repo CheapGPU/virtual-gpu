@@ -409,6 +409,7 @@ pub(super) enum Instruction {
         signed: bool,
         uniform: bool,
     },
+    UnsignedToFloatTowardZero(u8, u8),
     FloatToUnsigned(u8, u8),
     Reciprocal(u8, u8),
     SquareRoot(u8, u8),
@@ -1585,6 +1586,9 @@ impl Instruction {
                     signed: mode & 0x400 != 0,
                     uniform: opcode == 0x7d06,
                 }
+            }
+            0x7245 if mode == 0x0020_d000 && src == 0 && operand < 256 => {
+                Self::UnsignedToFloatTowardZero(dst, operand as u8)
             }
             0x7305 if mode == 0x0021_f000 && src == 0 && operand < 256 => {
                 Self::FloatToUnsigned(dst, operand as u8)
