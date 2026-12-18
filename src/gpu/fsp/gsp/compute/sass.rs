@@ -1888,18 +1888,24 @@ impl Lane {
                 right,
                 selector,
                 uniform_right,
+                uniform_destination,
                 signed,
             } => {
-                let left = pair(registers, left)?;
                 let right = pair(if uniform_right { uniform } else { registers }, right)?;
+                let (destination, predicate_bank) = if uniform_destination {
+                    (&mut uniform[..], &*uniform_predicates)
+                } else {
+                    (&mut registers[..], &*predicates)
+                };
+                let left = pair(destination, left)?;
                 let left_is_less = if signed {
                     (left as i64) < (right as i64)
                 } else {
                     left < right
                 };
-                let select_minimum = predicate_value(predicates, selector);
+                let select_minimum = predicate_value(predicate_bank, selector);
                 set_pair(
-                    registers,
+                    destination,
                     dst,
                     if left_is_less == select_minimum {
                         left

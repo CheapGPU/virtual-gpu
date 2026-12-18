@@ -75,6 +75,26 @@ fn rubin_pair_operations_compare_and_select_full_width_values() {
 }
 
 #[test]
+fn blackwell_uniform_minimum_preserves_both_words_in_place() {
+    let code = [
+        // Stock CUDA initialization compares two unsigned uniform register pairs.
+        (0x0000_000c_0404_7285, 0x004f_cc00_0bff_e400),
+        EXIT,
+    ];
+    let inputs = [(0x2_0000_0000, 0x1_ffff_ffff), (0x1_0000_0000, u64::MAX)];
+    let grid = execute(&code, inputs.len() as u32, |grid| {
+        for (lane, &(left, right)) in grid.ctas[0].lanes.iter_mut().zip(&inputs) {
+            lane.uniform[4..6].copy_from_slice(&words(left));
+            lane.uniform[12..14].copy_from_slice(&words(right));
+        }
+    });
+    for (lane, (left, right)) in grid.ctas[0].lanes.iter().zip(inputs) {
+        assert_eq!(lane.uniform[4..6], words(left.min(right)));
+        assert_eq!(lane.uniform[12..14], words(right));
+    }
+}
+
+#[test]
 fn uniform_funnel_shifts_move_bits_between_the_two_words() {
     let inputs = [0x8123_4567_89ab_cdef, 0xffff_ffff_0000_0001];
     for shift in [0u32, 1, 31] {

@@ -364,6 +364,7 @@ pub(super) enum Instruction {
         right: u8,
         selector: u8,
         uniform_right: bool,
+        uniform_destination: bool,
         signed: bool,
     },
     IntegerMinMax {
@@ -1465,10 +1466,13 @@ impl Instruction {
                     condition: ((mode >> 23) & 15) as u8,
                 }
             }
-            // Rubin IMNMX with discarded predicate outputs and no second result.
-            0x7217 | 0x7c17
+            // IMNMX and UIMNMX with discarded predicate outputs and no second result.
+            0x7217 | 0x7c17 | 0x7285
                 if match opcode {
                     0x7c17 => mode & !0x0780_0200 == 0x087f_e400 && operand < 64,
+                    0x7285 => {
+                        mode & !0x0780_0200 == 0x087f_e400 && operand < 64 && src < 64 && dst < 64
+                    }
                     _ => mode & !0x0780_0200 == 0x007f_e400 && operand < 256,
                 } =>
             {
@@ -1477,7 +1481,8 @@ impl Instruction {
                     left: src,
                     right: operand as u8,
                     selector: ((mode >> 23) & 15) as u8,
-                    uniform_right: opcode == 0x7c17,
+                    uniform_right: opcode != 0x7217,
+                    uniform_destination: opcode == 0x7285,
                     signed: mode & 0x200 != 0,
                 }
             }
