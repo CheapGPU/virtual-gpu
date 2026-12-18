@@ -10,6 +10,7 @@ use std::process::ExitCode;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
+mod atomic_memory;
 mod cx7;
 mod dma;
 mod fabric;
