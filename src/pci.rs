@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 
-use rustix::fs::{fallocate, memfd_create, FallocateFlags, MemfdFlags};
+use rustix::fs::{fallocate, fcntl_add_seals, memfd_create, FallocateFlags, MemfdFlags, SealFlags};
 use vfio_bindings::bindings::vfio::{
     vfio_region_info, vfio_region_sparse_mmap_area, VFIO_IRQ_INFO_AUTOMASKED,
     VFIO_IRQ_INFO_EVENTFD, VFIO_IRQ_INFO_MASKABLE, VFIO_IRQ_SET_ACTION_MASK,
@@ -408,9 +408,20 @@ impl Device {
             software_interrupt: SoftwareInterrupt::default(),
         };
         for bar in profile.bars().iter().filter(|bar| bar.file_backed) {
-            let fd = memfd_create("virtual-gpu-bar", MemfdFlags::CLOEXEC)?;
+            let compute_framebuffer = bar.index == 1
+                && matches!(profile, Profile::Nvidia(model) if model.has_compute_channels());
+            let flags = if compute_framebuffer {
+                MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING
+            } else {
+                MemfdFlags::CLOEXEC
+            };
+            let fd = memfd_create("virtual-gpu-bar", flags)?;
             let file = File::from(fd);
             file.set_len(bar.len)?;
+            if compute_framebuffer {
+                // System atomics map framebuffer words directly and require a stable length.
+                fcntl_add_seals(&file, SealFlags::SHRINK | SealFlags::SEAL)?;
+            }
             device.bars[bar.index] = Some(file);
         }
         if let (Profile::Nvidia(model), Some(framebuffer)) = (profile, &device.bars[1]) {
