@@ -802,6 +802,7 @@ dependencies = [
  "sha2 0.10.9",
  "vfio-bindings",
  "vfio_user",
+ "vm-memory",
 ]
 
 [[package]]
