@@ -16,7 +16,7 @@ inner_vcpus=$VIRTUAL_GPU_INNER_VCPUS
 cpu_mode=$VIRTUAL_GPU_LIBVIRT_CPU_MODE
 profile=/root/vm_cpu_profiles.py
 
-python3 "$profile" cpu outer nested-vfio "$inner_vcpus"
+python3 "$profile" cpu outer nested "$inner_vcpus"
 
 if [ ! -c /dev/kvm ]; then
     if grep -qw vmx /proc/cpuinfo; then
