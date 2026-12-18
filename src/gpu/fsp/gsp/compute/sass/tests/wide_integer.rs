@@ -1,9 +1,41 @@
 /* SPDX-License-Identifier: MIT */
 
 use super::control_flow::{execute, EXIT};
+use super::{CachedInstruction, Decoded, Instruction, OperandSource, TRUE_PREDICATE};
 
 fn words(value: u64) -> [u32; 2] {
     [value as u32, (value >> 32) as u32]
+}
+
+#[test]
+fn wide_compare_reads_both_words_from_the_uniform_bank() {
+    let code = [(0x7918, 0), EXIT];
+    let grid = execute(&code, 2, |grid| {
+        // The mixed-pair decoder in PR #336 supplies this execution form.
+        grid.entry_instructions[0] = Some(CachedInstruction::Decoded(Decoded {
+            instruction: Instruction::Compare {
+                left: 4,
+                right: 6,
+                target: 0,
+                kind: 4,
+                signed: false,
+                uniform: false,
+                source: OperandSource::Uniform,
+                combine: 0,
+                input: TRUE_PREDICATE as u8,
+                extended: None,
+                wide: true,
+            },
+            predicate: TRUE_PREDICATE,
+            inverted: false,
+        }));
+        for (lane, upper) in grid.ctas[0].lanes.iter_mut().zip([1, 3]) {
+            lane.registers[4..6].copy_from_slice(&[11, upper]);
+            lane.uniform[6..8].copy_from_slice(&[11, 2]);
+        }
+    });
+    assert!(!grid.ctas[0].lanes[0].predicates[0]);
+    assert!(grid.ctas[0].lanes[1].predicates[0]);
 }
 
 #[test]

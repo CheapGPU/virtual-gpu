@@ -1723,11 +1723,12 @@ impl Lane {
                 let order = if wide {
                     let left = pair(registers, left)?;
                     let right = match source {
-                        OperandSource::Register => ScalarOperand::Register(right as u8),
-                        OperandSource::Immediate => ScalarOperand::Immediate(right),
-                        OperandSource::Uniform => unreachable!(),
-                    }
-                    .wide_value(registers, signed)?;
+                        OperandSource::Register => pair(registers, right as u8)?,
+                        OperandSource::Immediate => {
+                            ScalarOperand::Immediate(right).wide_value(registers, signed)?
+                        }
+                        OperandSource::Uniform => pair(uniform, right as u8)?,
+                    };
                     if signed {
                         (left as i64).cmp(&(right as i64))
                     } else {
