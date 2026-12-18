@@ -3,17 +3,20 @@
 
 import argparse
 import contextlib
+import hashlib
 import json
 import math
 import os
 import pathlib
 import re
+import runpy
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from math import prod
@@ -32,6 +35,11 @@ from cuda_peer_cases import PEER_COPY_LENGTHS, gpu_pci_address, peer_pairs
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 UBUNTU_ARCHIVE = "https://azure.archive.ubuntu.com/ubuntu"
+VM_CPU_PROFILES_URL = (
+    "https://raw.githubusercontent.com/CheapGPU/github-actions/0f640896032ff99af2ffdbd08f31251682219553/"
+    "actions/vm-cpu-profiles/vm_cpu_profiles.py"
+)
+VM_CPU_PROFILES_SHA256 = "3661a5b567b2d2da45dfe5c27871dfd75abd5b3210014bfeb4180e5ebcbf8ef9"
 # The outer VM installs libvirt and checks the PCI fixtures before booting CUDA.
 NESTED_CUDA_SETUP_SECONDS = 300
 FABRIC_COMPATIBILITY_SHARD_SIZE = 2
@@ -167,8 +175,22 @@ def vfio_device(socket, bus):
     })]
 
 
+def load_vm_cpu_profiles(work):
+    script = work / "vm_cpu_profiles.py"
+    with urllib.request.urlopen(VM_CPU_PROFILES_URL, timeout=30) as response:
+        content = response.read(65536)
+    if hashlib.sha256(content).hexdigest() != VM_CPU_PROFILES_SHA256:
+        raise RuntimeError("The shared VM CPU profiles do not match their pinned SHA256")
+    script.write_bytes(content)
+    return runpy.run_path(str(script))
+
+
 def run_cx7_pair(work, image, gpu_binary, driver_branch, output, timeout):
     deadline = time.monotonic() + timeout
+    profiles = load_vm_cpu_profiles(work)
+    profile = profiles["select_profile"]("direct")
+    profiles["report_cpu"]("runner", "direct", profile.vcpus)
+    machine = profiles["QEMU_KVM_MACHINE"] + ",memory-backend=ram"
     endpoints = (1, 2)
     guests = [work / f"rdma-{endpoint}" for endpoint in endpoints]
     for endpoint, guest in zip(endpoints, guests):
@@ -181,7 +203,7 @@ def run_cx7_pair(work, image, gpu_binary, driver_branch, output, timeout):
                          ["--cx7-pair", "."], stderr=output, stdout=output)
             processes = []
             for endpoint, guest in zip(endpoints, guests):
-                qemu = guest_qemu("q35,accel=kvm,memory-backend=ram", "2048M", "host", "2")
+                qemu = guest_qemu(machine, "2048M", profile.qemu_cpu, str(profile.vcpus))
                 server = "on" if endpoint == 1 else "off"
                 qemu += [
                     "-device", "pcie-root-port,id=root1,chassis=1,slot=1",
@@ -313,10 +335,10 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         # A 3-GiB outer guest OOM-killed the 2-GiB inner QEMU before driver load (#274).
         # Reserve 4 GiB for the pinned inner RAM plus the supplier kernel and libvirt.
         memory = "4096M"
-    cpus = "4" if fabric else "2"
-    # Use wider Linux memset stores when the fabric guest fills GPU page tables
-    # through trapped BAR writes. AMD Linux also derives FSRS from FSRM.
-    cpu = "host,fsrm=off,fsrs=off" if fabric else "host"
+    profiles = load_vm_cpu_profiles(work)
+    profile_name = ("fabric" if fabric else "direct") if driver else "nested-vfio"
+    profile = profiles["select_profile"](profile_name)
+    profiles["report_cpu"]("runner", profile_name, profile.vcpus)
     system_disk = None
     if nested_cuda:
         # SeaBIOS can pick the read-only inner image instead of the supplier disk.
@@ -324,11 +346,11 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
             "-drive", "if=none,id=outer-system,format=qcow2,file=guest.qcow2",
             "-device", "virtio-blk-pci,drive=outer-system,bootindex=1",
         ]
-    machine = "q35,accel=kvm,memory-backend=ram"
+    machine = profiles["QEMU_KVM_MACHINE"] + ",memory-backend=ram"
     if not driver:
         # Interrupt remapping for nested VFIO requires the split irqchip.
         machine += ",kernel-irqchip=split"
-    qemu = guest_qemu(machine, memory, cpu, cpus, system_disk)
+    qemu = guest_qemu(machine, memory, profile.qemu_cpu, str(profile.vcpus), system_disk)
     if nested_cuda:
         # AMD-IOMMU runs can fail during GB202 firmware DMA setup (#60).
         qemu += ["-device", "intel-iommu,intremap=on,caching-mode=on"]
