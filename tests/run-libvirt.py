@@ -923,6 +923,11 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
                 report_mig_cuda_compatibility(cuda_console, args.model, args.profile, args.driver_branch)
             raise
         finally:
+            if args.cccl_suite and inner_console is not None and inner_console.is_file():
+                # The outer VM's console does not include the inner test report.
+                for line in map(guest_log_message, inner_console.read_text(errors="replace").splitlines()):
+                    if line.startswith(("CCCL_SUITE_", "CCCL_CTEST_CASE\t", "CCCL_LIT_CASE\t")):
+                        print(line, file=output)
             if args.model == "gb202" and not (args.upstream_cuda_test or args.cuda_compatibility_suite
                                               or args.cccl_suite):
                 report_gb202_timing(console, args.profile, time.monotonic() - start)

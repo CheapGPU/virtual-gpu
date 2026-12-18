@@ -264,8 +264,11 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gb202 \
 
 The same input works with the nested VFIO profile, with `--mig` on eligible
 models, and in fabric guests. Fabric guests run with one GPU visible at a time.
-CTest and lit report their own outcomes. Treat absent CTest results, unsupported
-lit cases, and execution failures as incomplete qualification. The upstream
+Set `VM_CONSOLE_DIR` to an existing directory to keep the nested VM's full
+console with the native failure diagnostics. The host prints its per-case
+results in the main log.
+CTest and lit report their own outcomes. Treat absent or skipped CTest results,
+unsupported lit cases, and execution failures as incomplete qualification. The upstream
 CCCL run is available on demand. See [#323](https://github.com/CheapGPU/virtual-gpu/issues/323)
 for the expanded qualification.
 

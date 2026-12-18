@@ -24,6 +24,8 @@ for test in ElementTree.parse(ctest).getroot().iter("testcase"):
         output = test.findtext("system-out") or ""
         if failure is not None and failure.get("message") == "Timeout":
             outcome = "timeout"
+        elif outcome in ("notrun", "disabled", "missing"):
+            unexercised.append(name)
         elif no_cuda_device(output):
             outcome = "no-device"
             unexercised.append(name)
