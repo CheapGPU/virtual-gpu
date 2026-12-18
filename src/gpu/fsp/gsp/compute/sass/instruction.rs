@@ -457,9 +457,10 @@ pub(super) enum OperandSource {
 
 #[derive(Clone, Copy)]
 pub(super) enum FloatComparison {
-    GreaterOrEqual,
     Greater,
-    NotEqual,
+    GreaterOrEqualUnordered,
+    GreaterUnordered,
+    NotEqualUnordered,
 }
 
 impl Instruction {
@@ -1542,7 +1543,10 @@ impl Instruction {
             0x720b | 0x780b
                 if dst == 0
                     && (opcode == 0x780b || operand < 256)
-                    && matches!(mode & !0x000e_0200, 0x03f0_e000 | 0x03f1_c000 | 0x03f1_d000) =>
+                    && matches!(
+                        mode & !0x000e_0200,
+                        0x03f0_4000 | 0x03f0_e000 | 0x03f1_c000 | 0x03f1_d000
+                    ) =>
             {
                 let right = if opcode == 0x780b {
                     ScalarOperand::Immediate(operand)
@@ -1554,9 +1558,10 @@ impl Instruction {
                     left: src,
                     right,
                     comparison: match mode & 0xf000 {
-                        0xe000 => FloatComparison::GreaterOrEqual,
-                        0xc000 => FloatComparison::Greater,
-                        _ => FloatComparison::NotEqual,
+                        0x4000 => FloatComparison::Greater,
+                        0xe000 => FloatComparison::GreaterOrEqualUnordered,
+                        0xc000 => FloatComparison::GreaterUnordered,
+                        _ => FloatComparison::NotEqualUnordered,
                     },
                     absolute_left: mode & 0x200 != 0,
                     flush_subnormal: mode & 0x10000 != 0,

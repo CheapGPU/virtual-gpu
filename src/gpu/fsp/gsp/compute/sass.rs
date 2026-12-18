@@ -2053,14 +2053,13 @@ impl Lane {
                 let left = flush_subnormal(f32::from_bits(registers[usize::from(left)]), ftz);
                 let left = if absolute_left { left.abs() } else { left };
                 let right = flush_subnormal(f32::from_bits(right.value(registers)), ftz);
-                // The supported condition codes accept unordered comparisons.
-                predicates[target] = left.is_nan()
-                    || right.is_nan()
-                    || match comparison {
-                        FloatComparison::Greater => left > right,
-                        FloatComparison::GreaterOrEqual => left >= right,
-                        FloatComparison::NotEqual => left != right,
-                    };
+                let unordered = left.is_nan() || right.is_nan();
+                predicates[target] = match comparison {
+                    FloatComparison::Greater => left > right,
+                    FloatComparison::GreaterOrEqualUnordered => unordered || left >= right,
+                    FloatComparison::GreaterUnordered => unordered || left > right,
+                    FloatComparison::NotEqualUnordered => left != right,
+                };
             }
             Instruction::FloatDivideRangeCheck(left, right, target) => {
                 let numerator = f32::from_bits(registers[usize::from(left)]);

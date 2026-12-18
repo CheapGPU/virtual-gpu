@@ -83,3 +83,31 @@ fn integer_conversion_rounds_up_from_general_and_uniform_registers() {
         }
     });
 }
+
+#[test]
+fn blackwell_fsetp_gt_compares_absolute_input_in_order() {
+    with_memory(|memory| {
+        let mut writes = StagedWrites::default();
+        for src in [3_usize, 4] {
+            let low = 0x7e80_0000_0000_780b | ((src as u64) << 24);
+            let instruction = Instruction::decode(low, 0x000f_c800_03f0_4200).unwrap();
+            // Result bits observed on a physical RTX 5090.
+            for (input, expected) in [
+                (0x7e7f_ffff, false),
+                (0x7e80_0000, false),
+                (0x7e80_0001, true),
+                (0xfe80_0001, true),
+                (0x7fc0_0000, false),
+                (0xffc0_0000, false),
+                (0x7f80_0000, true),
+            ] {
+                let mut lane = Lane::default();
+                lane.registers[src] = input;
+                lane.predicates[0] = !expected;
+                lane.execute_for_test(&instruction, memory, &mut writes)
+                    .unwrap();
+                assert_eq!(lane.predicates[0], expected, "R{src}: {input:08x}");
+            }
+        }
+    });
+}
