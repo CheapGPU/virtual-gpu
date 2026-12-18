@@ -41,6 +41,7 @@ struct QmdLayout {
     thread_dimensions: usize,
     thread_depth_bits: usize,
     shared_memory: (usize, usize, u8),
+    thread_local_memory: ([usize; 2], usize, u8),
     cluster_dimensions: usize,
     large_cluster_dimensions: bool,
     constant_valid: usize,
@@ -64,6 +65,7 @@ const QMD_4_1: QmdLayout = QmdLayout {
     thread_dimensions: 1152,
     thread_depth_bits: 8,
     shared_memory: (584, 18, 0),
+    thread_local_memory: ([512, 544], 24, 0),
     cluster_dimensions: 2144,
     large_cluster_dimensions: true,
     constant_valid: 416,
@@ -94,6 +96,7 @@ const QMD_5_0: QmdLayout = QmdLayout {
     thread_dimensions: 1088,
     thread_depth_bits: 8,
     shared_memory: (1152, 11, 7),
+    thread_local_memory: ([1184, 1200], 16, 4),
     cluster_dimensions: 2048,
     large_cluster_dimensions: true,
     constant_valid: 1856,
@@ -160,6 +163,11 @@ impl<'a> Memory<'a> {
     fn add_global_u64(&self, address: u64, value: u64) -> io::Result<()> {
         self.bar
             .add_virtual_u64(self.directory, address, value, self.dma)
+    }
+
+    fn compare_exchange_u32(&self, address: u64, compare: u32, value: u32) -> io::Result<u32> {
+        self.bar
+            .compare_exchange_virtual_u32(self.directory, address, compare, value, self.dma)
     }
 }
 
@@ -242,6 +250,7 @@ impl Qmd {
         &self,
         memory: &Memory,
         cluster_dimensions: [u32; 3],
+        local_memory_window: Option<u64>,
     ) -> io::Result<sass::Grid> {
         let layout = self.layout;
         let (program_address, program_width, program_shift) = layout.program;
@@ -282,7 +291,11 @@ impl Qmd {
         }
         let (shared_start, shared_width, shared_shift) = layout.shared_memory;
         let shared = (self.bits(shared_start, shared_width) as usize) << shared_shift;
-        sass::Grid::new(program, constants, grid, block, shared, cluster_dimensions)
+        let (local_fields, local_width, local_shift) = layout.thread_local_memory;
+        let local =
+            local_fields.map(|start| (self.bits(start, local_width) as usize) << local_shift);
+        sass::Grid::new(program, constants, grid, block, shared, cluster_dimensions)?
+            .with_thread_local_memory(local, local_memory_window)
     }
 }
 
@@ -295,6 +308,7 @@ struct WaitingGrid {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct ComputeQueue {
     waiting: HashMap<u64, WaitingGrid>,
+    pub(super) local_memory_window: Option<u64>,
 }
 
 enum Task {
@@ -481,8 +495,12 @@ impl Execution {
         }
 
         let grid = match qmd.grid_type() {
-            GRID_CTA => Some(qmd.prepare_ctas(memory, [1; 3])?),
-            GRID_GPC_CGA => Some(qmd.prepare_ctas(memory, qmd.cluster_dimensions()?)?),
+            GRID_CTA => Some(qmd.prepare_ctas(memory, [1; 3], queue.local_memory_window)?),
+            GRID_GPC_CGA => Some(qmd.prepare_ctas(
+                memory,
+                qmd.cluster_dimensions()?,
+                queue.local_memory_window,
+            )?),
             GRID_NULL => None,
             _ => return Err(invalid("Unsupported QMD grid type")),
         };
@@ -827,6 +845,32 @@ mod tests {
             .unwrap());
         assert_eq!(read_word(0x7010), 185);
         assert_eq!(read_word(0x8000), 7);
+
+        // CAS sees the staged store, returns the old value, and preserves
+        // memory when the next comparison fails.
+        let cas = [
+            (0x0000_0000_ff02_7b82u64, 0x0a00u64), // Load the destination address.
+            (0x0000_005c_0004_7802, 0x0f00),       // MOV R4, 92.
+            (0x0000_0061_0005_7802, 0x0f00),       // MOV R5, 97.
+            (0x0000_0004_0200_7986, 0x0c10_1900),  // STG [R2], R4.
+            (0x0000_0004_0206_738b, 0x001e_a105),  // CAS R6, [R2], R4, R5.
+            (0x0000_0004_0207_738b, 0x001e_a104),  // CAS R7, [R2], R4, R4.
+            (0x0000_0406_0200_7986, 0x0c10_1900),  // STG [R2+4], R6.
+            (0x0000_0807_0200_7986, 0x0c10_1900),  // STG [R2+8], R7.
+            (0x794d, 0x0380_0000),
+        ];
+        let cas_code: Vec<_> = cas
+            .into_iter()
+            .flat_map(|(low, high)| low.to_le_bytes().into_iter().chain(high.to_le_bytes()))
+            .collect();
+        memory.write(0x5000, &cas_code).unwrap();
+        memory.write(0x6000, &0x7010u64.to_le_bytes()).unwrap();
+        assert!(Execution::scheduled(0x3000)
+            .step(&bar, directory, &dma, model, &mut queue, &mut 32)
+            .unwrap());
+        assert_eq!(read_word(0x7010), 97);
+        assert_eq!(read_word(0x7014), 92);
+        assert_eq!(read_word(0x7018), 97);
 
         // The native integer-division sequence uses IMAD.HI with a
         // register pair as the addend.

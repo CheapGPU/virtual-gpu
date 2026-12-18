@@ -3,6 +3,32 @@
 use super::*;
 
 #[test]
+fn generic_memory_instructions_alias_cta_shared_memory() {
+    let code = [
+        (0x0000_0000_02ff_73aa, 0x0500),      // QSPC.E.S P0, RZ, [R2]
+        (0x0000_0004_0200_0985, 0x0c10_bd3f), // @P0 ST.E.128.STRONG.SM desc[URZ][R2.64], R4
+        (0x0000_0000_0208_7984, 0x0c00),      // LDS.128 R8, [R2]
+        (0x0000_003f_020c_7980, 0x0c10_bd00), // LD.E.128.STRONG.SM R12, desc[URZ][R2.64]
+        control_flow::EXIT,
+    ];
+    let inputs = [
+        [0x0123_4567, 0x89ab_cdef, 0x0000_ffff, 0xffff_0000],
+        [0x7654_3210, 0xfedc_ba98, 0xffff_0000, 0x0000_ffff],
+    ];
+    let grid = control_flow::execute(&code, inputs.len() as u32, |grid| {
+        for (thread, (lane, input)) in grid.ctas[0].lanes.iter_mut().zip(inputs).enumerate() {
+            lane.registers[2] = (thread * 16) as u32;
+            lane.registers[3] = SHARED_WINDOW_HIGH;
+            lane.registers[4..8].copy_from_slice(&input);
+        }
+    });
+    for (lane, input) in grid.ctas[0].lanes.iter().zip(inputs) {
+        assert_eq!(lane.registers[8..12], input);
+        assert_eq!(lane.registers[12..16], input);
+    }
+}
+
+#[test]
 fn shared_memory_instructions_preserve_width_and_addressing() {
     let model = Model::Gb110;
     let framebuffer = File::from(memfd_create("gpu-shared-memory", MemfdFlags::CLOEXEC).unwrap());
@@ -49,6 +75,8 @@ fn shared_memory_instructions_preserve_width_and_addressing() {
             for (low, high) in [
                 (store_low, store_mode | width_mode),
                 (load_low, load_mode | width_mode),
+                // RZ supplies zero to every word of a wide store.
+                (store_low | 0x0000_00ff_0000_0000, store_mode | width_mode),
                 (0x794d, 0x0380_0000), // EXIT.
             ] {
                 code.extend_from_slice(&low.to_le_bytes());
@@ -92,6 +120,11 @@ fn shared_memory_instructions_preserve_width_and_addressing() {
                     "load form {form}, width {width}, lane {thread}"
                 );
             }
+            assert!(!grid.step(&memory, &mut 2).unwrap());
+            for target in targets {
+                expected_shared[target..target + width].fill(0);
+            }
+            assert_eq!(grid.ctas[0].shared, expected_shared);
             assert!(grid.step(&memory, &mut 2).unwrap());
         }
     }
