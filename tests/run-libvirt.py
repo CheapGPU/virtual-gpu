@@ -36,10 +36,10 @@ from cuda_peer_cases import PEER_COPY_LENGTHS, gpu_pci_address, peer_pairs
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 UBUNTU_ARCHIVE = "https://azure.archive.ubuntu.com/ubuntu"
 VM_CPU_PROFILES_URL = (
-    "https://raw.githubusercontent.com/CheapGPU/github-actions/0f640896032ff99af2ffdbd08f31251682219553/"
+    "https://raw.githubusercontent.com/CheapGPU/github-actions/52665b61510172965c1273e76ba4554c03514771/"
     "actions/vm-cpu-profiles/vm_cpu_profiles.py"
 )
-VM_CPU_PROFILES_SHA256 = "3661a5b567b2d2da45dfe5c27871dfd75abd5b3210014bfeb4180e5ebcbf8ef9"
+VM_CPU_PROFILES_SHA256 = "f43b5c66e0bc1b3c640871b76438abfe815b482ac1403a4039e8c8678083a11f"
 # The outer VM installs libvirt and checks the PCI fixtures before booting CUDA.
 NESTED_CUDA_SETUP_SECONDS = 300
 FABRIC_COMPATIBILITY_SHARD_SIZE = 2
@@ -336,8 +336,8 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         # Reserve 4 GiB for the pinned inner RAM plus the supplier kernel and libvirt.
         memory = "4096M"
     profiles = load_vm_cpu_profiles(work)
-    profile_name = ("fabric" if fabric else "direct") if driver else "nested-vfio"
-    profile = profiles["select_profile"](profile_name)
+    profile_name = "direct" if driver else "nested"
+    profile = profiles["select_profile"](profile_name, vcpus=4 if fabric else None)
     profiles["report_cpu"]("runner", profile_name, profile.vcpus)
     system_disk = None
     if nested_cuda:
@@ -350,7 +350,11 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
     if not driver:
         # Interrupt remapping for nested VFIO requires the split irqchip.
         machine += ",kernel-irqchip=split"
-    qemu = guest_qemu(machine, memory, profile.qemu_cpu, str(profile.vcpus), system_disk)
+    cpu_model = profile.qemu_cpu
+    if fabric:
+        # Use wide stores for the fabric guest's writes to trapped GPU BARs.
+        cpu_model += ",fsrm=off,fsrs=off"
+    qemu = guest_qemu(machine, memory, cpu_model, str(profile.vcpus), system_disk)
     if nested_cuda:
         # AMD-IOMMU runs can fail during GB202 firmware DMA setup (#60).
         qemu += ["-device", "intel-iommu,intremap=on,caching-mode=on"]
