@@ -98,3 +98,21 @@ fn uniform_funnel_shifts_move_bits_between_the_two_words() {
         }
     }
 }
+
+#[test]
+fn gb202_uniform_left_shift_accepts_the_zero_source() {
+    let code = [
+        // The two consecutive USHF.L.U32 instructions in the SM120 CCCL tensor-copy kernel.
+        (0x0000_000b_0405_7899, 0x000f_e200_0800_06ff), // UR5 = UR4 << 11.
+        (0x0000_0001_0404_7899, 0x000f_e200_0800_06ff), // UR4 = UR4 << 1.
+        EXIT,
+    ];
+    let grid = execute(&code, 1, |grid| {
+        grid.ctas[0].lanes[0].uniform[4] = 0x8123_4567;
+    });
+
+    assert_eq!(
+        grid.ctas[0].lanes[0].uniform[4..6],
+        [0x0246_8ace, 0x1a2b_3800]
+    );
+}
