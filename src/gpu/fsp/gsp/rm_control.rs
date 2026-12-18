@@ -204,7 +204,11 @@ const GROUP_SET_TIMESLICE: u32 = 0xa06c_0103;
 const GROUP_GET_TIMESLICE: u32 = 0xa06c_0104;
 const GROUP_PREEMPT: u32 = 0xa06c_0105;
 const DEBUG_SET_EXCEPTION_MASK: u32 = 0x83de_0309;
+const DEBUG_READ_ALL_SM_ERROR_STATES: u32 = 0x83de_030c;
 const DEBUG_CLEAR_ALL_SM_ERROR_STATES: u32 = 0x83de_0310;
+// NV83DE_CTRL_DEBUG_READ_ALL_SM_ERROR_STATES_PARAMS has an 8-byte request
+// prefix, 100 48-byte SM records, and a 16-byte fault and index tail.
+const DEBUG_READ_ALL_SM_ERROR_STATES_SIZE: usize = 8 + 100 * 48 + 16;
 const GROUP_PREEMPT_PARAMS_SIZE: usize = 8;
 const GROUP_PREEMPT_MAX_TIMEOUT_US: u32 = 1_000_000;
 const CHANNEL_WORK_SUBMIT_TOKEN: u32 = 0xc36f_0301;
@@ -905,6 +909,9 @@ pub(super) fn reply(
         }
         GROUP_PREEMPT if state.model.has_compute_channels() => GROUP_PREEMPT_PARAMS_SIZE,
         DEBUG_SET_EXCEPTION_MASK if state.model.has_compute_channels() => size_of::<u32>(),
+        DEBUG_READ_ALL_SM_ERROR_STATES if state.model.has_compute_channels() => {
+            DEBUG_READ_ALL_SM_ERROR_STATES_SIZE
+        }
         DEBUG_CLEAR_ALL_SM_ERROR_STATES if state.model.has_compute_channels() => 8,
         CHANNEL_WORK_SUBMIT_TOKEN => 4,
         GMMU_GET_STATIC_INFO => GMMU_STATIC_INFO_SIZE,
@@ -1344,14 +1351,25 @@ pub(super) fn reply(
                 root.set_debug_exception_mask(word(header, 4), word(request_params, 0))
             });
         result.err().unwrap_or(NV_OK)
-    } else if command == DEBUG_CLEAR_ALL_SM_ERROR_STATES {
+    } else if matches!(
+        command,
+        DEBUG_CLEAR_ALL_SM_ERROR_STATES | DEBUG_READ_ALL_SM_ERROR_STATES
+    ) {
         root_client
             .as_ref()
             .filter(|root| root.handle == word(header, 0))
             .ok_or(NV_ERR_INVALID_CLIENT)
-            .and_then(|root| root.clear_sm_errors(word(header, 4), word(request_params, 0)))
+            .and_then(|root| {
+                root.check_sm_debugger_channel(word(header, 4), word(request_params, 0))
+            })
             .err()
-            .unwrap_or(NV_OK)
+            .unwrap_or(if command == DEBUG_READ_ALL_SM_ERROR_STATES {
+                // Software SMs report faults through the channel notifier.
+                // They do not retain the hardware error registers read here.
+                NV_ERR_NOT_SUPPORTED
+            } else {
+                NV_OK
+            })
     } else if command == GROUP_PREEMPT {
         match root_client
             .as_ref()

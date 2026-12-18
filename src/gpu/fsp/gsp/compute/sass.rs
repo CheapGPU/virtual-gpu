@@ -42,6 +42,9 @@ const DIRTY_MASK_BITS: usize = u64::BITS as usize;
 const MAX_STAGED_PAGES: usize = (256 * 1024 * 1024) / STAGING_PAGE_BYTES;
 const MAX_MIXED_PAGES: usize = (64 * 1024 * 1024) / STAGING_PAGE_BYTES;
 const MAX_GLOBAL_LOAD_BYTES: usize = 16;
+// CUDA compute capabilities supported by the emulator allow 512 KiB per thread.
+const MAX_THREAD_LOCAL_BYTES: usize = 512 * 1024;
+const THREAD_LOCAL_WINDOW_END: usize = 1 << 24;
 const ZERO_REGISTER: u8 = 255;
 const UNIFORM_ZERO_REGISTER: usize = 63;
 const TRUE_PREDICATE: usize = 7;
@@ -74,6 +77,7 @@ pub(super) struct Grid {
     blocks: u32,
     grid_dimensions: [u32; 3],
     block_dimensions: [u32; 3],
+    thread_local_memory: ThreadLocalLayout,
     block: u32,
     cluster_dimensions: [u32; 3],
     ctas: Vec<Cta>,
@@ -128,6 +132,7 @@ impl Grid {
             blocks,
             grid_dimensions,
             block_dimensions,
+            thread_local_memory: ThreadLocalLayout::default(),
             cluster_dimensions,
             block: 0,
             ctas: (0..cluster_size)
@@ -149,11 +154,26 @@ impl Grid {
         })
     }
 
+    pub(super) fn with_thread_local_memory(
+        mut self,
+        [low, high]: [usize; 2],
+        window: Option<u64>,
+    ) -> io::Result<Self> {
+        if low + high > MAX_THREAD_LOCAL_BYTES {
+            return Err(invalid("QMD exceeds the thread-local memory limit"));
+        }
+        self.thread_local_memory = ThreadLocalLayout { low, high, window };
+        Ok(self)
+    }
+
     pub(super) fn step(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
         while self.block < self.blocks && *budget != 0 {
             if self.dispatch.is_none()
                 || self.dispatch.is_some_and(|(_, decoded)| {
-                    matches!(decoded.instruction, Instruction::ReduceAdd64 { .. })
+                    matches!(
+                        decoded.instruction,
+                        Instruction::ReduceAdd64 { .. } | Instruction::CompareExchange32 { .. }
+                    )
                 })
             {
                 if let Some(publication) = &self.store_publication {
@@ -231,7 +251,10 @@ impl Grid {
                     (dispatch, decoded)
                 }
             };
-            let atomic = matches!(decoded.instruction, Instruction::ReduceAdd64 { .. });
+            let atomic = matches!(
+                decoded.instruction,
+                Instruction::ReduceAdd64 { .. } | Instruction::CompareExchange32 { .. }
+            );
             if atomic
                 && !self.writes.page_slots.is_empty()
                 && self.ctas[self.rank].predicated_lanes(
@@ -240,7 +263,7 @@ impl Grid {
                     decoded.inverted,
                 ) != 0
             {
-                // A device-scope atomic must observe earlier writes to its
+                // An atomic must observe earlier writes to its
                 // destination, even when the prior dispatch staged them.
                 self.store_publication = Some(StorePublication::Validate);
                 self.dispatch = Some((dispatch, decoded));
@@ -286,7 +309,7 @@ impl Grid {
                     | Instruction::BlockBarrier { .. }
                     | Instruction::ClusterArrive
                     | Instruction::ClusterWait
-                    | Instruction::GpuFence
+                    | Instruction::MemoryFence
                     | Instruction::LoadClusterShared { .. }
                     | Instruction::StoreClusterShared { .. }
                     | Instruction::Reconverge(_)
@@ -305,6 +328,7 @@ impl Grid {
                     memory,
                     block_coordinates: self.ctas[self.rank].coordinates,
                     block_dimensions: self.block_dimensions,
+                    thread_local_memory: self.thread_local_memory,
                     cluster_rank: self.rank as u32,
                 };
                 // The selected lanes are all at dispatch.pc. Bind their slice
@@ -400,7 +424,7 @@ impl Grid {
                     | Instruction::StoreClusterShared { .. } => {
                         self.execute_cluster_instruction(decoded.instruction, dispatch.warp, bit)?;
                     }
-                    Instruction::GpuFence => {
+                    Instruction::MemoryFence => {
                         if !self.writes.page_slots.is_empty() {
                             self.store_publication = Some(StorePublication::Validate);
                         }
@@ -472,6 +496,7 @@ impl Grid {
                             memory,
                             block_coordinates: cta.coordinates,
                             block_dimensions: self.block_dimensions,
+                            thread_local_memory: self.thread_local_memory,
                             cluster_rank: self.rank as u32,
                         };
                         lane.execute(&inputs, thread as u32, &mut self.writes, &mut cta.shared)?;
@@ -499,6 +524,7 @@ impl Grid {
             descriptor,
             offset,
             width,
+            generic,
             ..
         } = decoded.instruction
         else {
@@ -527,6 +553,13 @@ impl Grid {
             return false;
         };
         let length = width * WARP_THREADS;
+        let end = destination.saturating_add(length as u64 - 1);
+        if generic
+            && (self.thread_local_memory.is_local_or_shared(destination)
+                || self.thread_local_memory.is_local_or_shared(end))
+        {
+            return false;
+        }
         if (destination as usize & (STAGING_PAGE_BYTES - 1)) + length > STAGING_PAGE_BYTES {
             return false;
         }
@@ -600,6 +633,7 @@ impl Grid {
             descriptor,
             offset,
             width,
+            generic,
         } = decoded.instruction
         else {
             return None;
@@ -633,6 +667,9 @@ impl Grid {
                 width,
             )
             .ok()?;
+            if generic && self.thread_local_memory.is_local_or_shared(next) {
+                return None;
+            }
             let first = *start.get_or_insert(next);
             if first.checked_add(length as u64)? != next {
                 return None;
@@ -1056,6 +1093,7 @@ struct DispatchInputs<'a> {
     memory: &'a Memory<'a>,
     block_coordinates: [u32; 3],
     block_dimensions: [u32; 3],
+    thread_local_memory: ThreadLocalLayout,
     cluster_rank: u32,
 }
 
@@ -1063,6 +1101,7 @@ struct Lane {
     pc: usize,
     remaining: usize,
     cluster_arrival: Option<u32>,
+    local_memory: ThreadLocalMemory,
     registers: [u32; 256],
     uniform: [u32; 64],
     predicates: [bool; 8],
@@ -1075,6 +1114,7 @@ impl Default for Lane {
             pc: 0,
             remaining: MAX_INSTRUCTIONS_PER_THREAD,
             cluster_arrival: None,
+            local_memory: ThreadLocalMemory::default(),
             registers: [0; 256],
             uniform: [0; 64],
             predicates: [false, false, false, false, false, false, false, true],
@@ -1197,6 +1237,108 @@ fn shared_range(address: u32, width: usize) -> io::Result<Range<usize>> {
     Ok(address..address + width)
 }
 
+#[derive(Clone, Copy, Default)]
+struct ThreadLocalLayout {
+    low: usize,
+    high: usize,
+    window: Option<u64>,
+}
+
+impl ThreadLocalLayout {
+    fn is_local_or_shared(self, address: u64) -> bool {
+        (address >> 32) as u32 == SHARED_WINDOW_HIGH || self.offset(address).is_some()
+    }
+
+    fn offset(self, address: u64) -> Option<u32> {
+        let offset = address.checked_sub(self.window?)?;
+        (offset < THREAD_LOCAL_WINDOW_END as u64).then_some(offset as u32)
+    }
+
+    fn range(self, base: u32, offset: i32, width: usize) -> io::Result<Range<usize>> {
+        let address =
+            base.checked_add_signed(offset)
+                .ok_or_else(|| invalid("Thread-local memory address wraps"))? as usize;
+        if !address.is_multiple_of(width) {
+            return Err(invalid("Unaligned thread-local memory access"));
+        }
+        // The ABI stack occupies the high allocation and grows downward
+        // from the end of the 24-bit per-thread address window.
+        let end = address + width;
+        let high_start = THREAD_LOCAL_WINDOW_END - self.high;
+        if end <= self.low {
+            Ok(address..end)
+        } else if address >= high_start && end <= THREAD_LOCAL_WINDOW_END {
+            let start = self.low + address - high_start;
+            Ok(start..start + width)
+        } else {
+            Err(invalid("Thread-local memory access exceeds QMD allocation"))
+        }
+    }
+}
+
+#[derive(Default)]
+struct ThreadLocalMemory(Vec<u8>);
+
+impl ThreadLocalMemory {
+    fn load(
+        &self,
+        registers: &mut [u32; 256],
+        dst: u8,
+        range: Range<usize>,
+        signed: bool,
+    ) -> io::Result<()> {
+        let width = range.len();
+        if !valid_load_destination(dst, width) {
+            return Err(invalid("Invalid local load destination registers"));
+        }
+        let mut bytes = [0; MAX_GLOBAL_LOAD_BYTES];
+        if range.start < self.0.len() {
+            let stored = &self.0[range.start..range.end.min(self.0.len())];
+            bytes[..stored.len()].copy_from_slice(stored);
+        }
+        load_register_bytes(&mut registers[usize::from(dst)..], &bytes[..width], signed);
+        Ok(())
+    }
+
+    fn store(&mut self, registers: &[u32; 256], src: u8, range: Range<usize>) -> io::Result<()> {
+        if src != ZERO_REGISTER && !valid_load_destination(src, range.len()) {
+            return Err(invalid("Invalid local store source registers"));
+        }
+        if self.0.len() < range.end {
+            self.0
+                .try_reserve(range.end - self.0.len())
+                .map_err(io::Error::other)?;
+            self.0.resize(range.end, 0);
+        }
+        store_register_bytes(registers, src, &mut self.0[range]);
+        Ok(())
+    }
+}
+
+fn load_register_bytes(registers: &mut [u32], bytes: &[u8], signed: bool) {
+    let width = bytes.len();
+    for (register, bytes) in registers.iter_mut().zip(bytes.chunks(4)) {
+        let mut word = [0; 4];
+        word[..bytes.len()].copy_from_slice(bytes);
+        let value = u32::from_le_bytes(word);
+        *register = match (signed, width) {
+            (true, 1) => value as i8 as i32 as u32,
+            (true, 2) => value as i16 as i32 as u32,
+            _ => value,
+        };
+    }
+}
+
+fn store_register_bytes(registers: &[u32; 256], src: u8, target: &mut [u8]) {
+    if src == ZERO_REGISTER {
+        target.fill(0);
+    } else {
+        for (bytes, register) in target.chunks_mut(4).zip(&registers[usize::from(src)..]) {
+            bytes.copy_from_slice(&register.to_le_bytes()[..bytes.len()]);
+        }
+    }
+}
+
 fn instruction_index(address: u64) -> io::Result<usize> {
     if !address.is_multiple_of(INSTRUCTION_BYTES) {
         return Err(invalid("Unaligned shader branch target"));
@@ -1317,6 +1459,9 @@ impl Lane {
             Instruction::MovePair(dst, src) => {
                 let value = pair(registers, src)?;
                 set_pair(registers, dst, value)?;
+            }
+            Instruction::MoveUniformToPair(dst, src) => {
+                set_pair(registers, dst, pair(uniform, src)?)?;
             }
             Instruction::Move(dst, src) => {
                 registers[usize::from(dst)] = registers[usize::from(src)]
@@ -1891,7 +2036,8 @@ impl Lane {
                 uniform_destination,
                 signed,
             } => {
-                let right = pair(if uniform_right { uniform } else { registers }, right)?;
+                let right =
+                    right.wide_value(if uniform_right { uniform } else { registers }, signed)?;
                 let (destination, predicate_bank) = if uniform_destination {
                     (&mut uniform[..], &*uniform_predicates)
                 } else {
@@ -2023,7 +2169,7 @@ impl Lane {
                 flush_subnormal: ftz,
             } => {
                 let left = registers[usize::from(left)] ^ (u32::from(negate_left) << 31);
-                let right = registers[usize::from(right)] ^ (u32::from(negate_right) << 31);
+                let right = right.value(registers) ^ (u32::from(negate_right) << 31);
                 let sum = flush_subnormal(f32::from_bits(left), ftz)
                     + flush_subnormal(f32::from_bits(right), ftz);
                 registers[usize::from(dst)] = flush_subnormal(sum, ftz).to_bits();
@@ -2067,6 +2213,30 @@ impl Lane {
                         FloatComparison::GreaterOrEqual => left >= right,
                         FloatComparison::NotEqual => left != right,
                     };
+            }
+            Instruction::HalfCompareImmediate {
+                left,
+                right,
+                target,
+                bfloat,
+                greater_or_equal_unordered,
+            } => {
+                let to_float = |bits: u16| {
+                    if bfloat {
+                        f32::from_bits(u32::from(bits) << 16)
+                    } else {
+                        let half = Half::from_bits(u128::from(bits));
+                        let single: Single = half.convert(&mut false).value;
+                        f32::from_bits(single.to_bits() as u32)
+                    }
+                };
+                let left = to_float(registers[usize::from(left)] as u16);
+                let right = to_float(right);
+                predicates[target] = if greater_or_equal_unordered {
+                    left.is_nan() || right.is_nan() || left >= right
+                } else {
+                    left > right
+                };
             }
             Instruction::FloatDivideRangeCheck(left, right, target) => {
                 let numerator = f32::from_bits(registers[usize::from(left)]);
@@ -2203,19 +2373,10 @@ impl Lane {
                 let bytes = shared
                     .get(range)
                     .ok_or_else(|| invalid("CTA shared read exceeds allocation"))?;
-                let count = width.div_ceil(4);
-                let start = usize::from(dst);
-                if !start.is_multiple_of(count) || start + count > registers.len() {
+                if !valid_load_destination(dst, width) {
                     return Err(invalid("Invalid shared load destination registers"));
                 }
-                for (register, value) in registers[start..start + count]
-                    .iter_mut()
-                    .zip(bytes.chunks(4))
-                {
-                    let mut word = [0; 4];
-                    word[..value.len()].copy_from_slice(value);
-                    *register = u32::from_le_bytes(word);
-                }
+                load_register_bytes(&mut registers[usize::from(dst)..], bytes, false);
             }
             Instruction::StoreShared {
                 src,
@@ -2234,17 +2395,50 @@ impl Lane {
                 let bytes = shared
                     .get_mut(range)
                     .ok_or_else(|| invalid("CTA shared write exceeds allocation"))?;
-                let count = width.div_ceil(4);
-                let start = usize::from(src);
-                if !start.is_multiple_of(count) || start + count > registers.len() {
+                if src != ZERO_REGISTER && !valid_load_destination(src, width) {
                     return Err(invalid("Invalid shared store source registers"));
                 }
-                for (register, target) in registers[start..start + count]
-                    .iter()
-                    .zip(bytes.chunks_mut(4))
-                {
-                    target.copy_from_slice(&register.to_le_bytes()[..target.len()]);
-                }
+                store_register_bytes(registers, src, bytes);
+            }
+            Instruction::LoadThreadLocal {
+                dst,
+                address,
+                offset,
+                width,
+                signed,
+            } => {
+                let range = inputs.thread_local_memory.range(
+                    registers[usize::from(address)],
+                    offset,
+                    width,
+                )?;
+                self.local_memory.load(registers, dst, range, signed)?;
+            }
+            Instruction::QueryAddressSpace {
+                address,
+                predicate,
+                shared,
+            } => {
+                let address = pair(registers, address)?;
+                predicates[predicate] = if shared {
+                    (address >> 32) as u32 == SHARED_WINDOW_HIGH
+                        && local_shared_range(address as u32, 0, 0, 1, inputs.cluster_rank).is_ok()
+                } else {
+                    inputs.thread_local_memory.offset(address).is_some()
+                };
+            }
+            Instruction::StoreThreadLocal {
+                src,
+                address,
+                offset,
+                width,
+            } => {
+                let range = inputs.thread_local_memory.range(
+                    registers[usize::from(address)],
+                    offset,
+                    width,
+                )?;
+                self.local_memory.store(registers, src, range)?;
             }
             Instruction::BranchUniform(delta, condition) => {
                 if predicate_value(uniform_predicates, condition) {
@@ -2257,7 +2451,7 @@ impl Lane {
             | Instruction::BlockBarrier { .. }
             | Instruction::ClusterArrive
             | Instruction::ClusterWait
-            | Instruction::GpuFence
+            | Instruction::MemoryFence
             | Instruction::LoadClusterShared { .. }
             | Instruction::StoreClusterShared { .. }
             | Instruction::Reconverge(_)
@@ -2293,6 +2487,7 @@ impl Lane {
                 descriptor,
                 offset,
                 width,
+                generic,
             } => {
                 let address =
                     global_address(registers, uniform, address, descriptor, offset, width)?;
@@ -2300,7 +2495,21 @@ impl Lane {
                     return Err(invalid("Invalid global load destination registers"));
                 }
                 let start = usize::from(dst);
-                if width < size_of::<u32>() {
+                let local = inputs
+                    .thread_local_memory
+                    .offset(address)
+                    .filter(|_| generic);
+                if let Some(local) = local {
+                    let range = inputs.thread_local_memory.range(local, 0, width)?;
+                    self.local_memory.load(registers, dst, range, false)?;
+                } else if generic && (address >> 32) as u32 == SHARED_WINDOW_HIGH {
+                    let range =
+                        local_shared_range(address as u32, 0, 0, width, inputs.cluster_rank)?;
+                    let bytes = shared
+                        .get(range)
+                        .ok_or_else(|| invalid("CTA shared read exceeds allocation"))?;
+                    load_register_bytes(&mut registers[start..], bytes, false);
+                } else if width < size_of::<u32>() {
                     let offset = address as usize % size_of::<u32>();
                     let needed = ((1 << width) - 1) << offset;
                     let (word, valid) = writes.read(address).unwrap_or((0, 0));
@@ -2357,12 +2566,30 @@ impl Lane {
                 descriptor,
                 offset,
                 width,
+                generic,
                 ..
             } => {
                 let address =
                     global_address(registers, uniform, address, descriptor, offset, width)?;
                 let start = usize::from(src);
-                if width < size_of::<u32>() {
+                let local = inputs
+                    .thread_local_memory
+                    .offset(address)
+                    .filter(|_| generic);
+                if let Some(local) = local {
+                    let range = inputs.thread_local_memory.range(local, 0, width)?;
+                    self.local_memory.store(registers, src, range)?;
+                } else if generic && (address >> 32) as u32 == SHARED_WINDOW_HIGH {
+                    let range =
+                        local_shared_range(address as u32, 0, 0, width, inputs.cluster_rank)?;
+                    let bytes = shared
+                        .get_mut(range)
+                        .ok_or_else(|| invalid("CTA shared write exceeds allocation"))?;
+                    if src != ZERO_REGISTER && !valid_load_destination(src, width) {
+                        return Err(invalid("Invalid shared store source registers"));
+                    }
+                    store_register_bytes(registers, src, bytes);
+                } else if width < size_of::<u32>() {
                     writes.stage_subword(address, &registers[start].to_le_bytes()[..width])?;
                 } else {
                     let words = width / 4;
@@ -2383,6 +2610,39 @@ impl Lane {
                     .memory
                     .add_global_u64(address, pair(registers, src)?)?;
             }
+            Instruction::CompareExchange32 {
+                dst,
+                address,
+                compare,
+                value,
+            } => {
+                let address = global_address(
+                    registers,
+                    uniform,
+                    address,
+                    UNIFORM_ZERO_REGISTER as u8,
+                    0,
+                    4,
+                )?;
+                let compare = registers[usize::from(compare)];
+                let value = registers[usize::from(value)];
+                let previous = if (address >> 32) as u32 == SHARED_WINDOW_HIGH {
+                    let range = local_shared_range(address as u32, 0, 0, 4, inputs.cluster_rank)?;
+                    let bytes = shared
+                        .get_mut(range)
+                        .ok_or_else(|| invalid("CTA atomic exceeds shared allocation"))?;
+                    let previous = u32::from_le_bytes(bytes.try_into().unwrap());
+                    if previous == compare {
+                        bytes.copy_from_slice(&value.to_le_bytes());
+                    }
+                    previous
+                } else {
+                    inputs
+                        .memory
+                        .compare_exchange_u32(address, compare, value)?
+                };
+                registers[usize::from(dst)] = previous;
+            }
         }
         registers[usize::from(ZERO_REGISTER)] = 0;
         uniform[UNIFORM_ZERO_REGISTER] = 0;
@@ -2397,6 +2657,7 @@ mod tests {
     mod control_flow;
     mod integer_logic;
     mod shared_memory;
+    mod thread_local_memory;
 
     use std::fs::File;
 
@@ -2422,6 +2683,7 @@ mod tests {
                 memory,
                 block_coordinates: [0; 3],
                 block_dimensions: [1; 3],
+                thread_local_memory: ThreadLocalLayout::default(),
                 cluster_rank: 0,
             };
             self.execute(&inputs, 0, writes, &mut [])
@@ -2866,6 +3128,7 @@ mod tests {
                         offset,
                         width,
                         system: false,
+                        generic: false,
                     },
                     predicate: 0,
                     inverted: false,
@@ -2914,6 +3177,7 @@ mod tests {
                 descriptor: 0,
                 offset: 0,
                 width,
+                generic: false,
             },
             predicate: 0,
             inverted: false,
