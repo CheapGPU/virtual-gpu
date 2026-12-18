@@ -662,6 +662,7 @@ impl Instruction {
                     && (opcode == 0x7890 || operand < 64)
                     && (matches!(mode, 0x0ff1_e03f | 0x0fff_e03f | 0x087f_e43f)
                         || matches!(mode, 0x0ff1_e0ff | 0x087f_e4ff)
+                        || (opcode == 0x7890 && mode == 0x0fff_e1ff)
                         || (opcode == 0x7290 && matches!(mode, 0x0ff1_e1ff | 0x087f_e5ff))) =>
             {
                 let extended = mode & 0x400 != 0;
