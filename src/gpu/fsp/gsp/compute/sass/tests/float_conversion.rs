@@ -41,6 +41,27 @@ fn packed_half_conversion_preserves_rounding_and_signed_zero() {
 }
 
 #[test]
+fn blackwell_i2f_u16_converts_the_low_halfword_to_float() {
+    with_memory(|memory| {
+        // I2F.U16 R4, R3 from the CCCL Blackwell 4D tensor-copy kernel.
+        let instruction =
+            Instruction::decode(0x0000_0003_0004_7306, 0x000e_6200_0010_1000).unwrap();
+        let mut writes = StagedWrites::default();
+        for (input, expected) in [
+            (0xffff_0000, 0.0f32),
+            (0xabcd_8000, 32768.0),
+            (u32::MAX, 65535.0),
+        ] {
+            let mut lane = Lane::default();
+            lane.registers[3] = input;
+            lane.execute_for_test(&instruction, memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.registers[4], expected.to_bits(), "input {input:08x}");
+        }
+    });
+}
+
+#[test]
 fn integer_conversion_rounds_up_from_general_and_uniform_registers() {
     let unsigned = [
         (0x00ff_ffffu32, 0x4b7f_ffffu32), // 2^24 - 1 is exact.
