@@ -98,7 +98,9 @@ def prepare_seed(work, script, arguments, extra_files=(), seed_files=(), *,
         ],
         # Let cloud-init deliver its final-stage socket reply before shutting down (#5).
         "power_state": {"mode": "poweroff"},
-        "output": {"all": "| tee -a /var/log/cloud-init-output.log /dev/ttyS0"},
+        # cloud-final already writes tee's stdout to the serial console. A
+        # second write to ttyS0 duplicates case markers in nested guests.
+        "output": {"all": "| tee -a /var/log/cloud-init-output.log"},
     }
     (work / "user-data").write_text("#cloud-config\n" + json.dumps(config))
     (work / "meta-data").write_text(
