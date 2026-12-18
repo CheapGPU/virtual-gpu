@@ -266,7 +266,9 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gb202 \
 ```
 
 The same input works with the nested VFIO profile, with `--mig` on eligible
-models, and in fabric guests. Fabric guests run with one GPU visible at a time.
+models, and in fabric guests. Fabric guests run with one GPU visible at a time
+by default. For upstream tests that use multiple devices, add
+`--cccl-fabric-all-gpus` to replay once with the full fabric inventory visible.
 Set `VM_CONSOLE_DIR` to an existing directory to keep the nested VM's full
 console with the native failure diagnostics. The host prints its per-case
 results in the main log.

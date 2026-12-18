@@ -74,7 +74,15 @@ if [ "$1" != fabric ]; then
 fi
 
 status=0
-for gpu in ${VIRTUAL_GPU_FABRIC_CCCL_GPUS:?Expected CCCL GPU ordinals}; do
+gpu_ordinals=${VIRTUAL_GPU_FABRIC_CCCL_GPUS:?Expected CCCL GPU ordinals}
+if [ "$gpu_ordinals" = all ]; then
+    # The fabric acceptance step has already verified the full CUDA inventory.
+    unset CUDA_VISIBLE_DEVICES
+    export CUDA_DEVICE_ORDER=PCI_BUS_ID
+    run_suite fabric-all
+    exit
+fi
+for gpu in $gpu_ordinals; do
     (
         export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$gpu"
         export PYTHONPATH=/root
