@@ -42,6 +42,9 @@ const DIRTY_MASK_BITS: usize = u64::BITS as usize;
 const MAX_STAGED_PAGES: usize = (256 * 1024 * 1024) / STAGING_PAGE_BYTES;
 const MAX_MIXED_PAGES: usize = (64 * 1024 * 1024) / STAGING_PAGE_BYTES;
 const MAX_GLOBAL_LOAD_BYTES: usize = 16;
+// CUDA compute capabilities supported by the emulator allow 512 KiB per thread.
+const MAX_THREAD_LOCAL_BYTES: usize = 512 * 1024;
+const THREAD_LOCAL_WINDOW_END: usize = 1 << 24;
 const ZERO_REGISTER: u8 = 255;
 const UNIFORM_ZERO_REGISTER: usize = 63;
 const TRUE_PREDICATE: usize = 7;
@@ -74,6 +77,7 @@ pub(super) struct Grid {
     blocks: u32,
     grid_dimensions: [u32; 3],
     block_dimensions: [u32; 3],
+    thread_local_memory: ThreadLocalLayout,
     block: u32,
     cluster_dimensions: [u32; 3],
     ctas: Vec<Cta>,
@@ -128,6 +132,7 @@ impl Grid {
             blocks,
             grid_dimensions,
             block_dimensions,
+            thread_local_memory: ThreadLocalLayout::default(),
             cluster_dimensions,
             block: 0,
             ctas: (0..cluster_size)
@@ -147,6 +152,14 @@ impl Grid {
             remaining: MAX_INSTRUCTIONS_PER_GRID,
             writes: StagedWrites::default(),
         })
+    }
+
+    pub(super) fn with_thread_local_memory(mut self, [low, high]: [usize; 2]) -> io::Result<Self> {
+        if low + high > MAX_THREAD_LOCAL_BYTES {
+            return Err(invalid("QMD exceeds the thread-local memory limit"));
+        }
+        self.thread_local_memory = ThreadLocalLayout { low, high };
+        Ok(self)
     }
 
     pub(super) fn step(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
@@ -305,6 +318,7 @@ impl Grid {
                     memory,
                     block_coordinates: self.ctas[self.rank].coordinates,
                     block_dimensions: self.block_dimensions,
+                    thread_local_memory: self.thread_local_memory,
                     cluster_rank: self.rank as u32,
                 };
                 // The selected lanes are all at dispatch.pc. Bind their slice
@@ -472,6 +486,7 @@ impl Grid {
                             memory,
                             block_coordinates: cta.coordinates,
                             block_dimensions: self.block_dimensions,
+                            thread_local_memory: self.thread_local_memory,
                             cluster_rank: self.rank as u32,
                         };
                         lane.execute(&inputs, thread as u32, &mut self.writes, &mut cta.shared)?;
@@ -1056,6 +1071,7 @@ struct DispatchInputs<'a> {
     memory: &'a Memory<'a>,
     block_coordinates: [u32; 3],
     block_dimensions: [u32; 3],
+    thread_local_memory: ThreadLocalLayout,
     cluster_rank: u32,
 }
 
@@ -1063,6 +1079,7 @@ struct Lane {
     pc: usize,
     remaining: usize,
     cluster_arrival: Option<u32>,
+    local_memory: Vec<u8>,
     registers: [u32; 256],
     uniform: [u32; 64],
     predicates: [bool; 8],
@@ -1075,6 +1092,7 @@ impl Default for Lane {
             pc: 0,
             remaining: MAX_INSTRUCTIONS_PER_THREAD,
             cluster_arrival: None,
+            local_memory: Vec::new(),
             registers: [0; 256],
             uniform: [0; 64],
             predicates: [false, false, false, false, false, false, false, true],
@@ -1195,6 +1213,35 @@ fn shared_range(address: u32, width: usize) -> io::Result<Range<usize>> {
         return Err(invalid("Unaligned CTA shared memory access"));
     }
     Ok(address..address + width)
+}
+
+#[derive(Clone, Copy, Default)]
+struct ThreadLocalLayout {
+    low: usize,
+    high: usize,
+}
+
+impl ThreadLocalLayout {
+    fn range(self, base: u32, offset: i32, width: usize) -> io::Result<Range<usize>> {
+        let address =
+            base.checked_add_signed(offset)
+                .ok_or_else(|| invalid("Thread-local memory address wraps"))? as usize;
+        if !address.is_multiple_of(width) {
+            return Err(invalid("Unaligned thread-local memory access"));
+        }
+        // The ABI stack occupies the high allocation and grows downward
+        // from the end of the 24-bit per-thread address window.
+        let end = address + width;
+        let high_start = THREAD_LOCAL_WINDOW_END - self.high;
+        if end <= self.low {
+            Ok(address..end)
+        } else if address >= high_start && end <= THREAD_LOCAL_WINDOW_END {
+            let start = self.low + address - high_start;
+            Ok(start..start + width)
+        } else {
+            Err(invalid("Thread-local memory access exceeds QMD allocation"))
+        }
+    }
 }
 
 fn instruction_index(address: u64) -> io::Result<usize> {
@@ -2240,6 +2287,71 @@ impl Lane {
                     target.copy_from_slice(&register.to_le_bytes()[..target.len()]);
                 }
             }
+            Instruction::LoadThreadLocal {
+                dst,
+                address,
+                offset,
+                width,
+                signed,
+            } => {
+                let range = inputs.thread_local_memory.range(
+                    registers[usize::from(address)],
+                    offset,
+                    width,
+                )?;
+                if !valid_load_destination(dst, width) {
+                    return Err(invalid("Invalid local load destination registers"));
+                }
+                let start = usize::from(dst);
+                let mut bytes = [0; MAX_GLOBAL_LOAD_BYTES];
+                if range.start < self.local_memory.len() {
+                    let stored =
+                        &self.local_memory[range.start..range.end.min(self.local_memory.len())];
+                    bytes[..stored.len()].copy_from_slice(stored);
+                }
+                for (register, bytes) in registers[start..].iter_mut().zip(bytes[..width].chunks(4))
+                {
+                    let mut word = [0; 4];
+                    word[..bytes.len()].copy_from_slice(bytes);
+                    let value = u32::from_le_bytes(word);
+                    *register = match (signed, width) {
+                        (true, 1) => value as i8 as i32 as u32,
+                        (true, 2) => value as i16 as i32 as u32,
+                        _ => value,
+                    };
+                }
+            }
+            Instruction::StoreThreadLocal {
+                src,
+                address,
+                offset,
+                width,
+            } => {
+                let range = inputs.thread_local_memory.range(
+                    registers[usize::from(address)],
+                    offset,
+                    width,
+                )?;
+                if src != ZERO_REGISTER && !valid_load_destination(src, width) {
+                    return Err(invalid("Invalid local store source registers"));
+                }
+                if self.local_memory.len() < range.end {
+                    self.local_memory
+                        .try_reserve(range.end - self.local_memory.len())
+                        .map_err(io::Error::other)?;
+                    self.local_memory.resize(range.end, 0);
+                }
+                let target = &mut self.local_memory[range];
+                if src == ZERO_REGISTER {
+                    target.fill(0);
+                } else {
+                    for (bytes, register) in
+                        target.chunks_mut(4).zip(&registers[usize::from(src)..])
+                    {
+                        bytes.copy_from_slice(&register.to_le_bytes()[..bytes.len()]);
+                    }
+                }
+            }
             Instruction::BranchUniform(delta, condition) => {
                 if predicate_value(uniform_predicates, condition) {
                     self.pc = branch_target(self.pc, delta)?;
@@ -2391,6 +2503,7 @@ mod tests {
     mod control_flow;
     mod integer_logic;
     mod shared_memory;
+    mod thread_local_memory;
 
     use std::fs::File;
 
@@ -2416,6 +2529,7 @@ mod tests {
                 memory,
                 block_coordinates: [0; 3],
                 block_dimensions: [1; 3],
+                thread_local_memory: ThreadLocalLayout::default(),
                 cluster_rank: 0,
             };
             self.execute(&inputs, 0, writes, &mut [])

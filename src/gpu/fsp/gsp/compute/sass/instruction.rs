@@ -254,6 +254,19 @@ pub(super) enum Instruction {
         offset: i32,
         width: usize,
     },
+    LoadThreadLocal {
+        dst: u8,
+        address: u8,
+        offset: i32,
+        width: usize,
+        signed: bool,
+    },
+    StoreThreadLocal {
+        src: u8,
+        address: u8,
+        offset: i32,
+        width: usize,
+    },
     ReadClusterBlock {
         dst: u8,
         uniform: bool,
@@ -1617,6 +1630,27 @@ impl Instruction {
             }
             0x7918 if low >> 16 == 0 && mode == 0 => Self::Nop,
             0x7946 if low >> 16 == 0 && matches!(mode, 0 | 0x0380_0000) => Self::Yield,
+            0x7983 if operand as u8 == 0 && mode & !0xe00 == 0x0010_0000 => {
+                let kind = mode & 0xe00;
+                let (width, signed) = match kind {
+                    0x200 => (1, true),
+                    0x600 => (2, true),
+                    _ => (local_or_shared_width(kind)?, false),
+                };
+                Self::LoadThreadLocal {
+                    dst,
+                    address: src,
+                    offset: (operand as i32) >> 8,
+                    width,
+                    signed,
+                }
+            }
+            0x7387 if dst == 0 && mode & !0xe00 == 0x0010_0000 => Self::StoreThreadLocal {
+                src: operand as u8,
+                address: src,
+                offset: (operand as i32) >> 8,
+                width: local_or_shared_width(mode & 0xe00)?,
+            },
             0x7984 if mode & !0x0800_0000 <= 0xc00 && (operand as u8) < 64 => Self::LoadShared {
                 dst,
                 address: src,
@@ -1626,7 +1660,7 @@ impl Instruction {
                     63
                 },
                 offset: (operand as i32) >> 8,
-                width: shared_width(mode & !0x0800_0000)?,
+                width: local_or_shared_width(mode & !0x0800_0000)?,
             },
             0x7988 | 0x7388 if dst == 0 && mode & 0x0800_0000 != 0 && (mode as u8) < 64 => {
                 Self::StoreShared {
@@ -1634,7 +1668,7 @@ impl Instruction {
                     address: src,
                     uniform: mode as u8,
                     offset: (operand as i32) >> 8,
-                    width: shared_width(mode & !0x0800_00ff)?,
+                    width: local_or_shared_width(mode & !0x0800_00ff)?,
                 }
             }
             0x7388 if dst == 0 => Self::StoreShared {
@@ -1642,7 +1676,7 @@ impl Instruction {
                 address: src,
                 uniform: 63,
                 offset: (operand as i32) >> 8,
-                width: shared_width(mode)?,
+                width: local_or_shared_width(mode)?,
             },
             0x794d if low >> 16 == 0 && mode == 0x0380_0000 => Self::Exit,
             _ => {
@@ -1669,13 +1703,13 @@ fn branch_offset(dst: u8, operand: u32, mode: u32) -> isize {
     ((delta << 10) >> 10) as isize
 }
 
-fn shared_width(mode: u32) -> io::Result<usize> {
+fn local_or_shared_width(mode: u32) -> io::Result<usize> {
     match mode {
         0 => Ok(1),
         0x400 => Ok(2),
         0x800 => Ok(4),
         0xa00 => Ok(8),
         0xc00 => Ok(16),
-        _ => Err(invalid("Unsupported CTA shared memory access width")),
+        _ => Err(invalid("Unsupported local or shared memory access width")),
     }
 }

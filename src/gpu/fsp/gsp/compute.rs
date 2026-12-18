@@ -40,6 +40,7 @@ struct QmdLayout {
     thread_dimensions: usize,
     thread_depth_bits: usize,
     shared_memory: (usize, usize, u8),
+    thread_local_memory: ([usize; 2], usize, u8),
     cluster_dimensions: usize,
     large_cluster_dimensions: bool,
     constant_valid: usize,
@@ -63,6 +64,7 @@ const QMD_4_1: QmdLayout = QmdLayout {
     thread_dimensions: 1152,
     thread_depth_bits: 8,
     shared_memory: (584, 18, 0),
+    thread_local_memory: ([512, 544], 24, 0),
     cluster_dimensions: 2144,
     large_cluster_dimensions: true,
     constant_valid: 416,
@@ -93,6 +95,7 @@ const QMD_5_0: QmdLayout = QmdLayout {
     thread_dimensions: 1088,
     thread_depth_bits: 8,
     shared_memory: (1152, 11, 7),
+    thread_local_memory: ([1184, 1200], 16, 4),
     cluster_dimensions: 2048,
     large_cluster_dimensions: true,
     constant_valid: 1856,
@@ -272,7 +275,11 @@ impl Qmd {
         memory.read(address, &mut constants)?;
         let (shared_start, shared_width, shared_shift) = layout.shared_memory;
         let shared = (self.bits(shared_start, shared_width) as usize) << shared_shift;
-        sass::Grid::new(program, constants, grid, block, shared, cluster_dimensions)
+        let (local_fields, local_width, local_shift) = layout.thread_local_memory;
+        let local =
+            local_fields.map(|start| (self.bits(start, local_width) as usize) << local_shift);
+        sass::Grid::new(program, constants, grid, block, shared, cluster_dimensions)?
+            .with_thread_local_memory(local)
     }
 }
 
