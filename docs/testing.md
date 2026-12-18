@@ -165,6 +165,15 @@ one of these groups locally. The guest checks that each case process can see
 only the selected GPU and matches it to its expected PCI address. The separate
 NCCL jobs cover their supported rank counts.
 
+The [main merge queue][main-merge-queue] allows 90 minutes for required checks
+to report (`merge_queue.parameters.check_response_timeout_minutes`). At 60
+minutes, GitHub removed a candidate whose checks were still running. A separate
+successful run took 76 minutes to report its required result, including runner
+queue time. See [the timeout investigation][merge-queue-timeout].
+
+[main-merge-queue]: https://github.com/CheapGPU/virtual-gpu/rules/29437558
+[merge-queue-timeout]: https://github.com/CheapGPU/virtual-gpu/issues/372
+
 The `CUDA compatibility required` check combines the stock-driver, upstream CUDA,
 and CUDA compatibility results. It combines the evidence from all four R580 jobs
 and requires the full case roster for each fabric GPU exactly once.
