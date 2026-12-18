@@ -295,6 +295,11 @@ pub(super) enum Instruction {
     MoveImmediate(u8, u32),
     MoveFromUniform(u8, u8),
     MoveToUniform(u8, u8),
+    VoteUniformAll {
+        dst: usize,
+        predicate: u8,
+    },
+    SetUniformPredicate(usize, bool),
     AddUniformImmediate(u8, u8, u32),
     CountBits(u8, u8),
     ShiftLeftRegister(u8, u8, u8),
@@ -1618,6 +1623,10 @@ impl Instruction {
                 };
                 Self::MultiplyHigh(dst, src, right, mode as u8, mode & 0x200 != 0)
             }
+            0x7886 if low >> 16 == 0xff && mode & !0x078e_0000 == 0 => Self::VoteUniformAll {
+                dst: ((mode >> 17) & 7) as usize,
+                predicate: ((mode >> 23) & 0xf) as u8,
+            },
             0x7918 if low >> 16 == 0 && mode == 0 => Self::Nop,
             0x7946 if low >> 16 == 0 && matches!(mode, 0 | 0x0380_0000) => Self::Yield,
             0x7984 if mode & !0x0800_0000 <= 0xc00 && (operand as u8) < 64 => Self::LoadShared {

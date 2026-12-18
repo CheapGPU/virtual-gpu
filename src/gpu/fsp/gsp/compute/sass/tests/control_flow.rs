@@ -84,6 +84,26 @@ fn check_fence_store_order(fence: u64) {
 }
 
 #[test]
+fn uniform_all_vote_reduces_each_warps_participating_predicates() {
+    let code = [
+        (0x0000_0000_00ff_7886, 0x000f_e200_0000_0000), // VOTEU.ALL UP0, P0 from CCCL.
+        (0x0000_0000_00ff_1886, 0x000f_e200_0404_0000), // @P1 VOTEU.ALL UP2, !P0.
+        EXIT,
+    ];
+    let grid = execute(&code, 64, |grid| {
+        for (thread, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.predicates[0] = thread != 1;
+            lane.predicates[1] = thread % 32 == 1;
+            lane.uniform_predicates[2] = true;
+        }
+    });
+    for (thread, lane) in grid.ctas[0].lanes.iter().enumerate() {
+        assert_eq!(lane.uniform_predicates[0], thread >= 32);
+        assert_eq!(lane.uniform_predicates[2], thread != 33);
+    }
+}
+
+#[test]
 fn predicated_branch_and_relative_return_select_each_lanes_result() {
     let code = [
         (0x0000_0000_0008_7947, 0), // BRA P0, +2 instructions from the successor.
