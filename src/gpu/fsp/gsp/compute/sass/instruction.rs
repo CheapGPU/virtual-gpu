@@ -563,6 +563,16 @@ impl Instruction {
                     axis: ((mode >> 8) - 0x25) as u8,
                 }
             }
+            // URZ supplies zero for both words of UMOV.64.
+            0x7c82
+                if dst < 64
+                    && dst.is_multiple_of(2)
+                    && src == 0
+                    && mode == 0x0801_0000
+                    && operand == u32::from(ZERO_REGISTER) =>
+            {
+                Self::MoveUniformImmediatePair(dst, [0; 2])
+            }
             0x7c82
                 if dst < 64
                     && src == 0
