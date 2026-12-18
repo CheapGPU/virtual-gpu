@@ -25,8 +25,13 @@ test -f "$build/CMakeCache.txt"
 test -f "$build/libcudacxx/test/libcudacxx/lit.site.cfg"
 test -d source/libcudacxx/test/libcudacxx
 architecture=$(sed -n 's/^CMAKE_CUDA_ARCHITECTURES:[^=]*=\([0-9][0-9]*\)-real$/\1/p' "$build/CMakeCache.txt")
+dialect=$(sed -n 's/^CMAKE_CUDA_STANDARD:[^=]*=\(17\|20\)$/\1/p' "$build/CMakeCache.txt")
 if [ -z "$architecture" ]; then
     printf 'Build CCCL with one native CUDA architecture (for example, 120-real).\n' >&2
+    exit 2
+fi
+if [ -z "$dialect" ]; then
+    printf 'Configure a C++17 or C++20 CCCL build.\n' >&2
     exit 2
 fi
 
@@ -35,12 +40,46 @@ trap 'rm -rf "$stage"' EXIT
 printf '%s\n' "$root" > "$stage/cccl-root"
 printf '%s\n' "$build" > "$stage/cccl-build"
 printf '%s\n' "$architecture" > "$stage/cccl-architecture"
+printf '%s\n' "$dialect" > "$stage/cccl-dialect"
 cp "$cases" "$stage/ctest-tests.txt"
 printf '%s\n' "$lit_filter" > "$stage/lit-filter"
 
 # Use the same CMake test metadata and precompiled lit executables as the
 # upstream CCCL artifact. CTest also needs the generated RAPIDS GPU fixture.
 find "$build" -path "$build/_deps" -prune -o -name CTestTestfile.cmake -print > "$stage/files"
+ctest --test-dir "$build" --tests-from-file "$cases" --show-only=json-v1 > "$stage/ctest-selection.json"
+python3 - "$root" "$build" "$stage" >> "$stage/files" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+root, build, stage = map(Path, sys.argv[1:])
+tests = json.loads((stage / "ctest-selection.json").read_text())["tests"]
+expected = set((stage / "ctest-tests.txt").read_text().splitlines())
+ready = {test["name"] for test in tests if test.get("command")}
+if missing := expected - ready:
+    sys.exit(f"Unknown or unbuilt CTest cases: {sorted(missing)}")
+bin_dir = root / build / "bin"
+debuggers = set()
+for test in tests:
+    command = test.get("command", [])
+    if "--debugger-executable" in command:
+        debugger = Path(command[command.index("--debugger-executable") + 1]).name
+        if debugger not in ("gdb", "lldb"):
+            sys.exit(f"Unknown CCCL debugger: {debugger}")
+        debuggers.add(debugger)
+    # RAPIDS wraps a GPU test in CMake and passes its path through a list
+    # argument. CUB, Thrust and debugger tests can also name a binary whose
+    # basename is different from the registered CTest name.
+    for argument in command:
+        for value in argument.split(";"):
+            binary = Path(value.split("=", 1)[-1])
+            if binary.is_relative_to(bin_dir):
+                if not binary.is_file():
+                    sys.exit(f"Unbuilt CTest executable for {test['name']}: {binary}")
+                print(binary.relative_to(root))
+(stage / "cccl-debuggers").write_text(" ".join(sorted(debuggers)) + "\n")
+PY
 lit_site="$build/libcudacxx/test/libcudacxx"
 printf '%s\n' "$lit_site/lit.site.cfg" >> "$stage/files"
 # Ask lit which tests its filter selects without executing them. Keep the
@@ -65,12 +104,6 @@ for name in names:
     if binary.is_file():
         print(binary)
 PY
-while IFS= read -r name || [ -n "$name" ]; do
-    binary="$build/bin/${name%.large}"
-    if [ -x "$binary" ]; then
-        printf '%s\n' "$binary" >> "$stage/files"
-    fi
-done < "$cases"
 if [ -d "$build/lib" ]; then
     find "$build/lib" -name '*.so*' -print >> "$stage/files"
 fi
@@ -81,4 +114,4 @@ for target in "$build/cub/rapids-cmake" source build-inputs/dlpack/include; do
 done
 sort -u -o "$stage/files" "$stage/files"
 tar -czf "$output" --no-recursion -T "$stage/files" \
-    -C "$stage" cccl-root cccl-build cccl-architecture ctest-tests.txt lit-filter lit-tests.txt
+    -C "$stage" cccl-root cccl-build cccl-architecture cccl-dialect cccl-debuggers ctest-tests.txt lit-filter lit-tests.txt

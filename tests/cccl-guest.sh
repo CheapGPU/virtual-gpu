@@ -18,6 +18,13 @@ if [ ! -f /run/cccl-suite-root ]; then
     mkdir -p "$root"
     tar -xf "$archive" -C "$root" --no-same-owner --no-same-permissions
     apt-get install -qy --no-install-recommends cmake build-essential llvm-21-tools python3-psutil
+    read -r debuggers < "$root/cccl-debuggers"
+    for debugger in $debuggers; do
+        case "$debugger" in
+            gdb|lldb) apt-get install -qy --no-install-recommends "$debugger" ;;
+            *) printf 'Unexpected CCCL debugger: %s\n' "$debugger" >&2; exit 2 ;;
+        esac
+    done
     sh "$seed/install-upstream-cuda-toolchain.sh"
     apt-get install -qy --no-install-recommends cuda-nvrtc-13-5=13.5.79-1 libcurand-13-5=10.4.5.76-1
     printf '%s\n' "$root" > /run/cccl-suite-root
@@ -28,6 +35,7 @@ fi
 root=$(cat /run/cccl-suite-root)
 build="$root/$(cat "$root/cccl-build")"
 architecture=$(cat "$root/cccl-architecture")
+dialect=$(cat "$root/cccl-dialect")
 guest_architecture=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | tr -d '.' | sort -u)
 if [ "$architecture" != "$guest_architecture" ]; then
     printf 'CCCL archive targets SM%s but the guest reports SM%s\n' "$architecture" "$guest_architecture" >&2
@@ -37,7 +45,7 @@ export PATH="/usr/local/cuda-13.5/bin:/usr/lib/llvm-21/bin:$PATH"
 export LIBCUDACXX_SITE_CONFIG="$build/libcudacxx/test/libcudacxx/lit.site.cfg"
 
 run_suite() {
-    printf 'CCCL_SUITE_START %s sm=%s\n' "$1" "$architecture"
+    printf 'CCCL_SUITE_START %s sm=%s cxx=%s\n' "$1" "$architecture" "$dialect"
     ctest_status=0
     lit_status=0
     verification_status=0
@@ -47,7 +55,7 @@ run_suite() {
     ctest --test-dir "$build" --no-tests=error \
         --tests-from-file "$root/ctest-tests.txt" --timeout 120 -j 1 \
         --output-on-failure --output-junit "$report/ctest.xml" || ctest_status=$?
-    lit -Dtest_executable_mode=replay --filter "$(cat "$root/lit-filter")" \
+    lit --verbose -Dtest_executable_mode=replay --filter "$(cat "$root/lit-filter")" \
         --timeout 120 -j 1 --output "$report/lit.json" \
         "$root/source/libcudacxx/test/libcudacxx" || lit_status=$?
 

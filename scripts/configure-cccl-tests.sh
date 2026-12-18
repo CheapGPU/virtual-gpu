@@ -3,11 +3,17 @@ set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 . "$repo/scripts/cuda-toolkit.sh"
-if [ "$#" -ne 1 ] || [[ ! "$1" =~ ^[0-9]+$ ]]; then
-    printf 'Usage: %s NATIVE_CUDA_ARCHITECTURE\n' "$0" >&2
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || [[ ! "$1" =~ ^[0-9]+$ ]]; then
+    printf 'Usage: %s NATIVE_CUDA_ARCHITECTURE [17|20]\n' "$0" >&2
     exit 2
 fi
 architecture=$1
+dialect=${2:-17}
+case "$dialect" in
+    17) build="sm$architecture" ;;
+    20) build="sm$architecture-cpp20" ;;
+    *) printf 'Unsupported CCCL C++ standard: %s\n' "$dialect" >&2; exit 2 ;;
+esac
 cccl_revision=e63e44408b7ed198cd9c3fc88aceeb07ac77f1ca
 work="$repo/.work/cccl-${cccl_revision:0:12}"
 require_cuda_toolkit
@@ -41,11 +47,12 @@ source_archive rapidsai/rapids-cmake 7ec250f5a0a815d4dfc3273fc77e1a7db511addd \
 source_archive dmlc/dlpack refs/tags/v1.2 \
     58284a3b004a48450c958a23b30274527ebaf35a061124bbd4193fffa45efbd6 "$work/build-inputs/dlpack"
 
-# Use the current CUDA acceptance dialect and select upstream's CUDA
-# device backend for Thrust, with its host reference implementation.
-cmake -S "$work/source" -B "$work/sm$architecture" -G Ninja \
+# Select upstream's CUDA device backend for Thrust, with its host reference
+# implementation. Keep separate builds for the C++17 and C++20 GPU presets.
+cmake -S "$work/source" -B "$work/$build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="$cuda_toolkit/bin/nvcc" \
-    -DCMAKE_CUDA_ARCHITECTURES="$architecture-real" -DCMAKE_CUDA_STANDARD=17 -DCMAKE_CXX_STANDARD=17 \
+    -DCMAKE_CUDA_ARCHITECTURES="$architecture-real" \
+    -DCMAKE_CUDA_STANDARD="$dialect" -DCMAKE_CXX_STANDARD="$dialect" \
     -DCCCL_ENABLE_TESTING=ON -DCCCL_ENABLE_CUB=ON -DCCCL_ENABLE_THRUST=ON \
     -DCCCL_ENABLE_LIBCUDACXX=ON -DLIBCUDACXX_ENABLE_LIBCUDACXX_TESTS=ON \
     -DTHRUST_ENABLE_MULTICONFIG=ON -DTHRUST_MULTICONFIG_ENABLE_SYSTEM_CUDA=ON \

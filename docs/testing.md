@@ -247,8 +247,11 @@ LIBCUDACXX_SITE_CONFIG="$PWD/$cccl/sm120/libcudacxx/test/libcudacxx/lit.site.cfg
 ctest --test-dir "$cccl/sm120" --show-only=json-v1
 ```
 
-List the requested CTest cases in `ctest-tests.txt`, one name per line from
-the CTest inventory.
+Pass `20` as the second argument to `scripts/configure-cccl-tests.sh` for
+the upstream C++20 GPU configuration. This creates a separate build directory
+such as `sm120-cpp20`. List the requested CTest cases in `ctest-tests.txt`,
+one name per line from the selected build's CTest inventory. Build any
+selected examples and debugger tests as well as the main suite targets.
 
 Package the build with the same lit filter used to compile it and run it under
 the stock guest driver. Use `.` for the whole lit suite. Set the additional VM
