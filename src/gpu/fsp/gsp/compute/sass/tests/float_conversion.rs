@@ -83,3 +83,28 @@ fn integer_conversion_rounds_up_from_general_and_uniform_registers() {
         }
     });
 }
+
+#[test]
+fn blackwell_hfma2_adds_packed_half_immediates_to_negated_zero() {
+    with_memory(|memory| {
+        let mut writes = StagedWrites::default();
+        for (low, dst, expected) in [
+            // Unchanged CCCL 4D and 5D tensor-copy kernels, with halves (15, 0).
+            (0x4b80_0000_ff05_7431, 5, 0x4b80_0000),
+            (0x4b80_0000_ff04_7431, 4, 0x4b80_0000),
+            // Distinct nonzero halves verify that neither lane is discarded or swapped.
+            (0x3c00_0001_ff05_7431, 5, 0x3c00_0001),
+            // -0 * +0 preserves a negative zero addend and yields +0 for a positive zero.
+            (0x8000_0000_ff05_7431, 5, 0x8000_0000),
+            // Blackwell canonicalizes NaN per half, leaving the other lane's -Inf intact.
+            (0x7c01_fc00_ff05_7431, 5, 0x7fff_fc00),
+        ] {
+            let instruction = Instruction::decode(low, 0x000f_e200_0000_01ff).unwrap();
+            let mut lane = Lane::default();
+            lane.registers[4..6].fill(u32::MAX);
+            lane.execute_for_test(&instruction, memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.registers[dst], expected, "instruction {low:016x}");
+        }
+    });
+}

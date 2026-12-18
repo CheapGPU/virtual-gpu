@@ -2,7 +2,7 @@
 
 use std::io;
 
-use rustc_apfloat::Round;
+use rustc_apfloat::{ieee::Half, Float, Round};
 
 use super::{invalid, TRUE_PREDICATE, UNIFORM_ZERO_REGISTER, ZERO_REGISTER};
 
@@ -578,8 +578,19 @@ impl Instruction {
             {
                 Self::Move(dst, mode as u8)
             }
-            // These HFMA2 forms add literal halves to a product of zero operands.
-            0x7431 | 0x7435 if src == ZERO_REGISTER && operand <= 0x7ff && mode == 0x1ff => {
+            // HFMA2 Rd, -RZ, RZ, hi, lo adds -0 to each literal half. This
+            // preserves the literal's bits except for Blackwell's canonical NaN.
+            0x7431 if src == ZERO_REGISTER && mode == 0x1ff => {
+                let [lo, hi] = [operand as u16, (operand >> 16) as u16].map(|bits| {
+                    if Half::from_bits(u128::from(bits)).is_nan() {
+                        0x7fff
+                    } else {
+                        bits
+                    }
+                });
+                Self::MoveImmediate(dst, u32::from(lo) | (u32::from(hi) << 16))
+            }
+            0x7435 if src == ZERO_REGISTER && operand <= 0x7ff && mode == 0x1ff => {
                 Self::MoveImmediate(dst, operand)
             }
             0x7824 if mode & !0xff == 0x078e_0000 => Self::MultiplyAdd {
