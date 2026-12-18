@@ -227,6 +227,7 @@ pub(super) enum Instruction {
         target: usize,
         leader: u32,
     },
+    Tensor(TensorInstruction),
     BeginCollective {
         mask: u8,
         end: isize,
@@ -239,7 +240,6 @@ pub(super) enum Instruction {
     ClusterArrive,
     ClusterWait,
     GpuFence,
-    Tensor(TensorInstruction),
     LoadClusterShared {
         dst: u8,
         address: u8,
@@ -1166,62 +1166,6 @@ impl Instruction {
             }
             0x79c7 if mode == 0x0800_0000 && low >> 16 == 0 => Self::ClusterArrive,
             0x7dc7 if mode == 0x0800_0000 && low >> 16 == 0 => Self::ClusterWait,
-            0x75b4 | 0x73b5
-                if matches!(mode, 0x0801_8000 | 0x0802_0000)
-                    && dst == 0
-                    && src < 64
-                    && operand < 64 =>
-            {
-                let load = opcode == 0x75b4;
-                Self::Tensor(TensorInstruction::Copy {
-                    rank: ((mode >> 15) & 7) as usize + 1,
-                    shared: operand as u8,
-                    descriptor: src,
-                    load,
-                })
-            }
-            0x75b2 if mode == 0x0800_0100 && dst == ZERO_REGISTER && src < 64 && operand < 64 => {
-                Self::Tensor(TensorInstruction::InitializeBarrier {
-                    address: src,
-                    state: operand as u8,
-                })
-            }
-            0x79a7 if mode == 0x0800_00ff && operand < 256 => {
-                Self::Tensor(TensorInstruction::Arrive {
-                    dst,
-                    address: src,
-                    bytes: Some(operand as u8),
-                })
-            }
-            0x79a7 if mode & !0x3f == 0x0810_0000 && src == ZERO_REGISTER && operand == 0xff => {
-                Self::Tensor(TensorInstruction::Arrive {
-                    dst,
-                    address: mode as u8 & 63,
-                    bytes: None,
-                })
-            }
-            0x75a7 if mode == 0x0800_11ff && dst < 7 && operand < 256 => {
-                Self::Tensor(TensorInstruction::TryWait {
-                    dst: usize::from(dst),
-                    address: src,
-                    token: operand as u8,
-                })
-            }
-            // Shared accesses and tensor transfers retire synchronously. These
-            // shared-proxy and bulk-group operations have no pending input.
-            0x73c6 | 0x79b7 if mode == 0 && low >> 16 == 0 => Self::Nop,
-            0x791a if mode == 0 && low >> 16 == 0x8000_0000 => Self::Nop,
-            0x782f
-                if mode & !0x000e_0000 == 0x0380_0000
-                    && src == 0
-                    && dst == ZERO_REGISTER
-                    && operand == 0 =>
-            {
-                Self::Elect {
-                    target: ((mode >> 17) & 7) as usize,
-                    leader: u32::MAX,
-                }
-            }
             0x7992 if mode == 0xa000 && low >> 16 == 0 => Self::GpuFence,
             // The interpreter completes memory operations in order and has no
             // per-SM caches or deferred hardware errors to drain.
@@ -1532,6 +1476,62 @@ impl Instruction {
                     high: (mode & 0x3f) as u8,
                     selectors: ScalarOperand::Immediate(operand),
                     uniform: true,
+                }
+            }
+            0x75b4 | 0x73b5
+                if matches!(mode, 0x0801_8000 | 0x0802_0000)
+                    && dst == 0
+                    && src < 64
+                    && operand < 64 =>
+            {
+                let load = opcode == 0x75b4;
+                Self::Tensor(TensorInstruction::Copy {
+                    rank: ((mode >> 15) & 7) as usize + 1,
+                    shared: operand as u8,
+                    descriptor: src,
+                    load,
+                })
+            }
+            0x75b2 if mode == 0x0800_0100 && dst == ZERO_REGISTER && src < 64 && operand < 64 => {
+                Self::Tensor(TensorInstruction::InitializeBarrier {
+                    address: src,
+                    state: operand as u8,
+                })
+            }
+            0x79a7 if mode == 0x0800_00ff && operand < 256 => {
+                Self::Tensor(TensorInstruction::Arrive {
+                    dst,
+                    address: src,
+                    bytes: Some(operand as u8),
+                })
+            }
+            0x79a7 if mode & !0x3f == 0x0810_0000 && src == ZERO_REGISTER && operand == 0xff => {
+                Self::Tensor(TensorInstruction::Arrive {
+                    dst,
+                    address: mode as u8 & 63,
+                    bytes: None,
+                })
+            }
+            0x75a7 if mode == 0x0800_11ff && dst < 7 && operand < 256 => {
+                Self::Tensor(TensorInstruction::TryWait {
+                    dst: usize::from(dst),
+                    address: src,
+                    token: operand as u8,
+                })
+            }
+            // Shared accesses and tensor transfers retire synchronously. These
+            // shared-proxy and bulk-group operations have no pending input.
+            0x73c6 | 0x79b7 if mode == 0 && low >> 16 == 0 => Self::Nop,
+            0x791a if mode == 0 && low >> 16 == 0x8000_0000 => Self::Nop,
+            0x782f
+                if mode & !0x000e_0000 == 0x0380_0000
+                    && src == 0
+                    && dst == ZERO_REGISTER
+                    && operand == 0 =>
+            {
+                Self::Elect {
+                    target: ((mode >> 17) & 7) as usize,
+                    leader: u32::MAX,
                 }
             }
             0x721a if mode == 0 && operand < 256 => Self::ExtractLowBits(dst, src, operand as u8),

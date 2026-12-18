@@ -310,13 +310,13 @@ impl Grid {
             let mut yielded = false;
             if matches!(
                 decoded.instruction,
-                Instruction::Yield
+                Instruction::Tensor(_)
+                    | Instruction::Yield
                     | Instruction::Exit
                     | Instruction::BlockBarrier { .. }
                     | Instruction::ClusterArrive
                     | Instruction::ClusterWait
                     | Instruction::GpuFence
-                    | Instruction::Tensor(_)
                     | Instruction::LoadClusterShared { .. }
                     | Instruction::StoreClusterShared { .. }
                     | Instruction::Reconverge(_)
@@ -2298,14 +2298,14 @@ impl Lane {
                 }
             }
             Instruction::BeginReconvergence { .. } | Instruction::Nop => {}
-            Instruction::Yield
+            Instruction::Tensor(_)
+            | Instruction::BranchWarpAny(_)
+            | Instruction::Yield
             | Instruction::Exit
             | Instruction::BlockBarrier { .. }
             | Instruction::ClusterArrive
             | Instruction::ClusterWait
             | Instruction::GpuFence
-            | Instruction::Tensor(_)
-            | Instruction::BranchWarpAny(_)
             | Instruction::LoadClusterShared { .. }
             | Instruction::StoreClusterShared { .. }
             | Instruction::Reconverge(_)
