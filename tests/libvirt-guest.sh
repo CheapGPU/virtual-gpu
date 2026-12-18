@@ -13,9 +13,10 @@ positive_logs=$scratch/guest.log
 guest_domain=virtual-gpu-inner
 devices=/sys/bus/pci/devices
 inner_vcpus=$VIRTUAL_GPU_INNER_VCPUS
-profile=/root/nested_kvm.py
+cpu_mode=$VIRTUAL_GPU_LIBVIRT_CPU_MODE
+profile=/root/vm_cpu_profiles.py
 
-python3 "$profile" cpu outer "$inner_vcpus"
+python3 "$profile" cpu outer nested-vfio "$inner_vcpus"
 
 if [ ! -c /dev/kvm ]; then
     if grep -qw vmx /proc/cpuinfo; then
@@ -154,7 +155,7 @@ write_domain() {
   <memory unit='MiB'>$memory</memory>
   <vcpu>$inner_vcpus</vcpu>
   <!-- The Ubuntu 26.04 CUDA samples require x86-64-v3 CPU features. -->
-  <cpu mode='host-passthrough'/>
+  <cpu mode='$cpu_mode'/>
   <os>
     <type arch='x86_64' machine='q35'>hvm</type>
     $boot
