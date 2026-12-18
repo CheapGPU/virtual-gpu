@@ -147,6 +147,35 @@ fn uniform_funnel_shifts_move_bits_between_the_two_words() {
 }
 
 #[test]
+fn blackwell_uniform_left_shift_high_accepts_the_zero_word() {
+    let code = [(0x0000_0008_0407_7899, 0x000f_c800_0801_02ff), EXIT];
+    let grid = execute(&code, 1, |grid| {
+        grid.ctas[0].lanes[0].uniform[4] = 0x89ab_cdef;
+        grid.ctas[0].lanes[0].uniform[5] = u32::MAX;
+    });
+    assert_eq!(grid.ctas[0].lanes[0].uniform[7], 0x89);
+}
+
+#[test]
+fn tensor_address_instructions_use_uniform_inputs_and_word_arithmetic() {
+    let code = [
+        (0x0000_002c_1a05_7c11, 0x000f_e200_0f8f_e8ff), // LEA.HI R5, R26, UR44, RZ, 29.
+        (0x0000_0003_2e04_78a4, 0x000f_cc00_0f8e_022d), // UIMAD UR4, UR46, 3, UR45.
+        EXIT,
+    ];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.registers[26] = 511;
+        lane.registers[44] = 7;
+        lane.uniform[44] = 27;
+        lane.uniform[45] = u32::MAX - 2;
+        lane.uniform[46] = 3;
+    });
+    assert_eq!(grid.ctas[0].lanes[0].registers[5], 90);
+    assert_eq!(grid.ctas[0].lanes[0].uniform[4], 6);
+}
+
+#[test]
 fn gb202_uniform_left_shift_accepts_the_zero_source() {
     let code = [
         // The two consecutive USHF.L.U32 instructions in the SM120 CCCL tensor-copy kernel.
