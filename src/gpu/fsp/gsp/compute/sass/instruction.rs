@@ -50,7 +50,11 @@ pub(super) enum Instruction {
         axis: u8,
     },
     Move(u8, u8),
-    MovePair(u8, u8),
+    MovePair {
+        dst: u8,
+        src: u8,
+        uniform_source: bool,
+    },
     MoveUniform(u8, u8),
     MultiplyAdd {
         dst: u8,
@@ -128,6 +132,7 @@ pub(super) enum Instruction {
         descriptor: u8,
         offset: i32,
         width: usize,
+        generic: bool,
     },
     StoreGlobal {
         src: u8,
@@ -136,6 +141,19 @@ pub(super) enum Instruction {
         offset: i32,
         width: usize,
         system: bool,
+        generic: bool,
+    },
+    LoadLocal {
+        dst: u8,
+        address: u8,
+        offset: i32,
+        width: usize,
+    },
+    StoreLocal {
+        src: u8,
+        address: u8,
+        offset: i32,
+        width: usize,
     },
     ReduceAdd64 {
         src: u8,
@@ -552,6 +570,22 @@ impl Instruction {
                 predicate: ((mode >> 17) & 7) as usize,
                 mode: ShuffleMode::Index,
             },
+            0x7389 if mode & !0x000e_00ff == 0 && operand < 256 => Self::Shuffle {
+                dst,
+                src,
+                lane: ScalarOperand::Register(operand as u8),
+                clamp: ScalarOperand::Register(mode as u8),
+                predicate: ((mode >> 17) & 7) as usize,
+                mode: ShuffleMode::Index,
+            },
+            0x7589 if mode & !0x000e_0000 == 0 && operand < (1 << 21) => Self::Shuffle {
+                dst,
+                src,
+                lane: ScalarOperand::Register(operand as u8),
+                clamp: ScalarOperand::Immediate(operand >> 8),
+                predicate: ((mode >> 17) & 7) as usize,
+                mode: ShuffleMode::Index,
+            },
             0x79c3
                 if (0x2500..=0x2700).contains(&mode)
                     && mode & 0xff == 0
@@ -734,14 +768,16 @@ impl Instruction {
                     negate_right: opcode == 0x7235 && operand & 0x8000_0000 != 0,
                 }
             }
-            0x7c35 if mode == 0x0f8e_0200 && operand & !0x8000_003f == 0 => Self::AddWide {
-                dst,
-                left: src,
-                right: ScalarOperand::Register(operand as u8),
-                uniform_right: true,
-                negate_left: false,
-                negate_right: operand & 0x8000_0000 != 0,
-            },
+            0x7c35 if mode & !0x100 == 0x0f8e_0200 && operand & !0x8000_003f == 0 => {
+                Self::AddWide {
+                    dst,
+                    left: src,
+                    right: ScalarOperand::Register(operand as u8),
+                    uniform_right: true,
+                    negate_left: mode & 0x100 != 0,
+                    negate_right: operand & 0x8000_0000 != 0,
+                }
+            }
             0x7297 | 0x7897
                 if mode & !0x100 == 0x0fff_e0ff
                     && dst < 64
@@ -823,19 +859,6 @@ impl Instruction {
                     greater_or_equal: true,
                 }
             }
-            0x7c0c
-                if matches!(mode & !0x000e_0000, 0x0bf1_1070 | 0x0bf1_6070)
-                    && dst == 0
-                    && operand < 64 =>
-            {
-                Self::CompareWideUnsigned {
-                    left: src,
-                    right: ScalarOperand::Register(operand as u8),
-                    destination: ((mode >> 17) & 7) as usize,
-                    uniform: false,
-                    greater_or_equal: mode & 0x4000 != 0,
-                }
-            }
             0x7980 if mode == 0x0010_0900 && operand == 0 => {
                 Self::LoadClusterShared { dst, address: src }
             }
@@ -861,6 +884,7 @@ impl Instruction {
                     descriptor: operand as u8,
                     offset: (operand as i32) >> 8,
                     width,
+                    generic: opcode == 0x7980,
                 }
             }
             0x7986 | 0x7985 if dst == 0 && (mode as u8) < 64 => {
@@ -883,8 +907,21 @@ impl Instruction {
                     offset: (operand as i32) >> 8,
                     width,
                     system,
+                    generic: opcode == 0x7985,
                 }
             }
+            0x7983 if mode & !0x0000_0e00 == 0x0010_0000 && operand as u8 == 0 => Self::LoadLocal {
+                dst,
+                address: src,
+                offset: (operand as i32) >> 8,
+                width: shared_width(mode & 0xe00)?,
+            },
+            0x7387 if mode & !0x0000_0e00 == 0x0010_0000 && dst == 0 => Self::StoreLocal {
+                src: operand as u8,
+                address: src,
+                offset: (operand as i32) >> 8,
+                width: shared_width(mode & 0xe00)?,
+            },
             0x798e if matches!(mode & !0x3f, 0x0c12_e500 | 0x0c10_e580) && dst == 0 => {
                 Self::ReduceAdd64 {
                     src: operand as u8,
@@ -1210,7 +1247,7 @@ impl Instruction {
                     && (mode >> 20) & 7 == 7
                     && (mode >> 10) & 3 != 3
                     && mode & !0x07ff_7ff0 == if opcode == 0x7c0c { 0x0800_0000 } else { 0 }
-                    && (mode & 0x1_0000 == 0 || (opcode != 0x7c0c && mode & 0x100 == 0)) =>
+                    && (mode & 0x1_0000 == 0 || mode & 0x100 == 0) =>
             {
                 Self::Compare {
                     left: src,
@@ -1269,9 +1306,16 @@ impl Instruction {
             }
             0x7802 if mode == 0xf00 && src == 0 => Self::MoveImmediate(dst, operand),
             0x7202 if mode == 0xf00 && src == 0 && operand < 256 => Self::Move(dst, operand as u8),
-            0x7202 if mode == 0x1_0f00 && src == 0 && operand < 256 => {
-                Self::MovePair(dst, operand as u8)
-            }
+            0x7202 if mode == 0x1_0f00 && src == 0 && operand < 256 => Self::MovePair {
+                dst,
+                src: operand as u8,
+                uniform_source: false,
+            },
+            0x7c02 if mode == 0x0801_0f00 && src == 0 && operand < 64 => Self::MovePair {
+                dst,
+                src: operand as u8,
+                uniform_source: true,
+            },
             0x7c02 if mode == 0x0800_0f00 && src == 0 && operand < 64 => {
                 Self::MoveFromUniform(dst, operand as u8)
             }

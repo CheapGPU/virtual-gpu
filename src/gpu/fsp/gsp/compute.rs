@@ -272,7 +272,16 @@ impl Qmd {
         memory.read(address, &mut constants)?;
         let (shared_start, shared_width, shared_shift) = layout.shared_memory;
         let shared = (self.bits(shared_start, shared_width) as usize) << shared_shift;
-        sass::Grid::new(program, constants, grid, block, shared, cluster_dimensions)
+        let mut grid =
+            sass::Grid::new(program, constants, grid, block, shared, cluster_dimensions)?;
+        if layout.version == 0x50 {
+            // GB202 QMD V05_00 supplies the low and high allocation in 16-byte units.
+            grid.set_local_memory(
+                self.bits(1184, 16) as usize * 16,
+                self.bits(1200, 16) as usize * 16,
+            );
+        }
+        Ok(grid)
     }
 }
 

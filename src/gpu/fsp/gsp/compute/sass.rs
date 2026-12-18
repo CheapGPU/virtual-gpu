@@ -42,6 +42,11 @@ const DIRTY_MASK_BITS: usize = u64::BITS as usize;
 const MAX_STAGED_PAGES: usize = (256 * 1024 * 1024) / STAGING_PAGE_BYTES;
 const MAX_MIXED_PAGES: usize = (64 * 1024 * 1024) / STAGING_PAGE_BYTES;
 const MAX_GLOBAL_LOAD_BYTES: usize = 16;
+// GB202 local addresses are offsets within a 24-bit window.
+const LOCAL_WINDOW_BYTES: usize = 1 << 24;
+// Shader-local data lives in host RAM. Bound one live cluster separately
+// from the staged global writes and allocate lanes only when they access it.
+const MAX_CLUSTER_LOCAL_BYTES: usize = 64 * 1024 * 1024;
 const ZERO_REGISTER: u8 = 255;
 const UNIFORM_ZERO_REGISTER: usize = 63;
 const TRUE_PREDICATE: usize = 7;
@@ -66,11 +71,61 @@ struct LocalLoad {
     enabled: u32,
 }
 
+#[derive(Clone, Copy, Default)]
+struct LocalMemory {
+    window: u64,
+    low: usize,
+    high: usize,
+    within_budget: bool,
+}
+
+impl LocalMemory {
+    fn window_offset(self, address: u64) -> Option<usize> {
+        if self.window == 0 {
+            return None;
+        }
+        address
+            .checked_sub(self.window)
+            .filter(|&offset| offset < LOCAL_WINDOW_BYTES as u64)
+            .map(|offset| offset as usize)
+    }
+
+    fn bytes(self, lane: &mut Vec<u8>, address: usize, width: usize) -> io::Result<&mut [u8]> {
+        let end = address
+            .checked_add(width)
+            .ok_or_else(|| invalid("Shader local address wraps"))?;
+        let high_start = LOCAL_WINDOW_BYTES - self.high;
+        let start = if end <= self.low {
+            address
+        } else if address >= high_start && end <= LOCAL_WINDOW_BYTES {
+            self.low + address - high_start
+        } else {
+            return Err(invalid("Shader local address exceeds the QMD allocation"));
+        };
+        if !self.within_budget {
+            return Err(invalid(
+                "Shader local memory exceeds the software cluster budget",
+            ));
+        }
+        if !address.is_multiple_of(width) {
+            return Err(invalid("Unaligned shader local address"));
+        }
+        if lane.is_empty() {
+            let size = self.low + self.high;
+            lane.try_reserve_exact(size)
+                .map_err(|_| invalid("Unable to allocate shader local memory"))?;
+            lane.resize(size, 0);
+        }
+        Ok(&mut lane[start..start + width])
+    }
+}
+
 pub(super) struct Grid {
     entry: usize,
     entry_instructions: Vec<Option<CachedInstruction>>,
     external_instructions: BTreeMap<usize, Decoded>,
     constants: Vec<u8>,
+    local_memory: LocalMemory,
     blocks: u32,
     grid_dimensions: [u32; 3],
     block_dimensions: [u32; 3],
@@ -125,6 +180,7 @@ impl Grid {
             entry_instructions: vec![None; ENTRY_CACHE_INSTRUCTIONS],
             external_instructions: BTreeMap::new(),
             constants,
+            local_memory: LocalMemory::default(),
             blocks,
             grid_dimensions,
             block_dimensions,
@@ -147,6 +203,20 @@ impl Grid {
             remaining: MAX_INSTRUCTIONS_PER_GRID,
             writes: StagedWrites::default(),
         })
+    }
+
+    pub(super) fn set_local_memory(&mut self, low: usize, high: usize) {
+        let threads = self.ctas.len() * self.ctas[0].lanes.len();
+        let window = self
+            .constants
+            .get(0x2f8..0x300)
+            .map_or(0, |bytes| u64::from_le_bytes(bytes.try_into().unwrap()));
+        self.local_memory = LocalMemory {
+            window,
+            low,
+            high,
+            within_budget: low + high <= MAX_CLUSTER_LOCAL_BYTES / threads,
+        };
     }
 
     pub(super) fn step(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
@@ -303,6 +373,7 @@ impl Grid {
                     instruction: &decoded.instruction,
                     constants: &self.constants,
                     memory,
+                    local_memory: self.local_memory,
                     block_coordinates: self.ctas[self.rank].coordinates,
                     block_dimensions: self.block_dimensions,
                     cluster_rank: self.rank as u32,
@@ -470,6 +541,7 @@ impl Grid {
                             instruction: &decoded.instruction,
                             constants: &self.constants,
                             memory,
+                            local_memory: self.local_memory,
                             block_coordinates: cta.coordinates,
                             block_dimensions: self.block_dimensions,
                             cluster_rank: self.rank as u32,
@@ -499,6 +571,7 @@ impl Grid {
             descriptor,
             offset,
             width,
+            generic,
             ..
         } = decoded.instruction
         else {
@@ -527,6 +600,9 @@ impl Grid {
             return false;
         };
         let length = width * WARP_THREADS;
+        if generic && self.local_memory.window_offset(destination).is_some() {
+            return false;
+        }
         if (destination as usize & (STAGING_PAGE_BYTES - 1)) + length > STAGING_PAGE_BYTES {
             return false;
         }
@@ -600,6 +676,7 @@ impl Grid {
             descriptor,
             offset,
             width,
+            generic,
         } = decoded.instruction
         else {
             return None;
@@ -633,6 +710,9 @@ impl Grid {
                 width,
             )
             .ok()?;
+            if generic && self.local_memory.window_offset(next).is_some() {
+                return None;
+            }
             let first = *start.get_or_insert(next);
             if first.checked_add(length as u64)? != next {
                 return None;
@@ -1054,6 +1134,7 @@ struct DispatchInputs<'a> {
     instruction: &'a Instruction,
     constants: &'a [u8],
     memory: &'a Memory<'a>,
+    local_memory: LocalMemory,
     block_coordinates: [u32; 3],
     block_dimensions: [u32; 3],
     cluster_rank: u32,
@@ -1067,6 +1148,7 @@ struct Lane {
     uniform: [u32; 64],
     predicates: [bool; 8],
     uniform_predicates: [bool; 8],
+    local: Vec<u8>,
 }
 
 impl Default for Lane {
@@ -1079,6 +1161,7 @@ impl Default for Lane {
             uniform: [0; 64],
             predicates: [false, false, false, false, false, false, false, true],
             uniform_predicates: [false, false, false, false, false, false, false, true],
+            local: Vec::new(),
         }
     }
 }
@@ -1187,6 +1270,34 @@ fn valid_load_destination(dst: u8, width: usize) -> bool {
     let words = width.div_ceil(size_of::<u32>());
     let start = usize::from(dst);
     start.is_multiple_of(words) && start + words <= 256
+}
+
+fn load_local(registers: &mut [u32], dst: u8, bytes: &[u8]) -> io::Result<()> {
+    if !valid_load_destination(dst, bytes.len()) {
+        return Err(invalid("Invalid shader local load destination"));
+    }
+    for (word, part) in registers[usize::from(dst)..]
+        .iter_mut()
+        .zip(bytes.chunks(4))
+    {
+        let mut value = [0; 4];
+        value[..part.len()].copy_from_slice(part);
+        *word = u32::from_le_bytes(value);
+    }
+    Ok(())
+}
+
+fn store_local(registers: &[u32], src: u8, bytes: &mut [u8]) -> io::Result<()> {
+    if !valid_load_destination(src, bytes.len()) {
+        return Err(invalid("Invalid shader local store source"));
+    }
+    for (word, part) in registers[usize::from(src)..]
+        .iter()
+        .zip(bytes.chunks_mut(4))
+    {
+        part.copy_from_slice(&word.to_le_bytes()[..part.len()]);
+    }
+    Ok(())
 }
 
 fn shared_range(address: u32, width: usize) -> io::Result<Range<usize>> {
@@ -1314,8 +1425,12 @@ impl Lane {
             Instruction::ReadUniformBlockId { dst, axis } => {
                 uniform[usize::from(dst)] = inputs.block_coordinates[usize::from(axis)];
             }
-            Instruction::MovePair(dst, src) => {
-                let value = pair(registers, src)?;
+            Instruction::MovePair {
+                dst,
+                src,
+                uniform_source,
+            } => {
+                let value = pair(if uniform_source { uniform } else { registers }, src)?;
                 set_pair(registers, dst, value)?;
             }
             Instruction::Move(dst, src) => {
@@ -2295,6 +2410,7 @@ impl Lane {
                 descriptor,
                 offset,
                 width,
+                generic,
             } => {
                 let address =
                     global_address(registers, uniform, address, descriptor, offset, width)?;
@@ -2302,7 +2418,16 @@ impl Lane {
                     return Err(invalid("Invalid global load destination registers"));
                 }
                 let start = usize::from(dst);
-                if width < size_of::<u32>() {
+                if let Some(offset) = generic
+                    .then(|| inputs.local_memory.window_offset(address))
+                    .flatten()
+                {
+                    load_local(
+                        registers,
+                        dst,
+                        inputs.local_memory.bytes(&mut self.local, offset, width)?,
+                    )?;
+                } else if width < size_of::<u32>() {
                     let offset = address as usize % size_of::<u32>();
                     let needed = ((1 << width) - 1) << offset;
                     let (word, valid) = writes.read(address).unwrap_or((0, 0));
@@ -2359,12 +2484,22 @@ impl Lane {
                 descriptor,
                 offset,
                 width,
+                generic,
                 ..
             } => {
                 let address =
                     global_address(registers, uniform, address, descriptor, offset, width)?;
                 let start = usize::from(src);
-                if width < size_of::<u32>() {
+                if let Some(offset) = generic
+                    .then(|| inputs.local_memory.window_offset(address))
+                    .flatten()
+                {
+                    store_local(
+                        registers,
+                        src,
+                        inputs.local_memory.bytes(&mut self.local, offset, width)?,
+                    )?;
+                } else if width < size_of::<u32>() {
                     writes.stage_subword(address, &registers[start].to_le_bytes()[..width])?;
                 } else {
                     let words = width / 4;
@@ -2373,6 +2508,32 @@ impl Lane {
                     }
                     writes.stage(address, &registers[start..start + words])?;
                 }
+            }
+            Instruction::LoadLocal {
+                dst,
+                address,
+                offset,
+                width,
+            } => {
+                let address = registers[usize::from(address)].wrapping_add_signed(offset) as usize;
+                load_local(
+                    registers,
+                    dst,
+                    inputs.local_memory.bytes(&mut self.local, address, width)?,
+                )?;
+            }
+            Instruction::StoreLocal {
+                src,
+                address,
+                offset,
+                width,
+            } => {
+                let address = registers[usize::from(address)].wrapping_add_signed(offset) as usize;
+                store_local(
+                    registers,
+                    src,
+                    inputs.local_memory.bytes(&mut self.local, address, width)?,
+                )?;
             }
             Instruction::ReduceAdd64 {
                 src,
@@ -2398,6 +2559,7 @@ impl Lane {
 mod tests {
     mod control_flow;
     mod integer_logic;
+    mod local_memory;
     mod shared_memory;
 
     use std::fs::File;
@@ -2422,6 +2584,7 @@ mod tests {
                 instruction: &decoded.instruction,
                 constants: &[],
                 memory,
+                local_memory: LocalMemory::default(),
                 block_coordinates: [0; 3],
                 block_dimensions: [1; 3],
                 cluster_rank: 0,
@@ -2868,6 +3031,7 @@ mod tests {
                         offset,
                         width,
                         system: false,
+                        generic: false,
                     },
                     predicate: 0,
                     inverted: false,
@@ -2916,6 +3080,7 @@ mod tests {
                 descriptor: 0,
                 offset: 0,
                 width,
+                generic: false,
             },
             predicate: 0,
             inverted: false,
