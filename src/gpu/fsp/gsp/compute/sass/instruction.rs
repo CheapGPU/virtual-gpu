@@ -322,6 +322,11 @@ pub(super) enum Instruction {
     MoveImmediate(u8, u32),
     MoveFromUniform(u8, u8),
     MoveToUniform(u8, u8),
+    VoteUniformAll {
+        dst: usize,
+        predicate: u8,
+    },
+    SetUniformPredicate(usize, bool),
     AddUniformImmediate(u8, u8, u32),
     CountBits(u8, u8),
     ShiftLeftRegister(u8, u8, u8),
@@ -1709,6 +1714,10 @@ impl Instruction {
                 };
                 Self::MultiplyHigh(dst, src, right, mode as u8, mode & 0x200 != 0)
             }
+            0x7886 if low >> 16 == 0xff && mode & !0x078e_0000 == 0 => Self::VoteUniformAll {
+                dst: ((mode >> 17) & 7) as usize,
+                predicate: ((mode >> 23) & 0xf) as u8,
+            },
             0x7918 if low >> 16 == 0 && mode == 0 => Self::Nop,
             // NANOSLEEP RZ has no delay to emulate, but can let another warp
             // make progress before this warp resumes.
