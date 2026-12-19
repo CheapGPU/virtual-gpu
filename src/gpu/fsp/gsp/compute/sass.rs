@@ -259,6 +259,19 @@ impl Grid {
                         };
                         decoded.instruction = Instruction::MoveUniformImmediate(dst, value);
                     }
+                    if let Instruction::VoteUniformAll { dst, predicate } = decoded.instruction {
+                        let cta = &self.ctas[self.rank];
+                        let participants =
+                            cta.predicated_lanes(dispatch, decoded.predicate, decoded.inverted);
+                        let votes = cta.predicated_lanes(
+                            dispatch,
+                            usize::from(predicate & 7),
+                            predicate & 8 != 0,
+                        );
+                        // Snapshot the vote before the dispatch can be split across work slices.
+                        decoded.instruction =
+                            Instruction::SetUniformPredicate(dst, participants & !votes == 0);
+                    }
                     if let Instruction::Shuffle { src, .. } = decoded.instruction {
                         // Snapshot inputs once, including across service slices, so an in-place
                         // shuffle can never read a register it has already written.
@@ -1839,6 +1852,7 @@ impl Lane {
                 registers[usize::from(dst)] = 0;
             }
             Instruction::MoveUniformImmediate(dst, value) => uniform[usize::from(dst)] = value,
+            Instruction::SetUniformPredicate(dst, value) => uniform_predicates[dst] = value,
             Instruction::MoveUniformPredicates(dst, mask) => {
                 let mut word = 0;
                 for (bit, &active) in uniform_predicates.iter().enumerate() {
@@ -2554,7 +2568,8 @@ impl Lane {
             | Instruction::BeginCollective { .. }
             | Instruction::EndCollective
             | Instruction::BranchIfDivergent { .. }
-            | Instruction::MoveToUniform(..) => {
+            | Instruction::MoveToUniform(..)
+            | Instruction::VoteUniformAll { .. } => {
                 unreachable!("instruction is handled by warp dispatch")
             }
             Instruction::JumpImmediate(address) => self.pc = instruction_index(address)?,
