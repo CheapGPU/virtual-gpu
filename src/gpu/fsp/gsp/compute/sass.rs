@@ -18,6 +18,7 @@ use super::Memory;
 mod cluster;
 mod cta;
 mod instruction;
+mod tensor;
 
 use cluster::{local_shared_range, MAX_CTAS_PER_CLUSTER, SHARED_WINDOW_HIGH};
 use cta::{Cta, Dispatch, WARP_THREADS};
@@ -206,6 +207,34 @@ impl Grid {
                 None => {
                     let dispatch = self.next_dispatch()?;
                     let mut decoded = self.instruction(memory, dispatch)?;
+                    match decoded.instruction {
+                        Instruction::Elect { target, .. } => {
+                            let elected = self.ctas[self.rank].predicated_lanes(
+                                dispatch,
+                                decoded.predicate,
+                                decoded.inverted,
+                            );
+                            decoded.instruction = Instruction::Elect {
+                                target,
+                                leader: elected.trailing_zeros(),
+                            };
+                        }
+                        Instruction::BranchWarpAny(offset) => {
+                            let taken = self.ctas[self.rank].predicated_lanes(
+                                dispatch,
+                                decoded.predicate,
+                                decoded.inverted,
+                            );
+                            decoded.instruction = if taken == 0 {
+                                Instruction::Nop
+                            } else {
+                                Instruction::Branch(offset, TRUE_PREDICATE as u8)
+                            };
+                            decoded.predicate = TRUE_PREDICATE;
+                            decoded.inverted = false;
+                        }
+                        _ => {}
+                    }
                     if let Instruction::BranchIfDivergent { mask, offset } = decoded.instruction {
                         decoded.instruction =
                             if self.ctas[self.rank].is_divergent(dispatch, mask)? {
@@ -312,7 +341,8 @@ impl Grid {
             let mut yielded = false;
             if matches!(
                 decoded.instruction,
-                Instruction::Yield
+                Instruction::Tensor(_)
+                    | Instruction::Yield
                     | Instruction::Exit
                     | Instruction::BlockBarrier { .. }
                     | Instruction::ClusterArrive
@@ -436,6 +466,17 @@ impl Grid {
                         if !self.writes.page_slots.is_empty() {
                             self.store_publication = Some(StorePublication::Validate);
                         }
+                    }
+                    Instruction::Tensor(instruction) => {
+                        let first_lane = lane_index == dispatch.first_lane;
+                        self.ctas[self.rank].execute_tensor(
+                            instruction,
+                            thread,
+                            first_lane,
+                            self.rank as u32,
+                            memory,
+                            &mut self.writes,
+                        )?;
                     }
                     Instruction::BlockBarrier { id, count } => {
                         let count = count.map(|register| lane.registers[usize::from(register)]);
@@ -1400,7 +1441,13 @@ impl ScalarOperand {
 
 impl Lane {
     fn enabled(&self, decoded: Decoded) -> bool {
-        self.predicates[decoded.predicate] != decoded.inverted
+        let predicates = match decoded.instruction {
+            Instruction::Tensor(tensor::TensorInstruction::InitializeBarrier { .. }) => {
+                &self.uniform_predicates
+            }
+            _ => &self.predicates,
+        };
+        predicates[decoded.predicate] != decoded.inverted
     }
 
     fn execute(
@@ -1594,7 +1641,7 @@ impl Lane {
                 } else {
                     left
                 };
-                let value = left.wrapping_add(pair(uniform, right)?);
+                let value = left.wrapping_add(right.wide_value(uniform, true)?);
                 set_pair(uniform, dst, value)?;
             }
             Instruction::ShiftLeftHigh {
@@ -1791,6 +1838,13 @@ impl Lane {
                 registers[usize::from(dst)] = 0;
             }
             Instruction::MoveUniformImmediate(dst, value) => uniform[usize::from(dst)] = value,
+            Instruction::MoveUniformPredicates(dst, mask) => {
+                let mut word = 0;
+                for (bit, &active) in uniform_predicates.iter().enumerate() {
+                    word |= u32::from(active) << bit;
+                }
+                uniform[usize::from(dst)] = word & u32::from(mask);
+            }
             Instruction::MoveUniformImmediatePair(dst, values) => {
                 let start = usize::from(dst);
                 uniform[start..start + 2].copy_from_slice(&values);
@@ -1874,13 +1928,14 @@ impl Lane {
                 wide,
             } => {
                 let order = if wide {
-                    let left = pair(registers, left)?;
+                    let left = pair(if both_uniform { uniform } else { registers }, left)?;
                     let right = match source {
-                        OperandSource::Register => ScalarOperand::Register(right as u8),
-                        OperandSource::Immediate => ScalarOperand::Immediate(right),
-                        OperandSource::Uniform => unreachable!(),
-                    }
-                    .wide_value(registers, signed)?;
+                        OperandSource::Register => pair(registers, right as u8)?,
+                        OperandSource::Uniform => pair(uniform, right as u8)?,
+                        // UISETP.NE.U64 sign-extends the immediate even for an unsigned comparison.
+                        OperandSource::Immediate => ScalarOperand::Immediate(right)
+                            .wide_value(registers, signed || both_uniform)?,
+                    };
                     if signed {
                         (left as i64).cmp(&(right as i64))
                     } else {
@@ -1983,6 +2038,7 @@ impl Lane {
                 low,
                 high,
                 base,
+                uniform_base,
                 shift,
                 output_high,
                 signed,
@@ -2001,8 +2057,9 @@ impl Lane {
                 } else {
                     shifted as u32
                 };
+                let base = base.value(if uniform_base { uniform } else { registers });
                 let result = u64::from(value)
-                    + u64::from(base.value(registers))
+                    + u64::from(base)
                     + u64::from(predicate_value(predicates, carry_in));
                 registers[usize::from(dst)] = result as u32;
                 predicates[carry_out] = result >> 32 != 0;
@@ -2302,6 +2359,9 @@ impl Lane {
             Instruction::FloatToUnsigned(dst, src) => {
                 registers[usize::from(dst)] = f32::from_bits(registers[usize::from(src)]) as u32;
             }
+            Instruction::Elect { target, leader } => {
+                predicates[target] = thread % WARP_THREADS as u32 == leader;
+            }
             Instruction::Reciprocal(dst, src) => {
                 registers[usize::from(dst)] = f32::from_bits(registers[usize::from(src)])
                     .recip()
@@ -2454,7 +2514,9 @@ impl Lane {
                 }
             }
             Instruction::BeginReconvergence { .. } | Instruction::Nop => {}
-            Instruction::Yield
+            Instruction::Tensor(_)
+            | Instruction::BranchWarpAny(_)
+            | Instruction::Yield
             | Instruction::Exit
             | Instruction::BlockBarrier { .. }
             | Instruction::ClusterArrive
@@ -3575,6 +3637,97 @@ mod tests {
                 }
                 assert_eq!(pair(&lane.uniform, 6).unwrap(), remaining);
             }
+        }
+    }
+
+    #[test]
+    fn gb202_cub_warp_scan_adds_immediate_to_uniform_pair() {
+        let model = Model::RTX_5090;
+        let framebuffer =
+            File::from(memfd_create("gpu-cub-warp-scan", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+
+        for (encoding, control, source, expected) in [
+            // Exercise a carry into the high word with both stock-driver encodings.
+            (
+                0x0000_0040_2e04_7897,
+                0x000f_e200_0fff_e0ff,
+                46,
+                0x0000_0002_0000_0020,
+            ),
+            (
+                0x0000_0050_2e04_7897,
+                0x000f_e200_0fff_e0ff,
+                46,
+                0x0000_0002_0000_0030,
+            ),
+            // The RTX 5090 probe sign-extends -1 before adding it in place.
+            (
+                0xffff_ffff_0404_7897,
+                0x000f_c800_0fff_e0ff,
+                4,
+                0x0000_0001_ffff_ffdf,
+            ),
+            (
+                0xffff_ffff_0404_7897,
+                0x000f_c800_0fff_e1ff,
+                4,
+                0xffff_fffe_0000_001f,
+            ),
+        ] {
+            let instruction = Instruction::decode(encoding, control).unwrap();
+            let mut lane = Lane::default();
+            set_pair(&mut lane.uniform, source, 0x0000_0001_ffff_ffe0).unwrap();
+            lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(pair(&lane.uniform, 4).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn gb202_cub_warp_scan_compares_uniform_pairs_and_saves_predicates() {
+        let model = Model::RTX_5090;
+        let framebuffer =
+            File::from(memfd_create("gpu-cub-warp-predicates", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let mut lane = Lane::default();
+        let mut writes = StagedWrites::default();
+
+        let greater = Instruction::decode(0x0000_0004_0a00_728c, 0x000f_e200_0bf1_4070).unwrap();
+        let less_or_equal =
+            Instruction::decode(0x0000_0008_0c00_728c, 0x000f_e200_0c75_3470).unwrap();
+        let save = Instruction::decode(0x0000_0004_ff30_7883, 0x000f_e200_0800_0000).unwrap();
+        let not_equal = Instruction::decode(0xffff_fffc_2600_788c, 0x000f_e200_0bf1_5070).unwrap();
+
+        let low_word_max = u64::from(u32::MAX);
+        set_pair(&mut lane.uniform, 4, low_word_max).unwrap();
+        set_pair(&mut lane.uniform, 8, low_word_max).unwrap();
+        for (gt_left, le_left, expected) in [
+            (1 << 32, 1 << 32, 0),
+            (1 << 32, low_word_max, 4),
+            (low_word_max, 1 << 32, 4),
+        ] {
+            set_pair(&mut lane.uniform, 10, gt_left).unwrap();
+            set_pair(&mut lane.uniform, 12, le_left).unwrap();
+            lane.uniform_predicates[1] = true;
+            for instruction in [greater, less_or_equal, save] {
+                lane.execute_for_test(&instruction, &memory, &mut writes)
+                    .unwrap();
+            }
+            assert_eq!(lane.uniform[48], expected);
+        }
+
+        for (left, expected) in [(u64::MAX - 3, false), (low_word_max - 3, true)] {
+            set_pair(&mut lane.uniform, 38, left).unwrap();
+            lane.execute_for_test(&not_equal, &memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.uniform_predicates[0], expected);
         }
     }
 
