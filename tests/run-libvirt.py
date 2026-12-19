@@ -324,7 +324,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
     profiles["report_cpu"]("runner", profile_name, profile.vcpus)
     if not driver:
         shutdown = load_vm_tool(work, VM_CONSOLE_REF, "capture-vm-console/qemu_shutdown.py", QEMU_SHUTDOWN_SHA256)
-        vm_scripts = (pathlib.Path(profiles["__file__"]), shutdown, "wait_for_domain.py")
+        vm_scripts = (pathlib.Path(profiles["__file__"]), shutdown, "wait_for_domain.py", "report-kvm-paging.sh")
         kvm_env = (
             f"VIRTUAL_GPU_INNER_VCPUS={profile.inner_vcpus}",
             f"VIRTUAL_GPU_LIBVIRT_CPU_MODE={profiles['LIBVIRT_CPU_MODE']}",

@@ -34,6 +34,8 @@ if [ ! -c /dev/kvm ]; then
     exit 1
 fi
 
+sh /root/report-kvm-paging.sh outer
+
 export DEBIAN_FRONTEND=noninteractive
 apt-get -qq update
 apt-get -qq install -y --no-install-recommends busybox-static cpio \

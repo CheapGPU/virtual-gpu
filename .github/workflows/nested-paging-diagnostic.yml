@@ -1,0 +1,31 @@
+name: Nested paging diagnostic
+
+on:
+  push:
+    branches: [test/observe-nested-paging-380]
+
+permissions:
+  contents: read
+
+jobs:
+  gb102:
+    name: Observe KVM paging during GB102 R580 acceptance
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    env:
+      VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES: '50'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare QEMU and KVM
+        run: sh .github/setup-qemu-runner.sh
+      - name: Read the runner's KVM paging configuration
+        run: sh tests/report-kvm-paging.sh runner
+      - name: Run the GB102 R580 acceptance used in CI
+        uses: ./
+        with:
+          profile: driver-and-vfio
+          model: gb102
+          driver-branch: '580'
+          mig: 'true'
