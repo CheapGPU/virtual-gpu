@@ -22,6 +22,13 @@ pub(super) enum ShuffleMode {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum IntToFloatFormat {
+    U16,
+    U32,
+    S32,
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum Instruction {
     LoadConstant {
         dst: u8,
@@ -460,10 +467,10 @@ pub(super) enum Instruction {
     FloatDivideRangeCheck(u8, u8, usize),
     PackFloatToHalf(u8, u8, u8),
     HalfToFloat(u8, u8),
-    IntToFloatUp {
+    IntToFloat {
         dst: u8,
         src: u8,
-        signed: bool,
+        format: IntToFloatFormat,
         uniform: bool,
     },
     UnsignedToFloatTowardZero(u8, u8),
@@ -540,6 +547,11 @@ impl Instruction {
         let src = (low >> 24) as u8;
         let operand = (low >> 32) as u32;
         let mode = high as u32;
+        // Global async-proxy fences publish the same staged writes as MEMBAR.ALL.GPU.
+        let (opcode, mode) = match (opcode, mode, low >> 16) {
+            (0x73c6, 0x100, 0) => (0x7992, 0xa000),
+            _ => (opcode, mode),
+        };
         let instruction = match opcode {
             0x7b82 if operand & 0x3f == 0 => {
                 let width = match mode {
@@ -1882,13 +1894,22 @@ impl Instruction {
                 if src == 0
                     && match opcode {
                         0x7d06 => matches!(mode, 0x0820_9000 | 0x0820_9400) && operand < 64,
-                        _ => matches!(mode, 0x0020_9000 | 0x0020_9400) && operand < 256,
+                        _ => {
+                            matches!(mode, 0x0010_1000 | 0x0020_9000 | 0x0020_9400) && operand < 256
+                        }
                     } =>
             {
-                Self::IntToFloatUp {
+                let format = if mode == 0x0010_1000 {
+                    IntToFloatFormat::U16
+                } else if mode & 0x400 != 0 {
+                    IntToFloatFormat::S32
+                } else {
+                    IntToFloatFormat::U32
+                };
+                Self::IntToFloat {
                     dst,
                     src: operand as u8,
-                    signed: mode & 0x400 != 0,
+                    format,
                     uniform: opcode == 0x7d06,
                 }
             }
