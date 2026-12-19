@@ -14,7 +14,9 @@ case "$dialect" in
     20) build="sm$architecture-cpp20" ;;
     *) printf 'Unsupported CCCL C++ standard: %s\n' "$dialect" >&2; exit 2 ;;
 esac
-cccl_revision=e63e44408b7ed198cd9c3fc88aceeb07ac77f1ca
+# NVIDIA CCCL v3.6.1, the released baseline for upstream compatibility tests.
+cccl_revision=51ff67e003ddce4f4e54250fb18b3b4906bfc7ef
+cccl_archive_sha256=621b55d188b53a54e86dfdab7a5ebb9b09e74a977f3727d115f62dd47c60d142
 work="$repo/.work/cccl-${cccl_revision:0:12}"
 require_cuda_toolkit
 export PATH="$cuda_toolkit/bin:$PATH"
@@ -24,7 +26,7 @@ source_archive() {
     local upstream=$1 revision=$2 digest=$3 destination=$4
     local archive="$staging/$(basename "$destination").tar.gz"
     if [ ! -d "$destination" ]; then
-        download "https://codeload.github.com/$upstream/tar.gz/$revision" "$digest" "$archive"
+        download "https://codeload.github.com/$upstream/tar.gz/$revision" "$digest" "$archive" >&2
         local source_tree
         source_tree=$(mktemp -d "$staging/source.XXXXXX")
         tar -xf "$archive" --strip-components=1 -C "$source_tree"
@@ -34,10 +36,7 @@ source_archive() {
 
 staging=$(mktemp -d "$work/download.XXXXXX")
 trap 'rm -rf "$staging"' EXIT
-# This is the upstream revision used by the #322 reproducer. Its native
-# CTest and lit build/replay tools also cover the rest of the three libraries.
-source_archive NVIDIA/cccl "$cccl_revision" \
-    ace995ce8f2c0db282f89db0b6514883d2fbd7990b36bde679048d6a37ebe173 "$work/source"
+source_archive NVIDIA/cccl "$cccl_revision" "$cccl_archive_sha256" "$work/source"
 source_archive catchorg/Catch2 refs/tags/v3.12.0 \
     e077079f214afc99fee940d91c14cf1a8c1d378212226bb9f50efff75fe07b23 "$work/build-inputs/Catch2"
 source_archive NVIDIA/NVTX abc6aed8bc34fd04b6fb36246032ff9b49b92133 \
@@ -59,4 +58,5 @@ cmake -S "$work/source" -B "$work/$build" -G Ninja \
     -DTHRUST_MULTICONFIG_ENABLE_SYSTEM_CPP=ON \
     -DCPM_Catch2_SOURCE="$work/build-inputs/Catch2" \
     -DCPM_NVTX_SOURCE="$work/build-inputs/NVTX" -DCPM_dlpack_SOURCE="$work/build-inputs/dlpack" \
-    -DFETCHCONTENT_SOURCE_DIR_RAPIDS-CMAKE="$work/build-inputs/rapids-cmake"
+    -DFETCHCONTENT_SOURCE_DIR_RAPIDS-CMAKE="$work/build-inputs/rapids-cmake" >&2
+printf '%s\n' "$work"

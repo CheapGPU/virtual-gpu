@@ -235,14 +235,14 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gr100-nvlink \
 ## Run upstream CCCL test artifacts
 
 Use CUDA Toolkit 13.5.1, CMake, Ninja, and LLVM lit on an Ubuntu 26.04 amd64
-build host. Make `lit` available on `PATH` before configuring. The source
-and native build directories are inside `.work/cccl-e63e44408b7e/`.
+build host. Make `lit` available on `PATH` before configuring. The configure
+script prints the path to the source and native builds for its pinned CCCL
+release.
 
 ```sh
-scripts/configure-cccl-tests.sh 120
-cccl=.work/cccl-e63e44408b7e
+cccl=$(scripts/configure-cccl-tests.sh 120)
 cmake --build "$cccl/sm120" --target cub.test thrust.cpp.cuda.test libcudacxx.test.c2h_all generate_ctest_json
-LIBCUDACXX_SITE_CONFIG="$PWD/$cccl/sm120/libcudacxx/test/libcudacxx/lit.site.cfg" \
+LIBCUDACXX_SITE_CONFIG="$cccl/sm120/libcudacxx/test/libcudacxx/lit.site.cfg" \
   lit '-Dexecutor=NoopExecutor()' -Dtest_executable_mode=build "$cccl/source/libcudacxx/test/libcudacxx"
 ctest --test-dir "$cccl/sm120" --show-only=json-v1
 ```
