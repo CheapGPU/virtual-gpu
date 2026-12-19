@@ -1,0 +1,433 @@
+/* SPDX-License-Identifier: MIT */
+
+use std::io;
+
+use super::{cluster::local_shared_range, cta::Cta, invalid, pair, set_pair, Memory, StagedWrites};
+
+const AXES: usize = 5;
+const WORD_BYTES: usize = size_of::<u32>();
+
+// Blackwell tiled INT32 descriptor emitted by cuTensorMapEncodeTiled for
+// no interleave, no swizzle, zero fill, no L2 promotion, and unit element strides.
+struct TensorMap {
+    dimensions: [u64; AXES],
+    strides: [u64; AXES],
+    shape: [usize; AXES],
+    base: u64,
+    tile_bytes: usize,
+}
+
+impl TensorMap {
+    fn decode(data: &[u8; 128], rank: usize) -> io::Result<Self> {
+        let word = |offset| u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
+        if !(1..=AXES).contains(&rank)
+            || word(8) != 0x180 | ((rank - 1) as u32) << 4
+            || data[52..55] != [0; 3]
+        {
+            return Err(invalid("Unsupported Blackwell tensor map format"));
+        }
+
+        let base = u64::from_le_bytes(data[..8].try_into().unwrap());
+        let high_strides = u16::from_le_bytes(data[28..30].try_into().unwrap());
+        let mut dimensions = [1; AXES];
+        let mut strides = [WORD_BYTES as u64; AXES];
+        let mut shape = [1; AXES];
+        for axis in 0..rank {
+            dimensions[axis] = u64::from(word(32 + 4 * axis)) + 1;
+            shape[axis] = usize::from(data[55 + axis]) + 1;
+            if axis > 0 {
+                let high = u64::from((high_strides >> (4 * (axis - 1))) & 15);
+                let low = u64::from(word(12 + 4 * (axis - 1)));
+                strides[axis] = ((high << 32) | low) * 16;
+            }
+        }
+        let tile_bytes = shape
+            .iter()
+            .copied()
+            .try_fold(WORD_BYTES, usize::checked_mul)
+            .filter(|&bytes| bytes == word(64) as usize)
+            .ok_or_else(|| invalid("Invalid Blackwell tensor tile size"))?;
+        if !base.is_multiple_of(16) || strides[..rank].contains(&0) {
+            return Err(invalid("Invalid Blackwell tensor map address or stride"));
+        }
+        Ok(Self {
+            dimensions,
+            strides,
+            shape,
+            base,
+            tile_bytes,
+        })
+    }
+
+    fn element_address(&self, origin: [i32; AXES], mut index: usize) -> io::Result<Option<u64>> {
+        let mut address = self.base;
+        for (axis, origin) in origin.into_iter().enumerate() {
+            let position = i64::from(origin) + (index % self.shape[axis]) as i64;
+            index /= self.shape[axis];
+            if position < 0 || position as u64 >= self.dimensions[axis] {
+                return Ok(None);
+            }
+            address = (position as u64)
+                .checked_mul(self.strides[axis])
+                .and_then(|offset| address.checked_add(offset))
+                .ok_or_else(|| invalid("Blackwell tensor map address wraps"))?;
+        }
+        Ok(Some(address))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum TensorInstruction {
+    InitializeBarrier {
+        address: u8,
+        state: u8,
+    },
+    Arrive {
+        dst: u8,
+        address: u8,
+        bytes: Option<u8>,
+    },
+    TryWait {
+        dst: usize,
+        address: u8,
+        token: u8,
+    },
+    Copy {
+        rank: usize,
+        shared: u8,
+        descriptor: u8,
+        load: bool,
+    },
+}
+
+pub(super) struct TransactionBarrier {
+    arrivals: u32,
+    pending_arrivals: u32,
+    pending_bytes: i64,
+    phase: u32,
+}
+
+impl TransactionBarrier {
+    fn initialize(state: u64) -> io::Result<Self> {
+        const FIELD_BITS: u32 = 20;
+        const RANGE: u32 = 1 << FIELD_BITS;
+        let initial = (state as u32 >> 1) & (RANGE - 1);
+        if state != (u64::from(initial) << 43) | (u64::from(initial) << 1) || initial == 0 {
+            return Err(invalid("Unsupported Blackwell barrier initialization"));
+        }
+        let arrivals = RANGE - initial;
+        Ok(Self {
+            arrivals,
+            pending_arrivals: arrivals,
+            pending_bytes: 0,
+            phase: 0,
+        })
+    }
+
+    fn arrive(&mut self, bytes: u32) -> io::Result<u32> {
+        let phase = self.phase;
+        self.pending_arrivals = self
+            .pending_arrivals
+            .checked_sub(1)
+            .ok_or_else(|| invalid("Blackwell tensor barrier has too many arrivals"))?;
+        self.update_transactions(i64::from(bytes))?;
+        Ok(phase)
+    }
+
+    fn update_transactions(&mut self, bytes: i64) -> io::Result<()> {
+        self.pending_bytes += bytes;
+        // A synchronous tensor load can complete before the issuing thread
+        // contributes its expected transaction count to the current phase.
+        if !(-(1 << 20) + 1..1 << 20).contains(&self.pending_bytes) {
+            return Err(invalid(
+                "Blackwell tensor barrier transaction count exceeds its range",
+            ));
+        }
+        if self.pending_arrivals == 0 && self.pending_bytes == 0 {
+            self.phase = self.phase.wrapping_add(1);
+            self.pending_arrivals = self.arrivals;
+        }
+        Ok(())
+    }
+}
+
+impl Cta {
+    pub(super) fn execute_tensor(
+        &mut self,
+        instruction: TensorInstruction,
+        thread: usize,
+        first_lane: bool,
+        rank: u32,
+        memory: &Memory<'_>,
+        writes: &mut StagedWrites,
+    ) -> io::Result<()> {
+        let lane = &mut self.lanes[thread];
+        match instruction {
+            TensorInstruction::InitializeBarrier { address, state } if first_lane => {
+                let address = lane.uniform[usize::from(address)];
+                let offset = local_shared_range(address, 0, 0, 8, rank)?;
+                if offset.end > self.shared.len() {
+                    return Err(invalid("Blackwell tensor barrier exceeds shared memory"));
+                }
+                let state = pair(&lane.uniform, state)?;
+                self.tensor_barriers
+                    .insert(offset.start, TransactionBarrier::initialize(state)?);
+            }
+            TensorInstruction::Arrive {
+                dst,
+                address,
+                bytes,
+            } => {
+                let (address, bytes) = if let Some(bytes) = bytes {
+                    (
+                        lane.registers[usize::from(address)],
+                        lane.registers[usize::from(bytes)],
+                    )
+                } else {
+                    (lane.uniform[usize::from(address)], 0)
+                };
+                let offset = local_shared_range(address, 0, 0, 8, rank)?.start;
+                let barrier = self
+                    .tensor_barriers
+                    .get_mut(&offset)
+                    .ok_or_else(|| invalid("Blackwell tensor barrier was not initialized"))?;
+                let token = u64::from(barrier.arrive(bytes)?) << 32;
+                set_pair(&mut lane.registers, dst, token)?;
+            }
+            TensorInstruction::TryWait {
+                dst,
+                address,
+                token,
+            } => {
+                let address = lane.registers[usize::from(address)];
+                let offset = local_shared_range(address, 0, 0, 8, rank)?.start;
+                let barrier = self
+                    .tensor_barriers
+                    .get(&offset)
+                    .ok_or_else(|| invalid("Blackwell tensor barrier was not initialized"))?;
+                lane.predicates[dst] = lane.registers[usize::from(token)] != barrier.phase;
+            }
+            TensorInstruction::Copy {
+                rank: dimensions,
+                shared,
+                descriptor,
+                load,
+            } if first_lane => {
+                let address = pair(&lane.uniform, descriptor)?;
+                if !address.is_multiple_of(64) {
+                    return Err(invalid("Unaligned Blackwell tensor map address"));
+                }
+                let mut data = [0; 128];
+                memory.read(address, &mut data)?;
+                let map = TensorMap::decode(&data, dimensions)?;
+                // Coordinates follow the shared address and, for loads, its barrier address.
+                let first_coordinate = usize::from(shared) + if load { 2 } else { 1 };
+                let coordinates = lane
+                    .uniform
+                    .get(first_coordinate..first_coordinate + dimensions)
+                    .ok_or_else(|| invalid("Invalid Blackwell tensor coordinate registers"))?;
+                let mut origin = [0; AXES];
+                for (dst, &src) in origin.iter_mut().zip(coordinates) {
+                    *dst = src as i32;
+                }
+                let shared_address = lane.uniform[usize::from(shared)];
+                let start = local_shared_range(shared_address, 0, 0, 16, rank)?.start;
+                let end = start
+                    .checked_add(map.tile_bytes)
+                    .ok_or_else(|| invalid("Blackwell tensor tile address wraps"))?;
+                let tile = self
+                    .shared
+                    .get_mut(start..end)
+                    .ok_or_else(|| invalid("Blackwell tensor tile exceeds shared memory"))?;
+
+                if load {
+                    let barrier_address = *lane
+                        .uniform
+                        .get(usize::from(shared) + 1)
+                        .ok_or_else(|| invalid("Invalid Blackwell tensor barrier register"))?;
+                    let offset = local_shared_range(barrier_address, 0, 0, 8, rank)?.start;
+                    let barrier = self
+                        .tensor_barriers
+                        .get_mut(&offset)
+                        .ok_or_else(|| invalid("Blackwell tensor barrier was not initialized"))?;
+                    for (index, word) in tile.chunks_exact_mut(WORD_BYTES).enumerate() {
+                        if let Some(address) = map.element_address(origin, index)? {
+                            memory.read(address, word)?;
+                        } else {
+                            word.fill(0);
+                        }
+                    }
+                    barrier.update_transactions(-(map.tile_bytes as i64))?;
+                } else {
+                    for (index, word) in tile.chunks_exact(WORD_BYTES).enumerate() {
+                        if let Some(address) = map.element_address(origin, index)? {
+                            let value = u32::from_le_bytes(word.try_into().unwrap());
+                            writes.stage(address, &[value])?;
+                        }
+                    }
+                }
+            }
+            TensorInstruction::InitializeBarrier { .. } | TensorInstruction::Copy { .. } => {}
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Instruction;
+    use super::*;
+    use std::fs::File;
+
+    use crate::dma::DmaMappings;
+    use crate::gpu::{
+        bar2::{Bar2, VirtualDirectory},
+        Model,
+    };
+    use rustix::fs::{memfd_create, MemfdFlags};
+
+    #[test]
+    fn tensor_transactions_hold_and_reset_the_barrier_phase() {
+        let encoded = 0x7fff_f000_001f_fffc;
+        let mut barrier = TransactionBarrier::initialize(encoded).unwrap();
+        barrier.update_transactions(-128).unwrap();
+        assert_eq!(barrier.arrive(128).unwrap(), 0);
+        assert_eq!(barrier.phase, 0);
+        assert_eq!(barrier.arrive(0).unwrap(), 0);
+        assert_eq!(barrier.phase, 1);
+        assert_eq!(barrier.arrive(128).unwrap(), 1);
+        assert_eq!(barrier.arrive(0).unwrap(), 1);
+        assert_eq!(barrier.phase, 1);
+        barrier.update_transactions(-128).unwrap();
+        assert_eq!(barrier.phase, 2);
+    }
+
+    #[test]
+    fn stock_tensor_maps_copy_four_and_five_dimensional_tiles() {
+        let model = Model::RTX_5090;
+        let framebuffer = File::from(memfd_create("gpu-tensor-map", MemfdFlags::CLOEXEC).unwrap());
+        framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+            .unwrap();
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let address = 0x10000;
+        let descriptor = 0x4000;
+        let contents: Vec<_> = (0..3 * 3 * 13 * 11 * 8u32)
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        for rank in [4, 5] {
+            memory.write(address, &contents).unwrap();
+            // Tensor map words for the CCCL fixtures, with a test allocation address.
+            let mut words = [
+                address as u32,
+                0,
+                0x1b0,
+                2,
+                22,
+                286,
+                0,
+                0,
+                7,
+                10,
+                12,
+                2,
+                0,
+                0x0300_0000,
+                0x0301,
+                0,
+                128,
+                0,
+                16,
+                0,
+            ];
+            if rank == 5 {
+                words[2] = 0x1c0;
+                words[6] = 858;
+                words[12] = 2;
+            }
+            let mut raw = [0; 128];
+            for (target, word) in raw.chunks_exact_mut(4).zip(words) {
+                target.copy_from_slice(&word.to_le_bytes());
+            }
+            memory.write(descriptor, &raw).unwrap();
+            let mut cta = Cta::new(1, 256, 0);
+            let lane = &mut cta.lanes[0];
+            set_pair(&mut lane.uniform, 4, 0x7fff_f800_001f_fffe).unwrap();
+            lane.uniform[6] = 128;
+            set_pair(&mut lane.uniform, 8, descriptor).unwrap();
+            let outer = if rank == 5 { 2 } else { 0 };
+            lane.uniform[42..47].copy_from_slice(&[4, 5, 1, 1, outer]);
+            lane.uniform[41] = 128;
+            lane.registers[27] = 128;
+            lane.registers[2] = 128;
+            let mut writes = StagedWrites::default();
+
+            let init = TensorInstruction::InitializeBarrier {
+                address: 6,
+                state: 4,
+            };
+            let mode = 0x0800_0000 | ((rank - 1) as u64) << 15;
+            let Instruction::Tensor(load) = Instruction::decode(0x0000_0028_0800_75b4, mode)
+                .unwrap()
+                .instruction
+            else {
+                panic!("UTMALDG did not decode as a tensor instruction");
+            };
+            let arrive = TensorInstruction::Arrive {
+                dst: 2,
+                address: 27,
+                bytes: Some(2),
+            };
+            let wait = TensorInstruction::TryWait {
+                dst: 0,
+                address: 27,
+                token: 3,
+            };
+            for instruction in [init, load, wait] {
+                cta.execute_tensor(instruction, 0, true, 0, &memory, &mut writes)
+                    .unwrap();
+            }
+            assert!(!cta.lanes[0].predicates[0]);
+            for instruction in [arrive, wait] {
+                cta.execute_tensor(instruction, 0, true, 0, &memory, &mut writes)
+                    .unwrap();
+            }
+            assert!(cta.lanes[0].predicates[0]);
+            let mut expected = Vec::new();
+            for z in 1..5 {
+                for y in 5..7 {
+                    for x in 4..8 {
+                        expected.push((((outer * 3 + 1) * 13 + z) * 11 + y) * 8 + x);
+                    }
+                }
+            }
+            for (word, &expected) in cta.shared.chunks_exact_mut(4).zip(&expected) {
+                assert_eq!(u32::from_le_bytes(word.try_into().unwrap()), expected);
+                word.copy_from_slice(&(2 * expected + 1).to_le_bytes());
+            }
+            set_pair(&mut cta.lanes[0].uniform, 6, descriptor).unwrap();
+            cta.lanes[0].uniform[8..14].copy_from_slice(&[0, 4, 5, 1, 1, outer]);
+            let Instruction::Tensor(store) = Instruction::decode(0x0000_0008_0600_73b5, mode)
+                .unwrap()
+                .instruction
+            else {
+                panic!("UTMASTG did not decode as a tensor instruction");
+            };
+            cta.execute_tensor(store, 0, true, 0, &memory, &mut writes)
+                .unwrap();
+            let mut budget = usize::MAX;
+            assert!(writes.validate(&memory, &mut budget).unwrap());
+            assert!(writes.publish(&memory, &mut budget).unwrap());
+            for index in expected {
+                let mut output = [0; 4];
+                memory
+                    .read(address + u64::from(index) * 4, &mut output)
+                    .unwrap();
+                assert_eq!(u32::from_le_bytes(output), index * 2 + 1);
+            }
+        }
+    }
+}

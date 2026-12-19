@@ -18,6 +18,7 @@ use super::Memory;
 mod cluster;
 mod cta;
 mod instruction;
+mod tensor;
 
 use cluster::{local_shared_range, MAX_CTAS_PER_CLUSTER, SHARED_WINDOW_HIGH};
 use cta::{Cta, Dispatch, WARP_THREADS};
@@ -206,6 +207,34 @@ impl Grid {
                 None => {
                     let dispatch = self.next_dispatch()?;
                     let mut decoded = self.instruction(memory, dispatch)?;
+                    match decoded.instruction {
+                        Instruction::Elect { target, .. } => {
+                            let elected = self.ctas[self.rank].predicated_lanes(
+                                dispatch,
+                                decoded.predicate,
+                                decoded.inverted,
+                            );
+                            decoded.instruction = Instruction::Elect {
+                                target,
+                                leader: elected.trailing_zeros(),
+                            };
+                        }
+                        Instruction::BranchWarpAny(offset) => {
+                            let taken = self.ctas[self.rank].predicated_lanes(
+                                dispatch,
+                                decoded.predicate,
+                                decoded.inverted,
+                            );
+                            decoded.instruction = if taken == 0 {
+                                Instruction::Nop
+                            } else {
+                                Instruction::Branch(offset, TRUE_PREDICATE as u8)
+                            };
+                            decoded.predicate = TRUE_PREDICATE;
+                            decoded.inverted = false;
+                        }
+                        _ => {}
+                    }
                     if let Instruction::BranchIfDivergent { mask, offset } = decoded.instruction {
                         decoded.instruction =
                             if self.ctas[self.rank].is_divergent(dispatch, mask)? {
@@ -312,7 +341,8 @@ impl Grid {
             let mut yielded = false;
             if matches!(
                 decoded.instruction,
-                Instruction::Yield
+                Instruction::Tensor(_)
+                    | Instruction::Yield
                     | Instruction::Exit
                     | Instruction::BlockBarrier { .. }
                     | Instruction::ClusterArrive
@@ -436,6 +466,17 @@ impl Grid {
                         if !self.writes.page_slots.is_empty() {
                             self.store_publication = Some(StorePublication::Validate);
                         }
+                    }
+                    Instruction::Tensor(instruction) => {
+                        let first_lane = lane_index == dispatch.first_lane;
+                        self.ctas[self.rank].execute_tensor(
+                            instruction,
+                            thread,
+                            first_lane,
+                            self.rank as u32,
+                            memory,
+                            &mut self.writes,
+                        )?;
                     }
                     Instruction::BlockBarrier { id, count } => {
                         let count = count.map(|register| lane.registers[usize::from(register)]);
@@ -1400,7 +1441,13 @@ impl ScalarOperand {
 
 impl Lane {
     fn enabled(&self, decoded: Decoded) -> bool {
-        self.predicates[decoded.predicate] != decoded.inverted
+        let predicates = match decoded.instruction {
+            Instruction::Tensor(tensor::TensorInstruction::InitializeBarrier { .. }) => {
+                &self.uniform_predicates
+            }
+            _ => &self.predicates,
+        };
+        predicates[decoded.predicate] != decoded.inverted
     }
 
     fn execute(
@@ -1991,6 +2038,7 @@ impl Lane {
                 low,
                 high,
                 base,
+                uniform_base,
                 shift,
                 output_high,
                 signed,
@@ -2009,8 +2057,9 @@ impl Lane {
                 } else {
                     shifted as u32
                 };
+                let base = base.value(if uniform_base { uniform } else { registers });
                 let result = u64::from(value)
-                    + u64::from(base.value(registers))
+                    + u64::from(base)
                     + u64::from(predicate_value(predicates, carry_in));
                 registers[usize::from(dst)] = result as u32;
                 predicates[carry_out] = result >> 32 != 0;
@@ -2190,10 +2239,26 @@ impl Lane {
                     + flush_subnormal(f32::from_bits(right), ftz);
                 registers[usize::from(dst)] = flush_subnormal(sum, ftz).to_bits();
             }
-            Instruction::FloatMultiplyImmediate(dst, src, multiplier) => {
-                registers[usize::from(dst)] = (f32::from_bits(registers[usize::from(src)])
-                    * f32::from_bits(multiplier))
-                .to_bits();
+            Instruction::FloatMultiply {
+                dst,
+                left,
+                right,
+                round_toward_zero,
+            } => {
+                let left = registers[usize::from(left)];
+                let right = right.value(registers);
+                registers[usize::from(dst)] = if round_toward_zero {
+                    // FMUL.RZ needs directed rounding before the result is written.
+                    Single::from_bits(u128::from(left))
+                        .mul_r(
+                            Single::from_bits(u128::from(right)),
+                            rustc_apfloat::Round::TowardZero,
+                        )
+                        .value
+                        .to_bits() as u32
+                } else {
+                    (f32::from_bits(left) * f32::from_bits(right)).to_bits()
+                };
             }
             Instruction::FloatMultiplyAdd {
                 dst,
@@ -2221,14 +2286,13 @@ impl Lane {
                 let left = flush_subnormal(f32::from_bits(registers[usize::from(left)]), ftz);
                 let left = if absolute_left { left.abs() } else { left };
                 let right = flush_subnormal(f32::from_bits(right.value(registers)), ftz);
-                // The supported condition codes accept unordered comparisons.
-                predicates[target] = left.is_nan()
-                    || right.is_nan()
-                    || match comparison {
-                        FloatComparison::Greater => left > right,
-                        FloatComparison::GreaterOrEqual => left >= right,
-                        FloatComparison::NotEqual => left != right,
-                    };
+                let unordered = left.is_nan() || right.is_nan();
+                predicates[target] = match comparison {
+                    FloatComparison::Greater => left > right,
+                    FloatComparison::GreaterOrEqualUnordered => unordered || left >= right,
+                    FloatComparison::GreaterUnordered => unordered || left > right,
+                    FloatComparison::NotEqualUnordered => left != right,
+                };
             }
             Instruction::HalfCompareImmediate {
                 left,
@@ -2309,6 +2373,9 @@ impl Lane {
             }
             Instruction::FloatToUnsigned(dst, src) => {
                 registers[usize::from(dst)] = f32::from_bits(registers[usize::from(src)]) as u32;
+            }
+            Instruction::Elect { target, leader } => {
+                predicates[target] = thread % WARP_THREADS as u32 == leader;
             }
             Instruction::Reciprocal(dst, src) => {
                 registers[usize::from(dst)] = f32::from_bits(registers[usize::from(src)])
@@ -2462,7 +2529,9 @@ impl Lane {
                 }
             }
             Instruction::BeginReconvergence { .. } | Instruction::Nop => {}
-            Instruction::Yield
+            Instruction::Tensor(_)
+            | Instruction::BranchWarpAny(_)
+            | Instruction::Yield
             | Instruction::Exit
             | Instruction::BlockBarrier { .. }
             | Instruction::ClusterArrive
