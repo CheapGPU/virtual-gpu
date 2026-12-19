@@ -74,8 +74,9 @@ def run_upstream_samples(samples, env, cuda_result, parent_name, capability, dri
     print(f"MIG_UPSTREAM_CUDA_END {uuid}", flush=True)
 
 
-def main(model, upstream=(), samples=(), *, cuda_compatibility=False):
+def main(model, upstream=(), samples=(), *, cuda_compatibility=False, cccl=False):
     cuda_test = Path(__file__).with_name("nvidia-cuda-guest.py")
+    status = 0
     require_mode("Disabled")
     nvidia_smi("-i", "0", "-mig", "1")
     with ExitStack() as cleanup:
@@ -129,18 +130,25 @@ def main(model, upstream=(), samples=(), *, cuda_compatibility=False):
                 [sys.executable, "-u", cuda_test.with_name("cuda-compatibility-guest.py"), "--mig"],
                 env=env, check=True,
             )
+        if cccl:
+            status = subprocess.run(
+                ["sh", cuda_test.with_name("cccl-guest.sh"), uuid], env=env, check=False,
+            ).returncode
     subprocess.run([sys.executable, "-u", cuda_test, model], check=True, timeout=90)
     print(f"MIG_LIFECYCLE_VERIFIED model={model} driver={os.environ['NVIDIA_DRIVER_BRANCH']}")
+    return status
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model")
     parser.add_argument("--cuda-compatibility", action="store_true")
+    parser.add_argument("--cccl", action="store_true")
     parser.add_argument("--upstream", nargs=3, default=(),
                         metavar=("PARENT_NAME", "CAPABILITY", "DRIVER_VERSION"))
     args = parser.parse_args()
     samples = os.environ.get("VIRTUAL_GPU_MIG_UPSTREAM", "").split()
     if args.upstream and (not samples or set(samples) - {"deviceQuery", "vectorAdd"}):
         parser.error("--upstream requires staged deviceQuery or vectorAdd samples")
-    main(args.model, args.upstream, samples, cuda_compatibility=args.cuda_compatibility)
+    raise SystemExit(main(args.model, args.upstream, samples,
+                          cuda_compatibility=args.cuda_compatibility, cccl=args.cccl))

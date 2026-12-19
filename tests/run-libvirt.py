@@ -258,7 +258,8 @@ def run_cx7_pair(work, image, gpu_binary, driver_branch, output, timeout):
 
 def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_cuda_tests=(),
         cuda_compatibility_suite=None, *, driver_branch="620", check_mig=False, output=None,
-        inner_console=None, compatibility_modules=()):
+        inner_console=None, compatibility_modules=(), cccl_suite=None, cccl_minutes=0,
+        cccl_fabric_all_gpus=False):
     fabric = FABRIC_MODELS.get(model)
     nested_cuda = not driver and model in NESTED_CUDA_PCI_IDS
     nvidia_packages = ("nvidia-packages-guest.sh",)
@@ -279,9 +280,20 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         seed_files += (suite,)
         driver_and_cuda += ("cuda-compatibility-guest.py", "cuda_compatibility_cases.py")
         test_arguments.append(suite)
+    if cccl_suite:
+        suite = "cccl-suite.tar.gz"
+        installer = "install-upstream-cuda-toolchain.sh"
+        shutil.copy2(cccl_suite, work / suite)
+        shutil.copy2(ROOT / "scripts" / installer, work / installer)
+        seed_files += (suite, installer)
+        driver_and_cuda += ("cccl-guest.sh", "cccl-results.py")
+        if fabric and not cuda_compatibility_suite:
+            driver_and_cuda += ("cuda-compatibility-guest.py", "cuda_compatibility_cases.py")
+        test_arguments.append(suite)
     if check_mig:
         driver_and_cuda += ("nvidia-mig-guest.py",)
-        test_arguments.append("mig-cuda-compatibility" if cuda_compatibility_suite else "mig")
+        test_arguments.append("mig-cuda-compatibility" if cuda_compatibility_suite else
+                              "mig-cccl" if cccl_suite else "mig")
     # Hosted four- and eight-rank runs reached the 10-minute deadline during
     # communicator initialization. Allow ten more minutes for NCCL and leave
     # the existing time for VM setup and shutdown (#56).
@@ -296,6 +308,10 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         compatibility_suites=compatibility_suites,
         verify_fabric_gpus=fabric is not None,
     )
+    cccl_devices = len(compatibility_modules) if fabric else 1 + check_mig
+    if cccl_fabric_all_gpus:
+        cccl_devices = 1
+    timeout_seconds += cccl_minutes * 60 * cccl_devices
     if fabric is not None:
         extra_files = (*driver_and_cuda, "nccl-packages.sh", "nvidia-nccl-guest.py", "install-nvlsm-guest.sh")
         nccl_seconds = 1200 if extended_nccl else 600
@@ -303,6 +319,9 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         if cuda_compatibility_suite:
             modules = ",".join(map(str, compatibility_modules))
             guest_env.append(f"VIRTUAL_GPU_FABRIC_COMPATIBILITY_GPUS={modules}")
+        if cccl_suite:
+            modules = "all" if cccl_fabric_all_gpus else " ".join(map(str, compatibility_modules))
+            guest_env.append(f"VIRTUAL_GPU_FABRIC_CCCL_GPUS={modules}")
         prepare_disks(
             work, image, "nvidia-fabric-guest.sh",
             [model, str(nccl_ranks), str(nccl_seconds), *test_arguments], extra_files,
@@ -901,7 +920,7 @@ def report_mig_cuda_compatibility(console, model, profile, branch):
 
 def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
     modules = None
-    if args.cuda_compatibility_suite and args.model in FABRIC_MODELS:
+    if (args.cuda_compatibility_suite or args.cccl_suite) and args.model in FABRIC_MODELS:
         if args.cuda_compatibility_shard is None:
             modules = range(FABRIC_MODELS[args.model].gpus)
         else:
@@ -925,6 +944,8 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
                 args.nccl_ranks or 2, args.upstream_cuda_test, args.cuda_compatibility_suite,
                 driver_branch=args.driver_branch, check_mig=args.mig, output=output,
                 inner_console=inner_console, compatibility_modules=modules or (),
+                cccl_suite=args.cccl_suite, cccl_minutes=args.cccl_minutes or 0,
+                cccl_fabric_all_gpus=args.cccl_fabric_all_gpus,
             )
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             report_failure(console, args, error, inner_console=inner_console)
@@ -934,7 +955,13 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
                 report_mig_cuda_compatibility(cuda_console, args.model, args.profile, args.driver_branch)
             raise
         finally:
-            if args.model == "gb202" and not (args.upstream_cuda_test or args.cuda_compatibility_suite):
+            if args.cccl_suite and inner_console is not None and inner_console.is_file():
+                # The outer VM's console does not include the inner test report.
+                for line in map(guest_log_message, inner_console.read_text(errors="replace").splitlines()):
+                    if line.startswith(("CCCL_SUITE_", "CCCL_CTEST_CASE\t", "CCCL_LIT_CASE\t")):
+                        print(line, file=output)
+            if args.model == "gb202" and not (args.upstream_cuda_test or args.cuda_compatibility_suite
+                                              or args.cccl_suite):
                 report_gb202_timing(console, args.profile, time.monotonic() - start)
         if args.model == "cx7-bridge":
             pair = work / "cx7-pair"
@@ -1050,6 +1077,12 @@ def main():
                         help=f"path to a built upstream test (repeatable): {upstream_test_names}")
     parser.add_argument("--cuda-compatibility-suite", type=pathlib.Path,
                         help="path to a built CUDA compatibility archive")
+    parser.add_argument("--cccl-suite", type=pathlib.Path,
+                        help="path to a built upstream CCCL replay archive")
+    parser.add_argument("--cccl-minutes", type=int,
+                        help="additional VM time in minutes per CCCL replay")
+    parser.add_argument("--cccl-fabric-all-gpus", action="store_true",
+                        help="run the CCCL archive once with all fabric GPUs visible")
     parser.add_argument("--cuda-compatibility-shard", type=int, choices=range(1, FABRIC_COMPATIBILITY_SHARDS + 1),
                         help="run one two-GPU group of an eight-GPU fabric on R580")
     parser.add_argument("--mig", action="store_true",
@@ -1093,6 +1126,17 @@ def main():
         compatibility_models = (*STANDALONE_GPU_MODELS, *FABRIC_MODELS)
         if not cuda_profile or args.model not in compatibility_models:
             parser.error(f"--cuda-compatibility-suite requires a CUDA profile with one of: {', '.join(compatibility_models)}")
+    if args.cccl_suite:
+        if not cuda_profile or args.model not in (*STANDALONE_GPU_MODELS, *FABRIC_MODELS):
+            parser.error("--cccl-suite requires a CUDA driver or nested profile")
+        if args.cuda_compatibility_suite or upstream_cuda_tests:
+            parser.error("--cccl-suite runs in its own acceptance VM")
+        if args.cccl_minutes is None or args.cccl_minutes <= 0:
+            parser.error("--cccl-suite requires a positive --cccl-minutes")
+    elif args.cccl_minutes is not None:
+        parser.error("--cccl-minutes requires --cccl-suite")
+    if args.cccl_fabric_all_gpus and (not args.cccl_suite or args.model not in FABRIC_MODELS):
+        parser.error("--cccl-fabric-all-gpus requires --cccl-suite on a fabric model")
     if args.cuda_compatibility_shard is not None and (
         not args.cuda_compatibility_suite or args.driver_branch != "580" or args.model not in FABRIC_MODELS
         or FABRIC_MODELS[args.model].gpus != FABRIC_COMPATIBILITY_SHARDS * FABRIC_COMPATIBILITY_SHARD_SIZE
@@ -1109,6 +1153,8 @@ def main():
             parser.error(f"--upstream-cuda-test is not an executable file: {test}")
     if args.cuda_compatibility_suite and not args.cuda_compatibility_suite.is_file():
         parser.error(f"--cuda-compatibility-suite is not a file: {args.cuda_compatibility_suite}")
+    if args.cccl_suite and not args.cccl_suite.is_file():
+        parser.error(f"--cccl-suite is not a file: {args.cccl_suite}")
     identity = NESTED_CUDA_PCI_IDS.get(
         args.model, (args.vendor or "10de", args.device or "1ff2", args.class_code or "030200"),
     )
