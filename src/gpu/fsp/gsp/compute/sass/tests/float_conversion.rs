@@ -68,6 +68,35 @@ fn packed_half_comparisons_distinguish_ordered_and_unordered_conditions() {
 }
 
 #[test]
+fn blackwell_i2fp_rounds_unsigned_registers_toward_zero() {
+    with_memory(|memory| {
+        let mut writes = StagedWrites::default();
+        // The first two words come from the unchanged CCCL 4D and 5D kernels.
+        for (low, high, src, dst) in [
+            (0x0000_0002_0002_7245, 0x000f_e200_0020_d000, 2, 2),
+            (0x0000_0000_0000_7245, 0x000f_e200_0020_d000, 0, 0),
+            (0x0000_0002_0007_7245, 0x004f_ca00_0020_d000, 2, 7),
+        ] {
+            let instruction = Instruction::decode(low, high).unwrap();
+            for (input, expected) in [
+                (0, 0),
+                (0x0100_0002, 0x4b80_0001), // 2^24 + 2 is exact.
+                (0x0100_0003, 0x4b80_0001), // Nearest-even would produce 2^24 + 4.
+                (0x8000_0000, 0x4f00_0000),
+                (u32::MAX, 0x4f7f_ffff),
+            ] {
+                let mut lane = Lane::default();
+                lane.registers[dst] = u32::MAX;
+                lane.registers[src] = input;
+                lane.execute_for_test(&instruction, memory, &mut writes)
+                    .unwrap();
+                assert_eq!(lane.registers[dst], expected, "R{dst}, R{src}: {input:08x}");
+            }
+        }
+    });
+}
+
+#[test]
 fn integer_conversion_rounds_up_from_general_and_uniform_registers() {
     let unsigned = [
         (0x00ff_ffffu32, 0x4b7f_ffffu32), // 2^24 - 1 is exact.
