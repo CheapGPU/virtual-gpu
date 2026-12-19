@@ -276,9 +276,18 @@ GitHub Action accepts the same profile. Each test has its own guest disks,
 sockets, and serial log. CI verifies both profiles for each applicable driver
 branch. The RTX 5090 run summary also reports combined code coverage and
 per-guest timing for boot, driver setup, and CUDA checks.
-The nested check requires an explicit CUDA success result. If it fails, the
-summary reports the last observed guest phase, the libvirt domain state, and
-whether the nested guest recorded an exit code.
+
+Both PCI cycles share a 12-minute deadline measured from the outer VM's boot.
+The PCI and CUDA guests request their own poweroff. Once the controller sees
+that request, it allows up to 90 seconds for a clean libvirt shutdown, using
+the [shared QEMU exit limit](https://github.com/CheapGPU/github-actions/blob/1b69405bc6b7e8d1802357ac20ec546dcbb799f8/actions/capture-vm-console/qemu_shutdown.py).
+The earlier scenario deadline still applies. The controller reserves one exit
+window for device reattachment and outer VM shutdown.
+
+The summary identifies the PCI cycle and last observed phase if its wait
+fails. A nested CUDA boot that reaches emergency mode after a required
+filesystem failure ends the check early. Success requires the CUDA result,
+normal guest shutdown and verified device reattachment.
 
 Add the [upstream samples](#run-nvidias-upstream-cuda-tests) or the
 [compatibility suite](#run-the-cuda-compatibility-suite) to either profile.

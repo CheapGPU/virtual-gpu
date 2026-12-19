@@ -187,77 +187,30 @@ node_name() {
     printf 'pci_%s\n' "$(basename "$1" | tr ':.' '__')"
 }
 
-resume_verified_domain() {
-    python3 "$profile" domain "$guest_domain" "$inner_vcpus" &&
-        virsh resume "$guest_domain"
-}
-
-report_pci_shutdown() {
-    read -r observed _ < /proc/uptime
-    # Match markers with either LF or CRLF endings in the guest serial log.
-    if [ ! -s "$positive_logs" ]; then
-        phase=console_unavailable
-    elif grep -Fq VFIO_TEST_CARD_GUEST_POWEROFF_REQUESTED "$positive_logs"; then
-        phase=poweroff_requested
-    elif grep -Fq "VFIO_TEST_CARD_GUEST_FOUND $vendor:$device class=$class" "$positive_logs"; then
-        phase=pci_device_found
-    elif grep -Fq VFIO_TEST_CARD_GUEST_INIT_STARTED "$positive_logs"; then
-        phase=init_started
-    elif grep -Fq 'Linux version ' "$positive_logs"; then
-        phase=kernel_boot
-    else
-        phase=early_console
-    fi
-    printf 'VFIO_TEST_CARD_SHUTDOWN cycle=%s outcome=%s last_phase=%s elapsed_seconds=%s poll_limit=%s\n' \
-        "$cycle" "$1" "$phase" "$((${observed%%.*} - ${shutdown_started%%.*}))" "$2"
-}
-
-wait_for_shutdown() {
-    elapsed=0
-    scenario=${2:-pci}
-    read -r shutdown_started _ < /proc/uptime
-    while state=$(LC_ALL=C virsh domstate "$guest_domain" --reason 2>/dev/null); do
+run_domain() {
+    # Keep the definition until we can verify the exit reason. A failed
+    # domstate query on a transient domain could also mean a libvirt error.
+    virsh define "$scratch/domain.xml" || return 1
+    status=0
+    if virsh start "$guest_domain" --paused &&
+        python3 "$profile" domain "$guest_domain" "$inner_vcpus" &&
+        virsh resume "$guest_domain"; then
         if [ "$scenario" = cuda ]; then
-            case "$state" in
-                'shut off'|'shut off ('*)
-                    printf 'VFIO_NESTED_CUDA_STATE=%s\n' "$state"
-                    test "$state" = 'shut off (shutdown)'
-                    return $?
-                    ;;
-            esac
-            detector_status=0
-            boot_failure=$(python3 "$scratch/systemd_boot_failure.py" "$cuda_console") || detector_status=$?
-            case "$detector_status" in
-                0) printf 'VFIO_NESTED_CUDA_STATE=%s\n' "$boot_failure" ;;
-                1) ;;
-                *) echo 'VFIO_NESTED_CUDA_STATE=boot detection failed' ;;
-            esac
-            if [ "$detector_status" -ne 1 ]; then
-                virsh destroy "$guest_domain" || true
-                return 1
-            fi
+            echo 'VFIO_NESTED_CUDA_STARTED'
         fi
-        if [ "$elapsed" -ge "$1" ]; then
-            echo "Guest did not power off" >&2
-            if [ "$scenario" = cuda ]; then
-                echo 'VFIO_NESTED_CUDA_STATE=timed out'
-            else
-                report_pci_shutdown timed_out "$1"
-                virsh domstats --state --vcpu "$guest_domain" >&2 || true
-                tail -c 32768 "$positive_logs" >&2 || true
-            fi
-            virsh destroy "$guest_domain" || true
-            return 1
+        python3 /root/wait_for_domain.py "$guest_domain" "$@" || status=$?
+    else
+        if [ "$scenario" = cuda ]; then
+            echo 'VFIO_NESTED_CUDA_STATE=start failed'
         fi
-        elapsed=$((elapsed + 1))
-        sleep 1
-    done
-    if [ "$scenario" = cuda ]; then
-        echo 'VFIO_NESTED_CUDA_STATE=unavailable'
-        virsh destroy "$guest_domain" || true
-        return 1
+        status=1
     fi
-    report_pci_shutdown domain_inactive "$1"
+    if [ "$status" -ne 0 ]; then
+        virsh domstats --state --vcpu "$guest_domain" >&2 || true
+        virsh destroy "$guest_domain" || true
+    fi
+    virsh undefine "$guest_domain" || return 1
+    return "$status"
 }
 
 export LIBVIRT_DEFAULT_URI=qemu:///system
@@ -274,20 +227,17 @@ for cycle in 1 2; do
     virsh nodedev-detach "$node"
     test "$(basename "$(readlink "$isolated/driver")")" = vfio-pci
     pci_status=0
-    if ! virsh create "$scratch/domain.xml" --paused ||
-        ! resume_verified_domain || ! wait_for_shutdown 90; then
-        virsh destroy "$guest_domain" || true
-        pci_status=1
-    elif ! grep -F "VFIO_TEST_CARD_GUEST_FOUND $vendor:$device class=$class" "$positive_logs" ||
+    if ! run_domain "$positive_logs" --pci-cycle "$cycle" ||
+        ! grep -F "VFIO_TEST_CARD_GUEST_FOUND $vendor:$device class=$class" "$positive_logs" ||
         ! grep -E '^VFIO_TEST_CARD_GUEST_IRQ irq=[1-9][0-9]*' "$positive_logs" ||
         { [ "$model" = gb202 ] && ! grep -F 'VFIO_TEST_CARD_GUEST_GB202_BARS' "$positive_logs"; }; then
-        tail -c 32768 "$positive_logs"
+        tail -c 32768 "$positive_logs" >&2 || true
         pci_status=1
     fi
     virsh nodedev-reattach "$node"
     test "$(readlink "$isolated/driver" || true)" = "$original_driver"
-    test "$pci_status" -eq 0
     printf 'VFIO_TEST_CARD_RELEASED cycle=%s\n' "$cycle"
+    test "$pci_status" -eq 0
 done
 
 node=$(node_name "$shared")
@@ -311,7 +261,6 @@ if [ "$model" != pci ]; then
     mkdir "$scratch/cidata"
     mount -o ro /dev/disk/by-label/cidata "$scratch/cidata"
     install -m 0644 "$scratch/cidata/inner-seed.iso" "$scratch/cuda-seed.iso"
-    install -m 0644 "$scratch/cidata/systemd_boot_failure.py" "$scratch/systemd_boot_failure.py"
     umount "$scratch/cidata"
     # Copy the verified image exposed read-only by the outer VM, then boot
     # an overlay. The usual libvirt VFIO path assigns the same isolated card.
@@ -323,19 +272,8 @@ if [ "$model" != pci ]; then
     original_driver=$(readlink "$isolated/driver" || true)
     virsh nodedev-detach "$node"
     test "$(basename "$(readlink "$isolated/driver")")" = vfio-pci
-    # A transient domain disappears on exit. Keep the definition to collect
-    # the shutdown reason after the inner QEMU exits.
-    virsh define "$scratch/domain.xml"
     cuda_status=0
-    if virsh start "$guest_domain" --paused && resume_verified_domain; then
-        echo 'VFIO_NESTED_CUDA_STARTED'
-        wait_for_shutdown "$nested_cuda_timeout" cuda || cuda_status=$?
-    else
-        echo 'VFIO_NESTED_CUDA_STATE=start failed'
-        virsh destroy "$guest_domain" || true
-        cuda_status=1
-    fi
-    virsh undefine "$guest_domain"
+    run_domain "$cuda_console" --cuda-timeout "$nested_cuda_timeout" || cuda_status=$?
     virsh nodedev-reattach "$node"
     test "$(readlink "$isolated/driver" || true)" = "$original_driver"
     echo 'VFIO_NESTED_CUDA_RELEASED'

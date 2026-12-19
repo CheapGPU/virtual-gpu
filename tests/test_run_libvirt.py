@@ -8,11 +8,13 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from argparse import Namespace
 from unittest.mock import patch
 
 import acceptance_matrix
+import wait_for_domain
 from cuda_compatibility_cases import CLUSTER_CASE, STANDALONE, case_ids, cases as compatibility_cases
 
 
@@ -74,6 +76,58 @@ class TestQemuTimeout(unittest.TestCase):
                 ),
                 20 * 60,
             )
+
+
+class TestNestedVmWait(unittest.TestCase):
+    def setUp(self):
+        self.now = 0
+        self.console = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())) / "serial.log"
+        self.output = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.enterContext(patch.object(wait_for_domain, "uptime", lambda: self.now))
+        self.enterContext(patch.object(time, "sleep", self.advance))
+        self.query = self.enterContext(patch.object(subprocess, "run"))
+
+    def advance(self, seconds):
+        self.now += seconds
+
+    def test_pci_boot_can_outlast_exit_allowance_and_still_shut_down(self):
+        def query(command, **kwargs):
+            if self.now < 120:
+                self.advance(30)
+                return subprocess.CompletedProcess(command, 0, "running")
+            self.console.write_bytes(b"VFIO_TEST_CARD_GUEST_POWEROFF_REQUESTED\r\n")
+            return subprocess.CompletedProcess(command, 0, "shut off (shutdown)\n")
+
+        self.query.side_effect = query
+        self.assertTrue(wait_for_domain.wait_for_domain("vm", self.console, 300, 90, cycle=1))
+        self.assertIn("last_phase=poweroff_requested", self.output.getvalue())
+
+    def test_poweroff_marker_starts_one_bounded_exit_wait(self):
+        self.console.write_bytes(b"VFIO_NESTED_CUDA_POWEROFF_REQUESTED\n")
+        self.query.return_value.stdout = "running"
+        self.assertFalse(wait_for_domain.wait_for_domain(
+            "vm", self.console, 300, 90, detect_boot_failure=lambda path: None,
+        ))
+        self.assertEqual(self.now, 90)
+        self.assertIn("VFIO_NESTED_CUDA_STATE=shutdown timed out", self.output.getvalue())
+
+    def test_virsh_uses_only_the_time_remaining_in_the_second_cycle(self):
+        self.now = 719
+        self.query.side_effect = subprocess.TimeoutExpired(["virsh"], 1)
+        self.assertFalse(wait_for_domain.wait_for_domain("vm", self.console, 720, 90, cycle=2))
+        self.assertEqual(self.query.call_args.kwargs["timeout"], 1)
+        self.assertIn("cycle=2 outcome=timed_out", self.output.getvalue())
+
+    def test_pci_poweroff_request_requires_clean_shutdown_evidence(self):
+        self.console.write_bytes(b"VFIO_TEST_CARD_GUEST_POWEROFF_REQUESTED\n")
+        self.query.side_effect = [
+            subprocess.CalledProcessError(1, ["virsh"]),
+            subprocess.CompletedProcess(["virsh"], 0, "shut off (crashed)\n"),
+        ]
+        for reason in ("unavailable", "crashed"):
+            with self.subTest(reason=reason):
+                self.assertFalse(wait_for_domain.wait_for_domain("vm", self.console, 720, 90, cycle=1))
+                self.assertIn(reason, self.output.getvalue())
 
 
 class TestActionInputs(unittest.TestCase):
@@ -327,6 +381,16 @@ class TestFailureSummary(unittest.TestCase):
         self.assertIn("reached systemd emergency mode during boot", report)
         self.assertIn("Nested CUDA domain state `boot mount failed`", report)
         self.assertIn("Nested CUDA guest exit code `unavailable`", report)
+
+    def test_pre_init_timeout_identifies_pci_cycle_and_elapsed_time(self):
+        report = self.report(
+            "[ 720.11] cloud-init[12]: VFIO_TEST_CARD_WAIT cycle=2 outcome=timed_out "
+            "last_phase=kernel_boot elapsed_seconds=254.21 shutdown_seconds=unobserved\r\n"
+            "GPU_VFIO_TEST_RESULT=1\n",
+            profile="vfio-passthrough", model="gb202",
+        )
+        self.assertIn("PCI cycle 2 timed out after 254.21 s (kernel_boot)", report)
+        self.assertNotIn("Nested CUDA domain state", report)
 
 
 class TestCombinedAcceptance(unittest.TestCase):
