@@ -259,6 +259,7 @@ def run_cx7_pair(work, image, gpu_binary, driver_branch, output, timeout):
 def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_cuda_tests=(),
         cuda_compatibility_suite=None, *, driver_branch="620", check_mig=False, output=None,
         inner_console=None, compatibility_modules=()):
+    compare_pci_boot = os.environ.get("VIRTUAL_GPU_COMPARE_PCI_BOOT") == "1"
     fabric = FABRIC_MODELS.get(model)
     nested_cuda = not driver and model in NESTED_CUDA_PCI_IDS
     nvidia_packages = ("nvidia-packages-guest.sh",)
@@ -306,6 +307,8 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
             f"VIRTUAL_GPU_INNER_VCPUS={profile.inner_vcpus}",
             f"VIRTUAL_GPU_LIBVIRT_CPU_MODE={profiles['LIBVIRT_CPU_MODE']}",
         )
+        if compare_pci_boot:
+            kvm_env += ("VIRTUAL_GPU_COMPARE_PCI_BOOT=1",)
     if fabric is not None:
         extra_files = (*driver_and_cuda, "nccl-packages.sh", "nvidia-nccl-guest.py", "install-nvlsm-guest.sh")
         nccl_seconds = 1200 if extended_nccl else 600
@@ -426,6 +429,13 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
                 device_transcript = device_console.read_text(errors="replace")
                 print(device_transcript, end="", flush=True)
         transcript = console.read_text(errors="replace")
+        if compare_pci_boot:
+            check_guest_result(transcript)
+            messages = set(map(guest_log_message, transcript.splitlines()))
+            for variant in ("with-vfio", "without-vfio"):
+                if f"VFIO_PCI_BOOT_RESULT variant={variant} status=0" not in messages:
+                    raise RuntimeError(f"no passing PCI boot comparison result for {variant}")
+            return []
         inner_log = inner_console.read_text(errors="replace") if nested_cuda else None
         cuda_transcript = check_guest_result(transcript, inner_log=inner_log)
         sample_gpus = []
@@ -943,6 +953,8 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
         finally:
             if args.model == "gb202" and not (args.upstream_cuda_test or args.cuda_compatibility_suite):
                 report_gb202_timing(console, args.profile, time.monotonic() - start)
+        if os.environ.get("VIRTUAL_GPU_COMPARE_PCI_BOOT") == "1":
+            return []
         if args.model == "cx7-bridge":
             pair = work / "cx7-pair"
             pair.mkdir()
@@ -1065,6 +1077,12 @@ def main():
     parser.add_argument("--device", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--class-code", type=lambda x: pci_hex(x, 6))
     args = parser.parse_args()
+    if os.environ.get("VIRTUAL_GPU_COMPARE_PCI_BOOT") == "1" and (
+        (args.profile, args.model, args.driver_branch) != ("vfio-passthrough", "gb102", "580")
+        or args.upstream_cuda_test or args.cuda_compatibility_suite or args.mig
+        or os.environ.get("VIRTUAL_GPU_ACCEPTANCE_RESULT")
+    ):
+        parser.error("the PCI boot comparison requires standalone GB102/R580 VFIO and no acceptance report")
     driver = args.profile == "driver"
     if args.profile == "driver-and-vfio" and args.model not in NESTED_CUDA_PCI_IDS:
         parser.error("the driver-and-vfio profile requires a standalone CUDA GPU model")

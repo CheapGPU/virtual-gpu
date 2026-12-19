@@ -1,16 +1,15 @@
-name: Nested KVM qualification
+name: Nested KVM VFIO boot comparison
 
 on:
-  workflow_dispatch:
   push:
-    branches: [test/qualify-nested-kvm-hosted]
+    branches: [test/qualify-nested-vfio-control]
 
 permissions:
   contents: read
 
 jobs:
   hosted-nested-kvm:
-    name: Nested KVM on ubuntu-26.04
+    name: Compare GB102 boot with and without inner VFIO
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -18,20 +17,10 @@ jobs:
           persist-credentials: false
       - name: Prepare the existing QEMU runner
         run: sh .github/setup-qemu-runner.sh
-      - name: Run nested VFIO and CUDA with one inner vCPU
+      - name: Boot the same kernel twice inside one outer VM
         uses: ./
-        with:
-          profile: vfio-passthrough
-          model: gb102
-          driver-branch: '580'
-      - name: Select two inner vCPUs for the comparison
-        if: ${{ !cancelled() }}
-        run: |
-          sed -i 's/VIRTUAL_GPU_INNER_VCPUS={profile.inner_vcpus}/VIRTUAL_GPU_INNER_VCPUS=2/' tests/run-libvirt.py
-          grep -Fq 'VIRTUAL_GPU_INNER_VCPUS=2' tests/run-libvirt.py
-      - name: Run nested VFIO and CUDA with two inner vCPUs
-        if: ${{ !cancelled() }}
-        uses: ./
+        env:
+          VIRTUAL_GPU_COMPARE_PCI_BOOT: '1'
         with:
           profile: vfio-passthrough
           model: gb102
