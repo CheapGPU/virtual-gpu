@@ -18,6 +18,11 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu
 Set `--model` to a value from the [support matrix](../README.md#support-matrix)
 to select a different device. Run `make test` for the Rust unit tests.
 
+The runner reads the vCPU count and CPU feature settings from the pinned
+[shared VM CPU profiles](https://github.com/CheapGPU/github-actions/tree/main/actions/vm-cpu-profiles).
+Direct tests use the `direct` profile. Multi-device fabric explicitly requests
+four vCPUs and uses the CPU feature settings required by the Fabric fixture.
+
 The smoke test verifies the Ubuntu guest image against its pinned checksum.
 The VM installs pinned packages from the Ubuntu Azure HTTPS archive. Pass
 `--driver-branch 580` to test R580. The default is R620, which Rubin GR100
@@ -164,6 +169,15 @@ Use `--cuda-compatibility-shard` with a group number from 1 through 4 to run
 one of these groups locally. The guest checks that each case process can see
 only the selected GPU and matches it to its expected PCI address. The separate
 NCCL jobs cover their supported rank counts.
+
+The [main merge queue][main-merge-queue] allows 90 minutes for required checks
+to report (`merge_queue.parameters.check_response_timeout_minutes`). At 60
+minutes, GitHub removed a candidate whose checks were still running. A separate
+successful run took 76 minutes to report its required result, including runner
+queue time. See [the timeout investigation][merge-queue-timeout].
+
+[main-merge-queue]: https://github.com/CheapGPU/virtual-gpu/rules/29437558
+[merge-queue-timeout]: https://github.com/CheapGPU/virtual-gpu/issues/372
 
 The `CUDA compatibility required` check combines the stock-driver, upstream CUDA,
 and CUDA compatibility results. It combines the evidence from all four R580 jobs

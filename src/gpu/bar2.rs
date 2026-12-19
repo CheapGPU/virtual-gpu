@@ -9,6 +9,7 @@ use rustix::fs::{fallocate, FallocateFlags};
 use rustix::io::{pread, Errno};
 
 use super::Model;
+use crate::atomic_memory::SystemAtomic;
 use crate::dma::DmaMappings;
 use crate::fabric::GpuEndpoint;
 
@@ -481,6 +482,29 @@ impl Bar2 {
             }
         }
         Ok(u32::from_le_bytes(bytes))
+    }
+
+    pub(crate) fn system_atomic(
+        &self,
+        directory: VirtualDirectory,
+        address: u64,
+        operation: SystemAtomic,
+        dma: &DmaMappings,
+    ) -> io::Result<u64> {
+        let width = operation.width();
+        let accesses = self.accesses(directory, address, width, true, dma)?;
+        match accesses.as_slice() {
+            [(Address::System(physical), count)] if *count == width => {
+                dma.system_atomic(*physical, operation)
+            }
+            [(Address::Video(physical), count)] if *count == width => {
+                Self::check_virtual_range(*physical, width, self.model.usable_framebuffer_bytes())?;
+                operation.execute(&self.framebuffer, *physical)
+            }
+            _ => Err(invalid(
+                "System atomics require local video or mapped guest memory",
+            )),
+        }
     }
 
     fn write_accesses(

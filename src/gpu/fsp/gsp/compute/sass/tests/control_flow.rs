@@ -127,6 +127,26 @@ fn predicated_branch_and_relative_return_select_each_lanes_result() {
 }
 
 #[test]
+fn blackwell_elect_and_any_branch_share_the_active_warp_result() {
+    let code = [
+        (0x0000_0000_00ff_082f, 0x000f_e200_0382_0000), // @P0 ELECT P1, URZ, PT.
+        (0x0000_0000_0008_1947, 0x0390_0000),           // @P1 BRA.U.ANY to the second MOV.
+        (0x0000_0011_0008_7802, 0xf00),
+        EXIT,
+        (0x0000_0022_0008_7802, 0xf00),
+        EXIT,
+    ];
+    let grid = execute(&code, 4, |grid| {
+        grid.ctas[0].lanes[1].predicates[0] = true;
+        grid.ctas[0].lanes[2].predicates[0] = true;
+    });
+    for (index, lane) in grid.ctas[0].lanes.iter().enumerate() {
+        assert_eq!(lane.predicates[1], index == 1);
+        assert_eq!(lane.registers[8], 0x22);
+    }
+}
+
+#[test]
 fn block_barriers_make_the_writer_warps_shared_store_visible() {
     const VALUE: u32 = 0xa1b2_c3d4;
     for barrier in [
