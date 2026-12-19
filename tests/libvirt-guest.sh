@@ -190,13 +190,14 @@ resume_verified_domain() {
 
 report_pci_shutdown() {
     read -r observed _ < /proc/uptime
+    # Match markers with either LF or CRLF endings in the guest serial log.
     if [ ! -s "$positive_logs" ]; then
         phase=console_unavailable
-    elif grep -Fxq VFIO_TEST_CARD_GUEST_POWEROFF_REQUESTED "$positive_logs"; then
+    elif grep -Fq VFIO_TEST_CARD_GUEST_POWEROFF_REQUESTED "$positive_logs"; then
         phase=poweroff_requested
-    elif grep -Fxq "VFIO_TEST_CARD_GUEST_FOUND $vendor:$device class=$class" "$positive_logs"; then
+    elif grep -Fq "VFIO_TEST_CARD_GUEST_FOUND $vendor:$device class=$class" "$positive_logs"; then
         phase=pci_device_found
-    elif grep -Fxq VFIO_TEST_CARD_GUEST_INIT_STARTED "$positive_logs"; then
+    elif grep -Fq VFIO_TEST_CARD_GUEST_INIT_STARTED "$positive_logs"; then
         phase=init_started
     elif grep -Fq 'Linux version ' "$positive_logs"; then
         phase=kernel_boot
