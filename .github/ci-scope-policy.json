@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "main_branch": "main",
+  "jobs": ["gpu-acceptance"],
+  "rules": [
+    {
+      "patterns": ["README.md", "docs/*"],
+      "jobs": [],
+      "reason": "Documentation and its assets do not affect GPU acceptance."
+    }
+  ],
+  "always_run_on_main_push": [],
+  "gated_jobs": []
+}
