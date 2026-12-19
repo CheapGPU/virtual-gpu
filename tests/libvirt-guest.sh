@@ -16,7 +16,7 @@ inner_vcpus=$VIRTUAL_GPU_INNER_VCPUS
 cpu_mode=$VIRTUAL_GPU_LIBVIRT_CPU_MODE
 profile=/root/vm_cpu_profiles.py
 
-python3 "$profile" cpu outer nested-vfio "$inner_vcpus"
+python3 "$profile" cpu outer nested "$inner_vcpus"
 
 if [ ! -c /dev/kvm ]; then
     if grep -qw vmx /proc/cpuinfo; then
@@ -77,6 +77,7 @@ install /bin/busybox "$scratch/initramfs/bin/busybox"
 install -m 0644 "/boot/vmlinuz-$(uname -r)" "$scratch/vmlinuz"
 cat > "$scratch/initramfs/init" <<EOF
 #!/bin/busybox sh
+echo VFIO_TEST_CARD_GUEST_INIT_STARTED
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sysfs /sys
 
@@ -108,6 +109,7 @@ for pci in /sys/bus/pci/devices/*; do
         echo "VFIO_TEST_CARD_GUEST_FOUND $vendor:$device class=$class"
     fi
 done
+echo VFIO_TEST_CARD_GUEST_POWEROFF_REQUESTED
 /bin/busybox poweroff -f
 EOF
 chmod +x "$scratch/initramfs/init"
@@ -186,9 +188,29 @@ resume_verified_domain() {
         virsh resume "$guest_domain"
 }
 
+report_pci_shutdown() {
+    read -r observed _ < /proc/uptime
+    if [ ! -s "$positive_logs" ]; then
+        phase=console_unavailable
+    elif grep -Fxq VFIO_TEST_CARD_GUEST_POWEROFF_REQUESTED "$positive_logs"; then
+        phase=poweroff_requested
+    elif grep -Fxq "VFIO_TEST_CARD_GUEST_FOUND $vendor:$device class=$class" "$positive_logs"; then
+        phase=pci_device_found
+    elif grep -Fxq VFIO_TEST_CARD_GUEST_INIT_STARTED "$positive_logs"; then
+        phase=init_started
+    elif grep -Fq 'Linux version ' "$positive_logs"; then
+        phase=kernel_boot
+    else
+        phase=early_console
+    fi
+    printf 'VFIO_TEST_CARD_SHUTDOWN cycle=%s outcome=%s last_phase=%s elapsed_seconds=%s poll_limit=%s\n' \
+        "$cycle" "$1" "$phase" "$((${observed%%.*} - ${shutdown_started%%.*}))" "$2"
+}
+
 wait_for_shutdown() {
     elapsed=0
     scenario=${2:-pci}
+    read -r shutdown_started _ < /proc/uptime
     while state=$(LC_ALL=C virsh domstate "$guest_domain" --reason 2>/dev/null); do
         if [ "$scenario" = cuda ]; then
             case "$state" in
@@ -204,6 +226,7 @@ wait_for_shutdown() {
             if [ "$scenario" = cuda ]; then
                 echo 'VFIO_NESTED_CUDA_STATE=timed out'
             else
+                report_pci_shutdown timed_out "$1"
                 virsh domstats --state --vcpu "$guest_domain" >&2 || true
                 tail -c 32768 "$positive_logs" >&2 || true
             fi
@@ -218,6 +241,7 @@ wait_for_shutdown() {
         virsh destroy "$guest_domain" || true
         return 1
     fi
+    report_pci_shutdown domain_inactive "$1"
 }
 
 export LIBVIRT_DEFAULT_URI=qemu:///system

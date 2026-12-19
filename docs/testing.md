@@ -25,7 +25,8 @@ to select a different device. Run `make test` for the Rust unit tests.
 
 The runner reads the vCPU count and CPU feature settings from the pinned
 [shared VM CPU profiles](https://github.com/CheapGPU/github-actions/tree/main/actions/vm-cpu-profiles).
-Direct tests use the `direct` profile. Multi-device fabric uses `fabric`.
+Direct tests use the `direct` profile. Multi-device fabric explicitly requests
+four vCPUs and uses the CPU feature settings required by the Fabric fixture.
 
 The smoke test verifies the Ubuntu guest image against its pinned checksum.
 The VM installs pinned packages from the Ubuntu Azure HTTPS archive. Pass
