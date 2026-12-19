@@ -1,37 +1,64 @@
-name: Nested KVM outer GPU boot comparison
+name: Nested KVM initcall trace
 
 on:
   push:
-    branches: [test/qualify-nested-without-outer-gpu]
+    branches: [test/trace-nested-kvm-initcalls]
 
 permissions:
   contents: read
 
 jobs:
   hosted-nested-kvm:
-    name: Compare nested boot with and without outer GB102 devices
+    name: Compare nested kernel boot with and without initcall tracing
     runs-on: ubuntu-26.04
+    env:
+      VIRTUAL_GPU_OUTER_GPU_BOOT_CASE: without-gpu
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Prepare the existing QEMU runner
-        id: prepare
         run: sh .github/setup-qemu-runner.sh
-      - name: Boot nested KVM with outer GB102 devices
-        uses: ./
-        env:
-          VIRTUAL_GPU_OUTER_GPU_BOOT_CASE: with-gpu
+      - name: Build the fixture binary
+        run: scripts/build.sh
+      - name: Set up VM console redaction
+        id: redaction
+        uses: CheapGPU/github-actions/actions/setup-diagnostic-redaction@1c7bec7c4f421e613974674addf868661caf665f
+      - name: Capture the inner serial streams
+        id: capture
+        uses: CheapGPU/github-actions/actions/capture-vm-console@7cf6897839dc640c250532566ab73e593ed7aaeb
         with:
-          profile: vfio-passthrough
-          model: gb102
-          driver-branch: '580'
-      - name: Boot nested KVM without outer GB102 devices
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
-        uses: ./
+          redactor: ${{ steps.redaction.outputs.script }}
+      - name: Boot the nested guest without tracing
         env:
-          VIRTUAL_GPU_OUTER_GPU_BOOT_CASE: without-gpu
+          VIRTUAL_GPU_INITCALL_CASE: baseline
+          VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.redaction.outputs.script }}
+        run: scripts/smoke-test.sh --gpu-binary build/virtual-gpu --profile vfio-passthrough --model gb102 --driver-branch 580
+      - name: Boot the nested guest with initcall tracing
+        if: ${{ !cancelled() && steps.capture.outcome == 'success' }}
+        env:
+          VIRTUAL_GPU_INITCALL_CASE: traced
+          VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.redaction.outputs.script }}
+        run: scripts/smoke-test.sh --gpu-binary build/virtual-gpu --profile vfio-passthrough --model gb102 --driver-branch 580
+      - name: Redact the complete serial logs
+        if: ${{ !cancelled() && steps.capture.outcome == 'success' }}
+        id: redact-serial
+        env:
+          REDACTOR: ${{ steps.redaction.outputs.script }}
+        shell: bash
+        run: |
+          shopt -s nullglob
+          directory=$(mktemp -d "$RUNNER_TEMP/initcall-serial.XXXXXX")
+          for source in "$VM_CONSOLE_DIR"/*-inner.log; do
+            if [[ -s "$source" ]]; then
+              "$REDACTOR" --text - < "$source" > "$directory/${source##*/}"
+            fi
+          done
+          printf 'directory=%s\n' "$directory" >> "$GITHUB_OUTPUT"
+      - name: Upload both redacted serial logs
+        if: ${{ !cancelled() && steps.redact-serial.outcome == 'success' }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
-          profile: vfio-passthrough
-          model: gb102
-          driver-branch: '580'
+          name: nested-initcall-serial
+          path: ${{ steps.redact-serial.outputs.directory }}/*.log
+          if-no-files-found: error

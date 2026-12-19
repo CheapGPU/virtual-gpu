@@ -16,6 +16,7 @@ inner_vcpus=$VIRTUAL_GPU_INNER_VCPUS
 cpu_mode=$VIRTUAL_GPU_LIBVIRT_CPU_MODE
 profile=/root/vm_cpu_profiles.py
 outer_gpu_boot_case=${VIRTUAL_GPU_OUTER_GPU_BOOT_CASE:-}
+initcall_case=${VIRTUAL_GPU_INITCALL_CASE:-}
 
 python3 "$profile" cpu outer nested "$inner_vcpus"
 
@@ -170,12 +171,23 @@ write_domain() {
         serial="<serial type='dev'><source path='/dev/ttyS1'/><target port='0'/></serial>"
     else
         memory=384
+        kernel_extra=
+        serial="<serial type='file'><source path='$positive_logs'/><target port='0'/></serial>"
+        if [ -n "$initcall_case" ]; then
+            # Initcall records use KERN_DEBUG. Both boots use the same console log level.
+            kernel_extra=" loglevel=8"
+            if [ "$initcall_case" = traced ]; then
+                kernel_extra="$kernel_extra initcall_debug"
+            fi
+            # Stream to the runner and keep the same bytes for phase detection in libvirt.
+            serial="<serial type='dev'><source path='/dev/ttyS1'/><target port='0'/><log file='$positive_logs' append='off'/></serial>"
+            printf 'VFIO_PCI_BOOT_INITCALL_CASE=%s\n' "$initcall_case"
+        fi
         boot="
     <kernel>$scratch/vmlinuz</kernel>
     <initrd>$scratch/initrd</initrd>
-    <cmdline>console=ttyS0 earlycon=uart8250,io,0x3f8 panic=1</cmdline>"
+    <cmdline>console=ttyS0 earlycon=uart8250,io,0x3f8 panic=1$kernel_extra</cmdline>"
         storage=
-        serial="<serial type='file'><source path='$positive_logs'/><target port='0'/></serial>"
     fi
     cat > "$scratch/domain.xml" <<EOF
 <domain type='kvm'>

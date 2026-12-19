@@ -260,6 +260,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         cuda_compatibility_suite=None, *, driver_branch="620", check_mig=False, output=None,
         inner_console=None, compatibility_modules=()):
     outer_gpu_boot_case = os.environ.get("VIRTUAL_GPU_OUTER_GPU_BOOT_CASE")
+    initcall_case = os.environ.get("VIRTUAL_GPU_INITCALL_CASE")
     fabric = FABRIC_MODELS.get(model)
     nested_cuda = not driver and model in NESTED_CUDA_PCI_IDS
     nvidia_packages = ("nvidia-packages-guest.sh",)
@@ -309,6 +310,8 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         )
         if outer_gpu_boot_case:
             kvm_env += (f"VIRTUAL_GPU_OUTER_GPU_BOOT_CASE={outer_gpu_boot_case}",)
+        if initcall_case:
+            kvm_env += (f"VIRTUAL_GPU_INITCALL_CASE={initcall_case}",)
     if fabric is not None:
         extra_files = (*driver_and_cuda, "nccl-packages.sh", "nvidia-nccl-guest.py", "install-nvlsm-guest.sh")
         nccl_seconds = 1200 if extended_nccl else 600
@@ -930,7 +933,9 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
         inner_console = None
         if args.profile == "vfio-passthrough" and args.model in NESTED_CUDA_PCI_IDS:
             if directory := os.environ.get("VM_CONSOLE_DIR"):
-                inner_console = pathlib.Path(directory).resolve() / f"{work.name}-inner.log"
+                initcall_case = os.environ.get("VIRTUAL_GPU_INITCALL_CASE")
+                prefix = f"{initcall_case}-" if initcall_case else ""
+                inner_console = pathlib.Path(directory).resolve() / f"{prefix}{work.name}-inner.log"
             else:
                 inner_console = work / "inner.log"
         cuda_console = inner_console or console
@@ -1078,6 +1083,9 @@ def main():
     parser.add_argument("--class-code", type=lambda x: pci_hex(x, 6))
     args = parser.parse_args()
     outer_gpu_boot_case = os.environ.get("VIRTUAL_GPU_OUTER_GPU_BOOT_CASE")
+    initcall_case = os.environ.get("VIRTUAL_GPU_INITCALL_CASE")
+    if initcall_case and (initcall_case not in ("baseline", "traced") or outer_gpu_boot_case != "without-gpu"):
+        parser.error("the initcall comparison requires baseline or traced and no outer GPU")
     if outer_gpu_boot_case and (
         outer_gpu_boot_case not in ("with-gpu", "without-gpu")
         or (args.profile, args.model, args.driver_branch) != ("vfio-passthrough", "gb102", "580")
