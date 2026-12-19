@@ -20,10 +20,13 @@ struct TensorMap {
 impl TensorMap {
     fn decode(data: &[u8; 128], rank: usize) -> io::Result<Self> {
         let word = |offset| u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
-        if !(1..=AXES).contains(&rank)
-            || word(8) != 0x180 | ((rank - 1) as u32) << 4
-            || data[52..55] != [0; 3]
-        {
+        if !(1..=AXES).contains(&rank) || data[52..55] != [0; 3] {
+            return Err(invalid("Unsupported Blackwell tensor map format"));
+        }
+        let format = 0x180 | ((rank - 1) as u32) << 4;
+        // The stock encoder sets bit 21 for the rank-two contiguous row layout.
+        let packed_rows = rank == 2 && word(8) == (format | 1 << 21);
+        if word(8) != format && !packed_rows {
             return Err(invalid("Unsupported Blackwell tensor map format"));
         }
 
@@ -49,6 +52,9 @@ impl TensorMap {
             .ok_or_else(|| invalid("Invalid Blackwell tensor tile size"))?;
         if !base.is_multiple_of(16) || strides[..rank].contains(&0) {
             return Err(invalid("Invalid Blackwell tensor map address or stride"));
+        }
+        if packed_rows && strides[1] != dimensions[0] * WORD_BYTES as u64 {
+            return Err(invalid("Invalid packed Blackwell tensor row stride"));
         }
         Ok(Self {
             dimensions,
@@ -300,6 +306,44 @@ mod tests {
         assert_eq!(barrier.phase, 1);
         barrier.update_transactions(-128).unwrap();
         assert_eq!(barrier.phase, 2);
+    }
+
+    #[test]
+    fn stock_rank_two_tensor_maps_use_the_encoded_row_stride() {
+        for (format, stride_units) in [(0x0020_0190u32, 0x100u32), (0x0000_0190, 0x110)] {
+            let words = [
+                0x10000,
+                0,
+                format,
+                stride_units,
+                0,
+                0,
+                0,
+                0,
+                0x3ff,
+                0x3ff,
+                0,
+                0,
+                0,
+                0x1f00_0000,
+                7,
+                0,
+                0x400,
+                0,
+                0x10,
+            ];
+            let mut descriptor = [0; 128];
+            for (bytes, word) in descriptor.chunks_exact_mut(4).zip(words) {
+                bytes.copy_from_slice(&word.to_le_bytes());
+            }
+            let map = TensorMap::decode(&descriptor, 2).unwrap();
+            assert_eq!(map.tile_bytes, 32 * 8 * WORD_BYTES);
+            assert_eq!(
+                map.element_address([4, 4, 0, 0, 0], 32).unwrap(),
+                Some(0x10010 + 5 * u64::from(stride_units) * 16)
+            );
+            assert_eq!(map.element_address([1020, 4, 0, 0, 0], 4).unwrap(), None);
+        }
     }
 
     #[test]
