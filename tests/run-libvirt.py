@@ -44,6 +44,13 @@ VM_CPU_PROFILES_SHA256 = "f43b5c66e0bc1b3c640871b76438abfe815b482ac1403a4039e8c8
 NESTED_CUDA_SETUP_SECONDS = 300
 FABRIC_COMPATIBILITY_SHARD_SIZE = 2
 FABRIC_COMPATIBILITY_SHARDS = 4
+GUEST_HOSTNAME = "virtual-gpu-test"
+# The serial login prompt can share a line with cloud-init output. The outer
+# guest's cloud-init can also prefix the inner guest's cloud-init output.
+GUEST_LOG_PREFIX = re.compile(
+    rf"^(?:{re.escape(GUEST_HOSTNAME)} login:[ \t]*)?"
+    r"(?:\[\s*\d+\.\d+\]\s+cloud-init\[\d+\]:\s*)+"
+)
 CUDA_VECTOR_ADD_READY = re.compile(r"\bCUDA_[A-Za-z0-9_]+_VECTOR_ADD_READY$", re.MULTILINE)
 GB202_GUEST_UPTIME = re.compile(
     r"GB202_GUEST_UPTIME (packages-start|driver-start|cuda-start|cuda-end) (\d{1,9}\.\d{2})"
@@ -112,7 +119,7 @@ def prepare_seed(work, script, arguments, extra_files=(), seed_files=(), *,
     }
     (work / "user-data").write_text("#cloud-config\n" + json.dumps(config))
     (work / "meta-data").write_text(
-        "instance-id: virtual-gpu-test\nlocal-hostname: virtual-gpu-test\n"
+        f"instance-id: virtual-gpu-test\nlocal-hostname: {GUEST_HOSTNAME}\n"
     )
     subprocess.run(
         ["xorriso", "-as", "mkisofs", "-quiet", "-V", "cidata", "-r", "-J",
@@ -235,13 +242,7 @@ def run_cx7_pair(work, image, gpu_binary, driver_branch, output, timeout):
                     if process.returncode:
                         raise subprocess.CalledProcessError(process.returncode, process.args)
                     transcript = (guest / "guest.log").read_text(errors="replace")
-                    markers = {
-                        f"CX7_RDMA_RC_VERIFIED endpoint={endpoint} bytes=262144",
-                        f"CX7_RDMA_PAYLOAD_VERIFIED endpoint={endpoint} bytes=8192",
-                    }
-                    check_guest_result(transcript)
-                    if not markers.issubset(map(guest_log_message, transcript.splitlines())):
-                        raise RuntimeError(f"CX7 RC endpoint {endpoint} did not verify its transfer")
+                    check_cx7_transfer_result(transcript, endpoint)
                     pending.remove(endpoint)
                 if pending:
                     if time.monotonic() >= deadline:
@@ -511,8 +512,7 @@ def check_cuda_peer_results(guest_transcript, device_transcript, gpu_count):
 
 
 def guest_log_message(raw):
-    # The supplier's cloud-init can prefix the inner guest's cloud-init output.
-    return re.sub(r"^(?:\[\s*\d+\.\d+\]\s+cloud-init\[\d+\]:\s*)+", "", raw)
+    return GUEST_LOG_PREFIX.sub("", raw)
 
 
 def check_guest_result(transcript, *, inner_log=None):
@@ -526,6 +526,16 @@ def check_guest_result(transcript, *, inner_log=None):
     if "GPU_NESTED_CUDA_RESULT=0" not in inner_log.splitlines():
         raise RuntimeError("nested CUDA guest did not report a passing result")
     return inner_log
+
+
+def check_cx7_transfer_result(transcript, endpoint):
+    check_guest_result(transcript)
+    markers = {
+        f"CX7_RDMA_RC_VERIFIED endpoint={endpoint} bytes=262144",
+        f"CX7_RDMA_PAYLOAD_VERIFIED endpoint={endpoint} bytes=8192",
+    }
+    if not markers.issubset(map(guest_log_message, transcript.splitlines())):
+        raise RuntimeError(f"CX7 RC endpoint {endpoint} did not verify its transfer")
 
 
 def check_standalone_cuda_results(transcript):
