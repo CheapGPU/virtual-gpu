@@ -15,7 +15,7 @@ devices=/sys/bus/pci/devices
 inner_vcpus=$VIRTUAL_GPU_INNER_VCPUS
 cpu_mode=$VIRTUAL_GPU_LIBVIRT_CPU_MODE
 profile=/root/vm_cpu_profiles.py
-compare_pci_boot=${VIRTUAL_GPU_COMPARE_PCI_BOOT:-0}
+outer_gpu_boot_case=${VIRTUAL_GPU_OUTER_GPU_BOOT_CASE:-}
 
 python3 "$profile" cpu outer nested "$inner_vcpus"
 
@@ -68,7 +68,12 @@ for pci in "$devices"/*; do
         test -n "$peer"
     fi
 done
-if [ -z "$isolated" ] || [ -z "$shared" ]; then
+if [ "$outer_gpu_boot_case" = without-gpu ]; then
+    test -z "$isolated" && test -z "$shared" || {
+        echo 'The outer control unexpectedly discovered a GB102 device.' >&2
+        exit 1
+    }
+elif [ -z "$isolated" ] || [ -z "$shared" ]; then
     echo "Expected an isolated card and a card in a group with a network device"
     exit 1
 fi
@@ -114,25 +119,36 @@ echo VFIO_TEST_CARD_GUEST_POWEROFF_REQUESTED
 /bin/busybox poweroff -f
 EOF
 chmod +x "$scratch/initramfs/init"
-(cd "$scratch/initramfs" && find . | cpio -o -H newc --quiet) > "$scratch/initrd"
+if [ -n "$outer_gpu_boot_case" ]; then
+    # Keep the archive byte-identical across the two fresh outer VMs.
+    (
+        cd "$scratch/initramfs"
+        find . -exec touch -h -d @0 {} +
+        find . | LC_ALL=C sort | cpio -o -H newc --reproducible --quiet
+    ) > "$scratch/initrd"
+    printf 'VFIO_PCI_BOOT_INPUTS variant=%s\n' "$outer_gpu_boot_case"
+    sha256sum "$scratch/vmlinuz" "$scratch/initrd"
+else
+    (cd "$scratch/initramfs" && find . | cpio -o -H newc --quiet) > "$scratch/initrd"
+fi
 
 write_domain() {
-    address=$(basename "$1")
     scenario=$2
-    domain=${address%%:*}
-    bus_and_slot=${address#*:}
-    bus=${bus_and_slot%%:*}
-    slot_and_function=${bus_and_slot#*:}
-    slot=${slot_and_function%.*}
-    function=${slot_and_function#*.}
-    hostdev="
+    hostdev=
+    if [ -n "$1" ]; then
+        address=$(basename "$1")
+        domain=${address%%:*}
+        bus_and_slot=${address#*:}
+        bus=${bus_and_slot%%:*}
+        slot_and_function=${bus_and_slot#*:}
+        slot=${slot_and_function%.*}
+        function=${slot_and_function#*.}
+        hostdev="
     <hostdev mode='subsystem' type='pci' managed='no'>
       <source>
         <address domain='0x$domain' bus='0x$bus' slot='0x$slot' function='0x$function'/>
       </source>
     </hostdev>"
-    if [ "${3:-with-vfio}" = without-vfio ]; then
-        hostdev=
     fi
     if [ "$scenario" = cuda ]; then
         # The 1-GiB KHO guest intermittently refused a contiguous GSP allocation (#274).
@@ -220,10 +236,10 @@ report_pci_shutdown() {
     fi
     printf 'VFIO_TEST_CARD_SHUTDOWN cycle=%s outcome=%s last_phase=%s elapsed_seconds=%s poll_limit=%s\n' \
         "$cycle" "$1" "$phase" "$((${observed%%.*} - ${shutdown_started%%.*}))" "$2"
-    if [ "$compare_pci_boot" = 1 ]; then
+    if [ -n "$outer_gpu_boot_case" ]; then
         observe_pci_init
         printf 'VFIO_PCI_BOOT_OBSERVED variant=%s init_observed_seconds=%s elapsed_seconds=%s phase=%s outcome=%s\n' \
-            "$variant" "$init_seconds" "$((${observed%%.*} - ${shutdown_started%%.*}))" "$phase" "$1"
+            "$outer_gpu_boot_case" "$init_seconds" "$((${observed%%.*} - ${shutdown_started%%.*}))" "$phase" "$1"
     fi
 }
 
@@ -232,7 +248,7 @@ wait_for_shutdown() {
     scenario=${2:-pci}
     read -r shutdown_started _ < /proc/uptime
     while state=$(LC_ALL=C virsh domstate "$guest_domain" --reason 2>/dev/null); do
-        if [ "$compare_pci_boot" = 1 ]; then
+        if [ -n "$outer_gpu_boot_case" ]; then
             observe_pci_init
         fi
         if [ "$scenario" = cuda ]; then
@@ -268,21 +284,35 @@ wait_for_shutdown() {
 }
 
 export LIBVIRT_DEFAULT_URI=qemu:///system
+if [ -n "$outer_gpu_boot_case" ]; then
+    cycle=1
+    init_seconds=not_observed
+    write_domain "" pci
+    pci_status=0
+    if virsh create "$scratch/domain.xml" --paused && resume_verified_domain && wait_for_shutdown 90; then
+        tail -c 32768 "$positive_logs"
+        if [ "$init_seconds" = not_observed ] ||
+            ! grep -Fq VFIO_TEST_CARD_GUEST_POWEROFF_REQUESTED "$positive_logs" ||
+            grep -Fq VFIO_TEST_CARD_GUEST_FOUND "$positive_logs"; then
+            pci_status=1
+        fi
+    else
+        virsh destroy "$guest_domain" || true
+        pci_status=1
+    fi
+    printf 'VFIO_PCI_BOOT_RESULT variant=%s status=%s\n' "$outer_gpu_boot_case" "$pci_status"
+    exit "$pci_status"
+fi
+
 node=$(node_name "$isolated")
 virsh nodedev-dumpxml "$node" > "$scratch/node.xml"
 grep -F "<vendor id='0x$vendor'" "$scratch/node.xml"
 grep -F "<product id='0x$device'" "$scratch/node.xml"
 grep -F '<iommuGroup number=' "$scratch/node.xml"
 original_driver=$(readlink "$isolated/driver" || true)
-comparison_status=0
+write_domain "$isolated" pci
 
 for cycle in 1 2; do
-    variant=with-vfio
-    if [ "$compare_pci_boot" = 1 ] && [ "$cycle" = 2 ]; then
-        variant=without-vfio
-    fi
-    init_seconds=not_observed
-    write_domain "$isolated" pci "$variant"
     rm -f "$positive_logs"
     virsh nodedev-detach "$node"
     test "$(basename "$(readlink "$isolated/driver")")" = vfio-pci
@@ -291,16 +321,6 @@ for cycle in 1 2; do
         ! resume_verified_domain || ! wait_for_shutdown 90; then
         virsh destroy "$guest_domain" || true
         pci_status=1
-    elif [ "$compare_pci_boot" = 1 ] &&
-        { [ "$init_seconds" = not_observed ] ||
-            ! grep -Fq VFIO_TEST_CARD_GUEST_POWEROFF_REQUESTED "$positive_logs"; }; then
-        tail -c 32768 "$positive_logs"
-        pci_status=1
-    elif [ "$variant" = without-vfio ]; then
-        if grep -Fq "VFIO_TEST_CARD_GUEST_FOUND $vendor:$device class=$class" "$positive_logs"; then
-            echo 'The no-VFIO control unexpectedly discovered GB102.' >&2
-            pci_status=1
-        fi
     elif ! grep -F "VFIO_TEST_CARD_GUEST_FOUND $vendor:$device class=$class" "$positive_logs" ||
         ! grep -E '^VFIO_TEST_CARD_GUEST_IRQ irq=[1-9][0-9]*' "$positive_logs" ||
         { [ "$model" = gb202 ] && ! grep -F 'VFIO_TEST_CARD_GUEST_GB202_BARS' "$positive_logs"; }; then
@@ -309,17 +329,9 @@ for cycle in 1 2; do
     fi
     virsh nodedev-reattach "$node"
     test "$(readlink "$isolated/driver" || true)" = "$original_driver"
-    if [ "$compare_pci_boot" = 1 ]; then
-        printf 'VFIO_PCI_BOOT_RESULT variant=%s status=%s\n' "$variant" "$pci_status"
-        comparison_status=$((comparison_status | pci_status))
-        continue
-    fi
     test "$pci_status" -eq 0
     printf 'VFIO_TEST_CARD_RELEASED cycle=%s\n' "$cycle"
 done
-if [ "$compare_pci_boot" = 1 ]; then
-    exit "$comparison_status"
-fi
 
 node=$(node_name "$shared")
 original_driver=$(readlink "$shared/driver" || true)

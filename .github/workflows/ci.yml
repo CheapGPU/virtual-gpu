@@ -1,26 +1,36 @@
-name: Nested KVM VFIO boot comparison
+name: Nested KVM outer GPU boot comparison
 
 on:
   push:
-    branches: [test/qualify-nested-vfio-control]
+    branches: [test/qualify-nested-without-outer-gpu]
 
 permissions:
   contents: read
 
 jobs:
   hosted-nested-kvm:
-    name: Compare GB102 boot with and without inner VFIO
+    name: Compare nested boot with and without outer GB102 devices
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Prepare the existing QEMU runner
+        id: prepare
         run: sh .github/setup-qemu-runner.sh
-      - name: Boot the same kernel twice inside one outer VM
+      - name: Boot nested KVM with outer GB102 devices
         uses: ./
         env:
-          VIRTUAL_GPU_COMPARE_PCI_BOOT: '1'
+          VIRTUAL_GPU_OUTER_GPU_BOOT_CASE: with-gpu
+        with:
+          profile: vfio-passthrough
+          model: gb102
+          driver-branch: '580'
+      - name: Boot nested KVM without outer GB102 devices
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        uses: ./
+        env:
+          VIRTUAL_GPU_OUTER_GPU_BOOT_CASE: without-gpu
         with:
           profile: vfio-passthrough
           model: gb102
