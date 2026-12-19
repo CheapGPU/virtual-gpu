@@ -533,6 +533,11 @@ impl Instruction {
         let src = (low >> 24) as u8;
         let operand = (low >> 32) as u32;
         let mode = high as u32;
+        // Global async-proxy fences publish the same staged writes as MEMBAR.ALL.GPU.
+        let (opcode, mode) = match (opcode, mode, low >> 16) {
+            (0x73c6, 0x100, 0) => (0x7992, 0xa000),
+            _ => (opcode, mode),
+        };
         let instruction = match opcode {
             0x7b82 if operand & 0x3f == 0 => {
                 let width = match mode {
