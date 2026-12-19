@@ -111,6 +111,16 @@ class TestNestedVmWait(unittest.TestCase):
         self.assertEqual(self.now, 90)
         self.assertIn("VFIO_NESTED_CUDA_STATE=shutdown timed out", self.output.getvalue())
 
+    def test_terminal_boot_failure_ends_the_wait_while_the_domain_is_running(self):
+        self.console.write_bytes(b"booting\n")
+        self.query.return_value = subprocess.CompletedProcess([], 0, "running")
+        reason = "systemd manager startup failed"
+        self.assertFalse(wait_for_domain.wait_for_domain(
+            "vm", self.console, 1800, 90, detect_boot_failure=lambda path: reason,
+        ))
+        self.assertEqual(self.now, 0)
+        self.assertIn(f"VFIO_NESTED_CUDA_STATE={reason}", self.output.getvalue())
+
     def test_virsh_uses_only_the_time_remaining_in_the_second_cycle(self):
         self.now = 719
         self.query.side_effect = subprocess.TimeoutExpired(["virsh"], 1)
@@ -372,15 +382,20 @@ class TestFailureSummary(unittest.TestCase):
         self.assertIn("Guest exit code `1`", report)
 
     def test_nested_boot_failure_is_reported_without_a_cuda_result(self):
-        report = self.report(
-            "VFIO_NESTED_CUDA_STARTED\nVFIO_NESTED_CUDA_STATE=boot mount failed\n"
-            "VFIO_NESTED_CUDA_RELEASED\nGPU_VFIO_TEST_RESULT=1\n",
-            inner="[ 3.0] Linux version 7.0.0-test\n",
-            profile="vfio-passthrough", model="gb202",
-        )
-        self.assertIn("reached systemd emergency mode during boot", report)
-        self.assertIn("Nested CUDA domain state `boot mount failed`", report)
-        self.assertIn("Nested CUDA guest exit code `unavailable`", report)
+        for reason, detail in (
+            ("boot mount failed", "reached systemd emergency mode during boot"),
+            ("systemd manager startup failed", "froze during systemd manager startup"),
+        ):
+            with self.subTest(reason=reason):
+                report = self.report(
+                    f"VFIO_NESTED_CUDA_STARTED\nVFIO_NESTED_CUDA_STATE={reason}\n"
+                    "VFIO_NESTED_CUDA_RELEASED\nGPU_VFIO_TEST_RESULT=1\n",
+                    inner="[ 3.0] Linux version 7.0.0-test\n",
+                    profile="vfio-passthrough", model="gb202",
+                )
+                self.assertIn(f"Last stage **Nested CUDA guest {detail}**", report)
+                self.assertIn(f"Nested CUDA domain state `{reason}`", report)
+                self.assertIn("Nested CUDA guest exit code `unavailable`", report)
 
     def test_pre_init_timeout_identifies_pci_cycle_and_elapsed_time(self):
         report = self.report(

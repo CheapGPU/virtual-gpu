@@ -50,7 +50,7 @@ def wait_for_domain(domain, console, deadline, exit_timeout, *, cycle=None, dete
                 break
             if poweroff is None:
                 phase = guest_phase(console, detect_boot_failure)
-                if phase in {"boot mount failed", "required filesystem failed"}:
+                if phase in {"boot mount failed", "required filesystem failed", "systemd manager startup failed"}:
                     state = phase
                     break
                 if phase == "poweroff_requested":

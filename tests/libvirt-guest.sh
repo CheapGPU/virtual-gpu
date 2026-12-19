@@ -148,10 +148,12 @@ write_domain() {
     </serial>"
     else
         memory=384
+        # Each emulated UART write can exit nested KVM. Keep early boot
+        # notices (including "Linux version") and warnings, omit info chatter.
         boot="
     <kernel>$scratch/vmlinuz</kernel>
     <initrd>$scratch/initrd</initrd>
-    <cmdline>console=ttyS0 earlycon=uart8250,io,0x3f8 panic=1</cmdline>"
+    <cmdline>console=ttyS0 earlycon=uart8250,io,0x3f8 loglevel=6 panic=1</cmdline>"
         storage=
         serial="<serial type='file'><source path='$positive_logs'/><target port='0'/></serial>"
     fi

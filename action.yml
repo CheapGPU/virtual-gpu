@@ -42,7 +42,7 @@ runs:
       uses: CheapGPU/github-actions/actions/setup-diagnostic-redaction@1c7bec7c4f421e613974674addf868661caf665f
     - name: Capture the nested VM console
       if: inputs.profile == 'driver-and-vfio' || inputs.profile == 'vfio-passthrough'
-      uses: CheapGPU/github-actions/actions/capture-vm-console@1b69405bc6b7e8d1802357ac20ec546dcbb799f8
+      uses: CheapGPU/github-actions/actions/capture-vm-console@fb54340ca4f964e3d7c196a658e195272ccb97d6
       with:
         redactor: ${{ steps.console-redaction.outputs.script }}
     - name: Run QEMU acceptance test

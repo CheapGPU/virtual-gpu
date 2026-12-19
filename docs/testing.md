@@ -278,16 +278,21 @@ branch. The RTX 5090 run summary also reports combined code coverage and
 per-guest timing for boot, driver setup, and CUDA checks.
 
 Both PCI cycles share a 12-minute deadline measured from the outer VM's boot.
+The PCI fixture uses `loglevel=6` to limit serial I/O during nested startup.
+It retains early kernel notices, warnings, errors and the fixture's own
+progress messages. The CUDA guest keeps its stock console settings.
+
 The PCI and CUDA guests request their own poweroff. Once the controller sees
 that request, it allows up to 90 seconds for a clean libvirt shutdown, using
-the [shared QEMU exit limit](https://github.com/CheapGPU/github-actions/blob/1b69405bc6b7e8d1802357ac20ec546dcbb799f8/actions/capture-vm-console/qemu_shutdown.py).
+the [shared QEMU exit limit](https://github.com/CheapGPU/github-actions/blob/fb54340ca4f964e3d7c196a658e195272ccb97d6/actions/capture-vm-console/qemu_shutdown.py).
 The earlier scenario deadline still applies. The controller reserves one exit
 window for device reattachment and outer VM shutdown.
 
 The summary identifies the PCI cycle and last observed phase if its wait
-fails. A nested CUDA boot that reaches emergency mode after a required
-filesystem failure ends the check early. Success requires the CUDA result,
-normal guest shutdown and verified device reattachment.
+fails. The nested CUDA check ends early if a required filesystem failure
+leads to emergency mode or if PID 1 freezes after systemd manager startup
+fails. Success requires the CUDA result, normal guest shutdown and verified
+device reattachment.
 
 Add the [upstream samples](#run-nvidias-upstream-cuda-tests) or the
 [compatibility suite](#run-the-cuda-compatibility-suite) to either profile.

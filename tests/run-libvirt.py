@@ -38,9 +38,9 @@ UBUNTU_ARCHIVE = "https://azure.archive.ubuntu.com/ubuntu"
 VM_TOOLS_URL = "https://raw.githubusercontent.com/CheapGPU/github-actions"
 VM_CPU_PROFILES_REF = "52665b61510172965c1273e76ba4554c03514771"
 VM_CPU_PROFILES_SHA256 = "f43b5c66e0bc1b3c640871b76438abfe815b482ac1403a4039e8c8678083a11f"
-VM_CONSOLE_REF = "1b69405bc6b7e8d1802357ac20ec546dcbb799f8"
+VM_CONSOLE_REF = "fb54340ca4f964e3d7c196a658e195272ccb97d6"
 QEMU_SHUTDOWN_SHA256 = "3d3480f435f47a4e03aa1ac287c773d688f04ba30cf01158ebfeb486f1673196"
-BOOT_FAILURE_DETECTOR_SHA256 = "6fa1390c0cade62055dcc97eb673600873a67de7576cfefb874549f5a0c5c9ab"
+BOOT_FAILURE_DETECTOR_SHA256 = "44678a6b9643accae74c677bcaa0863e9afdd91bf9209a2564d3b5cc1662fe3a"
 # Both PCI cycles share the existing standalone PCI scenario budget. Counting
 # 90 polls cut off the first kernel boot after 109–254 seconds in #380.
 PCI_TIMEOUT_MINUTES = 12
@@ -741,7 +741,8 @@ def report_failure(console, args, error, *, inner_console=None):
             elif nested_cuda:
                 if state := re.fullmatch(
                     r"VFIO_NESTED_CUDA_STATE=(shut off(?: \([a-z -]{1,24}\))?|timed out|start failed|unavailable|"
-                    r"boot mount failed|required filesystem failed|boot detection failed|shutdown timed out)",
+                    r"boot mount failed|required filesystem failed|systemd manager startup failed|"
+                    r"boot detection failed|shutdown timed out)",
                     line,
                 ):
                     nested_state = state[1]
@@ -759,6 +760,10 @@ def report_failure(console, args, error, *, inner_console=None):
         stage = f"PCI cycle {cycle} {outcome.replace('_', ' ')} after {elapsed} s ({phase})"
         if shutdown != "unobserved":
             stage += f", {shutdown} s since poweroff request"
+    elif nested_state in {"boot mount failed", "required filesystem failed"}:
+        stage = "Nested CUDA guest reached systemd emergency mode during boot"
+    elif nested_state == "systemd manager startup failed":
+        stage = "Nested CUDA guest froze during systemd manager startup"
     details = [
         "### Virtual GPU acceptance failed",
         "",
@@ -775,8 +780,6 @@ def report_failure(console, args, error, *, inner_console=None):
     exit_code = exit_codes.get("GPU_VFIO_TEST_RESULT", "unavailable")
     details.append(f"- Guest exit code `{exit_code}`")
     if nested_cuda and not pci_failure:
-        if nested_state in {"boot mount failed", "required filesystem failed"}:
-            details.append("- Nested CUDA guest reached systemd emergency mode during boot")
         details.append(f"- Nested CUDA domain state `{nested_state}`")
         details.append(f"- Nested CUDA guest exit code `{exit_codes.get('GPU_NESTED_CUDA_RESULT', 'unavailable')}`")
     if isinstance(error, subprocess.TimeoutExpired):
