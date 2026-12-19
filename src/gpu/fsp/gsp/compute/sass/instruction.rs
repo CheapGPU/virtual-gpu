@@ -466,6 +466,7 @@ pub(super) enum Instruction {
         signed: bool,
         uniform: bool,
     },
+    UnsignedToFloatTowardZero(u8, u8),
     FloatToUnsigned(u8, u8),
     Reciprocal(u8, u8),
     SquareRoot(u8, u8),
@@ -1637,7 +1638,7 @@ impl Instruction {
                 }
             }
             0x75b4 | 0x73b5
-                if matches!(mode, 0x0801_8000 | 0x0802_0000)
+                if matches!(mode, 0x0800_8000 | 0x0801_8000 | 0x0802_0000)
                     && dst == 0
                     && src < 64
                     && operand < 64 =>
@@ -1909,6 +1910,9 @@ impl Instruction {
                     ScalarOperand::Register(operand as u8)
                 };
                 Self::ReciprocalSquareRoot(dst, value)
+            }
+            0x7245 if mode == 0x0020_d000 && src == 0 && operand < 256 => {
+                Self::UnsignedToFloatTowardZero(dst, operand as u8)
             }
             0x7227 | 0x7827
                 if mode & !0x2ff == 0x078e_0000 && (opcode == 0x7827 || operand < 256) =>
