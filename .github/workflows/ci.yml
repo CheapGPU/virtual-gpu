@@ -4,6 +4,8 @@ on:
   pull_request:
   # Main requires the merge queue, which validates the commit before it lands.
   merge_group:
+    # Keep CI scoped to check requests if GitHub adds more merge group activities.
+    types: [checks_requested]
     branches: [main]
   workflow_dispatch:
     inputs:
