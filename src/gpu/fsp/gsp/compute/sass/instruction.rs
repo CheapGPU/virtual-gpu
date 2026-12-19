@@ -428,7 +428,12 @@ pub(super) enum Instruction {
         negate_right: bool,
         flush_subnormal: bool,
     },
-    FloatMultiplyImmediate(u8, u8, u32),
+    FloatMultiply {
+        dst: u8,
+        left: u8,
+        right: ScalarOperand,
+        round_toward_zero: bool,
+    },
     FloatMultiplyAdd {
         dst: u8,
         left: u8,
@@ -517,9 +522,10 @@ pub(super) enum OperandSource {
 
 #[derive(Clone, Copy)]
 pub(super) enum FloatComparison {
-    GreaterOrEqual,
     Greater,
-    NotEqual,
+    GreaterOrEqualUnordered,
+    GreaterUnordered,
+    NotEqualUnordered,
 }
 
 impl Instruction {
@@ -1687,8 +1693,10 @@ impl Instruction {
                 }
             }
             0x721a if mode == 0 && operand < 256 => Self::ExtractLowBits(dst, src, operand as u8),
-            0x7207 | 0x7807 if mode & !0x0780_0000 == 0 && (opcode == 0x7807 || operand < 256) => {
-                let right = if opcode == 0x7807 {
+            0x7207 | 0x7807 | 0x7808
+                if mode & !0x0780_0000 == 0 && (opcode != 0x7207 || operand < 256) =>
+            {
+                let right = if opcode != 0x7207 {
                     ScalarOperand::Immediate(operand)
                 } else {
                     ScalarOperand::Register(operand as u8)
@@ -1780,7 +1788,20 @@ impl Instruction {
                     flush_subnormal: mode & 0x10000 != 0,
                 }
             }
-            0x7820 if mode == 0x0040_0000 => Self::FloatMultiplyImmediate(dst, src, operand),
+            0x7220 if operand < 256 && matches!(mode, 0x0040_0000 | 0x0040_c000) => {
+                Self::FloatMultiply {
+                    dst,
+                    left: src,
+                    right: ScalarOperand::Register(operand as u8),
+                    round_toward_zero: mode == 0x0040_c000,
+                }
+            }
+            0x7820 if mode == 0x0040_0000 => Self::FloatMultiply {
+                dst,
+                left: src,
+                right: ScalarOperand::Immediate(operand),
+                round_toward_zero: false,
+            },
             0x7223 | 0x7423 | 0x7823
                 if mode & !0xc1ff == 0 && (opcode != 0x7223 || operand < 256) =>
             {
@@ -1809,7 +1830,7 @@ impl Instruction {
                     && (opcode == 0x780b || operand < 256)
                     && matches!(
                         mode & !0x000e_0200,
-                        0x03f0_d000 | 0x03f0_e000 | 0x03f1_c000 | 0x03f1_d000
+                        0x03f0_4000 | 0x03f0_d000 | 0x03f0_e000 | 0x03f1_c000 | 0x03f1_d000
                     ) =>
             {
                 let right = if opcode == 0x780b {
@@ -1822,9 +1843,10 @@ impl Instruction {
                     left: src,
                     right,
                     comparison: match mode & 0xf000 {
-                        0xe000 => FloatComparison::GreaterOrEqual,
-                        0xc000 => FloatComparison::Greater,
-                        _ => FloatComparison::NotEqual,
+                        0x4000 => FloatComparison::Greater,
+                        0xe000 => FloatComparison::GreaterOrEqualUnordered,
+                        0xc000 => FloatComparison::GreaterUnordered,
+                        _ => FloatComparison::NotEqualUnordered,
                     },
                     absolute_left: mode & 0x200 != 0,
                     flush_subnormal: mode & 0x10000 != 0,
@@ -1869,7 +1891,7 @@ impl Instruction {
                     uniform: opcode == 0x7d06,
                 }
             }
-            0x7305 if mode == 0x0021_f000 && src == 0 && operand < 256 => {
+            0x7305 if matches!(mode, 0x0020_f000 | 0x0021_f000) && src == 0 && operand < 256 => {
                 Self::FloatToUnsigned(dst, operand as u8)
             }
             0x7308 if mode == 0x1000 && src == 0 && operand < 256 => {

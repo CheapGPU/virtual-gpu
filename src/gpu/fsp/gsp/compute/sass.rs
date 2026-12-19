@@ -2239,10 +2239,26 @@ impl Lane {
                     + flush_subnormal(f32::from_bits(right), ftz);
                 registers[usize::from(dst)] = flush_subnormal(sum, ftz).to_bits();
             }
-            Instruction::FloatMultiplyImmediate(dst, src, multiplier) => {
-                registers[usize::from(dst)] = (f32::from_bits(registers[usize::from(src)])
-                    * f32::from_bits(multiplier))
-                .to_bits();
+            Instruction::FloatMultiply {
+                dst,
+                left,
+                right,
+                round_toward_zero,
+            } => {
+                let left = registers[usize::from(left)];
+                let right = right.value(registers);
+                registers[usize::from(dst)] = if round_toward_zero {
+                    // FMUL.RZ needs directed rounding before the result is written.
+                    Single::from_bits(u128::from(left))
+                        .mul_r(
+                            Single::from_bits(u128::from(right)),
+                            rustc_apfloat::Round::TowardZero,
+                        )
+                        .value
+                        .to_bits() as u32
+                } else {
+                    (f32::from_bits(left) * f32::from_bits(right)).to_bits()
+                };
             }
             Instruction::FloatMultiplyAdd {
                 dst,
@@ -2270,14 +2286,13 @@ impl Lane {
                 let left = flush_subnormal(f32::from_bits(registers[usize::from(left)]), ftz);
                 let left = if absolute_left { left.abs() } else { left };
                 let right = flush_subnormal(f32::from_bits(right.value(registers)), ftz);
-                // The supported condition codes accept unordered comparisons.
-                predicates[target] = left.is_nan()
-                    || right.is_nan()
-                    || match comparison {
-                        FloatComparison::Greater => left > right,
-                        FloatComparison::GreaterOrEqual => left >= right,
-                        FloatComparison::NotEqual => left != right,
-                    };
+                let unordered = left.is_nan() || right.is_nan();
+                predicates[target] = match comparison {
+                    FloatComparison::Greater => left > right,
+                    FloatComparison::GreaterOrEqualUnordered => unordered || left >= right,
+                    FloatComparison::GreaterUnordered => unordered || left > right,
+                    FloatComparison::NotEqualUnordered => left != right,
+                };
             }
             Instruction::HalfCompareImmediate {
                 left,
