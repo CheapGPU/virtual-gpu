@@ -25,7 +25,8 @@ pub(super) enum ShuffleMode {
 pub(super) enum Instruction {
     LoadConstant {
         dst: u8,
-        offset: u32,
+        bank: u8,
+        offset: i32,
         index: u8,
         width: usize,
         uniform: bool,
@@ -533,8 +534,12 @@ impl Instruction {
         let src = (low >> 24) as u8;
         let operand = (low >> 32) as u32;
         let mode = high as u32;
+        // Constant operands encode the bank above the signed displacement.
+        let constant_bank = ((operand >> 22) & 0x1f) as u8;
+        let constant_offset =
+            |shift: u32| ((operand << (u32::BITS - 22)) as i32) >> (u32::BITS - 22 + shift);
         let instruction = match opcode {
-            0x7b82 if operand & 0x3f == 0 => {
+            0x7b82 if operand & 0xf800_003f == 0 => {
                 let width = match mode {
                     0x800 => 4,
                     0xa00 => 8,
@@ -542,22 +547,24 @@ impl Instruction {
                 };
                 Self::LoadConstant {
                     dst,
-                    offset: operand >> 6,
+                    bank: constant_bank,
+                    offset: constant_offset(6),
                     index: src,
                     width,
                     uniform: false,
                 }
             }
-            0x7ab9 if src == 0 && operand & 0x3f == 0 && matches!(mode, 0x800 | 0xa00) => {
+            0x7ab9 if src == 0 && operand & 0xf800_003f == 0 && matches!(mode, 0x800 | 0xa00) => {
                 Self::LoadConstant {
                     dst,
-                    offset: operand >> 6,
+                    bank: constant_bank,
+                    offset: constant_offset(6),
                     index: ZERO_REGISTER,
                     width: if mode == 0xa00 { 8 } else { 4 },
                     uniform: true,
                 }
             }
-            0x77ac if (src < 64 || src == ZERO_REGISTER) && operand & 0x1f == 0 => {
+            0x77ac if (src < 64 || src == ZERO_REGISTER) && operand & 0xf800_001f == 0 => {
                 let width = match mode {
                     0x0800_0800 => 4,
                     0x0800_0a00 => 8,
@@ -566,7 +573,8 @@ impl Instruction {
                 };
                 Self::LoadConstant {
                     dst,
-                    offset: operand >> 5,
+                    bank: constant_bank,
+                    offset: constant_offset(5),
                     index: src,
                     width,
                     uniform: true,
