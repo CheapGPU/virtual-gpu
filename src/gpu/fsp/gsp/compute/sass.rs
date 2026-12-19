@@ -23,7 +23,8 @@ mod tensor;
 use cluster::{local_shared_range, MAX_CTAS_PER_CLUSTER, SHARED_WINDOW_HIGH};
 use cta::{Cta, Dispatch, WARP_THREADS};
 use instruction::{
-    Decoded, FloatComparison, Instruction, OperandSource, ScalarOperand, SystemAtomicOperands,
+    Decoded, FloatComparison, Instruction, IntToFloatFormat, OperandSource, ScalarOperand,
+    SystemAtomicOperands,
 };
 
 const INSTRUCTION_BYTES: u64 = 16;
@@ -2344,10 +2345,10 @@ impl Lane {
                 let single: Single = half.convert(&mut false).value;
                 registers[usize::from(dst)] = single.to_bits() as u32;
             }
-            Instruction::IntToFloatUp {
+            Instruction::IntToFloat {
                 dst,
                 src,
-                signed,
+                format,
                 uniform: source_is_uniform,
             } => {
                 let word = if source_is_uniform {
@@ -2355,11 +2356,12 @@ impl Lane {
                 } else {
                     registers[usize::from(src)]
                 };
-                let value = if signed {
-                    f64::from(word as i32)
-                } else {
-                    f64::from(word)
+                let value = match format {
+                    IntToFloatFormat::U16 => f64::from(word as u16),
+                    IntToFloatFormat::U32 => f64::from(word),
+                    IntToFloatFormat::S32 => f64::from(word as i32),
                 };
+                // Rounding upward matters for the 32-bit forms. U16 values are exact in f32.
                 let rounded = value as f32;
                 registers[usize::from(dst)] = if f64::from(rounded) < value {
                     if rounded.is_sign_negative() {
