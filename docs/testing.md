@@ -18,6 +18,11 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu
 Set `--model` to a value from the [support matrix](../README.md#support-matrix)
 to select a different device. Run `make test` for the Rust unit tests.
 
+The runner reads the vCPU count and CPU feature settings from the pinned
+[shared VM CPU profiles](https://github.com/CheapGPU/github-actions/tree/main/actions/vm-cpu-profiles).
+Direct tests use the `direct` profile. Multi-device fabric explicitly requests
+four vCPUs and uses the CPU feature settings required by the Fabric fixture.
+
 The smoke test verifies the Ubuntu guest image against its pinned checksum.
 The VM installs pinned packages from the Ubuntu Azure HTTPS archive. Pass
 `--driver-branch 580` to test R580. The default is R620, which Rubin GR100
