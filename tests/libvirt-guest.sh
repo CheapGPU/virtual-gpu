@@ -11,6 +11,7 @@ fi
 scratch=/var/lib/libvirt/images/virtual-gpu
 positive_logs=$scratch/guest.log
 guest_domain=virtual-gpu-inner
+cuda_console=/var/log/libvirt/qemu/$guest_domain-serial0.log
 devices=/sys/bus/pci/devices
 inner_vcpus=$VIRTUAL_GPU_INNER_VCPUS
 cpu_mode=$VIRTUAL_GPU_LIBVIRT_CPU_MODE
@@ -141,7 +142,10 @@ write_domain() {
       <readonly/>
     </disk>
     <interface type='user'><model type='virtio'/></interface>"
-        serial="<serial type='dev'><source path='/dev/ttyS1'/><target port='0'/></serial>"
+        serial="<serial type='dev'>
+      <source path='/dev/ttyS1'/><target port='0'/>
+      <log file='$cuda_console'/>
+    </serial>"
     else
         memory=384
         boot="
@@ -221,6 +225,17 @@ wait_for_shutdown() {
                     return $?
                     ;;
             esac
+            detector_status=0
+            boot_failure=$(python3 "$scratch/systemd_boot_failure.py" "$cuda_console") || detector_status=$?
+            case "$detector_status" in
+                0) printf 'VFIO_NESTED_CUDA_STATE=%s\n' "$boot_failure" ;;
+                1) ;;
+                *) echo 'VFIO_NESTED_CUDA_STATE=boot detection failed' ;;
+            esac
+            if [ "$detector_status" -ne 1 ]; then
+                virsh destroy "$guest_domain" || true
+                return 1
+            fi
         fi
         if [ "$elapsed" -ge "$1" ]; then
             echo "Guest did not power off" >&2
@@ -296,6 +311,7 @@ if [ "$model" != pci ]; then
     mkdir "$scratch/cidata"
     mount -o ro /dev/disk/by-label/cidata "$scratch/cidata"
     install -m 0644 "$scratch/cidata/inner-seed.iso" "$scratch/cuda-seed.iso"
+    install -m 0644 "$scratch/cidata/systemd_boot_failure.py" "$scratch/systemd_boot_failure.py"
     umount "$scratch/cidata"
     # Copy the verified image exposed read-only by the outer VM, then boot
     # an overlay. The usual libvirt VFIO path assigns the same isolated card.
@@ -322,6 +338,6 @@ if [ "$model" != pci ]; then
     virsh undefine "$guest_domain"
     virsh nodedev-reattach "$node"
     test "$(readlink "$isolated/driver" || true)" = "$original_driver"
-    test "$cuda_status" -eq 0
     echo 'VFIO_NESTED_CUDA_RELEASED'
+    test "$cuda_status" -eq 0
 fi

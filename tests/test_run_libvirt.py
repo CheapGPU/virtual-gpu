@@ -317,6 +317,17 @@ class TestFailureSummary(unittest.TestCase):
         self.assertIn("Nested CUDA guest exit code `unavailable`", report)
         self.assertIn("Guest exit code `1`", report)
 
+    def test_nested_boot_failure_is_reported_without_a_cuda_result(self):
+        report = self.report(
+            "VFIO_NESTED_CUDA_STARTED\nVFIO_NESTED_CUDA_STATE=boot mount failed\n"
+            "VFIO_NESTED_CUDA_RELEASED\nGPU_VFIO_TEST_RESULT=1\n",
+            inner="[ 3.0] Linux version 7.0.0-test\n",
+            profile="vfio-passthrough", model="gb202",
+        )
+        self.assertIn("reached systemd emergency mode during boot", report)
+        self.assertIn("Nested CUDA domain state `boot mount failed`", report)
+        self.assertIn("Nested CUDA guest exit code `unavailable`", report)
+
 
 class TestCombinedAcceptance(unittest.TestCase):
     def test_mig_evidence_belongs_to_the_direct_driver_scenario(self):
