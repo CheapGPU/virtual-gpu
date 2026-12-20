@@ -49,6 +49,8 @@ for test in results:
     if no_cuda_device(test["output"]):
         outcome = "NO_DEVICE"
         unexercised.append(test["name"])
+    elif outcome in ("UNSUPPORTED", "UNRESOLVED"):
+        unexercised.append(test["name"])
     print(f"CCCL_LIT_CASE\t{test['name']}\t{outcome}")
 if unexercised:
     sys.exit(f"Unexercised CCCL cases: {len(unexercised)}")
