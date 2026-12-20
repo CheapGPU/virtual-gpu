@@ -246,6 +246,51 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gr100-nvlink \
 [cccl]: https://github.com/NVIDIA/cccl/tree/v3.0.1/cub/test
 [ptx-tests]: https://github.com/vosen/ptx_tests/tree/76d4dcef6a2e40fb3ab173c2ceda5f0098218f8b
 
+## Run upstream CCCL test artifacts
+
+Use CUDA Toolkit 13.5.1, CMake, Ninja, and LLVM lit on an Ubuntu 26.04 amd64
+build host. Make `lit` available on `PATH` before configuring. The configure
+script prints the path to the source and native builds for its pinned CCCL
+release.
+
+```sh
+cccl=$(scripts/configure-cccl-tests.sh 120)
+cmake --build "$cccl/sm120" --target cub.test thrust.cpp.cuda.test libcudacxx.test.c2h_all generate_ctest_json
+LIBCUDACXX_SITE_CONFIG="$cccl/sm120/libcudacxx/test/libcudacxx/lit.site.cfg" \
+  lit '-Dexecutor=NoopExecutor()' -Dtest_executable_mode=build "$cccl/source/libcudacxx/test/libcudacxx"
+ctest --test-dir "$cccl/sm120" --show-only=json-v1
+```
+
+Pass `20` as the second argument to `scripts/configure-cccl-tests.sh` for
+the upstream C++20 GPU configuration. This creates a separate build directory
+such as `sm120-cpp20`. List the requested CTest cases in `ctest-tests.txt`,
+one name per line from the selected build's CTest inventory. Build any
+selected examples and debugger tests as well as the main suite targets.
+
+Package the build with the same lit filter used to compile it and run it under
+the stock guest driver. Use `.` for the whole lit suite. Set the additional VM
+time to match the selected workload and device count.
+
+```sh
+scripts/package-cccl-tests.sh "$cccl" sm120 ctest-tests.txt '.' build/cccl-sm120.tar.gz
+scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gb202 \
+  --driver-branch 580 --cccl-suite build/cccl-sm120.tar.gz --cccl-minutes 20
+scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gb202 \
+  --driver-branch 620 --cccl-suite build/cccl-sm120.tar.gz --cccl-minutes 20
+```
+
+The same input works with the nested VFIO profile, with `--mig` on eligible
+models, and in fabric guests. Fabric guests run with one GPU visible at a time
+by default. For upstream tests that use multiple devices, add
+`--cccl-fabric-all-gpus` to replay once with the full fabric inventory visible.
+Set `VM_CONSOLE_DIR` to an existing directory to keep the nested VM's full
+console with the native failure diagnostics. The host prints its per-case
+results in the main log.
+CTest and lit report their own outcomes. Treat absent or skipped CTest results,
+unsupported lit cases, and execution failures as incomplete qualification. The upstream
+CCCL run is available on demand. See [#323](https://github.com/CheapGPU/virtual-gpu/issues/323)
+for the expanded qualification.
+
 ## Run NCCL AllReduce on HGX
 
 Set `--nccl-ranks` to `2`, `4`, or `8` for any HGX model.

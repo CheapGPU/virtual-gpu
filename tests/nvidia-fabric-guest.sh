@@ -113,6 +113,7 @@ while remaining=$((deadline - $(date +%s))) && [ "$remaining" -gt 0 ]; do
                         --fabric-gpus "${VIRTUAL_GPU_FABRIC_COMPATIBILITY_GPUS:?Expected compatibility GPU ordinals}" ||
                         result=$?
                     ;;
+                cccl-suite.tar.gz) sh /root/cccl-guest.sh fabric || result=$? ;;
                 deviceQuery|vectorAdd) run_samples=true ;;
                 *) sh /root/upstream-cuda-guest.sh "$test_name" "$nccl_ranks" "$nccl_seconds" || result=$? ;;
             esac

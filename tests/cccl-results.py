@@ -1,0 +1,54 @@
+"""Check native CCCL reports against the expected workload inventory."""
+
+from collections import Counter
+import json
+from pathlib import Path
+import sys
+from xml.etree import ElementTree
+
+
+def no_cuda_device(output):
+    return "cudaErrorNoDevice" in output or "no CUDA-capable device is detected" in output
+
+
+roster, ctest, lit_roster, lit = map(Path, sys.argv[1:])
+expected = Counter(roster.read_text().splitlines())
+actual = Counter()
+unexercised = []
+for test in ElementTree.parse(ctest).getroot().iter("testcase"):
+    name = test.attrib["name"]
+    actual[name] += 1
+    if name in expected:
+        outcome = test.attrib.get("status", "missing")
+        failure = test.find("failure")
+        output = test.findtext("system-out") or ""
+        if failure is not None and failure.get("message") == "Timeout":
+            outcome = "timeout"
+        elif outcome in ("notrun", "disabled", "missing"):
+            unexercised.append(name)
+        elif no_cuda_device(output):
+            outcome = "no-device"
+            unexercised.append(name)
+        elif "No tests ran" in output or "No test cases matched" in output:
+            outcome = "no-cases"
+            unexercised.append(name)
+        print(f"CCCL_CTEST_CASE\t{name}\t{outcome}")
+missing = expected - actual
+if not expected or missing:
+    sys.exit(f"Missing expected CCCL CTest results: {dict(missing)}")
+results = [test for test in json.loads(lit.read_text())["tests"] if test["code"] != "EXCLUDED"]
+expected_lit = Counter(lit_roster.read_text().splitlines())
+actual_lit = Counter(test["name"] for test in results)
+if not expected_lit or expected_lit != actual_lit:
+    sys.exit(f"Incomplete libcu++ lit results: missing {dict(expected_lit - actual_lit)}, "
+             f"unexpected {dict(actual_lit - expected_lit)}")
+for test in results:
+    outcome = test["code"]
+    # A lit runfail case can otherwise pass just because the previous
+    # workload left the driver with no device (#325).
+    if no_cuda_device(test["output"]):
+        outcome = "NO_DEVICE"
+        unexercised.append(test["name"])
+    print(f"CCCL_LIT_CASE\t{test['name']}\t{outcome}")
+if unexercised:
+    sys.exit(f"Unexercised CCCL cases: {len(unexercised)}")

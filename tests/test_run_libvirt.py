@@ -36,6 +36,47 @@ def mig_evidence(branch, max_width=2):
     }
 
 
+class TestCcclResults(unittest.TestCase):
+    def test_multiple_visible_gpus_require_a_fabric_cccl_replay(self):
+        command = [sys.executable, ROOT / "tests/run-libvirt.py", "--validate-only", "--cccl-fabric-all-gpus"]
+        archive = ("--cccl-suite", "cccl.tar.gz", "--cccl-minutes", "5")
+        for model, inputs, expected in (
+            ("hgx-h100", archive, 0),
+            ("hgx-h100", (), 2),
+            ("gb202", archive, 2),
+        ):
+            with self.subTest(model=model, has_archive=bool(inputs)):
+                result = subprocess.run([*command, "--model", model, *inputs],
+                                        check=False, text=True, capture_output=True)
+                self.assertEqual(result.returncode, expected, result.stderr)
+
+    def test_a_native_success_can_still_leave_workloads_unexercised(self):
+        name = "libcu++ :: cuda/managed_accessor.1.runfail.cpp"
+        with tempfile.TemporaryDirectory() as tmp:
+            work = pathlib.Path(tmp)
+            ctest_roster = work / "ctest-tests.txt"
+            ctest_roster.write_text("cub.test.block.scan_api\n")
+            ctest = work / "ctest.xml"
+            lit_roster = work / "lit-tests.txt"
+            lit_roster.write_text(f"{name}\n")
+            lit = work / "lit.json"
+            command = [sys.executable, ROOT / "tests/cccl-results.py", ctest_roster, ctest, lit_roster, lit]
+            for ctest_status, device_output, expected_status, expected_lit in (
+                ("run", "Exited after the expected device assertion", 0, "PASS"),
+                ("run", "CUDA ERROR: cudaErrorNoDevice: no CUDA-capable device is detected", 1, "NO_DEVICE"),
+                ("notrun", "Exited after the expected device assertion", 1, "PASS"),
+                ("disabled", "Exited after the expected device assertion", 1, "PASS"),
+            ):
+                with self.subTest(ctest=ctest_status, lit=expected_lit):
+                    ctest.write_text(f'<testsuite><testcase name="cub.test.block.scan_api" '
+                                     f'status="{ctest_status}"/></testsuite>')
+                    lit.write_text(json.dumps({"tests": [{"name": name, "code": "PASS", "output": device_output}]}))
+                    result = subprocess.run(command, check=False, text=True, capture_output=True)
+                    self.assertEqual(result.returncode, expected_status, result.stderr)
+                    self.assertIn(f"CCCL_CTEST_CASE\tcub.test.block.scan_api\t{ctest_status}", result.stdout)
+                    self.assertIn(f"CCCL_LIT_CASE\t{name}\t{expected_lit}", result.stdout)
+
+
 class TestQemuTimeout(unittest.TestCase):
     def test_hosted_budget_applies_only_to_the_direct_driver_guest(self):
         cases = (
@@ -381,7 +422,8 @@ class TestCombinedAcceptance(unittest.TestCase):
         ):
             args = Namespace(profile="driver-and-vfio", model="gh100", driver_branch="620",
                              nccl_ranks=None, upstream_cuda_test=list(map(pathlib.Path, selected)),
-                             cuda_compatibility_suite=suite, mig=True)
+                             cuda_compatibility_suite=suite, cccl_suite=None, cccl_minutes=None,
+                             cccl_fabric_all_gpus=False, mig=True)
             with (self.subTest(samples=selected, suite=suite),
                   tempfile.TemporaryDirectory() as tmp,
                   patch.object(runner, "run") as run,
@@ -411,7 +453,8 @@ class TestCombinedAcceptance(unittest.TestCase):
                 raise RuntimeError("direct driver failed")
 
         args = Namespace(profile="driver-and-vfio", model="gb202", driver_branch="580",
-                         nccl_ranks=None, upstream_cuda_test=[], cuda_compatibility_suite=None, mig=False)
+                         nccl_ranks=None, upstream_cuda_test=[], cuda_compatibility_suite=None,
+                         cccl_suite=None, cccl_minutes=None, cccl_fabric_all_gpus=False, mig=False)
         with (tempfile.TemporaryDirectory() as tmp,
               patch.object(runner, "run", run),
               patch.object(runner, "publish_summary") as summary,
