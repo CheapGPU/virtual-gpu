@@ -20,6 +20,11 @@ pub(crate) enum AtomicOperation {
     AddFloat32(u32),
     AddFloat64(u64),
     And32(u32),
+    And64(u64),
+    Or32(u32),
+    Or64(u64),
+    Xor32(u32),
+    Xor64(u64),
     Extremum32 {
         value: u32,
         signed: bool,
@@ -48,11 +53,16 @@ impl AtomicOperation {
             Self::Add32(_)
             | Self::AddFloat32(_)
             | Self::And32(_)
+            | Self::Or32(_)
+            | Self::Xor32(_)
             | Self::Extremum32 { .. }
             | Self::CompareExchange32 { .. }
             | Self::Exchange32(_) => size_of::<u32>(),
             Self::Add64(_)
             | Self::AddFloat64(_)
+            | Self::And64(_)
+            | Self::Or64(_)
+            | Self::Xor64(_)
             | Self::Extremum64 { .. }
             | Self::CompareExchange64 { .. }
             | Self::Exchange64(_) => size_of::<u64>(),
@@ -64,6 +74,11 @@ impl AtomicOperation {
             Self::Add32(value) => u64::from((previous as u32).wrapping_add(value)),
             Self::Add64(value) => previous.wrapping_add(value),
             Self::And32(value) => u64::from(previous as u32 & value),
+            Self::And64(value) => previous & value,
+            Self::Or32(value) => u64::from(previous as u32 | value),
+            Self::Or64(value) => previous | value,
+            Self::Xor32(value) => u64::from(previous as u32 ^ value),
+            Self::Xor64(value) => previous ^ value,
             Self::Extremum32 {
                 value,
                 signed,
@@ -103,6 +118,11 @@ impl AtomicOperation {
             | Self::AddFloat32(_)
             | Self::AddFloat64(_)
             | Self::And32(_)
+            | Self::And64(_)
+            | Self::Or32(_)
+            | Self::Or64(_)
+            | Self::Xor32(_)
+            | Self::Xor64(_)
             | Self::Extremum32 { .. }
             | Self::Extremum64 { .. } => self.update(previous),
             Self::CompareExchange32 { compare, value } if previous == u64::from(compare) => {
@@ -162,7 +182,12 @@ impl AtomicOperation {
         let file_offset = FileOffset::from_arc(Arc::clone(file), offset - within_page as u64);
         let mapping = MmapRegion::<()>::from_file(file_offset, length).map_err(io::Error::other)?;
         let previous = match self {
-            Self::Add32(_) | Self::AddFloat32(_) | Self::And32(_) | Self::Extremum32 { .. } => {
+            Self::Add32(_)
+            | Self::AddFloat32(_)
+            | Self::And32(_)
+            | Self::Or32(_)
+            | Self::Xor32(_)
+            | Self::Extremum32 { .. } => {
                 let word = mapping
                     .get_atomic_ref::<AtomicU32>(within_page)
                     .map_err(io::Error::other)?;
@@ -195,7 +220,12 @@ impl AtomicOperation {
                     .map_err(io::Error::other)?;
                 u64::from(u32::from_le(word.swap(value.to_le(), Ordering::SeqCst)))
             }
-            Self::Add64(_) | Self::AddFloat64(_) | Self::Extremum64 { .. } => {
+            Self::Add64(_)
+            | Self::AddFloat64(_)
+            | Self::And64(_)
+            | Self::Or64(_)
+            | Self::Xor64(_)
+            | Self::Extremum64 { .. } => {
                 let word = mapping
                     .get_atomic_ref::<AtomicU64>(within_page)
                     .map_err(io::Error::other)?;

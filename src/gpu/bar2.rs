@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 
+use std::fmt;
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::FileExt;
@@ -108,6 +109,34 @@ struct Page {
     size: u64,
     writable: bool,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PageFaultKind {
+    Directory,
+    Page,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PageFault {
+    pub address: u64,
+    pub write: bool,
+    pub kind: PageFaultKind,
+}
+
+impl fmt::Display for PageFault {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "Unmapped BAR2 {}",
+            match self.kind {
+                PageFaultKind::Directory => "directory",
+                PageFaultKind::Page => "page",
+            }
+        )
+    }
+}
+
+impl std::error::Error for PageFault {}
 
 impl Bar2 {
     pub(crate) fn new(framebuffer: File, model: Model) -> Self {
@@ -571,7 +600,7 @@ impl Bar2 {
         Self::check_virtual_range(offset, count, directory.limit())?;
         let mut accesses = Vec::new();
         while count != 0 {
-            let page = self.walk(directory, offset, dma)?;
+            let page = self.walk(directory, offset, write, dma)?;
             let page_offset = offset & (page.size - 1);
             let segment = count.min((page.size - page_offset) as usize);
             let address = page.base.offset(page_offset);
@@ -607,14 +636,25 @@ impl Bar2 {
         &self,
         directory: VirtualDirectory,
         offset: u64,
+        write: bool,
         dma: &DmaMappings,
     ) -> io::Result<Page> {
+        let fault = |kind| {
+            io::Error::other(PageFault {
+                address: offset,
+                write,
+                kind,
+            })
+        };
         let mut table = directory.address;
         let mut shift = directory.shift;
         while shift > 21 {
             let entry = self.read_entry(table.offset(((offset >> shift) & 511) * 8), dma)?;
             if shift == 29 && entry & LEAF != 0 {
                 return Self::page(entry, 1 << 29, directory);
+            }
+            if aperture(entry) == 0 {
+                return Err(fault(PageFaultKind::Directory));
             }
             table = Self::directory(entry, PAGE)?;
             shift -= if shift == 29 { 8 } else { 9 };
@@ -632,11 +672,20 @@ impl Bar2 {
             if entry & LEAF != 0 {
                 return Self::page(entry, PAGE, directory);
             }
+            if entry == 0 && big_directory == 0 {
+                return Err(fault(PageFaultKind::Page));
+            }
         }
 
         // A dual PDE can also point to a 64 KiB page table.
+        if aperture(big_directory) == 0 {
+            return Err(fault(PageFaultKind::Directory));
+        }
         let big_table = Self::directory(big_directory, 256)?;
         let entry = self.read_entry(big_table.offset(((offset >> 16) & 31) * 8), dma)?;
+        if entry == 0 {
+            return Err(fault(PageFaultKind::Page));
+        }
         Self::page(entry, 1 << 16, directory)
     }
 
@@ -817,7 +866,7 @@ mod tests {
             if matches!(model, Model::Gb100 | Model::Gb110) {
                 let directory = aperture.bar2_directory().unwrap();
                 assert_eq!(
-                    aperture.walk(directory, 0x1000, &dma).unwrap().base,
+                    aperture.walk(directory, 0x1000, false, &dma).unwrap().base,
                     Address::Peer {
                         id: 2,
                         address: 0x6000

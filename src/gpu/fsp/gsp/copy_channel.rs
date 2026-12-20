@@ -88,6 +88,9 @@ pub(super) struct GpfifoChannel {
     pub(super) generation: u64,
     pub(super) id: u32,
     pub(super) runlist: u32,
+    pub(super) instance: u64,
+    pub(super) ve_id: u16,
+    fault_replayed: bool,
     pub(super) fifo_va: u64,
     pub(super) entries: u32,
     pub(super) userd: u64,
@@ -216,6 +219,9 @@ impl GpfifoChannel {
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             id,
             runlist,
+            instance,
+            ve_id: 0,
+            fault_replayed: false,
             fifo_va,
             entries,
             userd,
@@ -237,6 +243,10 @@ impl GpfifoChannel {
         // GB202 and GR100 set the runlist-doorbell enable bit.
         let esched = u32::from(matches!(self.model, Model::Gb202(_) | Model::Gr100)) << 30;
         esched | (self.runlist << 16) | self.id
+    }
+
+    pub(super) fn take_fault_replay(&mut self) -> bool {
+        std::mem::take(&mut self.fault_replayed)
     }
 
     pub(super) fn report_error(&mut self, dma: &DmaMappings) -> io::Result<()> {
@@ -353,6 +363,7 @@ impl GpfifoChannel {
             }
             if let Some(command) = push.commands.next() {
                 *budget -= 1;
+                let replay_faults = matches!(&command, CopyCommand::ReplayFaults);
                 match &command {
                     CopyCommand::ScheduleQmd(address) => push.scheduled_by_pcas.push(*address),
                     CopyCommand::DecrementQmdDependency(_) => (),
@@ -360,6 +371,7 @@ impl GpfifoChannel {
                 }
                 push.compute =
                     command.execute(bar2, directory, dma, self.model, &push.scheduled_by_pcas)?;
+                self.fault_replayed |= replay_faults;
             } else {
                 let next = (self.get + 1) & (self.entries - 1);
                 bar2.write_framebuffer(self.userd + USERD_GP_GET, &next.to_le_bytes())?;
@@ -589,6 +601,7 @@ impl CopyState {
                 CopyCommand::InlineWrite { expected, .. } => *expected as u64,
                 CopyCommand::InlineQmd { .. } => QMD_BYTES as u64,
                 CopyCommand::Acquire(_)
+                | CopyCommand::ReplayFaults
                 | CopyCommand::Release { .. }
                 | CopyCommand::ScheduleQmd(_)
                 | CopyCommand::DecrementQmdDependency(_) => 0,
@@ -644,6 +657,9 @@ impl CopyState {
                         self.mem_op_c
                     );
                     return Err(invalid("Unsupported UVM memory operation"));
+                }
+                if value >> 27 == 10 && replay != 0 {
+                    commands.push(CopyCommand::ReplayFaults);
                 }
             }
             0x05c => self.host_semaphore.address = set_low(self.host_semaphore.address, value),
@@ -1043,14 +1059,10 @@ impl ComputeState {
             }
             0x0794 => self.local_memory = set_low(self.local_memory, value),
             0x07ac if value <= 0xff => self.texture_header_version = value as u8,
-            0x07b0 if value < (1 << 17) => {
-                let window = self.queue.local_memory_window.get_or_insert(0);
-                *window = set_high(*window, value);
-            }
-            0x07b4 => {
-                let window = self.queue.local_memory_window.get_or_insert(0);
-                *window = set_low(*window, value);
-            }
+            // SASS uses the per-launch constant-bank base for generic local
+            // addresses; these channel window methods need no retained state.
+            0x07b0 if value < (1 << 17) => {}
+            0x07b4 => {}
             // INVALIDATE_TEXTURE_DATA_CACHE selects all lines or one tag.
             // Texture data has no cache separate from coherent GPU memory.
             0x1338 if value & !0x03ff_fff1 == 0 => {}
@@ -1102,6 +1114,7 @@ fn set_high(address: u64, value: u32) -> u64 {
 
 enum CopyCommand {
     Acquire(Semaphore),
+    ReplayFaults,
     ScheduleQmd(u64),
     DecrementQmdDependency(u64),
     Clear {
@@ -1144,6 +1157,7 @@ impl CopyCommand {
         model: Model,
     ) -> io::Result<()> {
         match *self {
+            Self::ReplayFaults => Ok(()),
             Self::ScheduleQmd(address) | Self::DecrementQmdDependency(address) => {
                 bar2.check_virtual_read(directory, address, QMD_BYTES, dma)
             }
@@ -1205,7 +1219,7 @@ impl CopyCommand {
         scheduled_by_pcas: &[u64],
     ) -> io::Result<Option<Execution>> {
         match self {
-            Self::Acquire(_) => Ok(()),
+            Self::Acquire(_) | Self::ReplayFaults => Ok(()),
             Self::ScheduleQmd(address) => return Ok(Some(Execution::scheduled(address))),
             Self::DecrementQmdDependency(address) => {
                 return Ok(Some(Execution::decrementing(address, scheduled_by_pcas)));
@@ -1645,6 +1659,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn uvm_replay_is_ordered_after_prior_push_commands() {
+        let mut state = CopyState {
+            uvm_allowed: true,
+            ..Default::default()
+        };
+        let mut commands = vec![CopyCommand::ScheduleQmd(0x1000)];
+        state
+            .method(0, 0x030, 1 << 2, None, None, &mut commands)
+            .unwrap();
+        state
+            .method(0, 0x034, 10 << 27, None, None, &mut commands)
+            .unwrap();
+        assert!(matches!(
+            commands.as_slice(),
+            [CopyCommand::ScheduleQmd(0x1000), CopyCommand::ReplayFaults]
+        ));
+    }
+
+    #[test]
     fn invalidate_copy_schedule_submits_the_selected_qmd() {
         let mut compute = ComputeState::default();
         let mut commands = Vec::new();
@@ -1992,6 +2025,9 @@ mod tests {
             generation: 1,
             id: 0,
             runlist: super::super::rm_alloc::GRAPHICS_RUNLIST_ID,
+            instance: 0,
+            ve_id: 0,
+            fault_replayed: false,
             fifo_va: 0x4000,
             entries: 4,
             userd: 0x8000,
@@ -2254,6 +2290,9 @@ mod tests {
             generation: 1,
             id: 0,
             runlist: RUNLIST_ID,
+            instance: 0,
+            ve_id: 0,
+            fault_replayed: false,
             fifo_va: 0x4000,
             entries: 4,
             userd: 0x8000,

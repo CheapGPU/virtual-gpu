@@ -107,6 +107,12 @@ impl Mailbox {
         self.gsp.as_mut().is_some_and(|gsp| gsp.step_gpu_work(dma))
     }
 
+    pub(crate) fn take_replayable_fault_interrupt(&mut self) -> bool {
+        self.gsp
+            .as_mut()
+            .is_some_and(gsp::Gsp::take_replayable_fault_interrupt)
+    }
+
     pub(crate) fn bar2(&self) -> io::Result<&Bar2> {
         self.gsp
             .as_ref()

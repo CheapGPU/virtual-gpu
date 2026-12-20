@@ -2269,15 +2269,16 @@ fn allocate_group_channel(
     }
     let subcontext = word(parameters, 24);
     let engine = copy_channel::engine_type(parameters);
-    let (runlist, address_space) = match group.engine {
+    let (runlist, address_space, ve_id) = match group.engine {
         GRAPHICS_ENGINE_TYPE if matches!(engine, 0 | GRAPHICS_ENGINE_TYPE) => {
-            let context = group
+            let (ve_id, context) = group
                 .subcontexts
                 .iter()
-                .flatten()
-                .find(|context| context.handle == subcontext)
+                .enumerate()
+                .filter_map(|(index, context)| context.as_ref().map(|context| (index, context)))
+                .find(|(_, context)| context.handle == subcontext)
                 .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
-            (GRAPHICS_RUNLIST_ID, context.address_space)
+            (GRAPHICS_RUNLIST_ID, context.address_space, ve_id)
         }
         copy_engine
             if copy_engine >= copy_channel::GRAPHICS_COPY_ENGINE_TYPE
@@ -2289,11 +2290,12 @@ fn allocate_group_channel(
             if !device.private_vaspaces.contains_key(&group.address_space) {
                 return Err(NV_ERR_INVALID_OBJECT_HANDLE);
             }
-            (copy_channel::RUNLIST_ID, group.address_space)
+            (copy_channel::RUNLIST_ID, group.address_space, 0)
         }
         _ => return Err(super::NV_ERR_NOT_SUPPORTED),
     };
-    let fifo = GpfifoChannel::parse(handle, parameters, dma, model, runlist)?;
+    let mut fifo = GpfifoChannel::parse(handle, parameters, dma, model, runlist)?;
+    fifo.ve_id = ve_id as u16;
     if device
         .copy_channel
         .iter()
