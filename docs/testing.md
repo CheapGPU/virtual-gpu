@@ -264,7 +264,7 @@ counts, not execution results.
 
 ```sh
 cccl=$(scripts/configure-cccl-tests.sh 120)
-cmake --build "$cccl/sm120" --target cub.test thrust.cpp.cuda.test libcudacxx.test.c2h_all \
+cmake --build "$cccl/sm120" --target cub.test cub.example thrust.cpp.cuda.test libcudacxx.test.c2h_all \
   thrust.cpp.cuda.example libcudacxx.test.debugging generate_ctest_json
 lit_filter=$(python3 scripts/cccl-lit-runtime-filter.py 17)
 LIBCUDACXX_SITE_CONFIG="$cccl/sm120/libcudacxx/test/libcudacxx/lit.site.cfg" \
