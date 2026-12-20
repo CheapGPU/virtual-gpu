@@ -292,6 +292,7 @@ impl Grid {
                     }
                     let vote_predicate = match decoded.instruction {
                         Instruction::VoteUniformAll { predicate, .. }
+                        | Instruction::VoteUniformAny { predicate, .. }
                         | Instruction::VoteUniformMask(_, predicate)
                         | Instruction::VoteAny { predicate, .. } => Some(predicate),
                         _ => None,
@@ -310,6 +311,9 @@ impl Grid {
                         decoded.instruction = match decoded.instruction {
                             Instruction::VoteUniformAll { dst, .. } => {
                                 Instruction::SetUniformPredicate(dst, mask == participants)
+                            }
+                            Instruction::VoteUniformAny { dst, .. } => {
+                                Instruction::SetUniformPredicate(dst, mask != 0)
                             }
                             Instruction::VoteUniformMask(dst, _) => {
                                 Instruction::MoveUniformImmediate(dst, mask)
@@ -2743,6 +2747,7 @@ impl Lane {
             | Instruction::RestoreReconvergence { .. }
             | Instruction::VoteUniformMask(..)
             | Instruction::VoteAny { .. }
+            | Instruction::VoteUniformAny { .. }
             | Instruction::VoteUniformAll { .. } => {
                 unreachable!("instruction is handled by warp dispatch")
             }
@@ -2916,15 +2921,21 @@ impl Lane {
                 }
             }
             Instruction::ReduceAdd64 {
+                system,
                 src,
                 address,
                 descriptor,
                 offset,
             } => {
                 let address = global_address(registers, uniform, address, descriptor, offset, 8)?;
-                inputs
-                    .memory
-                    .add_global_u64(address, pair(registers, src)?)?;
+                let value = pair(registers, src)?;
+                if system {
+                    inputs
+                        .memory
+                        .system_atomic(address, AtomicOperation::Add64(value))?;
+                } else {
+                    inputs.memory.add_global_u64(address, value)?;
+                }
             }
             Instruction::Atomic {
                 system,
@@ -2980,6 +2991,9 @@ impl Lane {
                             compare: pair(registers, compare)?,
                             value: pair(registers, value)?,
                         }
+                    }
+                    AtomicOperands::Exchange32(value) => {
+                        AtomicOperation::Exchange32(registers[usize::from(value)])
                     }
                     AtomicOperands::Exchange64(value) => {
                         AtomicOperation::Exchange64(pair(registers, value)?)

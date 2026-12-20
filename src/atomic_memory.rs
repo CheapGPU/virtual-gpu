@@ -38,6 +38,7 @@ pub(crate) enum AtomicOperation {
         compare: u64,
         value: u64,
     },
+    Exchange32(u32),
     Exchange64(u64),
 }
 
@@ -48,7 +49,8 @@ impl AtomicOperation {
             | Self::AddFloat32(_)
             | Self::And32(_)
             | Self::Extremum32 { .. }
-            | Self::CompareExchange32 { .. } => size_of::<u32>(),
+            | Self::CompareExchange32 { .. }
+            | Self::Exchange32(_) => size_of::<u32>(),
             Self::Add64(_)
             | Self::AddFloat64(_)
             | Self::Extremum64 { .. }
@@ -107,6 +109,7 @@ impl AtomicOperation {
                 u64::from(value)
             }
             Self::CompareExchange64 { compare, value } if previous == compare => value,
+            Self::Exchange32(value) => u64::from(value),
             Self::Exchange64(value) => value,
             _ => return None,
         };
@@ -185,6 +188,12 @@ impl AtomicOperation {
                     Ordering::SeqCst,
                 );
                 u64::from(u32::from_le(result.unwrap_or_else(|previous| previous)))
+            }
+            Self::Exchange32(value) => {
+                let word = mapping
+                    .get_atomic_ref::<AtomicU32>(within_page)
+                    .map_err(io::Error::other)?;
+                u64::from(u32::from_le(word.swap(value.to_le(), Ordering::SeqCst)))
             }
             Self::Add64(_) | Self::AddFloat64(_) | Self::Extremum64 { .. } => {
                 let word = mapping
@@ -303,6 +312,22 @@ mod tests {
             (writer.join().unwrap(), previous)
         });
         let mut results = [cpu_previous, gpu_previous, cpu.load(Ordering::SeqCst)];
+        results.sort_unstable();
+        assert_eq!(results, [0, 1, 2]);
+
+        let word32 = mapping.get_atomic_ref::<AtomicU32>(4).unwrap();
+        let (cpu_previous, gpu_previous) = thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                start.wait();
+                word32.swap(1, Ordering::SeqCst)
+            });
+            start.wait();
+            let previous = AtomicOperation::Exchange32(2)
+                .execute(&file, page + 4)
+                .unwrap();
+            (writer.join().unwrap(), previous as u32)
+        });
+        let mut results = [cpu_previous, gpu_previous, word32.load(Ordering::SeqCst)];
         results.sort_unstable();
         assert_eq!(results, [0, 1, 2]);
 

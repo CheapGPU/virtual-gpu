@@ -186,6 +186,7 @@ pub(super) enum Instruction {
         generic: bool,
     },
     ReduceAdd64 {
+        system: bool,
         src: u8,
         address: u8,
         descriptor: u8,
@@ -380,6 +381,10 @@ pub(super) enum Instruction {
     MoveFromUniform(u8, u8),
     MoveToUniform(u8, u8),
     VoteUniformAll {
+        dst: usize,
+        predicate: u8,
+    },
+    VoteUniformAny {
         dst: usize,
         predicate: u8,
     },
@@ -591,6 +596,7 @@ pub(super) enum AtomicOperands {
     },
     CompareExchange32(u8, u8),
     CompareExchange64(u8, u8),
+    Exchange32(u8),
     Exchange64(u8),
 }
 
@@ -1067,11 +1073,12 @@ impl Instruction {
             }
             0x7981 | 0x7980 if (operand as u8) < 64 => {
                 let width = match (opcode, mode) {
-                    (0x7980, 0x0c10_1100) | (0x7981, 0x0c1e_1300) => 1,
+                    (0x7980, 0x0c10_1100) | (0x7981, 0x0c1e_1300 | 0x0c1e_1100) => 1,
                     (0x7980, 0x0c10_1500) => 2,
                     (0x7981, 0x0c1e_1900 | 0x0c1e_9900 | 0x0c1e_f900 | 0x0c1f_5900)
                     | (0x7980, 0x0c10_1900 | 0x0c10_b900 | 0x0c11_5900) => 4,
-                    (0x7981, 0x0c1e_1b00 | 0x0c1f_5b00) | (0x7980, 0x0c10_1b00 | 0x0c11_5b00) => 8,
+                    (0x7981, 0x0c1e_1b00 | 0x0c1f_5100 | 0x0c1f_5b00)
+                    | (0x7980, 0x0c10_1b00 | 0x0c11_5b00) => 8,
                     (0x7981, 0x0c1e_1d00 | 0x0c1f_5d00)
                     | (0x7980, 0x0c10_1d00 | 0x0c10_bd00 | 0x0c10_fd00 | 0x0c11_5d00) => 16,
                     _ => return Err(invalid("Unsupported global load encoding")),
@@ -1094,7 +1101,7 @@ impl Instruction {
                     0x0c10_1900 | 0x0c10_b900 => (4, false),
                     0x0c10_1b00 => (8, false),
                     0x0c10_1d00 | 0x0c10_bd00 | 0x0c10_fd00 => (16, false),
-                    0x0c11_5900 => (4, true),
+                    0x0c11_5100 | 0x0c11_5900 => (4, true),
                     0x0c11_5b00 => (8, true),
                     0x0c11_5d00 => (16, true),
                     _ => return Err(invalid("Unsupported global store encoding")),
@@ -1109,8 +1116,11 @@ impl Instruction {
                     generic: opcode == 0x7985,
                 }
             }
-            0x798e if matches!(mode & !0x3f, 0x0c12_e500 | 0x0c10_e580) && dst == 0 => {
+            0x798e
+                if matches!(mode & !0x3f, 0x0c12_e500 | 0x0c10_e580 | 0x0c13_4500) && dst == 0 =>
+            {
                 Self::ReduceAdd64 {
+                    system: mode & 0x10000 != 0,
                     src: operand as u8,
                     address: src,
                     descriptor: (mode & 0x3f) as u8,
@@ -1126,7 +1136,7 @@ impl Instruction {
                 offset: (operand as i32) >> 8,
                 operands: AtomicOperands::CompareExchange32(operand as u8, mode as u8),
             },
-            0x738b
+            0x738b | 0x73a9
                 if matches!(
                     mode & !0x000e_00ff,
                     0x0010_e100 | 0x0010_e500 | 0x0011_4100 | 0x0011_4500
@@ -1149,14 +1159,12 @@ impl Instruction {
                     operands,
                 }
             }
-            0x798a | 0x79a8
-                if matches!(
-                    (opcode, mode & !0x3f),
-                    (0x798a, 0x081e_b300 | 0x081e_f100) | (0x79a8, 0x081e_b100)
-                ) && operand & 0x8000_0000 != 0 =>
+            0x798a
+                if matches!(mode & !0x000e_003f, 0x0810_b300 | 0x0810_f100)
+                    && operand & 0x8000_0000 != 0 =>
             {
                 Self::Atomic {
-                    system: false,
+                    system: mode & 0x10000 != 0,
                     dst,
                     predicate: TRUE_PREDICATE,
                     address: src,
@@ -1165,7 +1173,7 @@ impl Instruction {
                     operands: AtomicOperands::Add32(operand as u8),
                 }
             }
-            0x798a
+            0x798a | 0x79a8
                 if matches!(
                     mode & !0x000e_003f,
                     0x0810_f500 | 0x0811_5100 | 0x0811_5300 | 0x0811_5500
@@ -1207,6 +1215,20 @@ impl Instruction {
                     operands: AtomicOperands::Exchange64(operand as u8),
                 }
             }
+            0x79a8
+                if matches!(mode & !0x000e_003f, 0x0c11_5100 | 0x0b91_5100)
+                    && operand & 0x8000_0000 != 0 =>
+            {
+                Self::Atomic {
+                    system: true,
+                    dst,
+                    predicate: ((mode >> 17) & 7) as usize,
+                    address: src,
+                    descriptor: (mode & 0x3f) as u8,
+                    offset: ((operand << 1) as i32) >> 9,
+                    operands: AtomicOperands::Exchange32(operand as u8),
+                }
+            }
             0x798a
                 if matches!(mode & !0x000e_063f, 0x0891_5100 | 0x0911_5100 | 0x0910_f100)
                     && operand & 0x8000_0000 != 0 =>
@@ -1226,7 +1248,7 @@ impl Instruction {
                     },
                 }
             }
-            0x79a2
+            0x79a2 | 0x79a3
                 if matches!(mode & !0x000e_003f, 0x0c11_5300 | 0x0c11_5f00)
                     && operand & 0x8000_0000 != 0 =>
             {
@@ -1533,7 +1555,7 @@ impl Instruction {
             // Shared memory and forwarded stores are already visible within
             // the same CTA. Wider fences publish staged stores to other workers.
             0x7992 if low >> 16 == 0 && matches!(mode, 0 | 0x8000) => Self::Nop,
-            0x7992 if low >> 16 == 0 && matches!(mode, 0x2000 | 0x3000 | 0xa000) => {
+            0x7992 if low >> 16 == 0 && matches!(mode, 0x2000 | 0x3000 | 0xa000 | 0xb000) => {
                 Self::MemoryFence
             }
             // The interpreter completes memory operations in order and has no
@@ -1633,11 +1655,17 @@ impl Instruction {
                 if (mode & !0x000e_0200 == 0x0bf0_5070
                     || (opcode == 0x728c
                         && (mode & !0x000e_0000 == 0x0bf1_4070
-                            || mode & !0x078e_0000 == 0x0871_3470))
+                            || mode & !0x078e_0000 == 0x0871_3470
+                            || mode & !0x000e_0000 == 0x0bf1_5070))
                     || (opcode == 0x788c
                         && matches!(
                             mode & !0x000e_0000,
-                            0x0bf0_2070 | 0x0bf0_4070 | 0x0bf0_6270 | 0x0bf1_5070
+                            0x0870_2070
+                                | 0x0bf0_2070
+                                | 0x0bf0_4070
+                                | 0x0bf0_6270
+                                | 0x0bf1_5070
+                                | 0x0bf1_4270
                         )))
                     && dst == 0
                     && (src < 64 || src == ZERO_REGISTER)
@@ -2214,6 +2242,10 @@ impl Instruction {
                 dst: ((mode >> 17) & 7) as usize,
                 predicate: ((mode >> 23) & 0xf) as u8,
             },
+            0x7886 if low >> 16 == 0xff && mode & !0x078e_0000 == 0x100 => Self::VoteUniformAny {
+                dst: ((mode >> 17) & 7) as usize,
+                predicate: ((mode >> 23) & 0xf) as u8,
+            },
             0x7886
                 if dst < 64 && src == 0 && operand == 0 && mode & !0x0780_0000 == 0x000e_0100 =>
             {
@@ -2328,7 +2360,7 @@ impl Instruction {
                 offset: (operand as i32) >> 8,
                 width: local_or_shared_width(mode)?,
             },
-            0x794d if low >> 16 == 0 && mode == 0x0380_0000 => Self::Exit,
+            0x794d if low >> 16 == 0 && matches!(mode, 0x0080_0000 | 0x0380_0000) => Self::Exit,
             _ => {
                 log::debug!(
                     "Unsupported SASS instruction opcode={opcode:#06x}, encoding={low:#018x}/{high:#018x}"
@@ -2361,5 +2393,59 @@ fn local_or_shared_width(mode: u32) -> io::Result<usize> {
         0xa00 => Ok(8),
         0xc00 => Ok(16),
         _ => Err(invalid("Unsupported local or shared memory access width")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_released_cccl_heterogeneous_sass() {
+        let encodings = [
+            (0x000000ff0400728c, 0x002fd2000bf15070),
+            (0xffffffff2600788c, 0x000fd2000bf14270),
+            (0x80000005020079a8, 0x000ea8000c1f5104),
+            (0x0000040402007981, 0x001ea4000c1e1100),
+            (0x0000082402007981, 0x002ea4000c1e1100),
+            (0x0000000000007992, 0x000fec000000b000),
+            (0x0000000000ff7886, 0x000fe20000000100),
+            (0x000000ff02007986, 0x002fe2000c115104),
+            (0x80000005020309a8, 0x004ea800081f5104),
+            (0x80000005020279a8, 0x002ea8000b9f5104),
+            (0x80000005020279a3, 0x002ea8000c1f5304),
+            (0x80000004160409a8, 0x004ea800081f5524),
+            (0x00000010021073a9, 0x000ea800001f4111),
+            (0x00000004020073a9, 0x004ea800001f4105),
+            (0x0000000402027981, 0x002ea8000c1f5100),
+            (0x000000121600798e, 0x0003e4000c134524),
+            (0x000000790500788c, 0x000fe20008702070),
+            (0x000000000000094d, 0x000fea0000800000),
+        ];
+        for (low, high) in encodings {
+            assert!(Instruction::decode(low, high).is_ok(), "{low:#x}/{high:#x}");
+        }
+        assert!(matches!(
+            Instruction::decode(0x000000121600798e, 0x0003e4000c134524)
+                .unwrap()
+                .instruction,
+            Instruction::ReduceAdd64 { system: true, .. }
+        ));
+        assert!(matches!(
+            Instruction::decode(0x80000005020279a8, 0x002ea8000b9f5104)
+                .unwrap()
+                .instruction,
+            Instruction::Atomic {
+                system: true,
+                operands: AtomicOperands::Exchange32(5),
+                ..
+            }
+        ));
+        assert!(matches!(
+            Instruction::decode(0x0000000000ff7886, 0x000fe20000000100)
+                .unwrap()
+                .instruction,
+            Instruction::VoteUniformAny { .. }
+        ));
     }
 }
