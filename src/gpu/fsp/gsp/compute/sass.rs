@@ -3437,6 +3437,19 @@ mod tests {
             Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
         memory.write(0x3000, &[1, 0, 0, 0, 2, 0, 0, 0]).unwrap();
 
+        // This descriptor-based LDG.E.CONSTANT is emitted by the SM120 tensor-copy kernel.
+        let mut constant_grid = pending_load(&[0x3004], 4);
+        let constant_lane = &mut constant_grid.ctas[0].lanes[0];
+        set_pair(&mut constant_lane.registers, 2, 0x3004).unwrap();
+        constant_lane.registers[30] = u32::MAX;
+        constant_grid.dispatch.as_mut().unwrap().1 =
+            Instruction::decode(0x0000_0024_021d_7981, 0x0003_6800_0c1e_9900).unwrap();
+        assert!(!constant_grid.step(&memory, &mut 1).unwrap());
+        assert_eq!(
+            constant_grid.ctas[0].lanes[0].registers[29..31],
+            [2, u32::MAX]
+        );
+
         let mut grid = pending_load(&[0x3000, u64::MAX, 0x3004, 0x20_0000, 0x20_0004], 4);
         grid.ctas[0].lanes[1].predicates[0] = false;
         assert!(!grid.step(&memory, &mut 3).unwrap());
