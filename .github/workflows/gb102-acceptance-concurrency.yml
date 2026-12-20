@@ -1,0 +1,41 @@
+name: GB102 R580 acceptance concurrency comparison
+
+on:
+  push:
+    branches: [test/compare-acceptance-concurrency-380]
+
+permissions:
+  contents: read
+
+jobs:
+  gb102:
+    name: Compare sequential and parallel acceptance on one GitHub runner
+    runs-on: ubuntu-26.04
+    # A sequential acceptance can consume both existing scenario deadlines.
+    timeout-minutes: 150
+    env:
+      VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES: '50'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare QEMU and KVM
+        id: prepare
+        run: sh .github/setup-qemu-runner.sh
+      - name: Run GB102 R580 sequentially
+        uses: ./
+        env:
+          VIRTUAL_GPU_ACCEPTANCE_SEQUENTIAL: '1'
+        with:
+          profile: driver-and-vfio
+          model: gb102
+          driver-branch: '580'
+          mig: 'true'
+      - name: Run the GB102 R580 CI configuration in parallel
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        uses: ./
+        with:
+          profile: driver-and-vfio
+          model: gb102
+          driver-branch: '580'
+          mig: 'true'

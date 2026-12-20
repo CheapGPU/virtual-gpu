@@ -1047,6 +1047,8 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
 def run_driver_and_vfio(args, image, gpu_binary, identity, scratch):
     label = args.model.upper()
     profiles = ("driver", "vfio-passthrough")
+    sequential = os.environ.get("VIRTUAL_GPU_ACCEPTANCE_SEQUENTIAL") == "1"
+    workers = 1 if sequential else len(profiles)
     start = time.monotonic()
     failures = {}
     completed = []
@@ -1054,7 +1056,7 @@ def run_driver_and_vfio(args, image, gpu_binary, identity, scratch):
     # its own QEMU working directory (sockets, overlay, seed and serial log).
     with (tempfile.TemporaryDirectory(prefix=f"{args.model}-", dir=scratch) as logs,
           contextlib.ExitStack() as stack,
-          ThreadPoolExecutor(max_workers=len(profiles)) as executor):
+          ThreadPoolExecutor(max_workers=workers) as executor):
         pending = {}
         for profile in profiles:
             scenario = argparse.Namespace(
@@ -1077,7 +1079,8 @@ def run_driver_and_vfio(args, image, gpu_binary, identity, scratch):
             else:
                 completed.extend(future.result())
 
-    publish_summary(f"{label} parallel acceptance wall time: {time.monotonic() - start:.2f} s")
+    mode = "sequential" if sequential else "parallel"
+    publish_summary(f"{label} {mode} acceptance wall time: {time.monotonic() - start:.2f} s")
     if failures:
         raise RuntimeError(f"{label} acceptance failed: {', '.join(failures)}") from next(iter(failures.values()))
     return completed
