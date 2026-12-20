@@ -15,13 +15,13 @@ scripts/build.sh
 scripts/smoke-test.sh --gpu-binary build/virtual-gpu
 ```
 
-The `vfio-passthrough` and `driver-and-vfio` profiles boot the outer VM with KVM.
-Libvirt runs the inner VFIO guest with QEMU's software accelerator (TCG).
+The `vfio-passthrough` and `driver-and-vfio` profiles require nested KVM.
+The outer VM must have VMX or SVM and access to its own `/dev/kvm`.
 
 Set `--model` to a value from the [support matrix](../README.md#support-matrix)
 to select a different device. Run `make test` for the Rust unit tests.
 
-The runner reads the VM vCPU counts and the KVM CPU model from the pinned
+The runner reads the vCPU counts and CPU feature settings for both VM layers from the pinned
 [shared VM CPU profiles](https://github.com/CheapGPU/github-actions/tree/main/actions/vm-cpu-profiles).
 Direct tests use the `direct` profile. Multi-device fabric explicitly requests
 four vCPUs and uses the CPU feature settings required by the Fabric fixture.
@@ -82,8 +82,9 @@ without pushing.
 ### Check QEMU acceptance coverage
 
 CI requires the following QEMU acceptance line coverage on both R580 and R620.
-The GB202 report combines profiles from the direct-driver and nested VFIO jobs
-using the same instrumented executable.
+The GB202 report uses the direct-driver profiles for pull requests and merge
+groups. Releases and manual VFIO runs also include nested VFIO profiles from
+the same instrumented executable.
 
 | Model | Measured source | Minimum |
 | --- | --- | ---: |
@@ -318,10 +319,10 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu --profile vfio-passthrough 
 
 Use `--profile driver-and-vfio` with a standalone GPU to run the direct
 stock-driver and nested VFIO/CUDA tests in parallel on one runner. The GitHub
-Action also accepts the combined profile. Repository CI runs the direct stock
-and nested VFIO checks on separate runners and requires both results for the
-same revision and driver branch. Each test uses its own guest disks, sockets,
-and serial log.
+Action also accepts the combined profile. The release workflow runs the direct
+stock and nested VFIO checks on separate runners and requires both results for
+the same revision and driver branch. Each test uses its own guest disks,
+sockets, and serial log.
 The RTX 5090 run summary includes guest timings for boot, driver setup, and CUDA.
 
 Both PCI cycles share a 12-minute deadline measured from the outer VM's boot.
@@ -351,6 +352,16 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu --profile driver-and-vfio \
   --upstream-cuda-test "$PWD/build/upstream-cuda/deviceQuery" \
   --upstream-cuda-test "$PWD/build/upstream-cuda/vectorAdd"
 ```
+
+## Publish a version
+
+In GitHub Actions, run the [CI workflow](../.github/workflows/ci.yml) on `main`
+with `release_tag` set to the intended version, such as `v0.11.0`. The workflow
+checks Rust coverage, direct CUDA acceptance, and all required nested KVM VFIO
+cases on the same commit. After the checks pass, it tags that exact commit and
+publishes the GitHub Release. Use **Re-run failed jobs** to retry the same commit
+if a runner fails. To exercise nested VFIO without publishing, run the workflow
+with `vfio_passthrough` enabled and leave `release_tag` blank.
 
 ## Test a configurable PCI device in GitHub Actions
 

@@ -42,18 +42,19 @@ and B300 tests.
 
 ## Nested VFIO passthrough
 
-The `vfio-passthrough` profile uses Linux VFIO and libvirt in an outer KVM VM to
-assign a device to an inner QEMU TCG VM. It checks PCI identity and IRQ
-assignment in the inner guest, release and reattachment, and rejection of a
-shared IOMMU group. For standalone GPUs it also checks NVIDIA driver enumeration, CUDA
+The `vfio-passthrough` profile uses Linux VFIO and libvirt in an outer VM to
+assign a device to an inner VM. It checks PCI identity and IRQ assignment in
+the inner guest, release and reattachment, and rejection of a shared IOMMU
+group. For standalone GPUs it also checks NVIDIA driver enumeration, CUDA
 vector addition, and two device-to-device copies inside the inner VM, then
 verifies that the outer VM can reattach the device.
 
-Pull request and merge-queue CI require direct and nested results for the
-stock-driver CUDA check. NVIDIA's `deviceQuery` and `vectorAdd` samples and
-the CUDA compatibility suite run in the direct VM. CI requires all of these
-results for the same revision, for each [standalone GPU](../README.md#standalone-gpus)
-on R580 and R620. GR100 requires R620. To run the configurable PCI fixture in CI, dispatch the
+Pull request and merge-queue CI run the stock-driver CUDA check, NVIDIA's
+`deviceQuery` and `vectorAdd` samples, and CUDA compatibility in the direct KVM
+VM. [Release acceptance](testing.md#publish-a-version) also requires nested
+KVM VFIO results for the same revision and each
+[standalone GPU](../README.md#standalone-gpus) on R580 and R620. GR100 requires
+R620. To run the configurable PCI fixture in CI, dispatch the
 [CI workflow](../.github/workflows/ci.yml) with `vfio_passthrough` enabled.
 
 See the [GitHub Actions example](../README.md#test-nested-vfio-passthrough)

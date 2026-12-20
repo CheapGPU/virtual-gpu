@@ -10,9 +10,13 @@ on:
   workflow_dispatch:
     inputs:
       vfio_passthrough:
-        description: Also run the configurable PCI fixture's nested passthrough test
+        description: Run nested VFIO acceptance and the configurable PCI fixture
         type: boolean
         default: false
+      release_tag:
+        description: Publish this version from main after full KVM acceptance (for example, v0.11.0)
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -27,8 +31,17 @@ jobs:
     name: Rust formatting and lint
     runs-on: ubuntu-26.04
     outputs:
-      docs-only: ${{ fromJSON(steps.scope.outputs.selection)['gpu-acceptance'] == false }}
+      docs-only: ${{ !inputs.release_tag && !inputs.vfio_passthrough && fromJSON(steps.scope.outputs.selection)['gpu-acceptance'] == false }}
     steps:
+      - name: Validate the release request
+        if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main || ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf 'Select main and supply a version tag such as v0.11.0.\n' >&2
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The event base can be earlier than the candidate's immediate parent.
@@ -87,7 +100,7 @@ jobs:
       fail-fast: false
       matrix:
         driver_branch: ['620', '580']
-        profile: [driver, vfio-passthrough]
+        profile: ${{ fromJSON((inputs.release_tag || inputs.vfio_passthrough) && '["driver", "vfio-passthrough"]' || '["driver"]') }}
         target:
           - &stock_gb202
             model: gb202
@@ -330,7 +343,7 @@ jobs:
           path: build/qemu-profiles/qemu-profiles-${{ matrix.target.model }}-${{ matrix.driver_branch }}-driver
           digest-mismatch: error
       - name: Download nested VFIO coverage profiles
-        if: matrix.target.nested_cuda
+        if: matrix.target.nested_cuda && (inputs.release_tag || inputs.vfio_passthrough)
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: qemu-profiles-${{ matrix.target.model }}-${{ matrix.driver_branch }}-vfio-passthrough
@@ -351,7 +364,7 @@ jobs:
         env:
           COVERAGE_MODEL: ${{ matrix.target.model }}
           DRIVER_BRANCH: ${{ matrix.driver_branch }}
-          COVERAGE_NESTED_GPU: ${{ matrix.target.nested_cuda == true }}
+          COVERAGE_NESTED_GPU: ${{ matrix.target.nested_cuda == true && (inputs.release_tag != '' || inputs.vfio_passthrough == true) }}
           COVERAGE_NESTED_PCI: ${{ matrix.target.model == 'gb202' && matrix.driver_branch == '620' && github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough }}
           COVERAGE_EXECUTABLE_SHA256: ${{ needs.build-virtual-gpu.outputs.coverage-sha256 }}
         run: |
@@ -423,7 +436,7 @@ jobs:
   build-upstream-cuda-tests:
     name: Build upstream CUDA tests
     needs: rust-quality
-    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.rust-quality.outputs.docs-only != 'true'
+    if: (github.event_name != 'workflow_dispatch' || inputs.release_tag != '') && needs.rust-quality.outputs.docs-only != 'true'
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -565,7 +578,7 @@ jobs:
   build-ptx-tests:
     name: Build shared ptx_tests
     needs: rust-quality
-    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.rust-quality.outputs.docs-only != 'true'
+    if: (github.event_name != 'workflow_dispatch' || inputs.release_tag != '') && needs.rust-quality.outputs.docs-only != 'true'
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -592,7 +605,7 @@ jobs:
   build-cuda-components:
     name: Build CUDA compatibility components (${{ matrix.target }})
     needs: rust-quality
-    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.rust-quality.outputs.docs-only != 'true'
+    if: (github.event_name != 'workflow_dispatch' || inputs.release_tag != '') && needs.rust-quality.outputs.docs-only != 'true'
     runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
@@ -759,13 +772,14 @@ jobs:
       - build-cuda-compatibility
       - cuda-compatibility
     # Report a real result even when a dependency fails or the matrix is skipped.
-    if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    if: always() && (github.event_name != 'workflow_dispatch' || inputs.release_tag != '')
     runs-on: ubuntu-26.04
     steps:
       - name: Verify the stock-driver and CUDA matrices
         env:
           SCOPE_RESULT: ${{ needs.rust-quality.result }}
           DOCS_ONLY: ${{ needs.rust-quality.outputs.docs-only }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
           STOCK_RESULT: ${{ needs.acceptance.result }}
           QEMU_COVERAGE_RESULT: ${{ needs.qemu-acceptance-coverage.result }}
           GPU_BUILD_RESULT: ${{ needs.build-virtual-gpu.result }}
@@ -778,6 +792,10 @@ jobs:
         run: |
           case "$SCOPE_RESULT/$DOCS_ONLY/$STOCK_RESULT/$QEMU_COVERAGE_RESULT/$GPU_BUILD_RESULT/$UPSTREAM_BUILD_RESULT/$UPSTREAM_RESULT/$PTX_BUILD_RESULT/$CUDA_COMPONENTS_RESULT/$COMPAT_BUILD_RESULT/$COMPAT_RESULT" in
             success/true/success/skipped/skipped/skipped/skipped/skipped/skipped/skipped/skipped)
+              if [[ -n "$RELEASE_TAG" ]]; then
+                printf 'A release requires full acceptance.\n' >&2
+                exit 1
+              fi
               printf 'CUDA compatibility is out of scope for a documentation-only change.\n'
               ;;
             success/false/success/success/success/success/success/success/success/success/success)
@@ -801,4 +819,44 @@ jobs:
           path: build/acceptance-results
       - name: Require evidence for every supported acceptance scenario
         if: needs.rust-quality.outputs.docs-only != 'true'
-        run: python3 tests/acceptance_matrix.py build/acceptance-results "$GITHUB_SHA"
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          options=()
+          if [[ -n "$RELEASE_TAG" ]]; then options+=(--include-vfio); fi
+          python3 tests/acceptance_matrix.py build/acceptance-results "$GITHUB_SHA" "${options[@]}"
+
+  publish-release:
+    name: Publish the accepted release
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_tag != ''
+    needs: [rust-coverage, cuda-compatibility-required]
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ inputs.release_tag }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+    steps:
+      - name: Publish the version at the verified commit
+        run: |
+          # Create the tag at the tested SHA, then require it when publishing.
+          # A rerun can reuse a tag created by an earlier attempt at that SHA.
+          ref="refs/tags/$RELEASE_TAG"
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RELEASE_TAG")
+          tag=$(jq -r --arg ref "$ref" '.[] | select(.ref == $ref) | .object.sha' <<< "$refs")
+          if [[ -z "$tag" ]]; then
+            tag=$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="$ref" -f sha="$GITHUB_SHA" --jq .object.sha)
+          fi
+          if [[ "$tag" != "$GITHUB_SHA" ]]; then
+            printf 'Tag %s already points to a different object.\n' "$RELEASE_TAG" >&2
+            exit 1
+          fi
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null | grep -qx false; then
+            printf 'Release %s already exists for %s.\n' "$RELEASE_TAG" "$GITHUB_SHA"
+          else
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+          fi

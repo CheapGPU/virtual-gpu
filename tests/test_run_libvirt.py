@@ -789,15 +789,11 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
 class TestAcceptanceMatrix(unittest.TestCase):
     def test_required_scenarios_account_for_model_profile_driver_and_rank(self):
         required = list(acceptance_matrix.required_scenarios())
+        release = list(acceptance_matrix.required_scenarios(include_vfio=True))
         nested = acceptance_matrix.scenario("gh100", "580", "vfio-passthrough")
         hgx = acceptance_matrix.scenario("hgx-b300", "620", ranks=8)
         upstream = acceptance_matrix.scenario("hgx-b300", "620", ranks=8, upstream=("all_reduce_perf",))
         mig = acceptance_matrix.scenario("gh100", "620", mig=True)
-        self.assertEqual(
-            {(row["model"], row["driver_branch"]) for row in required if row["profile"] == "vfio-passthrough"},
-            {(model, branch) for model in acceptance_matrix.STANDALONE_GPU_MODELS
-             for branch in acceptance_matrix.driver_branches(model)},
-        )
         self.assertIn(hgx, required)
         for branch in ("580", "620"):
             for ranks in (2, 4, 8):
@@ -858,10 +854,10 @@ class TestAcceptanceMatrix(unittest.TestCase):
                     mig=model in acceptance_matrix.MIG_MODELS,
                 ), required)
         self.assertCountEqual(
-            [row for row in required if row["profile"] == "vfio-passthrough"],
-            [acceptance_matrix.scenario(model, branch, "vfio-passthrough")
-             for model in acceptance_matrix.STANDALONE_GPU_MODELS
-             for branch in acceptance_matrix.driver_branches(model)],
+            release,
+            required + [acceptance_matrix.scenario(model, branch, "vfio-passthrough")
+                        for model in acceptance_matrix.STANDALONE_GPU_MODELS
+                        for branch in acceptance_matrix.driver_branches(model)],
         )
         self.assertFalse(any(row["model"] == "gr100" and row["driver_branch"] == "580" for row in required))
         self.assertEqual(
@@ -884,7 +880,7 @@ class TestAcceptanceMatrix(unittest.TestCase):
             artifact.mkdir()
             result = artifact / "acceptance.json"
 
-            def verify(rows, revision="candidate"):
+            def verify(rows, revision="candidate", *, include_vfio=False):
                 observed = []
                 for row in rows:
                     roster = row["cuda_compatibility"]
@@ -896,11 +892,14 @@ class TestAcceptanceMatrix(unittest.TestCase):
                             row["mig_compatibility"] = mig_evidence(row["driver_branch"])
                     observed.append(row)
                 result.write_text(json.dumps({"revision": revision, "scenarios": observed}))
-                return acceptance_matrix.verify_results(directory, "candidate")
+                return acceptance_matrix.verify_results(directory, "candidate", include_vfio=include_vfio)
 
             self.assertEqual(verify(required), len(required))
+            self.assertEqual(verify(release, include_vfio=True), len(release))
+            with self.assertRaisesRegex(ValueError, "Unexpected or duplicate acceptance:.*vfio-passthrough"):
+                verify(release)
             with self.assertRaisesRegex(ValueError, "Missing acceptance:.*vfio-passthrough"):
-                verify([row for row in required if row != nested])
+                verify([row for row in release if row != nested], include_vfio=True)
             direct_suite = acceptance_matrix.scenario(
                 "gb202", "580", compatibility=acceptance_matrix.required_compatibility_cases("gb202"),
             )
