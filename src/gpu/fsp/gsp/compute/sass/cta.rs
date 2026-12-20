@@ -6,7 +6,6 @@ use super::{invalid, Decoded, Instruction, Lane};
 
 pub(super) const WARP_THREADS: usize = 32;
 const BARRIERS: usize = 16;
-const ALL_WARP_LANES: usize = BARRIERS;
 
 #[derive(Clone, Copy)]
 pub(super) struct Dispatch {
@@ -24,6 +23,11 @@ struct Reconvergence {
     arrived: u32,
 }
 
+struct SavedReconvergence {
+    token: u32,
+    point: Reconvergence,
+}
+
 struct WarpCollective {
     participants: u32,
     arrived: u32,
@@ -39,7 +43,10 @@ struct Warp {
     next_lane: u32,
     shared_pc: bool,
     active_reconvergence: u32,
-    reconvergence: [Reconvergence; BARRIERS + 1],
+    reconvergence: [Reconvergence; BARRIERS],
+    warp_synchronizations: Vec<Reconvergence>,
+    saved_reconvergence: Vec<SavedReconvergence>,
+    next_reconvergence_token: u32,
     collective: Option<Box<WarpCollective>>,
     cluster_arriving: u32,
     cluster_waiting: u32,
@@ -212,6 +219,57 @@ impl Cta {
         self.warps[warp].shared_pc = false;
     }
 
+    pub fn exited_lanes(&self, warp: usize) -> u32 {
+        !self.warps[warp].live
+    }
+
+    pub fn save_reconvergence(&mut self, warp: usize, id: usize) -> io::Result<u32> {
+        let warp = &mut self.warps[warp];
+        if warp.reconvergence[id].participating == 0 {
+            return Ok(0);
+        }
+        // BMOV can spill through local memory and restore into a different
+        // register. The token identifies the saved software reconvergence point.
+        let token = warp
+            .next_reconvergence_token
+            .checked_add(1)
+            .ok_or_else(|| invalid("warp convergence token space exhausted"))?;
+        warp.saved_reconvergence
+            .try_reserve(1)
+            .map_err(io::Error::other)?;
+        let point = std::mem::take(&mut warp.reconvergence[id]);
+        warp.active_reconvergence &= !(1 << id);
+        warp.next_reconvergence_token = token;
+        warp.saved_reconvergence
+            .push(SavedReconvergence { token, point });
+        Ok(token)
+    }
+
+    pub fn clear_reconvergence(&mut self, warp: usize, id: usize, lanes: u32) {
+        let warp = &mut self.warps[warp];
+        warp.reconvergence[id].participating &= !lanes;
+        Self::release_warp(warp, id);
+    }
+
+    pub fn restore_reconvergence(&mut self, warp: usize, id: usize, token: u32) -> io::Result<()> {
+        let warp = &mut self.warps[warp];
+        if warp.reconvergence[id].participating != 0 {
+            return Err(invalid("warp convergence register is still active"));
+        }
+        if token != 0 {
+            let index = warp
+                .saved_reconvergence
+                .iter()
+                .rposition(|saved| saved.token == token)
+                .ok_or_else(|| invalid("warp convergence register has no saved state"))?;
+            let saved = warp.saved_reconvergence.remove(index);
+            warp.reconvergence[id] = saved.point;
+            warp.active_reconvergence |= 1 << id;
+            Self::release_warp(warp, id);
+        }
+        Ok(())
+    }
+
     pub fn is_divergent(&self, dispatch: Dispatch, mask: u8) -> io::Result<bool> {
         let lanes = &self.lanes[dispatch.warp * WARP_THREADS..];
         let first = dispatch.lanes.trailing_zeros() as usize;
@@ -277,19 +335,46 @@ impl Cta {
         Ok(())
     }
 
-    pub fn wait_for_warp(&mut self, warp_index: usize, lane: u32, pc: usize) -> io::Result<()> {
+    pub fn wait_for_warp(
+        &mut self,
+        warp_index: usize,
+        lane: u32,
+        pc: usize,
+        requested: u32,
+    ) -> io::Result<()> {
         let warp = &mut self.warps[warp_index];
-        let point = &mut warp.reconvergence[ALL_WARP_LANES];
-        if point.participating == 0 {
-            *point = Reconvergence {
+        let participating = warp.live & requested;
+        if participating & lane == 0 {
+            return Err(invalid("warp synchronization omits the executing lane"));
+        }
+        // Disjoint lane groups can reach masked synchronization independently.
+        // Each pending group parks at least one lane in this warp.
+        if let Some(index) = warp
+            .warp_synchronizations
+            .iter()
+            .position(|point| point.target == pc && point.participating == participating)
+        {
+            let point = &mut warp.warp_synchronizations[index];
+            point.arrived |= lane;
+            warp.ready &= !lane;
+            if point.arrived == participating {
+                warp.ready |= participating;
+                warp.shared_pc = false;
+                warp.warp_synchronizations.swap_remove(index);
+            }
+        } else if participating != lane {
+            warp.warp_synchronizations
+                .try_reserve(1)
+                .map_err(io::Error::other)?;
+            warp.warp_synchronizations.push(Reconvergence {
                 source: pc,
                 target: pc,
-                participating: warp.live,
-                arrived: 0,
-            };
-            warp.active_reconvergence |= 1 << ALL_WARP_LANES;
+                participating,
+                arrived: lane,
+            });
+            warp.ready &= !lane;
         }
-        self.synchronize_warp(warp_index, lane, ALL_WARP_LANES, pc)
+        Ok(())
     }
 
     pub fn begin_collective(
@@ -457,6 +542,25 @@ impl Cta {
         }
         warp.ready &= !bit;
         warp.live &= !bit;
+        for saved in &mut warp.saved_reconvergence {
+            saved.point.participating &= !bit;
+            saved.point.arrived &= !bit;
+        }
+        let mut released = 0;
+        warp.warp_synchronizations.retain_mut(|point| {
+            point.participating &= !bit;
+            point.arrived &= !bit;
+            if point.arrived == point.participating {
+                released |= point.arrived;
+                false
+            } else {
+                true
+            }
+        });
+        if released != 0 {
+            warp.ready |= released;
+            warp.shared_pc = false;
+        }
         warp.release_cluster_lanes();
         let mut reconvergence = warp.active_reconvergence;
         while reconvergence != 0 {
@@ -511,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn divergent_warp_waits_for_every_participating_lane() {
+    fn divergent_warp_restores_saved_waiters_and_releases_surviving_lanes() {
         let mut block = Cta::new(3, 0, 0);
         let dispatch = block.dispatch().unwrap();
         let begin = Decoded {
@@ -524,14 +628,40 @@ mod tests {
         block.lanes[0].pc = 4;
         block.lanes[2].pc = 4;
         block.synchronize_warp(0, 1, 0, 4).unwrap();
-        assert_eq!(block.dispatch().unwrap().lanes, 2);
+        let inner_dispatch = block.dispatch().unwrap();
+        assert_eq!(inner_dispatch.lanes, 2);
+        let saved = block.save_reconvergence(0, 0).unwrap();
+        let inner = Decoded {
+            instruction: Instruction::BeginReconvergence { id: 0, offset: 0 },
+            ..begin
+        };
+        let lane = inner_dispatch.lanes.trailing_zeros() as usize;
+        block.open_reconvergence(inner_dispatch, inner).unwrap();
+        block.lanes[lane].pc += 1;
+        block
+            .synchronize_warp(0, inner_dispatch.lanes, 0, 1)
+            .unwrap();
+        block.restore_reconvergence(0, 1, saved).unwrap();
 
         block.exit(0, 2).unwrap();
         assert_eq!(block.dispatch().unwrap().lanes, 4);
-        block.synchronize_warp(0, 4, 0, 4).unwrap();
+        block.synchronize_warp(0, 4, 1, 4).unwrap();
         let resumed = block.dispatch().unwrap();
         assert_eq!(resumed.pc, 4);
         assert_eq!(resumed.lanes, 5);
+    }
+
+    #[test]
+    fn masked_warp_waits_release_independent_lane_groups() {
+        let mut block = Cta::new(4, 0, 0);
+        block.wait_for_warp(0, 1, 5, 0b0011).unwrap();
+        block.wait_for_warp(0, 4, 5, 0b1100).unwrap();
+        assert_eq!(block.warps[0].ready, 0b1010);
+
+        block.wait_for_warp(0, 2, 5, 0b0011).unwrap();
+        assert_eq!(block.warps[0].ready, 0b1011);
+        block.exit(0, 8).unwrap();
+        assert_eq!(block.warps[0].ready, 0b0111);
     }
 
     #[test]

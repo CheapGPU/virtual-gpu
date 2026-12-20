@@ -2,6 +2,30 @@
 
 use super::*;
 
+#[test]
+fn double_arithmetic_keeps_low_bits_and_compares_unordered_values() {
+    let code = [
+        (0x3ff0_0000_0400_742a, 0x000e_e200_03f0_d000), // DSETP.NEU.AND P0, PT, R4, 1, PT.
+        (0x4000_0000_0406_7429, 0x002e_2400_0000_0000), // DADD R6, R4, 2.
+        super::control_flow::EXIT,
+    ];
+    let values = [1.0, 1.0 + 2.0 * f64::EPSILON, f64::NAN];
+    let grid = super::control_flow::execute(&code, values.len() as u32, |grid| {
+        for (lane, value) in grid.ctas[0].lanes.iter_mut().zip(values) {
+            set_pair(&mut lane.registers, 4, value.to_bits()).unwrap();
+        }
+    });
+    for (lane, value) in grid.ctas[0].lanes.iter().zip(values) {
+        assert_eq!(lane.predicates[0], value != 1.0);
+        let result = f64::from_bits(pair(&lane.registers, 6).unwrap());
+        if value.is_nan() {
+            assert!(result.is_nan());
+        } else {
+            assert_eq!(result, value + 2.0);
+        }
+    }
+}
+
 fn with_memory(test: impl FnOnce(&Memory<'_>)) {
     let model = Model::H100_SXM;
     let framebuffer =
