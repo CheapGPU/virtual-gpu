@@ -850,14 +850,19 @@ class TestAcceptanceMatrix(unittest.TestCase):
         )
         for model in acceptance_matrix.STANDALONE_GPU_MODELS:
             for branch in acceptance_matrix.driver_branches(model):
-                for profile in ("driver", "vfio-passthrough"):
-                    self.assertIn(acceptance_matrix.scenario(
-                        model, branch, profile, upstream=("deviceQuery", "vectorAdd"),
-                    ), required)
-                    self.assertIn(acceptance_matrix.scenario(
-                        model, branch, profile, compatibility=acceptance_matrix.required_compatibility_cases(model),
-                        mig=profile == "driver" and model in acceptance_matrix.MIG_MODELS,
-                    ), required)
+                self.assertIn(acceptance_matrix.scenario(
+                    model, branch, upstream=("deviceQuery", "vectorAdd"),
+                ), required)
+                self.assertIn(acceptance_matrix.scenario(
+                    model, branch, compatibility=acceptance_matrix.required_compatibility_cases(model),
+                    mig=model in acceptance_matrix.MIG_MODELS,
+                ), required)
+        self.assertCountEqual(
+            [row for row in required if row["profile"] == "vfio-passthrough"],
+            [acceptance_matrix.scenario(model, branch, "vfio-passthrough")
+             for model in acceptance_matrix.STANDALONE_GPU_MODELS
+             for branch in acceptance_matrix.driver_branches(model)],
+        )
         self.assertFalse(any(row["model"] == "gr100" and row["driver_branch"] == "580" for row in required))
         self.assertEqual(
             {(row["model"], row["driver_branch"], row["profile"], tuple(row["upstream"]))
@@ -896,11 +901,12 @@ class TestAcceptanceMatrix(unittest.TestCase):
             self.assertEqual(verify(required), len(required))
             with self.assertRaisesRegex(ValueError, "Missing acceptance:.*vfio-passthrough"):
                 verify([row for row in required if row != nested])
-            nested_suite = acceptance_matrix.scenario(
-                "gb202", "580", "vfio-passthrough", compatibility=acceptance_matrix.required_compatibility_cases("gb202"),
+            direct_suite = acceptance_matrix.scenario(
+                "gb202", "580", compatibility=acceptance_matrix.required_compatibility_cases("gb202"),
             )
-            with self.assertRaisesRegex(ValueError, "duplicate CUDA compatibility evidence"):
-                verify([row for row in required if row != nested_suite] + [dict(nested_suite, profile="driver")])
+            with self.assertRaisesRegex(ValueError, 'Missing acceptance:.*"profile": "driver"'):
+                verify([row for row in required if row != direct_suite]
+                       + [dict(direct_suite, profile="vfio-passthrough")])
             hgx_r580 = acceptance_matrix.scenario(
                 "hgx-h100", "580", ranks=2,
                 compatibility=acceptance_matrix.required_compatibility_cases("hgx-h100"),

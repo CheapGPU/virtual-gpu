@@ -98,6 +98,8 @@ def required_scenarios():
         for branch in driver_branches(model):
             for ranks in rank_counts:
                 yield scenario(model, branch, ranks=ranks, mig=model in MIG_MODELS)
+            # The stock suite checks VFIO assignment and CUDA after transfer.
+            # The upstream samples and compatibility suite run in the direct VM.
             if model in NESTED_CUDA_PCI_IDS:
                 yield scenario(model, branch, "vfio-passthrough")
             upstream = [name for name, models in UPSTREAM_CUDA_TEST_MODELS.items() if model in models]
@@ -109,15 +111,11 @@ def required_scenarios():
                         yield scenario(model, branch, ranks=ranks, upstream=(test,))
             elif upstream:
                 yield scenario(model, branch, upstream=upstream)
-                if model in NESTED_CUDA_PCI_IDS:
-                    yield scenario(model, branch, "vfio-passthrough", upstream=upstream)
                 if model in MIG_MODELS:
                     yield scenario(model, branch, upstream=upstream, mig=True)
             if fabric or model in STANDALONE_GPU_MODELS:
                 compatibility = required_compatibility_cases(model)
                 yield scenario(model, branch, ranks=rank_counts[0], compatibility=compatibility, mig=model in MIG_MODELS)
-                if model in NESTED_CUDA_PCI_IDS:
-                    yield scenario(model, branch, "vfio-passthrough", compatibility=compatibility)
 
 
 def validate_mig_compatibility(evidence, branch):

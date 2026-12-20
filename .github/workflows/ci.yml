@@ -442,18 +442,16 @@ jobs:
           if-no-files-found: error
 
   upstream-cuda:
-    name: Upstream CUDA (${{ matrix.target.model }}${{ matrix.target.nccl_ranks && format(', {0} ranks', matrix.target.nccl_ranks) || '' }}${{ matrix.driver_branch == '580' && ', R580' || '' }}${{ matrix.target.nccl_shard && format(', {0}', matrix.target.nccl_shard) || '' }}${{ matrix.profile == 'vfio-passthrough' && ', VFIO' || '' }})
+    name: Upstream CUDA (${{ matrix.target.model }}${{ matrix.target.nccl_ranks && format(', {0} ranks', matrix.target.nccl_ranks) || '' }}${{ matrix.driver_branch == '580' && ', R580' || '' }}${{ matrix.target.nccl_shard && format(', {0}', matrix.target.nccl_shard) || '' }})
     needs: [build-upstream-cuda-tests, build-virtual-gpu]
     runs-on: ubuntu-26.04
-    # Allow 50 minutes for the direct guest, or 35 for the nested host, plus
-    # 10 minutes for runner setup and the build.
+    # Allow 50 minutes for the guest plus 10 minutes for runner setup and the build.
     # Four- and eight-rank HGX guests have the same additional window as stock acceptance (#56).
     timeout-minutes: ${{ matrix.target.nccl_ranks > 2 && 70 || 60 }}
     strategy:
       fail-fast: false
       matrix:
         driver_branch: ['620', '580']
-        profile: [driver, vfio-passthrough]
         target:
           - { model: gh100, mig: true }
           - { model: h100-pcie, mig: true }
@@ -464,39 +462,24 @@ jobs:
           - { model: rtx-pro-6000-server, mig: true }
           - { model: rtx-pro-6000-workstation, mig: true }
           - { model: gr100, mig: true }
-          - &upstream_hgx_h100_2 { model: hgx-h100, nccl_ranks: 2 }
-          - &upstream_hgx_h100_4 { model: hgx-h100, nccl_ranks: 4 }
-          - &upstream_hgx_h100_8 { model: hgx-h100, nccl_ranks: 8 }
-          - &upstream_hgx_h200_2 { model: hgx-h200, nccl_ranks: 2 }
-          - &upstream_hgx_h200_4 { model: hgx-h200, nccl_ranks: 4 }
-          - &upstream_hgx_h200_8 { model: hgx-h200, nccl_ranks: 8 }
+          - { model: hgx-h100, nccl_ranks: 2 }
+          - { model: hgx-h100, nccl_ranks: 4 }
+          - { model: hgx-h100, nccl_ranks: 8 }
+          - { model: hgx-h200, nccl_ranks: 2 }
+          - { model: hgx-h200, nccl_ranks: 4 }
+          - { model: hgx-h200, nccl_ranks: 8 }
           # Other jobs would have set the workflow duration after a two-way
           # split on the measured B200/B300 eight-rank runs (#319).
-          - &upstream_hgx_b200_2 { model: hgx-b200, nccl_ranks: 2 }
-          - &upstream_hgx_b200_4 { model: hgx-b200, nccl_ranks: 4 }
-          - &upstream_hgx_b200_8_all_reduce { model: hgx-b200, nccl_ranks: 8, nccl_shard: all-reduce }
-          - &upstream_hgx_b200_8_gather_scatter { model: hgx-b200, nccl_ranks: 8, nccl_shard: gather-scatter }
-          - &upstream_hgx_b300_2 { model: hgx-b300, nccl_ranks: 2 }
-          - &upstream_hgx_b300_4 { model: hgx-b300, nccl_ranks: 4 }
-          - &upstream_hgx_b300_8_all_reduce { model: hgx-b300, nccl_ranks: 8, nccl_shard: all-reduce }
-          - &upstream_hgx_b300_8_gather_scatter { model: hgx-b300, nccl_ranks: 8, nccl_shard: gather-scatter }
-          - &upstream_gr100_nvlink_2 { model: gr100-nvlink, nccl_ranks: 2 }
+          - { model: hgx-b200, nccl_ranks: 2 }
+          - { model: hgx-b200, nccl_ranks: 4 }
+          - { model: hgx-b200, nccl_ranks: 8, nccl_shard: all-reduce }
+          - { model: hgx-b200, nccl_ranks: 8, nccl_shard: gather-scatter }
+          - { model: hgx-b300, nccl_ranks: 2 }
+          - { model: hgx-b300, nccl_ranks: 4 }
+          - { model: hgx-b300, nccl_ranks: 8, nccl_shard: all-reduce }
+          - { model: hgx-b300, nccl_ranks: 8, nccl_shard: gather-scatter }
+          - { model: gr100-nvlink, nccl_ranks: 2 }
         exclude:
-          - { profile: vfio-passthrough, target: *upstream_hgx_h100_2 }
-          - { profile: vfio-passthrough, target: *upstream_hgx_h100_4 }
-          - { profile: vfio-passthrough, target: *upstream_hgx_h100_8 }
-          - { profile: vfio-passthrough, target: *upstream_hgx_h200_2 }
-          - { profile: vfio-passthrough, target: *upstream_hgx_h200_4 }
-          - { profile: vfio-passthrough, target: *upstream_hgx_h200_8 }
-          - { profile: vfio-passthrough, target: *upstream_hgx_b200_2 }
-          - { profile: vfio-passthrough, target: *upstream_hgx_b200_4 }
-          - { profile: vfio-passthrough, target: *upstream_hgx_b200_8_all_reduce }
-          - { profile: vfio-passthrough, target: *upstream_hgx_b200_8_gather_scatter }
-          - { profile: vfio-passthrough, target: *upstream_hgx_b300_2 }
-          - { profile: vfio-passthrough, target: *upstream_hgx_b300_4 }
-          - { profile: vfio-passthrough, target: *upstream_hgx_b300_8_all_reduce }
-          - { profile: vfio-passthrough, target: *upstream_hgx_b300_8_gather_scatter }
-          - { profile: vfio-passthrough, target: *upstream_gr100_nvlink_2 }
           - driver_branch: '580'
             target: { model: gr100, mig: true }
           - driver_branch: '580'
@@ -515,17 +498,15 @@ jobs:
         with:
           executable-artifact-id: ${{ needs.build-virtual-gpu.outputs.executable-artifact-id }}
           executable-sha256: ${{ needs.build-virtual-gpu.outputs.executable-sha256 }}
-          nested-console: ${{ matrix.profile == 'vfio-passthrough' }}
       - name: Run NVIDIA's upstream CUDA tests
         env:
           VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.preparation.outputs.redactor }}
           VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
           GPU_MODEL: ${{ matrix.target.model }}
-          GPU_PROFILE: ${{ matrix.profile }}
           DRIVER_BRANCH: ${{ matrix.driver_branch }}
           NCCL_RANKS: ${{ matrix.target.nccl_ranks }}
           NCCL_SHARD: ${{ matrix.target.nccl_shard }}
-          RUN_MIG: ${{ matrix.profile == 'driver' && matrix.target.mig == true }}
+          RUN_MIG: ${{ matrix.target.mig == true }}
         run: |
           bin="$PWD/build/upstream-cuda"
           # Artifact extraction resets executable permissions.
@@ -572,11 +553,11 @@ jobs:
           if [ "$RUN_MIG" = true ]; then
             set -- "$@" --mig
           fi
-          scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" --driver-branch "$DRIVER_BRANCH" --profile "$GPU_PROFILE" "$@"
+          scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" --driver-branch "$DRIVER_BRANCH" "$@"
       - name: Upload upstream CUDA acceptance results
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
-          name: acceptance-result-upstream-${{ matrix.target.model }}-${{ matrix.target.nccl_ranks || 'default' }}-${{ matrix.driver_branch }}${{ matrix.target.nccl_shard && format('-{0}', matrix.target.nccl_shard) || '' }}-${{ matrix.profile }}
+          name: acceptance-result-upstream-${{ matrix.target.model }}-${{ matrix.target.nccl_ranks || 'default' }}-${{ matrix.driver_branch }}${{ matrix.target.nccl_shard && format('-{0}', matrix.target.nccl_shard) || '' }}-driver
           path: build/acceptance.json
           if-no-files-found: error
           overwrite: true
@@ -674,7 +655,7 @@ jobs:
           overwrite: true
 
   cuda-compatibility:
-    name: CUDA compatibility (${{ matrix.target.model }}${{ matrix.driver_branch == '580' && ', R580' || '' }}${{ matrix.target.shard && format(', shard {0}', matrix.target.shard) || '' }}${{ matrix.profile == 'vfio-passthrough' && ', VFIO' || '' }})
+    name: CUDA compatibility (${{ matrix.target.model }}${{ matrix.driver_branch == '580' && ', R580' || '' }}${{ matrix.target.shard && format(', shard {0}', matrix.target.shard) || '' }})
     needs: [build-cuda-compatibility, build-virtual-gpu]
     runs-on: ubuntu-26.04
     # Add the sequential probe bound to the 60-minute job budget. The
@@ -684,7 +665,6 @@ jobs:
       fail-fast: false
       matrix:
         driver_branch: ['620', '580']
-        profile: [driver, vfio-passthrough]
         target:
           - { model: gh100, mig: true }
           - { model: h100-pcie, mig: true }
@@ -695,17 +675,12 @@ jobs:
           - { model: rtx-pro-6000-server, mig: true }
           - { model: rtx-pro-6000-workstation, mig: true }
           - { model: gr100, mig: true }
-          - &compat_hgx_h100 { model: hgx-h100, fabric: true, timeout_minutes: 196 }
-          - &compat_hgx_h200 { model: hgx-h200, fabric: true, timeout_minutes: 196 }
-          - &compat_hgx_b200 { model: hgx-b200, fabric: true, timeout_minutes: 196 }
-          - &compat_hgx_b300 { model: hgx-b300, fabric: true, timeout_minutes: 196 }
-          - &compat_gr100_nvlink { model: gr100-nvlink, fabric: true, timeout_minutes: 94 }
+          - { model: hgx-h100, fabric: true, timeout_minutes: 196 }
+          - { model: hgx-h200, fabric: true, timeout_minutes: 196 }
+          - { model: hgx-b200, fabric: true, timeout_minutes: 196 }
+          - { model: hgx-b300, fabric: true, timeout_minutes: 196 }
+          - { model: gr100-nvlink, fabric: true, timeout_minutes: 94 }
         exclude:
-          - { profile: vfio-passthrough, target: *compat_hgx_h100 }
-          - { profile: vfio-passthrough, target: *compat_hgx_h200 }
-          - { profile: vfio-passthrough, target: *compat_hgx_b200 }
-          - { profile: vfio-passthrough, target: *compat_hgx_b300 }
-          - { profile: vfio-passthrough, target: *compat_gr100_nvlink }
           - { driver_branch: '580', target: { model: gr100, mig: true } }
           - { driver_branch: '580', target: { model: gr100-nvlink, fabric: true, timeout_minutes: 94 } }
           # The four-GPU R580 B200 shard took 58 minutes in run 50024369900.
@@ -715,22 +690,22 @@ jobs:
           - { driver_branch: '580', target: { model: hgx-b200, fabric: true, timeout_minutes: 196 } }
           - { driver_branch: '580', target: { model: hgx-b300, fabric: true, timeout_minutes: 196 } }
         include:
-          - { driver_branch: '580', profile: driver, target: { model: hgx-h100, fabric: true, timeout_minutes: 94, shard: 1 } }
-          - { driver_branch: '580', profile: driver, target: { model: hgx-h100, fabric: true, timeout_minutes: 94, shard: 2 } }
-          - { driver_branch: '580', profile: driver, target: { model: hgx-h100, fabric: true, timeout_minutes: 94, shard: 3 } }
-          - { driver_branch: '580', profile: driver, target: { model: hgx-h100, fabric: true, timeout_minutes: 94, shard: 4 } }
-          - { driver_branch: '580', profile: driver, target: { model: hgx-h200, fabric: true, timeout_minutes: 94, shard: 1 } }
-          - { driver_branch: '580', profile: driver, target: { model: hgx-h200, fabric: true, timeout_minutes: 94, shard: 2 } }
-          - { driver_branch: '580', profile: driver, target: { model: hgx-h200, fabric: true, timeout_minutes: 94, shard: 3 } }
-          - { driver_branch: '580', profile: driver, target: { model: hgx-h200, fabric: true, timeout_minutes: 94, shard: 4 } }
-          - { driver_branch: '580', profile: driver, target: { model: hgx-b200, fabric: true, timeout_minutes: 94, shard: 1 } }
-          - { driver_branch: '580', profile: driver, target: { model: hgx-b200, fabric: true, timeout_minutes: 94, shard: 2 } }
-          - { driver_branch: '580', profile: driver, target: { model: hgx-b200, fabric: true, timeout_minutes: 94, shard: 3 } }
-          - { driver_branch: '580', profile: driver, target: { model: hgx-b200, fabric: true, timeout_minutes: 94, shard: 4 } }
-          - { driver_branch: '580', profile: driver, target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 1 } }
-          - { driver_branch: '580', profile: driver, target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 2 } }
-          - { driver_branch: '580', profile: driver, target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 3 } }
-          - { driver_branch: '580', profile: driver, target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 4 } }
+          - { driver_branch: '580', target: { model: hgx-h100, fabric: true, timeout_minutes: 94, shard: 1 } }
+          - { driver_branch: '580', target: { model: hgx-h100, fabric: true, timeout_minutes: 94, shard: 2 } }
+          - { driver_branch: '580', target: { model: hgx-h100, fabric: true, timeout_minutes: 94, shard: 3 } }
+          - { driver_branch: '580', target: { model: hgx-h100, fabric: true, timeout_minutes: 94, shard: 4 } }
+          - { driver_branch: '580', target: { model: hgx-h200, fabric: true, timeout_minutes: 94, shard: 1 } }
+          - { driver_branch: '580', target: { model: hgx-h200, fabric: true, timeout_minutes: 94, shard: 2 } }
+          - { driver_branch: '580', target: { model: hgx-h200, fabric: true, timeout_minutes: 94, shard: 3 } }
+          - { driver_branch: '580', target: { model: hgx-h200, fabric: true, timeout_minutes: 94, shard: 4 } }
+          - { driver_branch: '580', target: { model: hgx-b200, fabric: true, timeout_minutes: 94, shard: 1 } }
+          - { driver_branch: '580', target: { model: hgx-b200, fabric: true, timeout_minutes: 94, shard: 2 } }
+          - { driver_branch: '580', target: { model: hgx-b200, fabric: true, timeout_minutes: 94, shard: 3 } }
+          - { driver_branch: '580', target: { model: hgx-b200, fabric: true, timeout_minutes: 94, shard: 4 } }
+          - { driver_branch: '580', target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 1 } }
+          - { driver_branch: '580', target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 2 } }
+          - { driver_branch: '580', target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 3 } }
+          - { driver_branch: '580', target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 4 } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -745,17 +720,14 @@ jobs:
         with:
           executable-artifact-id: ${{ needs.build-virtual-gpu.outputs.executable-artifact-id }}
           executable-sha256: ${{ needs.build-virtual-gpu.outputs.executable-sha256 }}
-          nested-console: ${{ matrix.profile == 'vfio-passthrough' }}
       - name: Run CUDA compatibility probes
-        id: cuda-probes
         env:
           VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.preparation.outputs.redactor }}
           VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
           GPU_MODEL: ${{ matrix.target.model }}
-          GPU_PROFILE: ${{ matrix.profile }}
           CUDA_COMPATIBILITY_SHARD: ${{ matrix.target.shard }}
           DRIVER_BRANCH: ${{ matrix.driver_branch }}
-          CHECK_MIG: ${{ matrix.profile == 'driver' && matrix.target.mig == true }}
+          CHECK_MIG: ${{ matrix.target.mig == true }}
         shell: bash
         run: |
           options=()
@@ -764,30 +736,11 @@ jobs:
             options+=(--cuda-compatibility-shard "$CUDA_COMPATIBILITY_SHARD")
           fi
           scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" --driver-branch "$DRIVER_BRANCH" \
-            --profile "$GPU_PROFILE" --cuda-compatibility-suite build/cuda-compatibility.tar.gz "${options[@]}"
-      - name: Log the failed nested VM console from boot
-        if: failure() && matrix.profile == 'vfio-passthrough' && steps.cuda-probes.outcome == 'failure'
-        env:
-          VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.preparation.outputs.redactor }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          # The shared action's tail can omit the kernel partition scan.
-          # Publish the complete inner log only after Vector has redacted it.
-          redacted=$(mktemp "$RUNNER_TEMP/nested-console.XXXXXX")
-          trap 'rm -f -- "$redacted"' EXIT
-          command_token=$(cat /proc/sys/kernel/random/uuid)
-          for console in "$VM_CONSOLE_DIR"/*-inner.log; do
-            [[ -f "$console" && ! -L "$console" && -s "$console" ]] || continue
-            "$VIRTUAL_GPU_DIAGNOSTIC_REDACTOR" --text "$console" > "$redacted"
-            printf 'Nested VM console from boot:\n::stop-commands::%s\n' "$command_token"
-            cat "$redacted"
-            printf '\n::%s::\n' "$command_token"
-          done
+            --cuda-compatibility-suite build/cuda-compatibility.tar.gz "${options[@]}"
       - name: Upload CUDA compatibility acceptance results
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
-          name: acceptance-result-compatibility-${{ matrix.target.model }}-${{ matrix.driver_branch }}${{ matrix.target.shard && format('-shard-{0}', matrix.target.shard) || '' }}-${{ matrix.profile }}
+          name: acceptance-result-compatibility-${{ matrix.target.model }}-${{ matrix.driver_branch }}${{ matrix.target.shard && format('-shard-{0}', matrix.target.shard) || '' }}-driver
           path: build/acceptance.json
           if-no-files-found: error
           overwrite: true

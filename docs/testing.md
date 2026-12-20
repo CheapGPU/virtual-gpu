@@ -96,8 +96,8 @@ summary, including when the coverage check fails below the minimum.
 
 ## Run NVIDIA's upstream CUDA tests
 
-Pull request and merge-queue CI run `deviceQuery` and `vectorAdd` in both
-the direct VM and the nested VFIO guest for each standalone GPU.
+Pull request and merge-queue CI run `deviceQuery` and `vectorAdd` in the
+direct VM for each standalone GPU.
 CI also runs `all_reduce_perf`, `all_gather_perf`, and `reduce_scatter_perf` at 2, 4,
 and 8 ranks on HGX H100, H200, B200, and B300. The two-GPU GR100 NVLink model runs
 all three tests at 2 ranks on R620.
@@ -161,8 +161,8 @@ rank count, and collective. Timing and bandwidth are informational.
 
 ## Run the CUDA compatibility suite
 
-The `CUDA compatibility` jobs run the same cases in the direct VM and the nested
-VFIO guest for each standalone GPU. They run on both stock driver branches,
+The `CUDA compatibility` jobs run all applicable cases in the direct VM for
+each standalone GPU. They run on both stock driver branches,
 with R620 only for Rubin GR100, when a pull request or merge-queue candidate
 changes more than documentation.
 The suite evaluates the same 28 cases for every GPU in HGX H100, H200, B200,
@@ -318,9 +318,10 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu --profile vfio-passthrough 
 
 Use `--profile driver-and-vfio` with a standalone GPU to run the direct
 stock-driver and nested VFIO/CUDA tests in parallel on one runner. The GitHub
-Action also accepts the combined profile. Repository CI runs the direct and
-nested tests on separate runners and requires both results for the same revision
-and driver branch. Each test uses its own guest disks, sockets, and serial log.
+Action also accepts the combined profile. Repository CI runs the direct stock
+and nested VFIO checks on separate runners and requires both results for the
+same revision and driver branch. Each test uses its own guest disks, sockets,
+and serial log.
 The RTX 5090 run summary includes guest timings for boot, driver setup, and CUDA.
 
 Both PCI cycles share a 12-minute deadline measured from the outer VM's boot.
