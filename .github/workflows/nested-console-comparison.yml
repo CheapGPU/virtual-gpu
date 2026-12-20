@@ -1,0 +1,43 @@
+name: Nested CUDA console comparison
+
+on:
+  push:
+    branches: [test/compare-cuda-console-380]
+
+permissions:
+  contents: read
+
+jobs:
+  gb102:
+    name: Compare COM1 and virtio-console on the same GB102 R580 runner
+    runs-on: ubuntu-26.04
+    # The two acceptance runs are sequential and keep their individual VM limits.
+    timeout-minutes: 115
+    env:
+      VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES: '50'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare QEMU and KVM
+        run: sh .github/setup-qemu-runner.sh
+      - name: Run GB102 R580 with COM1
+        id: com1
+        uses: ./
+        env:
+          VIRTUAL_GPU_CUDA_CONSOLE: com1
+        with:
+          profile: driver-and-vfio
+          model: gb102
+          driver-branch: '580'
+          mig: 'true'
+      - name: Run GB102 R580 with virtio-console
+        if: ${{ !cancelled() && steps.com1.outcome != 'skipped' }}
+        uses: ./
+        env:
+          VIRTUAL_GPU_CUDA_CONSOLE: virtio
+        with:
+          profile: driver-and-vfio
+          model: gb102
+          driver-branch: '580'
+          mig: 'true'

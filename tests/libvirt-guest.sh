@@ -12,10 +12,12 @@ scratch=/var/lib/libvirt/images/virtual-gpu
 positive_logs=$scratch/guest.log
 guest_domain=virtual-gpu-inner
 cuda_console=/var/log/libvirt/qemu/$guest_domain-serial0.log
+cuda_early_console=$scratch/cuda-early.log
 devices=/sys/bus/pci/devices
 inner_vcpus=$VIRTUAL_GPU_INNER_VCPUS
 cpu_mode=$VIRTUAL_GPU_LIBVIRT_CPU_MODE
 profile=/root/vm_cpu_profiles.py
+cuda_console_mode=${VIRTUAL_GPU_CUDA_CONSOLE:-com1}
 
 python3 "$profile" cpu outer nested "$inner_vcpus"
 
@@ -142,10 +144,21 @@ write_domain() {
       <readonly/>
     </disk>
     <interface type='user'><model type='virtio'/></interface>"
-        serial="<serial type='dev'>
+        if [ "$cuda_console_mode" = virtio ]; then
+            # Keep the existing outer serial forwarding and change the inner console only.
+            serial="<serial type='file'>
+      <source path='$cuda_early_console'/><target port='0'/>
+    </serial>
+    <console type='dev'>
+      <source path='/dev/ttyS1'/><target type='virtio' port='0'/>
+      <log file='$cuda_console'/>
+    </console>"
+        else
+            serial="<serial type='dev'>
       <source path='/dev/ttyS1'/><target port='0'/>
       <log file='$cuda_console'/>
     </serial>"
+        fi
     else
         memory=384
         # Each emulated UART write can exit nested KVM. Keep early boot
@@ -258,6 +271,25 @@ test "$(readlink "$shared/driver" || true)" = "$original_driver"
 test "$(basename "$(readlink "$peer/driver")")" = e1000
 echo "VFIO_TEST_CARD_SHARED_GROUP_REJECTED"
 
+use_virtio_console() (
+    # The pinned Ubuntu image boots from the BOOT partition via GRUB.
+    # Change the console argument on the disposable CUDA overlay only.
+    boot="$scratch/cuda-boot"
+    mkdir "$boot"
+    modprobe nbd max_part=16
+    qemu-nbd --format=qcow2 --connect=/dev/nbd0 "$scratch/cuda.qcow2"
+    trap 'if mountpoint -q "$boot"; then umount "$boot" || exit 1; fi; qemu-nbd --disconnect /dev/nbd0' EXIT
+    udevadm settle
+    test "$(blkid -s LABEL -o value /dev/nbd0p13)" = BOOT
+    mount -t ext4 -o nodev,nosuid,noexec /dev/nbd0p13 "$boot"
+    config="$boot/grub/grub.cfg"
+    grep -Eq '^[[:space:]]*linux[[:space:]].*[[:space:]]console=ttyS0([[:space:]]|$)' "$config"
+    # Keep the boot console until hvc0 registers. A second real console
+    # could disable earlycon before the virtio driver can take over.
+    sed -i '/^[[:space:]]*linux[[:space:]]/s/console=tty1 console=ttyS0/earlycon=uart8250,io,0x3f8 console=hvc0/g' "$config"
+    grep -Eq '^[[:space:]]*linux[[:space:]].*[[:space:]]console=hvc0([[:space:]]|$)' "$config"
+)
+
 if [ "$model" != pci ]; then
     apt-get -qq install -y --no-install-recommends qemu-utils
     mkdir "$scratch/cidata"
@@ -269,6 +301,11 @@ if [ "$model" != pci ]; then
     cp --sparse=always /dev/disk/by-id/virtio-inner-cuda-base "$scratch/cuda-base.qcow2"
     chmod 0644 "$scratch/cuda-base.qcow2"
     qemu-img create -q -f qcow2 -F qcow2 -b "$scratch/cuda-base.qcow2" "$scratch/cuda.qcow2" 8G
+    if [ "$cuda_console_mode" = virtio ]; then
+        apt-get -qq install -y --no-install-recommends qemu-block-extra
+        use_virtio_console
+    fi
+    printf 'VFIO_NESTED_CUDA_CONSOLE=%s\n' "$cuda_console_mode"
     write_domain "$isolated" cuda
     node=$(node_name "$isolated")
     original_driver=$(readlink "$isolated/driver" || true)
@@ -279,5 +316,10 @@ if [ "$model" != pci ]; then
     virsh nodedev-reattach "$node"
     test "$(readlink "$isolated/driver" || true)" = "$original_driver"
     echo 'VFIO_NESTED_CUDA_RELEASED'
+    if [ "$cuda_console_mode" = virtio ] && [ -s "$cuda_early_console" ]; then
+        printf '%s\n' 'VFIO_NESTED_CUDA_EARLY_CONSOLE_BEGIN'
+        cat "$cuda_early_console"
+        printf '\n%s\n' 'VFIO_NESTED_CUDA_EARLY_CONSOLE_END'
+    fi
     test "$cuda_status" -eq 0
 fi

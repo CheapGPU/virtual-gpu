@@ -88,7 +88,7 @@ def start_device(stack, work, gpu_binary, sockets, arguments, stderr=None, env=N
 
 def prepare_seed(work, script, arguments, extra_files=(), seed_files=(), *,
                  name="seed.iso", result_marker="GPU_VFIO_TEST_RESULT", driver_branch="620",
-                 guest_env=()):
+                 guest_env=(), console_device="/dev/ttyS0"):
     script_path = f"/root/{script}"
     command = shlex.join([
         "env", f"NVIDIA_DRIVER_BRANCH={driver_branch}", *guest_env, "sh", script_path, *arguments,
@@ -106,7 +106,7 @@ def prepare_seed(work, script, arguments, extra_files=(), seed_files=(), *,
             for file in (script, *extra_files)
         ],
         "runcmd": [
-            f'{command}; rc=$?; echo "{result_marker}=$rc" > /dev/ttyS0',
+            f'{command}; rc=$?; echo "{result_marker}=$rc" > {shlex.quote(console_device)}',
         ],
         # Let cloud-init deliver its final-stage socket reply before shutting down (#5).
         "power_state": {"mode": "poweroff"},
@@ -118,7 +118,7 @@ def prepare_seed(work, script, arguments, extra_files=(), seed_files=(), *,
         # Mark cloud-init's poweroff request after the test and final modules.
         # Even a broken console must let the guest proceed with shutdown.
         config["power_state"]["condition"] = [
-            "sh", "-c", "echo VFIO_NESTED_CUDA_POWEROFF_REQUESTED >/dev/ttyS0 || true",
+            "sh", "-c", f"echo VFIO_NESTED_CUDA_POWEROFF_REQUESTED >{shlex.quote(console_device)} || true",
         ]
     (work / "user-data").write_text("#cloud-config\n" + json.dumps(config))
     (work / "meta-data").write_text(
@@ -355,15 +355,20 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         prepare_disks(work, image, "nvidia-driver-guest.sh", [model, *test_arguments],
                       driver_and_cuda, seed_files, driver_branch=driver_branch, guest_env=guest_env)
     elif nested_cuda:
+        console_mode = os.environ.get("VIRTUAL_GPU_CUDA_CONSOLE", "com1")
+        if console_mode not in {"com1", "virtio"}:
+            raise ValueError("VIRTUAL_GPU_CUDA_CONSOLE must be com1 or virtio")
         detector = load_vm_tool(
             work, VM_CONSOLE_REF, "capture-vm-console/systemd_boot_failure.py", BOOT_FAILURE_DETECTOR_SHA256,
         )
         prepare_seed(work, "nvidia-driver-guest.sh", [model, *test_arguments],
                      driver_and_cuda, seed_files, name="inner-seed.iso",
-                     result_marker="GPU_NESTED_CUDA_RESULT", driver_branch=driver_branch)
+                     result_marker="GPU_NESTED_CUDA_RESULT", driver_branch=driver_branch,
+                     console_device="/dev/hvc0" if console_mode == "virtio" else "/dev/ttyS0")
         inner_timeout = timeout_seconds - NESTED_CUDA_SETUP_SECONDS
         prepare_disks(work, image, "libvirt-guest.sh", [*identity, model, str(inner_timeout)],
-                      (*vm_scripts, detector), seed_files=("inner-seed.iso",), guest_env=kvm_env)
+                      (*vm_scripts, detector), seed_files=("inner-seed.iso",),
+                      guest_env=(*kvm_env, f"VIRTUAL_GPU_CUDA_CONSOLE={console_mode}"))
     else:
         prepare_disks(work, image, "libvirt-guest.sh", [*identity, model],
                       vm_scripts, guest_env=kvm_env)
