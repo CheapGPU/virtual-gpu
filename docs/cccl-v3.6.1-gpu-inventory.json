@@ -1700,7 +1700,6 @@
       "cub.test.warp.store.lwt_4.alg_1",
       "cub.test.warp.store.lwt_4.alg_2",
       "cub.test.warp.store.lwt_4.alg_3",
-      "libcudacxx.test.cmake.check_source_files",
       "libcudacxx.test.cuda.algorithm.sample",
       "libcudacxx.test.cuda.barrier.shared_memory_barrier",
       "libcudacxx.test.cuda.c2h_example_test.hello_world",
@@ -2207,546 +2206,6 @@
     ],
     "non_gpu_or_infrastructure": [
       {
-        "name": "libcudacxx.test.lit",
-        "reason": "wrapper for the lit suite; run the lit inventory separately"
-      },
-      {
-        "name": "generate_resource_spec",
-        "reason": "CTest GPU resource fixture; added automatically where required"
-      },
-      {
-        "name": "cub.test.device.batched_topk_dynamic_cluster_disabled_fail.lid_0.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_dynamic_cluster_disabled_fail.lid_0",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_forced_baseline_oversize_fail.lid_0.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_forced_baseline_oversize_fail.lid_0",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_0.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_0",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_1.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_1",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_2.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_2",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_3.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_3",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_4.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_4",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_5.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_5",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_6.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_6",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_7.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_7",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_8.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_8",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_9.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_9",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_10.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_10",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_11.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_11",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_12.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_12",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_13.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_13",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_14.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_14",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_15.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_15",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_16.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_16",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_17.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_17",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_18.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_18",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_19.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_19",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_20.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_20",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_21.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_21",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_22.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_22",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_23.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_23",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_24.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_requirements_fail.err_24",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_sorted_coverage_fail.lid_0.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_sorted_coverage_fail.lid_0",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_unsupported_arch_fail.arch_0.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_unsupported_arch_fail.arch_0",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_unsupported_arch_fail.arch_1.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.batched_topk_unsupported_arch_fail.arch_1",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.exclusive_scan_determinism_fail.err_0.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.exclusive_scan_determinism_fail.err_0",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.exclusive_scan_determinism_fail.err_1.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.exclusive_scan_determinism_fail.err_1",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.exclusive_scan_determinism_fail.err_2.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.exclusive_scan_determinism_fail.err_2",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.exclusive_scan_determinism_fail.err_3.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.exclusive_scan_determinism_fail.err_3",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.radix_sort_decomposer_fail.lid_0.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.radix_sort_decomposer_fail.lid_0",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.reduce_env_fail.lid_0.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.reduce_env_fail.lid_0",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.reduce_unsupported_env_fail.lid_0.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.reduce_unsupported_env_fail.lid_0",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_0.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_0",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_1.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_1",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_2.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_2",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_3.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_3",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_4.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_4",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_5.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_5",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_6.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_6",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_7.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_7",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.topk_requirements_fail.err_0.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.topk_requirements_fail.err_0",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.topk_requirements_fail.err_1.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.topk_requirements_fail.err_1",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.topk_requirements_fail.err_2.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.topk_requirements_fail.err_2",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.transform_void_value_type_fail.lid_0.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.device.transform_void_value_type_fail.lid_0",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.fail.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.fail",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.param_fail.err_0.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.param_fail.err_0",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.param_fail.err_1.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.param_fail.err_1",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.param_general_fail.err_0.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.param_general_fail.err_0",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.param_general_fail.err_1.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.param_general_fail.err_1",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.param_general_fail.err_2.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.param_general_fail.err_2",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.param_general_fail.err_3.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.param_general_fail.err_3",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.param_return_code_fail.err_0.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.param_return_code_fail.err_0",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.param_return_code_fail.err_1.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.param_return_code_fail.err_1",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.param_tuple_fail.mode_0.err_0.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.param_tuple_fail.mode_0.err_0",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.param_tuple_fail.mode_0.err_1.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.param_tuple_fail.mode_0.err_1",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.param_tuple_fail.mode_1.err_0.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.param_tuple_fail.mode_1.err_0",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.param_tuple_fail.mode_1.err_1.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.param_tuple_fail.mode_1.err_1",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.return_code_fail.clean",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.return_code_fail",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.cmake.check_source_files",
-        "reason": "codegen or CMake test without a GPU workload"
-      },
-      {
-        "name": "cub.test.cubin_check.no_empty_kernel_on_include",
-        "reason": "codegen or CMake test without a GPU workload"
-      },
-      {
-        "name": "cub.test.logging.unset",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.logging.zero",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.logging.enabled",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "cub.test.logging.compile_disabled",
-        "reason": "compile-failure or cleanup contract test, not GPU execution"
-      },
-      {
-        "name": "thrust.test.cmake.check_source_files",
-        "reason": "outside configured CUDA GPU test projects"
-      },
-      {
         "name": "cccl.ci.test.inspect_changes.c2h_dependency",
         "reason": "upstream CI/CMake infrastructure test"
       },
@@ -2811,75 +2270,7 @@
         "reason": "upstream CI/CMake infrastructure test"
       },
       {
-        "name": "cccl.test.cmake.test_export.source.cccl.default",
-        "reason": "upstream CI/CMake infrastructure test"
-      },
-      {
-        "name": "cccl.test.cmake.test_export.source.subdir.default",
-        "reason": "upstream CI/CMake infrastructure test"
-      },
-      {
-        "name": "cccl.test.cmake.test_export.source.cccl.thrust",
-        "reason": "upstream CI/CMake infrastructure test"
-      },
-      {
-        "name": "cccl.test.cmake.test_export.source.native.thrust",
-        "reason": "upstream CI/CMake infrastructure test"
-      },
-      {
-        "name": "cccl.test.cmake.test_export.source.subdir.thrust",
-        "reason": "upstream CI/CMake infrastructure test"
-      },
-      {
-        "name": "cccl.test.cmake.test_export.source.cccl.cub",
-        "reason": "upstream CI/CMake infrastructure test"
-      },
-      {
-        "name": "cccl.test.cmake.test_export.source.native.cub",
-        "reason": "upstream CI/CMake infrastructure test"
-      },
-      {
-        "name": "cccl.test.cmake.test_export.source.subdir.cub",
-        "reason": "upstream CI/CMake infrastructure test"
-      },
-      {
-        "name": "cccl.test.cmake.test_export.source.cccl.libcudacxx",
-        "reason": "upstream CI/CMake infrastructure test"
-      },
-      {
-        "name": "cccl.test.cmake.test_export.source.native.libcudacxx",
-        "reason": "upstream CI/CMake infrastructure test"
-      },
-      {
-        "name": "cccl.test.cmake.test_export.source.subdir.libcudacxx",
-        "reason": "upstream CI/CMake infrastructure test"
-      },
-      {
-        "name": "cccl.test.cmake.test_export.install.cccl.default",
-        "reason": "upstream CI/CMake infrastructure test"
-      },
-      {
-        "name": "cccl.test.cmake.test_export.install.cccl.thrust",
-        "reason": "upstream CI/CMake infrastructure test"
-      },
-      {
-        "name": "cccl.test.cmake.test_export.install.native.thrust",
-        "reason": "upstream CI/CMake infrastructure test"
-      },
-      {
-        "name": "cccl.test.cmake.test_export.install.cccl.cub",
-        "reason": "upstream CI/CMake infrastructure test"
-      },
-      {
-        "name": "cccl.test.cmake.test_export.install.native.cub",
-        "reason": "upstream CI/CMake infrastructure test"
-      },
-      {
-        "name": "cccl.test.cmake.test_export.install.cccl.libcudacxx",
-        "reason": "upstream CI/CMake infrastructure test"
-      },
-      {
-        "name": "cccl.test.cmake.test_export.install.native.libcudacxx",
+        "name": "cccl.test.cmake.install_tree.cleanup",
         "reason": "upstream CI/CMake infrastructure test"
       },
       {
@@ -2887,8 +2278,620 @@
         "reason": "upstream CI/CMake infrastructure test"
       },
       {
-        "name": "cccl.test.cmake.install_tree.cleanup",
+        "name": "cccl.test.cmake.test_export.install.cccl.cub",
         "reason": "upstream CI/CMake infrastructure test"
+      },
+      {
+        "name": "cccl.test.cmake.test_export.install.cccl.default",
+        "reason": "upstream CI/CMake infrastructure test"
+      },
+      {
+        "name": "cccl.test.cmake.test_export.install.cccl.libcudacxx",
+        "reason": "upstream CI/CMake infrastructure test"
+      },
+      {
+        "name": "cccl.test.cmake.test_export.install.cccl.thrust",
+        "reason": "upstream CI/CMake infrastructure test"
+      },
+      {
+        "name": "cccl.test.cmake.test_export.install.native.cub",
+        "reason": "upstream CI/CMake infrastructure test"
+      },
+      {
+        "name": "cccl.test.cmake.test_export.install.native.libcudacxx",
+        "reason": "upstream CI/CMake infrastructure test"
+      },
+      {
+        "name": "cccl.test.cmake.test_export.install.native.thrust",
+        "reason": "upstream CI/CMake infrastructure test"
+      },
+      {
+        "name": "cccl.test.cmake.test_export.source.cccl.cub",
+        "reason": "upstream CI/CMake infrastructure test"
+      },
+      {
+        "name": "cccl.test.cmake.test_export.source.cccl.default",
+        "reason": "upstream CI/CMake infrastructure test"
+      },
+      {
+        "name": "cccl.test.cmake.test_export.source.cccl.libcudacxx",
+        "reason": "upstream CI/CMake infrastructure test"
+      },
+      {
+        "name": "cccl.test.cmake.test_export.source.cccl.thrust",
+        "reason": "upstream CI/CMake infrastructure test"
+      },
+      {
+        "name": "cccl.test.cmake.test_export.source.native.cub",
+        "reason": "upstream CI/CMake infrastructure test"
+      },
+      {
+        "name": "cccl.test.cmake.test_export.source.native.libcudacxx",
+        "reason": "upstream CI/CMake infrastructure test"
+      },
+      {
+        "name": "cccl.test.cmake.test_export.source.native.thrust",
+        "reason": "upstream CI/CMake infrastructure test"
+      },
+      {
+        "name": "cccl.test.cmake.test_export.source.subdir.cub",
+        "reason": "upstream CI/CMake infrastructure test"
+      },
+      {
+        "name": "cccl.test.cmake.test_export.source.subdir.default",
+        "reason": "upstream CI/CMake infrastructure test"
+      },
+      {
+        "name": "cccl.test.cmake.test_export.source.subdir.libcudacxx",
+        "reason": "upstream CI/CMake infrastructure test"
+      },
+      {
+        "name": "cccl.test.cmake.test_export.source.subdir.thrust",
+        "reason": "upstream CI/CMake infrastructure test"
+      },
+      {
+        "name": "cub.test.cmake.check_source_files",
+        "reason": "codegen or CMake test without a GPU workload"
+      },
+      {
+        "name": "cub.test.cubin_check.no_empty_kernel_on_include",
+        "reason": "codegen or CMake test without a GPU workload"
+      },
+      {
+        "name": "cub.test.device.batched_topk_dynamic_cluster_disabled_fail.lid_0",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_dynamic_cluster_disabled_fail.lid_0.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_forced_baseline_oversize_fail.lid_0",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_forced_baseline_oversize_fail.lid_0.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_0",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_0.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_1",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_1.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_10",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_10.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_11",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_11.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_12",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_12.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_13",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_13.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_14",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_14.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_15",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_15.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_16",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_16.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_17",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_17.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_18",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_18.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_19",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_19.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_2",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_2.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_20",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_20.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_21",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_21.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_22",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_22.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_23",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_23.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_24",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_24.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_3",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_3.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_4",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_4.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_5",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_5.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_6",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_6.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_7",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_7.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_8",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_8.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_9",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_requirements_fail.err_9.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_sorted_coverage_fail.lid_0",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_sorted_coverage_fail.lid_0.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_unsupported_arch_fail.arch_0",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_unsupported_arch_fail.arch_0.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_unsupported_arch_fail.arch_1",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.batched_topk_unsupported_arch_fail.arch_1.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.exclusive_scan_determinism_fail.err_0",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.exclusive_scan_determinism_fail.err_0.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.exclusive_scan_determinism_fail.err_1",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.exclusive_scan_determinism_fail.err_1.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.exclusive_scan_determinism_fail.err_2",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.exclusive_scan_determinism_fail.err_2.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.exclusive_scan_determinism_fail.err_3",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.exclusive_scan_determinism_fail.err_3.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.radix_sort_decomposer_fail.lid_0",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.radix_sort_decomposer_fail.lid_0.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.reduce_env_fail.lid_0",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.reduce_env_fail.lid_0.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.reduce_unsupported_env_fail.lid_0",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.reduce_unsupported_env_fail.lid_0.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_0",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_0.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_1",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_1.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_2",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_2.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_3",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_3.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_4",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_4.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_5",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_5.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_6",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_6.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_7",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.segmented_reduce_offset_type_fail.err_7.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.topk_requirements_fail.err_0",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.topk_requirements_fail.err_0.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.topk_requirements_fail.err_1",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.topk_requirements_fail.err_1.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.topk_requirements_fail.err_2",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.topk_requirements_fail.err_2.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.transform_void_value_type_fail.lid_0",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.device.transform_void_value_type_fail.lid_0.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.fail",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.fail.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.logging.compile_disabled",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.logging.enabled",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.logging.unset",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.logging.zero",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.param_fail.err_0",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.param_fail.err_0.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.param_fail.err_1",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.param_fail.err_1.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.param_general_fail.err_0",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.param_general_fail.err_0.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.param_general_fail.err_1",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.param_general_fail.err_1.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.param_general_fail.err_2",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.param_general_fail.err_2.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.param_general_fail.err_3",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.param_general_fail.err_3.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.param_return_code_fail.err_0",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.param_return_code_fail.err_0.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.param_return_code_fail.err_1",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.param_return_code_fail.err_1.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.param_tuple_fail.mode_0.err_0",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.param_tuple_fail.mode_0.err_0.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.param_tuple_fail.mode_0.err_1",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.param_tuple_fail.mode_0.err_1.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.param_tuple_fail.mode_1.err_0",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.param_tuple_fail.mode_1.err_0.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.param_tuple_fail.mode_1.err_1",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.param_tuple_fail.mode_1.err_1.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.return_code_fail",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "cub.test.return_code_fail.clean",
+        "reason": "compile-failure or cleanup contract test, not GPU execution"
+      },
+      {
+        "name": "generate_resource_spec",
+        "reason": "CTest GPU resource fixture; added automatically where required"
+      },
+      {
+        "name": "libcudacxx.test.cmake.check_source_files",
+        "reason": "CMake source-file consistency check; no GPU executable or kernel"
+      },
+      {
+        "name": "libcudacxx.test.lit",
+        "reason": "wrapper for the lit suite; run the lit inventory separately"
+      },
+      {
+        "name": "thrust.test.cmake.check_source_files",
+        "reason": "outside configured CUDA GPU test projects"
       }
     ]
   },

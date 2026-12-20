@@ -254,7 +254,7 @@ script prints the path to the source and native builds for its pinned CCCL
 release.
 
 The [v3.6.1 GPU inventory](cccl-v3.6.1-gpu-inventory.json) records the exact
-CCCL commit, 1,252 CTest GPU execution names, all 3,891 libcu++ lit names,
+CCCL commit, 1,251 CTest GPU execution names, all 3,891 libcu++ lit names,
 upstream exclusions, and their mapping to the accepted models, driver branches,
 and profiles. Each NVIDIA lit executable runs its entry point on the host and
 in a GPU kernel through `force_include.h`; scanning individual sources for
