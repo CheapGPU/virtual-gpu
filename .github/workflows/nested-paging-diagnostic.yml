@@ -1,15 +1,15 @@
-name: Nested KVM exit timing
+name: Nested KVM I/O port timing
 
 on:
   push:
-    branches: [test/measure-kvm-exits-380]
+    branches: [test/measure-kvm-ioports-380]
 
 permissions:
   contents: read
 
 jobs:
   gb102:
-    name: Measure KVM exit time during GB102 R580 acceptance
+    name: Measure I/O port latency during GB102 R580 acceptance
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     env:

@@ -50,7 +50,7 @@ def begin_recording(resources, pid, recording, diagnostics):
 
 
 def record_wait(domain, scenario, wait_args, output):
-    label = f"pci-{wait_args[1]}" if scenario == "pci" else scenario
+    label = f"pci-{wait_args[-1]}" if scenario == "pci" else scenario
     print(f"KVM_VMEXIT begin phase={label} window_seconds={SAMPLE_SECONDS}", flush=True)
     recording = output / "perf.data"
     diagnostics = output / "perf.log"
@@ -82,12 +82,14 @@ def record_wait(domain, scenario, wait_args, output):
     if diagnostics.exists():
         print(diagnostics.read_text(errors="replace"), end="", flush=True)
     if recording.exists():
-        report = subprocess.run(
-            ["perf", "kvm", "-i", recording, "stat", "report", "--stdio", "--event=vmexit"],
-            check=False,
-        )
-        if report.returncode:
-            print(f"KVM_VMEXIT report_failed phase={label}", flush=True)
+        for event in ("vmexit", "ioport"):
+            print(f"KVM_PERF_REPORT phase={label} event={event}", flush=True)
+            report = subprocess.run(
+                ["perf", "kvm", "-i", recording, "stat", "report", "--stdio", f"--event={event}"],
+                check=False,
+            )
+            if report.returncode:
+                print(f"KVM_PERF_REPORT failed phase={label} event={event}", flush=True)
     print(f"KVM_VMEXIT end phase={label}", flush=True)
     return result.returncode
 
