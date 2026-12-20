@@ -253,31 +253,49 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gr100-nvlink \
 
 ## Run upstream CCCL test artifacts
 
-Use CUDA Toolkit 13.5.1, CMake, Ninja, and LLVM lit on an Ubuntu 26.04 amd64
+Use CUDA Toolkit 13.5.79, CMake, Ninja, and LLVM lit on an Ubuntu 26.04 amd64
 build host. Make `lit` available on `PATH` before configuring. The configure
 script prints the path to the source and native builds for its pinned CCCL
 release.
 
+The [v3.6.1 GPU inventory](cccl-v3.6.1-gpu-inventory.json) records the exact
+CCCL commit, 1,251 CTest GPU execution names, all 3,891 libcu++ lit names,
+upstream exclusions, and their mapping to the accepted models, driver branches,
+and profiles. Each NVIDIA lit executable runs its entry point on the host and
+in a GPU kernel through `force_include.h`; scanning individual sources for
+kernel launch syntax misses most GPU tests. For C++17, 3,515 lit names are
+eligible for GPU replay; for C++20, 3,552 are eligible. These are inventory
+counts, not execution results.
+
 ```sh
 cccl=$(scripts/configure-cccl-tests.sh 120)
-cmake --build "$cccl/sm120" --target cub.test thrust.cpp.cuda.test libcudacxx.test.c2h_all generate_ctest_json
+cmake --build "$cccl/sm120" --target cub.test cub.example thrust.cpp.cuda.test libcudacxx.test.c2h_all \
+  thrust.cpp.cuda.example libcudacxx.test.debugging generate_ctest_json
+lit_filter=$(python3 scripts/cccl-lit-runtime-filter.py 17)
 LIBCUDACXX_SITE_CONFIG="$cccl/sm120/libcudacxx/test/libcudacxx/lit.site.cfg" \
-  lit '-Dexecutor=NoopExecutor()' -Dtest_executable_mode=build "$cccl/source/libcudacxx/test/libcudacxx"
+  lit '-Dexecutor=NoopExecutor()' -Dtest_executable_mode=build \
+  --filter "$lit_filter" "$cccl/source/libcudacxx/test/libcudacxx"
 ctest --test-dir "$cccl/sm120" --show-only=json-v1
 ```
 
 Pass `20` as the second argument to `scripts/configure-cccl-tests.sh` for
 the upstream C++20 GPU configuration. This creates a separate build directory
-such as `sm120-cpp20`. List the requested CTest cases in `ctest-tests.txt`,
-one name per line from the selected build's CTest inventory. Build any
-selected examples and debugger tests as well as the main suite targets.
+such as `sm120-cpp20`; use `20` with the lit filter helper in that build. List
+the requested CTest GPU cases in `ctest-tests.txt`, one name per line from the
+versioned inventory and the selected build's CTest registration. The upstream
+NoopExecutor only compiles lit executables; its status for a runtime-expected-
+failure case is not a GPU result. Confirm the selected executables exist before
+packaging and report build failures separately.
 
 Package the build with the same lit filter used to compile it and run it under
-the stock guest driver. Use `.` for the whole lit suite. Set the additional VM
-time to match the selected workload and device count.
+the stock guest driver. The `.` filter includes compile-only, negative-compile,
+and upstream-unsupported cases, so it cannot establish complete GPU execution
+coverage. If the full artifact exceeds the guest disk, partition the requested
+CTest and lit names into disjoint batches, then reconcile the union against the
+inventory. Set the additional VM time to match each workload and device count.
 
 ```sh
-scripts/package-cccl-tests.sh "$cccl" sm120 ctest-tests.txt '.' build/cccl-sm120.tar.gz
+scripts/package-cccl-tests.sh "$cccl" sm120 ctest-tests.txt "$lit_filter" build/cccl-sm120.tar.gz
 scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gb202 \
   --driver-branch 580 --cccl-suite build/cccl-sm120.tar.gz --cccl-minutes 20
 scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gb202 \
