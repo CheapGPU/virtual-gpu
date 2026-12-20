@@ -44,6 +44,11 @@ BOOT_FAILURE_DETECTOR_SHA256 = "44678a6b9643accae74c677bcaa0863e9afdd91bf9209a25
 # Both PCI cycles share the existing standalone PCI scenario budget. Counting
 # 90 polls cut off the first kernel boot after 109–254 seconds in #380.
 PCI_TIMEOUT_MINUTES = 12
+OUTER_TOPOLOGY_PROBES = {
+    "A": ("split", True),
+    "B": ("split", False),
+    "C": ("on", False),
+}
 # The outer VM installs libvirt and checks the PCI fixtures before booting CUDA.
 NESTED_CUDA_SETUP_SECONDS = 300
 FABRIC_COMPATIBILITY_SHARD_SIZE = 2
@@ -281,6 +286,7 @@ def run_cx7_pair(work, image, gpu_binary, driver_branch, output, timeout):
 def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_cuda_tests=(),
         cuda_compatibility_suite=None, *, driver_branch="620", check_mig=False, output=None,
         inner_console=None, compatibility_modules=()):
+    topology_probe = os.environ.get("VIRTUAL_GPU_OUTER_TOPOLOGY_PROBE")
     fabric = FABRIC_MODELS.get(model)
     nested_cuda = not driver and model in NESTED_CUDA_PCI_IDS
     nvidia_packages = ("nvidia-packages-guest.sh",)
@@ -318,6 +324,8 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         compatibility_suites=compatibility_suites,
         verify_fabric_gpus=fabric is not None,
     )
+    if topology_probe:
+        timeout_seconds = PCI_TIMEOUT_MINUTES * 60
     profiles = load_vm_cpu_profiles(work)
     profile_name = "direct" if driver else "nested"
     profile = profiles["select_profile"](profile_name, vcpus=4 if fabric else None)
@@ -331,6 +339,8 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
             f"VIRTUAL_GPU_PCI_TIMEOUT={PCI_TIMEOUT_MINUTES * 60}",
             f"VIRTUAL_GPU_OUTER_TIMEOUT={timeout_seconds}",
         )
+        if topology_probe:
+            kvm_env += (f"VIRTUAL_GPU_OUTER_TOPOLOGY_PROBE={topology_probe}",)
     if fabric is not None:
         extra_files = (*driver_and_cuda, "nccl-packages.sh", "nvidia-nccl-guest.py", "install-nvlsm-guest.sh")
         nccl_seconds = 1200 if extended_nccl else 600
@@ -354,6 +364,9 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         guest_env = (f"VIRTUAL_GPU_MIG_UPSTREAM={' '.join(upstream_names)}",) if mig_upstream else ()
         prepare_disks(work, image, "nvidia-driver-guest.sh", [model, *test_arguments],
                       driver_and_cuda, seed_files, driver_branch=driver_branch, guest_env=guest_env)
+    elif topology_probe:
+        prepare_disks(work, image, "libvirt-guest.sh", [*identity, model, "0"],
+                      vm_scripts, guest_env=kvm_env)
     elif nested_cuda:
         detector = load_vm_tool(
             work, VM_CONSOLE_REF, "capture-vm-console/systemd_boot_failure.py", BOOT_FAILURE_DETECTOR_SHA256,
@@ -382,7 +395,12 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
             "-device", "virtio-blk-pci,drive=outer-system,bootindex=1",
         ]
     machine = profiles["QEMU_KVM_MACHINE"] + ",memory-backend=ram"
-    if not driver:
+    if topology_probe:
+        irqchip, iommu = OUTER_TOPOLOGY_PROBES[topology_probe]
+        machine += f",kernel-irqchip={irqchip}"
+        print(f"OUTER_TOPOLOGY case={topology_probe} irqchip={irqchip} iommu={int(iommu)}",
+              file=output, flush=True)
+    elif not driver:
         # Interrupt remapping for nested VFIO requires the split irqchip.
         machine += ",kernel-irqchip=split"
     cpu_model = profile.qemu_cpu
@@ -390,7 +408,10 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         # Use wide stores for the fabric guest's writes to trapped GPU BARs.
         cpu_model += ",fsrm=off,fsrs=off"
     qemu = guest_qemu(machine, memory, cpu_model, str(profile.vcpus), system_disk)
-    if nested_cuda:
+    if topology_probe:
+        if iommu:
+            qemu += ["-device", "intel-iommu,intremap=on,caching-mode=on"]
+    elif nested_cuda:
         # AMD-IOMMU runs can fail during GB202 firmware DMA setup (#60).
         qemu += ["-device", "intel-iommu,intremap=on,caching-mode=on"]
     elif not driver:
@@ -424,7 +445,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
                 stderr=device_stderr, env=env,
             )
         for i, socket in enumerate(sockets, 1):
-            if not fabric:
+            if not fabric and not topology_probe:
                 args = [socket, *identity] if model == "pci" else [f"--{model}", socket]
                 start_device(stack, work, gpu_binary, [socket], args, stderr=output, stdout=output)
             bus = f"root{i}"
@@ -433,7 +454,8 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
                 # Conventional PCI aliases the card and NIC into the same group.
                 qemu += ["-device", f"pcie-pci-bridge,bus={bus},id=shared"]
                 bus = "shared"
-            qemu += vfio_device(socket, bus)
+            if not topology_probe:
+                qemu += vfio_device(socket, bus)
         if not driver:
             qemu += ["-device", "e1000,bus=shared,addr=1.0"]
         console = work / "guest.log"
@@ -454,6 +476,13 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
                 device_transcript = device_console.read_text(errors="replace")
                 print(device_transcript, end="", flush=True)
         transcript = console.read_text(errors="replace")
+        if topology_probe:
+            check_guest_result(transcript)
+            if f"OUTER_TOPOLOGY_RESULT case={topology_probe} status=0" not in map(
+                guest_log_message, transcript.splitlines(),
+            ):
+                raise RuntimeError(f"nested boot probe {topology_probe} did not reach /init and shut down")
+            return []
         inner_log = inner_console.read_text(errors="replace") if nested_cuda else None
         cuda_transcript = check_guest_result(transcript, inner_log=inner_log)
         sample_gpus = []
@@ -990,6 +1019,8 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
         finally:
             if args.model == "gb202" and not (args.upstream_cuda_test or args.cuda_compatibility_suite):
                 report_gb202_timing(console, args.profile, time.monotonic() - start)
+        if os.environ.get("VIRTUAL_GPU_OUTER_TOPOLOGY_PROBE"):
+            return []
         if args.model == "cx7-bridge":
             pair = work / "cx7-pair"
             pair.mkdir()
@@ -1112,6 +1143,14 @@ def main():
     parser.add_argument("--device", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--class-code", type=lambda x: pci_hex(x, 6))
     args = parser.parse_args()
+    topology_probe = os.environ.get("VIRTUAL_GPU_OUTER_TOPOLOGY_PROBE")
+    if topology_probe and (
+        topology_probe not in OUTER_TOPOLOGY_PROBES
+        or (args.profile, args.model, args.driver_branch) != ("vfio-passthrough", "gb102", "580")
+        or args.upstream_cuda_test or args.cuda_compatibility_suite or args.mig
+        or os.environ.get("VIRTUAL_GPU_ACCEPTANCE_RESULT")
+    ):
+        parser.error("the topology probe requires A, B or C and standalone GB102/R580 VFIO without acceptance reporting")
     driver = args.profile == "driver"
     if args.profile == "driver-and-vfio" and args.model not in NESTED_CUDA_PCI_IDS:
         parser.error("the driver-and-vfio profile requires a standalone CUDA GPU model")
@@ -1156,7 +1195,7 @@ def main():
         parser.error(f"--mig requires a direct driver test with one of: {', '.join(MIG_MODELS)}")
     if args.validate_only:
         return
-    if args.image is None or args.gpu_binary is None:
+    if args.image is None or (args.gpu_binary is None and not topology_probe):
         parser.error("image and --gpu-binary are required to run the test")
     for test in upstream_cuda_tests:
         if not test.is_file() or not os.access(test, os.X_OK):
@@ -1167,7 +1206,7 @@ def main():
         args.model, (args.vendor or "10de", args.device or "1ff2", args.class_code or "030200"),
     )
     image = args.image.resolve(strict=True)
-    gpu_binary = args.gpu_binary.resolve(strict=True)
+    gpu_binary = args.gpu_binary.resolve(strict=True) if args.gpu_binary else None
     scratch = ROOT / ".work"
     if args.profile == "driver-and-vfio":
         results = run_driver_and_vfio(args, image, gpu_binary, identity, scratch)

@@ -16,6 +16,7 @@ devices=/sys/bus/pci/devices
 inner_vcpus=$VIRTUAL_GPU_INNER_VCPUS
 cpu_mode=$VIRTUAL_GPU_LIBVIRT_CPU_MODE
 profile=/root/vm_cpu_profiles.py
+topology_probe=${VIRTUAL_GPU_OUTER_TOPOLOGY_PROBE:-}
 
 python3 "$profile" cpu outer nested "$inner_vcpus"
 
@@ -48,6 +49,10 @@ for pci in "$devices"/*; do
     [ "$(cat "$pci/vendor")" = "0x$vendor" ] &&
         [ "$(cat "$pci/device")" = "0x$device" ] &&
         [ "$(cat "$pci/class")" = "0x$class" ] || continue
+    if [ -n "$topology_probe" ]; then
+        echo 'The outer topology probe unexpectedly discovered a GB102 device.' >&2
+        exit 1
+    fi
     group=$(readlink -f "$pci/iommu_group")
     test -d "$group/devices"
     set -- "$group"/devices/*
@@ -68,7 +73,7 @@ for pci in "$devices"/*; do
         test -n "$peer"
     fi
 done
-if [ -z "$isolated" ] || [ -z "$shared" ]; then
+if [ -z "$topology_probe" ] && { [ -z "$isolated" ] || [ -z "$shared" ]; }; then
     echo "Expected an isolated card and a card in a group with a network device"
     exit 1
 fi
@@ -114,17 +119,43 @@ echo VFIO_TEST_CARD_GUEST_POWEROFF_REQUESTED
 /bin/busybox poweroff -f
 EOF
 chmod +x "$scratch/initramfs/init"
-(cd "$scratch/initramfs" && find . | cpio -o -H newc --quiet) > "$scratch/initrd"
+if [ -n "$topology_probe" ]; then
+    # Rebuild the same archive bytes in each fresh supplier VM.
+    (
+        cd "$scratch/initramfs"
+        find . -exec touch -h -d @0 {} +
+        find . | LC_ALL=C sort | cpio -o -H newc --reproducible --quiet
+    ) > "$scratch/initrd"
+    if [ "$topology_probe" = A ]; then
+        test -r /sys/firmware/acpi/tables/DMAR
+    else
+        test ! -e /sys/firmware/acpi/tables/DMAR
+    fi
+    printf 'OUTER_TOPOLOGY_INPUTS kernel=%s initramfs=%s\n' \
+        "$(sha256sum "$scratch/vmlinuz" | cut -d ' ' -f 1)" \
+        "$(sha256sum "$scratch/initrd" | cut -d ' ' -f 1)"
+else
+    (cd "$scratch/initramfs" && find . | cpio -o -H newc --quiet) > "$scratch/initrd"
+fi
 
 write_domain() {
-    address=$(basename "$1")
     scenario=$2
-    domain=${address%%:*}
-    bus_and_slot=${address#*:}
-    bus=${bus_and_slot%%:*}
-    slot_and_function=${bus_and_slot#*:}
-    slot=${slot_and_function%.*}
-    function=${slot_and_function#*.}
+    hostdev=
+    if [ -n "$1" ]; then
+        address=$(basename "$1")
+        domain=${address%%:*}
+        bus_and_slot=${address#*:}
+        bus=${bus_and_slot%%:*}
+        slot_and_function=${bus_and_slot#*:}
+        slot=${slot_and_function%.*}
+        function=${slot_and_function#*.}
+        hostdev="
+    <hostdev mode='subsystem' type='pci' managed='no'>
+      <source>
+        <address domain='0x$domain' bus='0x$bus' slot='0x$slot' function='0x$function'/>
+      </source>
+    </hostdev>"
+    fi
     if [ "$scenario" = cuda ]; then
         # The 1-GiB KHO guest intermittently refused a contiguous GSP allocation (#274).
         memory=2048
@@ -174,12 +205,7 @@ write_domain() {
   <on_crash>destroy</on_crash>
   <devices>$storage
     $serial
-    <video><model type='none'/></video>
-    <hostdev mode='subsystem' type='pci' managed='no'>
-      <source>
-        <address domain='0x$domain' bus='0x$bus' slot='0x$slot' function='0x$function'/>
-      </source>
-    </hostdev>
+    <video><model type='none'/></video>$hostdev
   </devices>
 </domain>
 EOF
@@ -189,6 +215,13 @@ node_name() {
     printf 'pci_%s\n' "$(basename "$1" | tr ':.' '__')"
 }
 
+resume_domain() {
+    if [ -n "$topology_probe" ]; then
+        read -r resume_uptime _ < /proc/uptime
+    fi
+    virsh resume "$guest_domain"
+}
+
 run_domain() {
     # Keep the definition until we can verify the exit reason. A failed
     # domstate query on a transient domain could also mean a libvirt error.
@@ -196,9 +229,12 @@ run_domain() {
     status=0
     if virsh start "$guest_domain" --paused &&
         python3 "$profile" domain "$guest_domain" "$inner_vcpus" &&
-        virsh resume "$guest_domain"; then
+        resume_domain; then
         if [ "$scenario" = cuda ]; then
             echo 'VFIO_NESTED_CUDA_STARTED'
+        fi
+        if [ -n "$topology_probe" ]; then
+            set -- "$@" --observe-init-since "$resume_uptime"
         fi
         python3 /root/wait_for_domain.py "$guest_domain" "$@" || status=$?
     else
@@ -216,6 +252,20 @@ run_domain() {
 }
 
 export LIBVIRT_DEFAULT_URI=qemu:///system
+if [ -n "$topology_probe" ]; then
+    write_domain "" pci
+    pci_status=0
+    run_domain "$positive_logs" --pci-cycle 1 || pci_status=$?
+    tail -c 32768 "$positive_logs" || true
+    if [ "$pci_status" -eq 0 ]; then
+        grep -Fq 'VFIO_TEST_CARD_GUEST_INIT_STARTED' "$positive_logs" &&
+            grep -Fq 'VFIO_TEST_CARD_GUEST_POWEROFF_REQUESTED' "$positive_logs" &&
+            ! grep -Fq 'VFIO_TEST_CARD_GUEST_FOUND' "$positive_logs" || pci_status=1
+    fi
+    printf 'OUTER_TOPOLOGY_RESULT case=%s status=%s\n' "$topology_probe" "$pci_status"
+    exit "$pci_status"
+fi
+
 node=$(node_name "$isolated")
 virsh nodedev-dumpxml "$node" > "$scratch/node.xml"
 grep -F "<vendor id='0x$vendor'" "$scratch/node.xml"

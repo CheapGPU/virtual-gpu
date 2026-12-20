@@ -34,10 +34,12 @@ def guest_phase(console, detect_boot_failure):
     return "early_console" if log else "console_unavailable"
 
 
-def wait_for_domain(domain, console, deadline, exit_timeout, *, cycle=None, detect_boot_failure=None):
+def wait_for_domain(domain, console, deadline, exit_timeout, *, cycle=None, detect_boot_failure=None,
+                    observe_init_since=None):
     started = uptime()
     phase = "console_unavailable"
     poweroff = None
+    init_observed = None
     state = "timed out"
     try:
         while (remaining := deadline - uptime()) > 0:
@@ -50,6 +52,10 @@ def wait_for_domain(domain, console, deadline, exit_timeout, *, cycle=None, dete
                 break
             if poweroff is None:
                 phase = guest_phase(console, detect_boot_failure)
+                if observe_init_since is not None and init_observed is None and phase in {
+                    "init_started", "pci_device_found", "poweroff_requested",
+                }:
+                    init_observed = observed - observe_init_since
                 if phase in {"boot mount failed", "required filesystem failed", "systemd manager startup failed"}:
                     state = phase
                     break
@@ -84,6 +90,9 @@ def wait_for_domain(domain, console, deadline, exit_timeout, *, cycle=None, dete
     else:
         print(f"VFIO_NESTED_CUDA_WAIT outcome={outcome} {timing}")
         print(f"VFIO_NESTED_CUDA_STATE={state}")
+    if observe_init_since is not None:
+        seconds = "not_observed" if init_observed is None else f"{init_observed:.2f}"
+        print(f"OUTER_TOPOLOGY_INIT elapsed_seconds={seconds} last_phase={phase} outcome={outcome}")
     return outcome == "shutdown"
 
 
@@ -97,7 +106,10 @@ def main():
     scenario = parser.add_mutually_exclusive_group(required=True)
     scenario.add_argument("--pci-cycle", type=int, choices=(1, 2))
     scenario.add_argument("--cuda-timeout", type=int)
+    parser.add_argument("--observe-init-since", type=float)
     args = parser.parse_args()
+    if args.observe_init_since is not None and args.pci_cycle is None:
+        parser.error("--observe-init-since requires a PCI cycle")
     # Leave one exit window for VFIO reattachment and outer poweroff. The
     # runner enforces the original hard limit independently of guest clocks.
     deadline = int(os.environ["VIRTUAL_GPU_OUTER_TIMEOUT"]) - QEMU_EXIT_TIMEOUT_SECONDS
@@ -110,7 +122,8 @@ def main():
         detector = detect_boot_failure
         deadline = min(deadline, uptime() + args.cuda_timeout)
     return wait_for_domain(args.domain, args.console, deadline, QEMU_EXIT_TIMEOUT_SECONDS,
-                           cycle=args.pci_cycle, detect_boot_failure=detector)
+                           cycle=args.pci_cycle, detect_boot_failure=detector,
+                           observe_init_since=args.observe_init_since)
 
 
 if __name__ == "__main__":

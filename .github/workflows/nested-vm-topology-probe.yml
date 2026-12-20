@@ -1,0 +1,53 @@
+name: Nested KVM outer IOMMU and irqchip probe
+
+on:
+  push:
+    branches: [test/compare-nested-vm-topology-380]
+
+permissions:
+  contents: read
+
+jobs:
+  topology:
+    name: Compare three GPU-free boots on one GitHub runner
+    runs-on: ubuntu-26.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare QEMU and KVM
+        run: sh .github/setup-qemu-runner.sh
+      - name: Set up VM console redaction
+        id: redaction
+        uses: CheapGPU/github-actions/actions/setup-diagnostic-redaction@1c7bec7c4f421e613974674addf868661caf665f
+      - name: Boot A (IOMMU + split), B (split), and C (full irqchip)
+        shell: bash
+        env:
+          VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.redaction.outputs.script }}
+        run: |
+          status=0
+          for variant in A B C; do
+            printf '\n=== Outer topology %s ===\n' "$variant"
+            VIRTUAL_GPU_OUTER_TOPOLOGY_PROBE="$variant" scripts/smoke-test.sh \
+              --profile vfio-passthrough --model gb102 --driver-branch 580 \
+              2>&1 | tee "$RUNNER_TEMP/topology-$variant.log" || status=1
+          done
+          marker='OUTER_TOPOLOGY( case=[ABC] irqchip=(split|on) iommu=[01]|_INPUTS kernel=[a-f0-9]{64} initramfs=[a-f0-9]{64}|_INIT elapsed_seconds=([0-9]+\.[0-9]{2}|not_observed) last_phase=[a-z_]+ outcome=[a-z_]+|_RESULT case=[ABC] status=[0-9]+)'
+          {
+            printf '### GPU-free nested boots\n\n```text\n'
+            for variant in A B C; do
+              sed -nE "s/^.*($marker)\r*$/\\1/p" \
+                "$RUNNER_TEMP/topology-$variant.log"
+            done
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # Treat the comparison as invalid if any boot inputs differ or are missing.
+          inputs=$(sed -nE 's/^.*(OUTER_TOPOLOGY_INPUTS kernel=[a-f0-9]{64} initramfs=[a-f0-9]{64})\r*$/\1/p' \
+            "$RUNNER_TEMP"/topology-[ABC].log)
+          if [[ $(printf '%s\n' "$inputs" | wc -l) != 3 || $(sort -u <<< "$inputs" | wc -l) != 1 ]]; then
+            printf '%s\n' 'Couldn't verify identical kernel and initramfs for all three boots.' >&2
+            status=1
+          fi
+          exit "$status"
