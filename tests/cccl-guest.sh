@@ -50,11 +50,13 @@ run_suite() {
     lit_status=0
     verification_status=0
     report=$(mktemp -d)
-    # On GB202 the vendor's scan-by-key workload can hang after a launch
-    # failure. Give CTest and lit the same per-case bound as the reproducer.
+    # Four released CCCL CTest cases took 127-220 seconds on a physical
+    # RTX 5090 (#399). A 120-second bound rejects those known physical passes;
+    # retain a finite bound for workloads that hang after a launch failure.
     ctest --test-dir "$build" --no-tests=error \
-        --tests-from-file "$root/ctest-tests.txt" --timeout 120 -j 1 \
+        --tests-from-file "$root/ctest-tests.txt" --timeout 300 -j 1 \
         --output-on-failure --output-junit "$report/ctest.xml" || ctest_status=$?
+    # The physical libcu++ replay did not need the longer CTest bound.
     lit --verbose -Dtest_executable_mode=replay --filter "$(cat "$root/lit-filter")" \
         --timeout 120 -j 1 --output "$report/lit.json" \
         "$root/source/libcudacxx/test/libcudacxx" || lit_status=$?
