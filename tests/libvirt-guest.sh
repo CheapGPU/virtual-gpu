@@ -16,6 +16,7 @@ devices=/sys/bus/pci/devices
 inner_vcpus=$VIRTUAL_GPU_INNER_VCPUS
 cpu_mode=$VIRTUAL_GPU_LIBVIRT_CPU_MODE
 profile=/root/vm_cpu_profiles.py
+pci_interrupt_mode=${VIRTUAL_GPU_PCI_INTERRUPT_MODE:-default}
 
 python3 "$profile" cpu outer nested "$inner_vcpus"
 
@@ -81,6 +82,11 @@ cat > "$scratch/initramfs/init" <<EOF
 echo VFIO_TEST_CARD_GUEST_INIT_STARTED
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sysfs /sys
+if /bin/busybox grep -qw x2apic /proc/cpuinfo; then
+    echo VFIO_TEST_CARD_GUEST_X2APIC_FLAG=present
+else
+    echo VFIO_TEST_CARD_GUEST_X2APIC_FLAG=absent
+fi
 
 memory=\$((0x200))
 prefetchable_64bit=\$((memory | 0x2000 | 0x100000))
@@ -148,12 +154,17 @@ write_domain() {
     </serial>"
     else
         memory=384
+        # Probe the inner PCI kernel's APIC mode without changing the outer IOMMU.
+        pci_interrupt_option=
+        if [ "$pci_interrupt_mode" = nox2apic ]; then
+            pci_interrupt_option=" nox2apic"
+        fi
         # Each emulated UART write can exit nested KVM. Keep early boot
         # notices (including "Linux version") and warnings, omit info chatter.
         boot="
     <kernel>$scratch/vmlinuz</kernel>
     <initrd>$scratch/initrd</initrd>
-    <cmdline>console=ttyS0 earlycon=uart8250,io,0x3f8 loglevel=6 panic=1</cmdline>"
+    <cmdline>console=ttyS0 earlycon=uart8250,io,0x3f8 loglevel=6 panic=1$pci_interrupt_option</cmdline>"
         storage=
         serial="<serial type='file'><source path='$positive_logs'/><target port='0'/></serial>"
     fi
@@ -223,6 +234,7 @@ grep -F "<product id='0x$device'" "$scratch/node.xml"
 grep -F '<iommuGroup number=' "$scratch/node.xml"
 original_driver=$(readlink "$isolated/driver" || true)
 write_domain "$isolated" pci
+printf 'VFIO_TEST_CARD_INTERRUPT_MODE=%s\n' "$pci_interrupt_mode"
 
 for cycle in 1 2; do
     rm -f "$positive_logs"
@@ -236,6 +248,7 @@ for cycle in 1 2; do
         tail -c 32768 "$positive_logs" >&2 || true
         pci_status=1
     fi
+    grep -F 'VFIO_TEST_CARD_GUEST_X2APIC_FLAG=' "$positive_logs" || true
     virsh nodedev-reattach "$node"
     test "$(readlink "$isolated/driver" || true)" = "$original_driver"
     printf 'VFIO_TEST_CARD_RELEASED cycle=%s\n' "$cycle"

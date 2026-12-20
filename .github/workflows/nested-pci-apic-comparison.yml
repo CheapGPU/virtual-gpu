@@ -1,0 +1,43 @@
+name: Nested PCI interrupt controller comparison
+
+on:
+  push:
+    branches: [test/compare-inner-pci-apic-380]
+
+permissions:
+  contents: read
+
+jobs:
+  gb102:
+    name: Compare PCI x2APIC and xAPIC on the same GB102 R580 runner
+    runs-on: ubuntu-26.04
+    # Each acceptance keeps its own guest deadlines.
+    timeout-minutes: 115
+    env:
+      VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES: '50'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare QEMU and KVM
+        run: sh .github/setup-qemu-runner.sh
+      - name: Run GB102 R580 with the default PCI guest interrupt mode
+        id: baseline
+        uses: ./
+        env:
+          VIRTUAL_GPU_PCI_INTERRUPT_MODE: default
+        with:
+          profile: driver-and-vfio
+          model: gb102
+          driver-branch: '580'
+          mig: 'true'
+      - name: Run GB102 R580 with x2APIC disabled only in the PCI guest
+        if: ${{ !cancelled() && steps.baseline.outcome != 'skipped' }}
+        uses: ./
+        env:
+          VIRTUAL_GPU_PCI_INTERRUPT_MODE: nox2apic
+        with:
+          profile: driver-and-vfio
+          model: gb102
+          driver-branch: '580'
+          mig: 'true'

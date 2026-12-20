@@ -323,6 +323,9 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
     profile = profiles["select_profile"](profile_name, vcpus=4 if fabric else None)
     profiles["report_cpu"]("runner", profile_name, profile.vcpus)
     if not driver:
+        pci_interrupt_mode = os.environ.get("VIRTUAL_GPU_PCI_INTERRUPT_MODE", "default")
+        if pci_interrupt_mode not in {"default", "nox2apic"}:
+            raise ValueError("VIRTUAL_GPU_PCI_INTERRUPT_MODE must be default or nox2apic")
         shutdown = load_vm_tool(work, VM_CONSOLE_REF, "capture-vm-console/qemu_shutdown.py", QEMU_SHUTDOWN_SHA256)
         vm_scripts = (pathlib.Path(profiles["__file__"]), shutdown, "wait_for_domain.py")
         kvm_env = (
@@ -330,6 +333,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
             f"VIRTUAL_GPU_LIBVIRT_CPU_MODE={profiles['LIBVIRT_CPU_MODE']}",
             f"VIRTUAL_GPU_PCI_TIMEOUT={PCI_TIMEOUT_MINUTES * 60}",
             f"VIRTUAL_GPU_OUTER_TIMEOUT={timeout_seconds}",
+            f"VIRTUAL_GPU_PCI_INTERRUPT_MODE={pci_interrupt_mode}",
         )
     if fabric is not None:
         extra_files = (*driver_and_cuda, "nccl-packages.sh", "nvidia-nccl-guest.py", "install-nvlsm-guest.sh")
