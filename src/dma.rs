@@ -10,7 +10,7 @@ use rustix::fs::{fcntl_getfl, OFlags};
 use rustix::io::Errno;
 use vfio_user::{DmaMapFlags, DmaUnmapFlags};
 
-use crate::atomic_memory::SystemAtomic;
+use crate::atomic_memory::AtomicOperation;
 
 #[derive(Clone)]
 struct Mapping {
@@ -233,7 +233,11 @@ impl DmaMappings {
         self.write_all(address, &updated.to_le_bytes())
     }
 
-    pub(crate) fn system_atomic(&self, address: u64, operation: SystemAtomic) -> io::Result<u64> {
+    pub(crate) fn system_atomic(
+        &self,
+        address: u64,
+        operation: AtomicOperation,
+    ) -> io::Result<u64> {
         let (file, offset) = self.backing(
             address,
             operation.width(),

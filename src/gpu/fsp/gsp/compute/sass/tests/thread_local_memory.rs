@@ -12,10 +12,11 @@ fn local_spills_use_each_threads_qmd_allocation() {
     let dma = DmaMappings::default();
     let memory = Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
     let program = 0x3000;
-    let instructions: [(u64, u64); 9] = [
+    let instructions: [(u64, u64); 10] = [
         (0x0000_1802_0100_7387, 0x0003_e800_0010_0a00), // STL.64 [R1+0x18], R2
         (0x0000_0004_ff00_7387, 0x0010_0400),           // STL.U16 [RZ], R4
         (0x0000_1800_011a_7983, 0x0005_6200_0010_0a00), // LDL.64 R26, [R1+0x18]
+        (0xffff_d800_ff1c_7983, 0x0010_0a00),           // LDL.64 R28, [RZ-0x28]
         (0x0000_0000_ff06_7983, 0x0010_0600),           // LDL.S16 R6, [RZ]
         (0x0000_0000_08ff_73aa, 0x0000_0300),           // QSPC.E.L P0, RZ, [R8]
         (0x0000_003f_080c_0980, 0x0c10_1b00),           // @P0 LD.E.64 R12, desc[URZ][R8.64]
@@ -54,9 +55,12 @@ fn local_spills_use_each_threads_qmd_allocation() {
         set_pair(&mut lane.registers, 8, window + u64::from(stack) + 0x18).unwrap();
         set_pair(&mut lane.registers, 10, window + 8).unwrap();
     }
-    assert!(grid.step(&memory, &mut 18).unwrap());
+    assert!(grid
+        .step(&memory, &mut (instructions.len() * values.len()))
+        .unwrap());
     for (lane, (low, high, signed)) in grid.ctas[0].lanes.iter().zip(values) {
         assert_eq!(lane.registers[26..28], [low, high]);
+        assert_eq!(lane.registers[28..30], [low, high]);
         assert_eq!(lane.registers[6], signed as i16 as i32 as u32);
         assert_eq!(lane.registers[12..14], [low, high]);
         assert_eq!(lane.registers[14..16], [low, high]);

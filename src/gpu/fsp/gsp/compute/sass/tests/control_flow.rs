@@ -37,6 +37,35 @@ pub(super) fn execute(code: &[(u64, u64)], threads: u32, setup: impl FnOnce(&mut
 }
 
 #[test]
+fn instruction_execution_continues_after_the_external_cache_fills() {
+    let mut code = vec![(0x7918, 0); ENTRY_CACHE_INSTRUCTIONS + EXTERNAL_CACHE_INSTRUCTIONS];
+    code.push((0x0000_0022_0008_7802, 0x0f00)); // MOV R8, 0x22.
+    code.push(EXIT);
+
+    let grid = execute(&code, 1, |_| {});
+    assert_eq!(grid.ctas[0].lanes[0].registers[8], 0x22);
+}
+
+#[test]
+fn wide_unsigned_comparison_sign_extends_its_immediate() {
+    let code = [
+        (0xffff_fffb_0400_780c, 0x000f_e400_03f1_5070), // ISETP.NE.U64.AND P0, PT, R4, -5, PT.
+        EXIT,
+    ];
+    let grid = execute(&code, 2, |grid| {
+        set_pair(&mut grid.ctas[0].lanes[0].registers, 4, -5i64 as u64).unwrap();
+        set_pair(
+            &mut grid.ctas[0].lanes[1].registers,
+            4,
+            u64::from(-5i32 as u32),
+        )
+        .unwrap();
+    });
+    assert!(!grid.ctas[0].lanes[0].predicates[0]);
+    assert!(grid.ctas[0].lanes[1].predicates[0]);
+}
+
+#[test]
 fn memory_fences_order_prior_stores_at_their_scope() {
     for (fence, visible_to_other_workers) in [
         (0x000f_ec00_0000_8000, 0),  // MEMBAR.ALL.CTA from CCCL.
@@ -94,10 +123,14 @@ fn check_fence_store_order(fence: u64, visible_to_other_workers: u32) {
 }
 
 #[test]
-fn uniform_all_vote_reduces_each_warps_participating_predicates() {
+fn uniform_votes_use_each_warps_participating_predicates() {
     let code = [
         (0x0000_0000_00ff_7886, 0x000f_e200_0000_0000), // VOTEU.ALL UP0, P0 from CCCL.
         (0x0000_0000_00ff_1886, 0x000f_e200_0404_0000), // @P1 VOTEU.ALL UP2, !P0.
+        (0x0000_0000_0005_1886, 0x000f_e200_000e_0100), // @P1 VOTEU.ANY UR5, UPT, P0.
+        (0x0000_0005_000f_7d00, 0x000e_6800_080e_0000), // FLO.U32 R15, UR5.
+        (0x0000_0005_0005_7d09, 0x000e_a800_0800_0000), // POPC R5, UR5.
+        (0x0000_0000_00ff_7806, 0x0406_0100),           // VOTE.ANY P3, !P0.
         EXIT,
     ];
     let grid = execute(&code, 64, |grid| {
@@ -110,7 +143,27 @@ fn uniform_all_vote_reduces_each_warps_participating_predicates() {
     for (thread, lane) in grid.ctas[0].lanes.iter().enumerate() {
         assert_eq!(lane.uniform_predicates[0], thread >= 32);
         assert_eq!(lane.uniform_predicates[2], thread != 33);
+        let voted = thread == 33;
+        assert_eq!(lane.uniform[5], if voted { 2 } else { 0 });
+        assert_eq!(lane.registers[15], if voted { 1 } else { u32::MAX });
+        assert_eq!(lane.registers[5], u32::from(voted));
+        assert_eq!(lane.predicates[3], thread < 32);
     }
+}
+
+#[test]
+fn effective_pc_supplies_an_absolute_return_address() {
+    let code = [
+        (0x0000_0000_1014_794e, 0x000f_ce00_0000_0000), // LEPC R20, +0x20.
+        (0x0000_0000_0200_7343, 0x00ff_ea00_03c0_0000), // CALL.ABS.NOINC R2.
+        (0x0000_0022_0008_7802, 0xf00),                 // MOV R8, 0x22.
+        EXIT,
+        (0x0000_0000_1400_7950, 0x03e0_0000), // RET.ABS.NODEC R20.
+    ];
+    let grid = execute(&code, 1, |grid| {
+        grid.ctas[0].lanes[0].registers[2] = 0x3040;
+    });
+    assert_eq!(grid.ctas[0].lanes[0].registers[8], 0x22);
 }
 
 #[test]
