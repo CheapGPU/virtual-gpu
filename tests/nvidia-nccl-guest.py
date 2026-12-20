@@ -1,6 +1,7 @@
 """Verify the stock NCCL AllReduce results in one fabric guest."""
 
 import ctypes as c
+import faulthandler
 import sys
 from contextlib import ExitStack
 from time import monotonic
@@ -46,6 +47,7 @@ def main(model, gpu_count, rank_count):
     def destroy_comm(rank, context, comm):
         print(f"NCCL_DESTROY_RANK_{rank}_START")
         driver("cuCtxSetCurrent", context)
+        print(f"NCCL_DESTROY_RANK_{rank}_CONTEXT_READY")
         collective("ncclCommDestroy", comm)
         print(f"NCCL_DESTROY_RANK_{rank}_READY")
 
@@ -139,4 +141,6 @@ def main(model, gpu_count, rank_count):
 
 
 if __name__ == "__main__":
+    # Record the Python call site in the guest console without native addresses.
+    faulthandler.enable(c_stack=False)
     main(sys.argv[1], int(sys.argv[2]), int(sys.argv[3]))
