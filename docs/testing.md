@@ -81,8 +81,9 @@ without pushing.
 
 ### Check QEMU acceptance coverage
 
-The stock-driver acceptance jobs require the following line coverage on both
-R580 and R620.
+CI requires the following QEMU acceptance line coverage on both R580 and R620.
+The GB202 report combines profiles from the direct-driver and nested VFIO jobs
+using the same instrumented executable.
 
 | Model | Measured source | Minimum |
 | --- | --- | ---: |
@@ -271,11 +272,11 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu --profile vfio-passthrough 
 ```
 
 Use `--profile driver-and-vfio` with a standalone GPU to run the direct
-stock-driver and nested VFIO/CUDA tests in parallel on the same runner. The
-GitHub Action accepts the same profile. Each test has its own guest disks,
-sockets, and serial log. CI verifies both profiles for each applicable driver
-branch. The RTX 5090 run summary also reports combined code coverage and
-per-guest timing for boot, driver setup, and CUDA checks.
+stock-driver and nested VFIO/CUDA tests in parallel on one runner. The GitHub
+Action also accepts the combined profile. Repository CI runs the direct and
+nested tests on separate runners and requires both results for the same revision
+and driver branch. Each test uses its own guest disks, sockets, and serial log.
+The RTX 5090 run summary includes guest timings for boot, driver setup, and CUDA.
 
 Both PCI cycles share a 12-minute deadline measured from the outer VM's boot.
 The PCI fixture uses `loglevel=6` to limit serial I/O during nested startup.

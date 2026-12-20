@@ -5,7 +5,7 @@ inputs:
     description: Artifact ID returned by the build job's upload step.
     required: true
   executable-sha256:
-    description: SHA-256 of the uninstrumented executable before artifact packaging.
+    description: SHA-256 of the selected executable.
     required: true
 runs:
   using: composite

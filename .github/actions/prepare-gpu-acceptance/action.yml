@@ -1,0 +1,35 @@
+name: Prepare a GPU acceptance runner
+description: Install QEMU, restore the selected executable, and configure diagnostic logs.
+inputs:
+  executable-artifact-id:
+    description: Artifact ID for the executable selected for this scenario.
+    required: true
+  executable-sha256:
+    description: SHA-256 of the selected executable.
+    required: true
+  nested-console:
+    description: Capture the serial console of the nested VFIO guest.
+    default: 'false'
+outputs:
+  redactor:
+    description: Path to the shared diagnostic redactor.
+    value: ${{ steps.redaction.outputs.script }}
+runs:
+  using: composite
+  steps:
+    - name: Install QEMU dependencies and enable KVM
+      shell: sh
+      run: sh .github/setup-qemu-runner.sh
+    - name: Restore the verified Virtual GPU executable
+      uses: ./.github/actions/restore-virtual-gpu
+      with:
+        executable-artifact-id: ${{ inputs.executable-artifact-id }}
+        executable-sha256: ${{ inputs.executable-sha256 }}
+    - name: Set up VM console redaction
+      id: redaction
+      uses: CheapGPU/github-actions/actions/setup-diagnostic-redaction@1c7bec7c4f421e613974674addf868661caf665f
+    - name: Capture the nested VM console
+      if: inputs.nested-console == 'true'
+      uses: CheapGPU/github-actions/actions/capture-vm-console@fb54340ca4f964e3d7c196a658e195272ccb97d6
+      with:
+        redactor: ${{ steps.redaction.outputs.script }}
