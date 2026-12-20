@@ -44,6 +44,10 @@ BOOT_FAILURE_DETECTOR_SHA256 = "44678a6b9643accae74c677bcaa0863e9afdd91bf9209a25
 # Both PCI cycles share the existing standalone PCI scenario budget. Counting
 # 90 polls cut off the first kernel boot after 109–254 seconds in #380.
 PCI_TIMEOUT_MINUTES = 12
+GENERATOR_TRACE = re.compile(
+    r"/system-(?:environment-)?generators/|\((?:sd-gens|generators|environment-generators)\)"
+    r"|sandboxing environment for executing generators|Failed to start up manager|Freezing execution"
+)
 # The outer VM installs libvirt and checks the PCI fixtures before booting CUDA.
 NESTED_CUDA_SETUP_SECONDS = 300
 FABRIC_COMPATIBILITY_SHARD_SIZE = 2
@@ -396,13 +400,21 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
     elif not driver:
         qemu += ["-device", "amd-iommu,intremap=on,dma-remap=on"]
     if nested_cuda:
+        inner_image = image
+        if os.environ.get("VIRTUAL_GPU_TRACE_SYSTEMD_GENERATORS") == "1":
+            inner_image = work / "systemd-debug.qcow2"
+            subprocess.run(
+                ["bash", ROOT / "tests/prepare-systemd-generator-image.sh", image, inner_image],
+                check=True, stdout=output, stderr=output,
+            )
+            print("Using an inner Ubuntu image with generator debug logging.", file=output, flush=True)
         qemu += [
             # Write the inner console outside the outer VM as it runs, so a
             # host deadline cannot discard the already transmitted bytes (#286).
             "-serial", f"file:{inner_console}",
             # Keep assigned VGA-class GPUs out of the supplier firmware's VGA role.
             "-device", "VGA",
-            "-drive", f"if=none,id=inner-base,format=raw,readonly=on,file={image}",
+            "-drive", f"if=none,id=inner-base,format=raw,readonly=on,file={inner_image}",
             "-device", "virtio-blk-pci,drive=inner-base,serial=inner-cuda-base",
         ]
 
@@ -988,6 +1000,18 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
                 report_mig_cuda_compatibility(cuda_console, args.model, args.profile, args.driver_branch)
             raise
         finally:
+            if (os.environ.get("VIRTUAL_GPU_TRACE_SYSTEMD_GENERATORS") == "1"
+                    and inner_console and inner_console.is_file()):
+                print("=== Nested systemd generators ===", file=output)
+                with inner_console.open(errors="replace") as log:
+                    for line in log:
+                        if "Queued start job for default target" in line:
+                            print(line, end="", file=output)
+                            break
+                        if GENERATOR_TRACE.search(line):
+                            print(line, end="", file=output)
+                if output is not None:
+                    output.flush()
             if args.model == "gb202" and not (args.upstream_cuda_test or args.cuda_compatibility_suite):
                 report_gb202_timing(console, args.profile, time.monotonic() - start)
         if args.model == "cx7-bridge":
@@ -1112,6 +1136,11 @@ def main():
     parser.add_argument("--device", type=lambda x: pci_hex(x, 4))
     parser.add_argument("--class-code", type=lambda x: pci_hex(x, 6))
     args = parser.parse_args()
+    if os.environ.get("VIRTUAL_GPU_TRACE_SYSTEMD_GENERATORS") == "1" and (
+        (args.profile, args.model, args.driver_branch) != ("driver-and-vfio", "gb102", "580")
+        or os.environ.get("VIRTUAL_GPU_ACCEPTANCE_RESULT")
+    ):
+        parser.error("the generator trace requires GB102/R580 driver-and-vfio without acceptance reporting")
     driver = args.profile == "driver"
     if args.profile == "driver-and-vfio" and args.model not in NESTED_CUDA_PCI_IDS:
         parser.error("the driver-and-vfio profile requires a standalone CUDA GPU model")
