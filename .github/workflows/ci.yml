@@ -321,11 +321,20 @@ jobs:
         with:
           executable-artifact-id: ${{ needs.build-virtual-gpu.outputs.coverage-artifact-id }}
           executable-sha256: ${{ needs.build-virtual-gpu.outputs.coverage-sha256 }}
-      - name: Download QEMU acceptance profiles
+      # A single downloaded artifact can extract directly into the target path.
+      # Give each profile its own explicit directory for the coverage merge.
+      - name: Download direct-driver coverage profiles
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: qemu-profiles-${{ matrix.target.model }}-${{ matrix.driver_branch }}-*
-          path: build/qemu-profiles
+          name: qemu-profiles-${{ matrix.target.model }}-${{ matrix.driver_branch }}-driver
+          path: build/qemu-profiles/qemu-profiles-${{ matrix.target.model }}-${{ matrix.driver_branch }}-driver
+          digest-mismatch: error
+      - name: Download nested VFIO coverage profiles
+        if: matrix.target.nested_cuda
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: qemu-profiles-${{ matrix.target.model }}-${{ matrix.driver_branch }}-vfio-passthrough
+          path: build/qemu-profiles/qemu-profiles-${{ matrix.target.model }}-${{ matrix.driver_branch }}-vfio-passthrough
           digest-mismatch: error
       - name: Install the matching LLVM coverage tools
         env:
