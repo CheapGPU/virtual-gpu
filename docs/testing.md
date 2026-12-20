@@ -15,13 +15,13 @@ scripts/build.sh
 scripts/smoke-test.sh --gpu-binary build/virtual-gpu
 ```
 
-The `vfio-passthrough` and `driver-and-vfio` profiles require nested KVM.
-The outer VM must have VMX or SVM and access to its own `/dev/kvm`.
+The `vfio-passthrough` and `driver-and-vfio` profiles boot the outer VM with KVM.
+Libvirt runs the inner VFIO guest with QEMU's software accelerator (TCG).
 
 Set `--model` to a value from the [support matrix](../README.md#support-matrix)
 to select a different device. Run `make test` for the Rust unit tests.
 
-The runner reads the vCPU counts and CPU feature settings for both VM layers from the pinned
+The runner reads the VM vCPU counts and the KVM CPU model from the pinned
 [shared VM CPU profiles](https://github.com/CheapGPU/github-actions/tree/main/actions/vm-cpu-profiles).
 Direct tests use the `direct` profile. Multi-device fabric explicitly requests
 four vCPUs and uses the CPU feature settings required by the Fabric fixture.

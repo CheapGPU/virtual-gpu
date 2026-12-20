@@ -42,10 +42,10 @@ and B300 tests.
 
 ## Nested VFIO passthrough
 
-The `vfio-passthrough` profile uses Linux VFIO and libvirt in an outer VM to
-assign a device to an inner VM. It checks PCI identity and IRQ assignment in
-the inner guest, release and reattachment, and rejection of a shared IOMMU
-group. For standalone GPUs it also checks NVIDIA driver enumeration, CUDA
+The `vfio-passthrough` profile uses Linux VFIO and libvirt in an outer KVM VM to
+assign a device to an inner QEMU TCG VM. It checks PCI identity and IRQ
+assignment in the inner guest, release and reattachment, and rejection of a
+shared IOMMU group. For standalone GPUs it also checks NVIDIA driver enumeration, CUDA
 vector addition, and two device-to-device copies inside the inner VM, then
 verifies that the outer VM can reattach the device.
 

@@ -14,25 +14,9 @@ guest_domain=virtual-gpu-inner
 cuda_console=/var/log/libvirt/qemu/$guest_domain-serial0.log
 devices=/sys/bus/pci/devices
 inner_vcpus=$VIRTUAL_GPU_INNER_VCPUS
-cpu_mode=$VIRTUAL_GPU_LIBVIRT_CPU_MODE
 profile=/root/vm_cpu_profiles.py
 
 python3 "$profile" cpu outer nested "$inner_vcpus"
-
-if [ ! -c /dev/kvm ]; then
-    if grep -qw vmx /proc/cpuinfo; then
-        modprobe kvm_intel
-    elif grep -qw svm /proc/cpuinfo; then
-        modprobe kvm_amd
-    else
-        echo 'Nested VFIO requires KVM. The outer VM exposes neither VMX nor SVM.' >&2
-        exit 1
-    fi
-fi
-if [ ! -c /dev/kvm ]; then
-    echo 'Nested VFIO requires /dev/kvm inside the outer VM.' >&2
-    exit 1
-fi
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get -qq update
@@ -128,6 +112,8 @@ write_domain() {
     if [ "$scenario" = cuda ]; then
         # The 1-GiB KHO guest intermittently refused a contiguous GSP allocation (#274).
         memory=2048
+        # The Ubuntu 26.04 CUDA samples need x86-64-v3 features from TCG.
+        cpu="<cpu mode='maximum'/>"
         boot="<boot dev='hd'/>"
         storage="
     <disk type='file' device='disk'>
@@ -148,8 +134,8 @@ write_domain() {
     </serial>"
     else
         memory=384
-        # Each emulated UART write can exit nested KVM. Keep early boot
-        # notices (including "Linux version") and warnings, omit info chatter.
+        cpu=
+        # Keep early boot notices and warnings so timeouts can identify the last phase.
         boot="
     <kernel>$scratch/vmlinuz</kernel>
     <initrd>$scratch/initrd</initrd>
@@ -157,13 +143,14 @@ write_domain() {
         storage=
         serial="<serial type='file'><source path='$positive_logs'/><target port='0'/></serial>"
     fi
+    # Libvirt's qemu domain uses TCG inside the KVM host. Hosted nested KVM
+    # stalled in PCI or Ubuntu startup on this VFIO topology (#380).
     cat > "$scratch/domain.xml" <<EOF
-<domain type='kvm'>
+<domain type='qemu'>
   <name>$guest_domain</name>
   <memory unit='MiB'>$memory</memory>
   <vcpu>$inner_vcpus</vcpu>
-  <!-- The Ubuntu 26.04 CUDA samples require x86-64-v3 CPU features. -->
-  <cpu mode='$cpu_mode'/>
+  $cpu
   <os>
     <type arch='x86_64' machine='q35'>hvm</type>
     $boot
@@ -194,9 +181,7 @@ run_domain() {
     # domstate query on a transient domain could also mean a libvirt error.
     virsh define "$scratch/domain.xml" || return 1
     status=0
-    if virsh start "$guest_domain" --paused &&
-        python3 "$profile" domain "$guest_domain" "$inner_vcpus" &&
-        virsh resume "$guest_domain"; then
+    if virsh start "$guest_domain"; then
         if [ "$scenario" = cuda ]; then
             echo 'VFIO_NESTED_CUDA_STARTED'
         fi

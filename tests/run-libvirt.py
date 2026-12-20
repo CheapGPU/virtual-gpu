@@ -342,9 +342,8 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
     if not driver:
         shutdown = load_vm_tool(work, VM_CONSOLE_REF, "capture-vm-console/qemu_shutdown.py", QEMU_SHUTDOWN_SHA256)
         vm_scripts = (pathlib.Path(profiles["__file__"]), shutdown, "wait_for_domain.py")
-        kvm_env = (
+        vfio_env = (
             f"VIRTUAL_GPU_INNER_VCPUS={profile.inner_vcpus}",
-            f"VIRTUAL_GPU_LIBVIRT_CPU_MODE={profiles['LIBVIRT_CPU_MODE']}",
             f"VIRTUAL_GPU_PCI_TIMEOUT={PCI_TIMEOUT_MINUTES * 60}",
             f"VIRTUAL_GPU_OUTER_TIMEOUT={timeout_seconds}",
         )
@@ -383,10 +382,10 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
                      result_marker="GPU_NESTED_CUDA_RESULT", driver_branch=driver_branch)
         inner_timeout = timeout_seconds - NESTED_CUDA_SETUP_SECONDS
         prepare_disks(work, image, "libvirt-guest.sh", [*identity, model, str(inner_timeout)],
-                      (*vm_scripts, detector), seed_files=("inner-seed.iso",), guest_env=kvm_env)
+                      (*vm_scripts, detector), seed_files=("inner-seed.iso",), guest_env=vfio_env)
     else:
         prepare_disks(work, image, "libvirt-guest.sh", [*identity, model],
-                      vm_scripts, guest_env=kvm_env)
+                      vm_scripts, guest_env=vfio_env)
 
     # Each GPU in a fabric guest boots a separate GSP instance.
     memory = fabric.memory if fabric else "2048M"
