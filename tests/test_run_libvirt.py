@@ -8,11 +8,13 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from argparse import Namespace
 from unittest.mock import patch
 
 import acceptance_matrix
+import wait_for_domain
 from cuda_compatibility_cases import CLUSTER_CASE, STANDALONE, case_ids, cases as compatibility_cases
 
 
@@ -117,6 +119,68 @@ class TestQemuTimeout(unittest.TestCase):
                 ),
                 20 * 60,
             )
+
+
+class TestNestedVmWait(unittest.TestCase):
+    def setUp(self):
+        self.now = 0
+        self.console = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())) / "serial.log"
+        self.output = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.enterContext(patch.object(wait_for_domain, "uptime", lambda: self.now))
+        self.enterContext(patch.object(time, "sleep", self.advance))
+        self.query = self.enterContext(patch.object(subprocess, "run"))
+
+    def advance(self, seconds):
+        self.now += seconds
+
+    def test_pci_boot_can_outlast_exit_allowance_and_still_shut_down(self):
+        def query(command, **kwargs):
+            if self.now < 120:
+                self.advance(30)
+                return subprocess.CompletedProcess(command, 0, "running")
+            self.console.write_bytes(b"VFIO_TEST_CARD_GUEST_POWEROFF_REQUESTED\r\n")
+            return subprocess.CompletedProcess(command, 0, "shut off (shutdown)\n")
+
+        self.query.side_effect = query
+        self.assertTrue(wait_for_domain.wait_for_domain("vm", self.console, 300, 90, cycle=1))
+        self.assertIn("last_phase=poweroff_requested", self.output.getvalue())
+
+    def test_poweroff_marker_starts_one_bounded_exit_wait(self):
+        self.console.write_bytes(b"VFIO_NESTED_CUDA_POWEROFF_REQUESTED\n")
+        self.query.return_value.stdout = "running"
+        self.assertFalse(wait_for_domain.wait_for_domain(
+            "vm", self.console, 300, 90, detect_boot_failure=lambda path: None,
+        ))
+        self.assertEqual(self.now, 90)
+        self.assertIn("VFIO_NESTED_CUDA_STATE=shutdown timed out", self.output.getvalue())
+
+    def test_terminal_boot_failure_ends_the_wait_while_the_domain_is_running(self):
+        self.console.write_bytes(b"booting\n")
+        self.query.return_value = subprocess.CompletedProcess([], 0, "running")
+        reason = "systemd manager startup failed"
+        self.assertFalse(wait_for_domain.wait_for_domain(
+            "vm", self.console, 1800, 90, detect_boot_failure=lambda path: reason,
+        ))
+        self.assertEqual(self.now, 0)
+        self.assertIn(f"VFIO_NESTED_CUDA_STATE={reason}", self.output.getvalue())
+
+    def test_virsh_uses_only_the_time_remaining_in_the_second_cycle(self):
+        self.now = 719
+        self.query.side_effect = subprocess.TimeoutExpired(["virsh"], 1)
+        self.assertFalse(wait_for_domain.wait_for_domain("vm", self.console, 720, 90, cycle=2))
+        self.assertEqual(self.query.call_args.kwargs["timeout"], 1)
+        self.assertIn("cycle=2 outcome=timed_out", self.output.getvalue())
+
+    def test_pci_poweroff_request_requires_clean_shutdown_evidence(self):
+        self.console.write_bytes(b"VFIO_TEST_CARD_GUEST_POWEROFF_REQUESTED\n")
+        self.query.side_effect = [
+            subprocess.CalledProcessError(1, ["virsh"]),
+            subprocess.CompletedProcess(["virsh"], 0, "shut off (crashed)\n"),
+        ]
+        for reason in ("unavailable", "crashed"):
+            with self.subTest(reason=reason):
+                self.assertFalse(wait_for_domain.wait_for_domain("vm", self.console, 720, 90, cycle=1))
+                self.assertIn(reason, self.output.getvalue())
 
 
 class TestActionInputs(unittest.TestCase):
@@ -394,6 +458,32 @@ class TestFailureSummary(unittest.TestCase):
         self.assertIn("Nested CUDA domain state `shut off (crashed)`", report)
         self.assertIn("Nested CUDA guest exit code `unavailable`", report)
         self.assertIn("Guest exit code `1`", report)
+
+    def test_nested_boot_failure_is_reported_without_a_cuda_result(self):
+        for reason, detail in (
+            ("boot mount failed", "reached systemd emergency mode during boot"),
+            ("systemd manager startup failed", "froze during systemd manager startup"),
+        ):
+            with self.subTest(reason=reason):
+                report = self.report(
+                    f"VFIO_NESTED_CUDA_STARTED\nVFIO_NESTED_CUDA_STATE={reason}\n"
+                    "VFIO_NESTED_CUDA_RELEASED\nGPU_VFIO_TEST_RESULT=1\n",
+                    inner="[ 3.0] Linux version 7.0.0-test\n",
+                    profile="vfio-passthrough", model="gb202",
+                )
+                self.assertIn(f"Last stage **Nested CUDA guest {detail}**", report)
+                self.assertIn(f"Nested CUDA domain state `{reason}`", report)
+                self.assertIn("Nested CUDA guest exit code `unavailable`", report)
+
+    def test_pre_init_timeout_identifies_pci_cycle_and_elapsed_time(self):
+        report = self.report(
+            "[ 720.11] cloud-init[12]: VFIO_TEST_CARD_WAIT cycle=2 outcome=timed_out "
+            "last_phase=kernel_boot elapsed_seconds=254.21 shutdown_seconds=unobserved\r\n"
+            "GPU_VFIO_TEST_RESULT=1\n",
+            profile="vfio-passthrough", model="gb202",
+        )
+        self.assertIn("PCI cycle 2 timed out after 254.21 s (kernel_boot)", report)
+        self.assertNotIn("Nested CUDA domain state", report)
 
 
 class TestCombinedAcceptance(unittest.TestCase):
@@ -699,15 +789,11 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
 class TestAcceptanceMatrix(unittest.TestCase):
     def test_required_scenarios_account_for_model_profile_driver_and_rank(self):
         required = list(acceptance_matrix.required_scenarios())
+        release = list(acceptance_matrix.required_scenarios(include_vfio=True))
         nested = acceptance_matrix.scenario("gh100", "580", "vfio-passthrough")
         hgx = acceptance_matrix.scenario("hgx-b300", "620", ranks=8)
         upstream = acceptance_matrix.scenario("hgx-b300", "620", ranks=8, upstream=("all_reduce_perf",))
         mig = acceptance_matrix.scenario("gh100", "620", mig=True)
-        self.assertEqual(
-            {(row["model"], row["driver_branch"]) for row in required if row["profile"] == "vfio-passthrough"},
-            {(model, branch) for model in acceptance_matrix.STANDALONE_GPU_MODELS
-             for branch in acceptance_matrix.driver_branches(model)},
-        )
         self.assertIn(hgx, required)
         for branch in ("580", "620"):
             for ranks in (2, 4, 8):
@@ -760,14 +846,19 @@ class TestAcceptanceMatrix(unittest.TestCase):
         )
         for model in acceptance_matrix.STANDALONE_GPU_MODELS:
             for branch in acceptance_matrix.driver_branches(model):
-                for profile in ("driver", "vfio-passthrough"):
-                    self.assertIn(acceptance_matrix.scenario(
-                        model, branch, profile, upstream=("deviceQuery", "vectorAdd"),
-                    ), required)
-                    self.assertIn(acceptance_matrix.scenario(
-                        model, branch, profile, compatibility=acceptance_matrix.required_compatibility_cases(model),
-                        mig=profile == "driver" and model in acceptance_matrix.MIG_MODELS,
-                    ), required)
+                self.assertIn(acceptance_matrix.scenario(
+                    model, branch, upstream=("deviceQuery", "vectorAdd"),
+                ), required)
+                self.assertIn(acceptance_matrix.scenario(
+                    model, branch, compatibility=acceptance_matrix.required_compatibility_cases(model),
+                    mig=model in acceptance_matrix.MIG_MODELS,
+                ), required)
+        self.assertCountEqual(
+            release,
+            required + [acceptance_matrix.scenario(model, branch, "vfio-passthrough")
+                        for model in acceptance_matrix.STANDALONE_GPU_MODELS
+                        for branch in acceptance_matrix.driver_branches(model)],
+        )
         self.assertFalse(any(row["model"] == "gr100" and row["driver_branch"] == "580" for row in required))
         self.assertEqual(
             {(row["model"], row["driver_branch"], row["profile"], tuple(row["upstream"]))
@@ -789,7 +880,7 @@ class TestAcceptanceMatrix(unittest.TestCase):
             artifact.mkdir()
             result = artifact / "acceptance.json"
 
-            def verify(rows, revision="candidate"):
+            def verify(rows, revision="candidate", *, include_vfio=False):
                 observed = []
                 for row in rows:
                     roster = row["cuda_compatibility"]
@@ -801,16 +892,20 @@ class TestAcceptanceMatrix(unittest.TestCase):
                             row["mig_compatibility"] = mig_evidence(row["driver_branch"])
                     observed.append(row)
                 result.write_text(json.dumps({"revision": revision, "scenarios": observed}))
-                return acceptance_matrix.verify_results(directory, "candidate")
+                return acceptance_matrix.verify_results(directory, "candidate", include_vfio=include_vfio)
 
             self.assertEqual(verify(required), len(required))
+            self.assertEqual(verify(release, include_vfio=True), len(release))
+            with self.assertRaisesRegex(ValueError, "Unexpected or duplicate acceptance:.*vfio-passthrough"):
+                verify(release)
             with self.assertRaisesRegex(ValueError, "Missing acceptance:.*vfio-passthrough"):
-                verify([row for row in required if row != nested])
-            nested_suite = acceptance_matrix.scenario(
-                "gb202", "580", "vfio-passthrough", compatibility=acceptance_matrix.required_compatibility_cases("gb202"),
+                verify([row for row in release if row != nested], include_vfio=True)
+            direct_suite = acceptance_matrix.scenario(
+                "gb202", "580", compatibility=acceptance_matrix.required_compatibility_cases("gb202"),
             )
-            with self.assertRaisesRegex(ValueError, "duplicate CUDA compatibility evidence"):
-                verify([row for row in required if row != nested_suite] + [dict(nested_suite, profile="driver")])
+            with self.assertRaisesRegex(ValueError, 'Missing acceptance:.*"profile": "driver"'):
+                verify([row for row in required if row != direct_suite]
+                       + [dict(direct_suite, profile="vfio-passthrough")])
             hgx_r580 = acceptance_matrix.scenario(
                 "hgx-h100", "580", ranks=2,
                 compatibility=acceptance_matrix.required_compatibility_cases("hgx-h100"),

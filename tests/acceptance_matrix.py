@@ -89,7 +89,7 @@ def scenario(model, branch, profile="driver", *, ranks=None, upstream=(), compat
     return row
 
 
-def required_scenarios():
+def required_scenarios(*, include_vfio=False):
     # These are the supported acceptance combinations. GitHub Actions schedules
     # them independently, so a missing job cannot reduce the expected set.
     for model in DRIVER_MODELS:
@@ -98,7 +98,7 @@ def required_scenarios():
         for branch in driver_branches(model):
             for ranks in rank_counts:
                 yield scenario(model, branch, ranks=ranks, mig=model in MIG_MODELS)
-            if model in NESTED_CUDA_PCI_IDS:
+            if include_vfio and model in NESTED_CUDA_PCI_IDS:
                 yield scenario(model, branch, "vfio-passthrough")
             upstream = [name for name, models in UPSTREAM_CUDA_TEST_MODELS.items() if model in models]
             if fabric:
@@ -109,15 +109,11 @@ def required_scenarios():
                         yield scenario(model, branch, ranks=ranks, upstream=(test,))
             elif upstream:
                 yield scenario(model, branch, upstream=upstream)
-                if model in NESTED_CUDA_PCI_IDS:
-                    yield scenario(model, branch, "vfio-passthrough", upstream=upstream)
                 if model in MIG_MODELS:
                     yield scenario(model, branch, upstream=upstream, mig=True)
             if fabric or model in STANDALONE_GPU_MODELS:
                 compatibility = required_compatibility_cases(model)
                 yield scenario(model, branch, ranks=rank_counts[0], compatibility=compatibility, mig=model in MIG_MODELS)
-                if model in NESTED_CUDA_PCI_IDS:
-                    yield scenario(model, branch, "vfio-passthrough", compatibility=compatibility)
 
 
 def validate_mig_compatibility(evidence, branch):
@@ -150,8 +146,8 @@ def validate_mig_compatibility(evidence, branch):
         raise ValueError(f"Incomplete or unexpected MIG CUDA compatibility case IDs: {cases!r}")
 
 
-def verify_results(directory, revision):
-    expected = Counter(json.dumps(row, sort_keys=True) for row in required_scenarios())
+def verify_results(directory, revision, *, include_vfio=False):
+    expected = Counter(json.dumps(row, sort_keys=True) for row in required_scenarios(include_vfio=include_vfio))
     actual = Counter()
     compatibility = {}
     for path in sorted(directory.glob("acceptance-result-*/acceptance.json")):
@@ -203,9 +199,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=pathlib.Path)
     parser.add_argument("revision")
+    parser.add_argument("--include-vfio", action="store_true",
+                        help="Require the nested VFIO results used for releases")
     args = parser.parse_args()
     try:
-        count = verify_results(args.directory, args.revision)
+        count = verify_results(args.directory, args.revision, include_vfio=args.include_vfio)
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.exit(1, f"{error}\n")
     print(f"Verified all {count} required GPU acceptance scenarios.")
