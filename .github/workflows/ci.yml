@@ -4,6 +4,8 @@ on:
   pull_request:
   # Main requires the merge queue, which validates the commit before it lands.
   merge_group:
+    # Keep CI scoped to check requests if GitHub adds more merge group activities.
+    types: [checks_requested]
     branches: [main]
   workflow_dispatch:
     inputs:
@@ -25,7 +27,7 @@ jobs:
     name: Rust formatting and lint
     runs-on: ubuntu-26.04
     outputs:
-      docs-only: ${{ steps.scope.outputs.docs-only }}
+      docs-only: ${{ fromJSON(steps.scope.outputs.selection)['gpu-acceptance'] == false }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -34,45 +36,7 @@ jobs:
           persist-credentials: false
       - name: Determine GPU acceptance scope
         id: scope
-        env:
-          CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-        run: |
-          python3 - <<'PY'
-          import os
-          import subprocess
-
-          base = os.environ.get("CI_BASE_SHA", "")
-          head = os.environ["GITHUB_SHA"]
-          if os.environ["GITHUB_EVENT_NAME"] == "pull_request" and base:
-              # The first parent of GitHub's test merge is the base it actually used.
-              parent = subprocess.run(
-                  ["git", "rev-parse", "--verify", f"{head}^1"],
-                  capture_output=True,
-                  text=True,
-              )
-              if parent.returncode != 0 or parent.stdout.strip() != base:
-                  base = ""
-
-          docs_only = False
-          if base and subprocess.run(
-              ["git", "merge-base", "--is-ancestor", base, head],
-              stderr=subprocess.DEVNULL,
-          ).returncode == 0:
-              # A rename can cross the docs boundary, so inspect both paths.
-              diff = subprocess.run(
-                  ["git", "diff", "--name-only", "--no-renames", "-z", base, head, "--"],
-                  stdout=subprocess.PIPE,
-              )
-              paths = diff.stdout.split(b"\0")[:-1]
-              docs_only = diff.returncode == 0 and bool(paths) and all(
-                  path == b"README.md" or path.startswith(b"docs/") for path in paths
-              )
-
-          scope = str(docs_only).lower()
-          print(f"Documentation-only change: {scope}")
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              print(f"docs-only={scope}", file=output)
-          PY
+        uses: CheapGPU/github-actions/actions/ci-scope@a4c6bbe4691b7ec895bbd488b6538ec7ca470a9c
       - name: Install Rust quality tools
         run: rustup component add rustfmt clippy
       - name: Check Rust formatting
@@ -90,17 +54,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust coverage tools
-        run: |
-          rustup component add llvm-tools-preview
-          tools="$RUNNER_TEMP/rust-coverage-tools"
-          mkdir -p "$tools"
-          archive="$tools/cargo-llvm-cov.tar.gz"
-          curl --proto '=https' -fsSL -o "$archive" \
-            https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.1/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz
-          printf '%s  %s\n' b3f68e625481fed9b16444174f3fa5ebcdbde4a1878803a35eabe2dcefcdc41a "$archive" \
-            | sha256sum --check
-          tar -xzf "$archive" -C "$tools" cargo-llvm-cov
-          printf '%s\n' "$tools" >> "$GITHUB_PATH"
+        uses: CheapGPU/github-actions/actions/setup-rust-coverage@a4c6bbe4691b7ec895bbd488b6538ec7ca470a9c
       - name: Run Rust tests and generate coverage
         run: scripts/coverage.sh ci
       - name: Add coverage summary

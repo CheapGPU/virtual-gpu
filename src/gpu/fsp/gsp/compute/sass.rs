@@ -13,7 +13,7 @@ use rustc_apfloat::{
 use crate::atomic_memory::SystemAtomic;
 
 use super::super::{gpu_time_ns, invalid};
-use super::Memory;
+use super::{ConstantBanks, Memory};
 
 mod cluster;
 mod cta;
@@ -79,7 +79,7 @@ pub(super) struct Grid {
     entry: usize,
     entry_instructions: Vec<Option<CachedInstruction>>,
     external_instructions: BTreeMap<usize, Decoded>,
-    constants: Vec<u8>,
+    constants: ConstantBanks,
     blocks: u32,
     grid_dimensions: [u32; 3],
     block_dimensions: [u32; 3],
@@ -101,7 +101,7 @@ pub(super) struct Grid {
 impl Grid {
     pub(super) fn new(
         program: u64,
-        constants: Vec<u8>,
+        constants: ConstantBanks,
         grid_dimensions: [u32; 3],
         block_dimensions: [u32; 3],
         shared: usize,
@@ -258,6 +258,19 @@ impl Grid {
                             self.ctas[self.rank].lanes[thread].registers[usize::from(src)]
                         };
                         decoded.instruction = Instruction::MoveUniformImmediate(dst, value);
+                    }
+                    if let Instruction::VoteUniformAll { dst, predicate } = decoded.instruction {
+                        let cta = &self.ctas[self.rank];
+                        let participants =
+                            cta.predicated_lanes(dispatch, decoded.predicate, decoded.inverted);
+                        let votes = cta.predicated_lanes(
+                            dispatch,
+                            usize::from(predicate & 7),
+                            predicate & 8 != 0,
+                        );
+                        // Snapshot the vote before the dispatch can be split across work slices.
+                        decoded.instruction =
+                            Instruction::SetUniformPredicate(dst, participants & !votes == 0);
                     }
                     if let Instruction::Shuffle { src, .. } = decoded.instruction {
                         // Snapshot inputs once, including across service slices, so an in-place
@@ -1139,7 +1152,7 @@ fn coordinates(index: u32, [width, height, _]: [u32; 3]) -> [u32; 3] {
 
 struct DispatchInputs<'a> {
     instruction: &'a Instruction,
-    constants: &'a [u8],
+    constants: &'a ConstantBanks,
     memory: &'a Memory<'a>,
     block_coordinates: [u32; 3],
     block_dimensions: [u32; 3],
@@ -1173,24 +1186,36 @@ impl Default for Lane {
     }
 }
 
-fn constant_bytes(constant: &[u8], offset: u32, width: usize) -> io::Result<&[u8]> {
+fn constant_bytes(
+    constants: &ConstantBanks,
+    bank: u8,
+    offset: u32,
+    width: usize,
+) -> io::Result<&[u8]> {
     let offset = offset as usize;
-    constant
-        .get(offset..offset + width)
+    constants
+        .get(usize::from(bank))
+        .and_then(|buffer| buffer.get(offset..)?.get(..width))
         .ok_or_else(|| invalid("constant load exceeds its buffer"))
 }
 
-fn constant_value(constant: &[u8], offset: u32, width: usize) -> io::Result<u64> {
-    let bytes = constant_bytes(constant, offset, width)?;
+fn constant_value(
+    constants: &ConstantBanks,
+    bank: u8,
+    offset: u32,
+    width: usize,
+) -> io::Result<u64> {
+    let bytes = constant_bytes(constants, bank, offset, width)?;
     let mut value = [0; 8];
     value[..width].copy_from_slice(bytes);
     Ok(u64::from_le_bytes(value))
 }
 
 impl Decoded {
-    fn resolve_constant_load(mut self, constants: &[u8]) -> Self {
+    fn resolve_constant_load(mut self, constants: &ConstantBanks) -> Self {
         let Instruction::LoadConstant {
             dst,
+            bank,
             offset,
             index: ZERO_REGISTER,
             width,
@@ -1207,7 +1232,7 @@ impl Decoded {
         if !start.is_multiple_of(count) || start + count > registers {
             return self;
         }
-        let Ok(bytes) = constant_bytes(constants, offset, width) else {
+        let Ok(bytes) = constant_bytes(constants, bank, offset as u32, width) else {
             return self;
         };
         let mut values = [0; 4];
@@ -1465,13 +1490,14 @@ impl Lane {
         match *inputs.instruction {
             Instruction::LoadConstant {
                 dst,
+                bank,
                 offset,
                 index,
                 width,
                 uniform: true,
             } => {
                 let offset =
-                    offset.wrapping_add(uniform[usize::from(index) & UNIFORM_ZERO_REGISTER]);
+                    uniform[usize::from(index) & UNIFORM_ZERO_REGISTER].wrapping_add_signed(offset);
                 let start = usize::from(dst);
                 let words = width / 4;
                 if start % words != 0 || start + words > uniform.len() {
@@ -1479,20 +1505,21 @@ impl Lane {
                 }
                 for (register, bytes) in uniform[start..start + words]
                     .iter_mut()
-                    .zip(constant_bytes(inputs.constants, offset, width)?.chunks_exact(4))
+                    .zip(constant_bytes(inputs.constants, bank, offset, width)?.chunks_exact(4))
                 {
                     *register = u32::from_le_bytes(bytes.try_into().unwrap());
                 }
             }
             Instruction::LoadConstant {
                 dst,
+                bank,
                 offset,
                 index,
                 width,
                 uniform: false,
             } => {
-                let offset = offset.wrapping_add(registers[usize::from(index)]);
-                let value = constant_value(inputs.constants, offset, width)?;
+                let offset = registers[usize::from(index)].wrapping_add_signed(offset);
+                let value = constant_value(inputs.constants, bank, offset, width)?;
                 if width == 8 {
                     set_pair(registers, dst, value)?;
                 } else {
@@ -1839,6 +1866,7 @@ impl Lane {
                 registers[usize::from(dst)] = 0;
             }
             Instruction::MoveUniformImmediate(dst, value) => uniform[usize::from(dst)] = value,
+            Instruction::SetUniformPredicate(dst, value) => uniform_predicates[dst] = value,
             Instruction::MoveUniformPredicates(dst, mask) => {
                 let mut word = 0;
                 for (bit, &active) in uniform_predicates.iter().enumerate() {
@@ -2554,7 +2582,8 @@ impl Lane {
             | Instruction::BeginCollective { .. }
             | Instruction::EndCollective
             | Instruction::BranchIfDivergent { .. }
-            | Instruction::MoveToUniform(..) => {
+            | Instruction::MoveToUniform(..)
+            | Instruction::VoteUniformAll { .. } => {
                 unreachable!("instruction is handled by warp dispatch")
             }
             Instruction::JumpImmediate(address) => self.pc = instruction_index(address)?,
@@ -2824,7 +2853,7 @@ mod tests {
         ) -> io::Result<()> {
             let inputs = DispatchInputs {
                 instruction: &decoded.instruction,
-                constants: &[],
+                constants: &Default::default(),
                 memory,
                 block_coordinates: [0; 3],
                 block_dimensions: [1; 3],
@@ -2844,9 +2873,9 @@ mod tests {
             ([u32::MAX, 2, 1], [1; 3]),
             ([1 << 29, 1, 1], [2, 2, 2]),
         ] {
-            assert!(Grid::new(0, Vec::new(), grid, block, 0, [1; 3]).is_err());
+            assert!(Grid::new(0, Default::default(), grid, block, 0, [1; 3]).is_err());
         }
-        assert!(Grid::new(0, Vec::new(), [2, 2, 2], [16, 8, 8], 0, [1; 3]).is_ok());
+        assert!(Grid::new(0, Default::default(), [2, 2, 2], [16, 8, 8], 0, [1; 3]).is_ok());
     }
 
     #[test]
@@ -2878,7 +2907,8 @@ mod tests {
             memory.write(address, &low.to_le_bytes()).unwrap();
             memory.write(address + 8, &high.to_le_bytes()).unwrap();
         }
-        let mut grid = Grid::new(program, Vec::new(), [2, 3, 2], [3, 4, 3], 0, [1; 3]).unwrap();
+        let mut grid =
+            Grid::new(program, Default::default(), [2, 3, 2], [3, 4, 3], 0, [1; 3]).unwrap();
         let threads = 36;
         for z in 0..2 {
             for y in 0..3 {
@@ -3192,7 +3222,7 @@ mod tests {
         let dma = DmaMappings::default();
         let memory =
             Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
-        let mut grid = Grid::new(0, Vec::new(), [1; 3], [2, 1, 1], 0, [1; 3]).unwrap();
+        let mut grid = Grid::new(0, Default::default(), [1; 3], [2, 1, 1], 0, [1; 3]).unwrap();
         grid.ctas[0].lanes[0].predicates[0] = true;
         for (cached, (instruction, predicate)) in grid.entry_instructions.iter_mut().zip([
             (Instruction::Exit, 0),
@@ -3200,6 +3230,7 @@ mod tests {
             (
                 Instruction::LoadConstant {
                     dst: 4,
+                    bank: 0,
                     index: ZERO_REGISTER,
                     offset: 0,
                     width: 4,
@@ -3244,7 +3275,7 @@ mod tests {
         ] {
             let mut grid = Grid::new(
                 0,
-                Vec::new(),
+                Default::default(),
                 [1; 3],
                 [WARP_THREADS as u32, 1, 1],
                 0,
@@ -3303,7 +3334,7 @@ mod tests {
     fn pending_load(addresses: &[u64], width: usize) -> Grid {
         let mut grid = Grid::new(
             0,
-            Vec::new(),
+            Default::default(),
             [1; 3],
             [addresses.len() as u32, 1, 1],
             0,
@@ -3332,7 +3363,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_constant_loads_keep_predication_and_indexed_loads_keep_their_offsets() {
+    fn constant_loads_select_their_bank_and_keep_predication_and_bounds() {
         let model = Model::H100_SXM;
         let framebuffer =
             File::from(memfd_create("gpu-fixed-constant", MemfdFlags::CLOEXEC).unwrap());
@@ -3345,9 +3376,9 @@ mod tests {
             Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
         let program = 0x3000;
         for (pc, (low, high)) in [
-            (0x0000_0000_ff02_0b82u64, 0x0000_0a00u64), // @P0 LDC.64 R2, c[0][RZ]
-            (0x0000_0000_ff04_77ac, 0x0800_0c00),       // ULDC.128 UR4, c[0][0]
-            (0x0000_0000_0608_7b82, 0x0000_0800),       // LDC R8, c[0][R6]
+            (0x0100_0400_ff02_0b82u64, 0x0000_0a00u64), // @P0 LDC.64 R2, c[4][0x10]
+            (0x0100_0200_ff04_77ac, 0x0800_0c00),       // LDCU.128 UR4, c[4][0x10]
+            (0x013f_ff00_0608_7b82, 0x0000_0800),       // LDC R8, c[4][R6-0x4]
             (0x0000_0000_0000_794d, 0x0380_0000),       // EXIT
         ]
         .into_iter()
@@ -3357,13 +3388,16 @@ mod tests {
             memory.write(address, &low.to_le_bytes()).unwrap();
             memory.write(address + 8, &high.to_le_bytes()).unwrap();
         }
-        let constants = [11u32, 22, 33, 44]
+        let mut constants = ConstantBanks::default();
+        constants[0] = vec![0xff; 32];
+        constants[4] = [0u32, 0, 0, 0, 11, 22, 33, 44]
             .into_iter()
             .flat_map(u32::to_le_bytes)
-            .collect::<Vec<_>>();
-        let mut grid = Grid::new(program, constants, [1; 3], [2, 1, 1], 0, [1; 3]).unwrap();
+            .collect();
+        let mut grid = Grid::new(program, constants.clone(), [1; 3], [2, 1, 1], 0, [1; 3]).unwrap();
         grid.ctas[0].lanes[0].predicates[0] = true;
-        grid.ctas[0].lanes[1].registers[6] = 4;
+        grid.ctas[0].lanes[0].registers[6] = 20;
+        grid.ctas[0].lanes[1].registers[6] = 24;
         assert!(!grid.step(&memory, &mut 1).unwrap());
         assert!(grid.step(&memory, &mut 7).unwrap());
         let [enabled, disabled] = grid.ctas[0].lanes.as_slice() else {
@@ -3376,13 +3410,17 @@ mod tests {
         assert_eq!(enabled.registers[8], 11);
         assert_eq!(disabled.registers[8], 22);
 
-        let mut truncated = Grid::new(program, vec![0; 4], [1; 3], [2, 1, 1], 0, [1; 3]).unwrap();
-        truncated.ctas[0].lanes[1].predicates[0] = true;
-        assert!(!truncated.step(&memory, &mut 1).unwrap());
-        assert_eq!(
-            truncated.step(&memory, &mut 1).unwrap_err().to_string(),
-            "constant load exceeds its buffer"
-        );
+        for length in [20, 0] {
+            constants[4].truncate(length);
+            let mut truncated =
+                Grid::new(program, constants.clone(), [1; 3], [2, 1, 1], 0, [1; 3]).unwrap();
+            truncated.ctas[0].lanes[1].predicates[0] = true;
+            assert!(!truncated.step(&memory, &mut 1).unwrap());
+            assert_eq!(
+                truncated.step(&memory, &mut 1).unwrap_err().to_string(),
+                "constant load exceeds its buffer"
+            );
+        }
     }
 
     #[test]
@@ -3808,7 +3846,8 @@ mod tests {
         for (low, high, supported) in [(0x094du64, 0x0380_0000u64, true), (0, 0, false)] {
             memory.write(program, &low.to_le_bytes()).unwrap();
             memory.write(program + 8, &high.to_le_bytes()).unwrap();
-            let mut grid = Grid::new(program, Vec::new(), [1; 3], [64, 1, 1], 0, [1; 3]).unwrap();
+            let mut grid =
+                Grid::new(program, Default::default(), [1; 3], [64, 1, 1], 0, [1; 3]).unwrap();
             grid.ctas[0].lanes[32].predicates[0] = true;
             let first = grid.ctas[0].dispatch().unwrap();
             assert!(matches!(
@@ -3875,8 +3914,15 @@ mod tests {
                 (low, high),           // SHFL.UP with immediate or register operands
                 (0x794d, 0x0380_0000), // EXIT
             ];
-            let mut grid =
-                Grid::new(0, Vec::new(), [1; 3], [threads as u32, 1, 1], 0, [1; 3]).unwrap();
+            let mut grid = Grid::new(
+                0,
+                Default::default(),
+                [1; 3],
+                [threads as u32, 1, 1],
+                0,
+                [1; 3],
+            )
+            .unwrap();
             for (slot, (low, high)) in grid.entry_instructions.iter_mut().zip(instructions) {
                 *slot = Some(CachedInstruction::Encoded { low, high });
             }
@@ -3984,8 +4030,15 @@ mod tests {
             (0x00f8_0700_0808_7f89, 0x000e_2200_0000_0000, 8, 1),
             (0x03e0_0f00_0808_7f89, 0x000e_2200_0000_0000, 8, 2),
         ] {
-            let mut grid =
-                Grid::new(0, Vec::new(), [1; 3], [threads as u32, 1, 1], 0, [1; 3]).unwrap();
+            let mut grid = Grid::new(
+                0,
+                Default::default(),
+                [1; 3],
+                [threads as u32, 1, 1],
+                0,
+                [1; 3],
+            )
+            .unwrap();
             grid.entry_instructions[0] = Some(CachedInstruction::Encoded { low, high });
             grid.entry_instructions[1] = Some(CachedInstruction::Encoded {
                 low: 0x794d,

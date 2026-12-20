@@ -17,9 +17,14 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Install QEMU dependencies and enable KVM
+    - name: Install QEMU dependencies
+      uses: CheapGPU/github-actions/actions/setup-libvirt@a4c6bbe4691b7ec895bbd488b6538ec7ca470a9c
+      with:
+        mode: qemu
+        packages: build-essential curl python3
+    - name: Enable KVM on the GitHub-hosted runner
       shell: sh
-      run: sh .github/setup-qemu-runner.sh
+      run: sh .github/configure-kvm-access.sh
     - name: Restore the verified Virtual GPU executable
       uses: ./.github/actions/restore-virtual-gpu
       with:

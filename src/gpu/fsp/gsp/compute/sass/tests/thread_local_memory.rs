@@ -31,10 +31,17 @@ fn local_spills_use_each_threads_qmd_allocation() {
 
     let stack = (THREAD_LOCAL_WINDOW_END - 0x40) as u32;
     let window = 0x0000_5075_8500_0000;
-    let mut grid = Grid::new(program, Vec::new(), [1; 3], [2, 1, 1], 0, [1; 3])
-        .unwrap()
-        .with_thread_local_memory([16, 64], Some(window))
-        .unwrap();
+    let mut grid = Grid::new(
+        program,
+        ConstantBanks::default(),
+        [1; 3],
+        [2, 1, 1],
+        0,
+        [1; 3],
+    )
+    .unwrap()
+    .with_thread_local_memory([16, 64], Some(window))
+    .unwrap();
     let values = [
         (0x0123_4567, 0x89ab_cdef, 0x8001),
         (0x7654_3210, 0xfedc_ba98, 0x0014),
@@ -61,7 +68,7 @@ fn local_spills_use_each_threads_qmd_allocation() {
         ([16, 64], stack + 0x28), // Beyond the end of the window.
         ([16, 0], stack),         // No high allocation.
     ] {
-        let mut grid = Grid::new(program, Vec::new(), [1; 3], [1; 3], 0, [1; 3])
+        let mut grid = Grid::new(program, ConstantBanks::default(), [1; 3], [1; 3], 0, [1; 3])
             .unwrap()
             .with_thread_local_memory(local, None)
             .unwrap();
