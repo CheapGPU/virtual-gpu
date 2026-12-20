@@ -285,7 +285,13 @@ impl Cta {
         Ok(dispatch.lanes != expected & self.warps[dispatch.warp].live)
     }
 
-    pub fn predicated_lanes(&self, dispatch: Dispatch, predicate: usize, inverted: bool) -> u32 {
+    pub fn predicated_lanes(
+        &self,
+        dispatch: Dispatch,
+        predicate: usize,
+        inverted: bool,
+        uniform: bool,
+    ) -> u32 {
         let lanes = &self.lanes[dispatch.warp * WARP_THREADS..];
         let mut selected = dispatch.lanes;
         let mut enabled = 0;
@@ -293,7 +299,7 @@ impl Cta {
             let lane = selected.trailing_zeros() as usize;
             let bit = 1 << lane;
             selected ^= bit;
-            if lanes[lane].predicates[predicate] != inverted {
+            if lanes[lane].predicate_enabled(predicate, inverted, uniform) {
                 enabled |= bit;
             }
         }
@@ -304,7 +310,12 @@ impl Cta {
         let Instruction::BeginReconvergence { id, offset } = decoded.instruction else {
             return Ok(());
         };
-        let participating = self.predicated_lanes(dispatch, decoded.predicate, decoded.inverted);
+        let participating = self.predicated_lanes(
+            dispatch,
+            decoded.predicate,
+            decoded.inverted,
+            decoded.uniform_predicate,
+        );
         if participating == 0 {
             return Ok(());
         }
@@ -622,6 +633,7 @@ mod tests {
             instruction: Instruction::BeginReconvergence { id: 0, offset: 3 },
             predicate: super::super::TRUE_PREDICATE,
             inverted: false,
+            uniform_predicate: false,
         };
         block.open_reconvergence(dispatch, begin).unwrap();
         block.invalidate_shared_pc(0);
@@ -713,6 +725,7 @@ mod tests {
             instruction: Instruction::BeginReconvergence { id: 0, offset: 3 },
             predicate: super::super::TRUE_PREDICATE,
             inverted: false,
+            uniform_predicate: false,
         };
         block.open_reconvergence(first, begin).unwrap();
         assert!(block.open_reconvergence(first, begin).is_err());
