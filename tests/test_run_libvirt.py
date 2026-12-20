@@ -75,8 +75,25 @@ class TestCcclResults(unittest.TestCase):
                     lit.write_text(json.dumps({"tests": [{"name": name, "code": lit_status, "output": device_output}]}))
                     result = subprocess.run(command, check=False, text=True, capture_output=True)
                     self.assertEqual(result.returncode, expected_status, result.stderr)
-                    self.assertIn(f"CCCL_CTEST_CASE\tcub.test.block.scan_api\t{ctest_status}", result.stdout)
+                    reported_ctest = "passed" if ctest_status == "run" else ctest_status
+                    self.assertIn(f"CCCL_CTEST_CASE\tcub.test.block.scan_api\t{reported_ctest}", result.stdout)
                     self.assertIn(f"CCCL_LIT_CASE\t{name}\t{expected_lit}", result.stdout)
+            for junit_detail, expected_case, expected_status in (
+                ('<failure message="Assertion failed"/>', "failed", 0),
+                ('<failure message="Timeout"/>', "timeout", 0),
+                ('<error message="Setup failed"/>', "error", 0),
+                ('<skipped/>', "skipped", 1),
+                ('<system-out>cudaErrorNoDevice</system-out>', "no-device", 1),
+                ('<system-out>No tests ran</system-out>', "no-cases", 1),
+            ):
+                with self.subTest(junit_detail=junit_detail):
+                    ctest.write_text(f'<testsuite><testcase name="cub.test.block.scan_api" '
+                                     f'status="run">{junit_detail}</testcase></testsuite>')
+                    lit.write_text(json.dumps({"tests": [{"name": name, "code": "PASS",
+                                                           "output": "Expected device assertion"}]}))
+                    result = subprocess.run(command, check=False, text=True, capture_output=True)
+                    self.assertEqual(result.returncode, expected_status, result.stderr)
+                    self.assertIn(f"CCCL_CTEST_CASE\tcub.test.block.scan_api\t{expected_case}", result.stdout)
 
 
 class TestQemuTimeout(unittest.TestCase):
