@@ -10,6 +10,8 @@ use rustix::fs::{fcntl_getfl, OFlags};
 use rustix::io::Errno;
 use vfio_user::{DmaMapFlags, DmaUnmapFlags};
 
+use crate::atomic_memory::SystemAtomic;
+
 #[derive(Clone)]
 struct Mapping {
     last: u64,
@@ -231,12 +233,21 @@ impl DmaMappings {
         self.write_all(address, &updated.to_le_bytes())
     }
 
+    pub(crate) fn system_atomic(&self, address: u64, operation: SystemAtomic) -> io::Result<u64> {
+        let (file, offset) = self.backing(
+            address,
+            operation.width(),
+            DmaMapFlags::READ | DmaMapFlags::WRITE,
+        )?;
+        operation.execute(file, offset)
+    }
+
     fn backing(
         &self,
         address: u64,
         length: usize,
         access: DmaMapFlags,
-    ) -> io::Result<(&File, u64)> {
+    ) -> io::Result<(&Arc<File>, u64)> {
         let last = range_last(address, length as u64);
         let (&start, mapping) = self
             .ranges
@@ -250,7 +261,7 @@ impl DmaMappings {
                 "DMA mapping does not permit the requested access",
             ));
         }
-        let file = mapping.file.as_deref().ok_or_else(|| {
+        let file = mapping.file.as_ref().ok_or_else(|| {
             io::Error::new(ErrorKind::Unsupported, "DMA mapping has no backing file")
         })?;
         // The full interval, including the file offset, was validated when mapped.

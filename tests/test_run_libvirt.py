@@ -128,6 +128,41 @@ class TestActionInputs(unittest.TestCase):
 
 
 class TestGuestResult(unittest.TestCase):
+    def test_cx7_transfer_accepts_both_serial_prefixes(self):
+        transfer = (
+            "[   13.727593] cloud-init[226]: CX7_RDMA_RC_VERIFIED endpoint=2 bytes=262144\n"
+            "[   13.741744] cloud-init[226]: CX7_RDMA_PAYLOAD_VERIFIED endpoint=2 bytes=8192\n"
+            "GPU_VFIO_TEST_RESULT=0\n"
+        )
+        for prompt in ("", "virtual-gpu-test login: "):
+            with self.subTest(prompt=prompt):
+                runner.check_cx7_transfer_result(prompt + transfer, 2)
+
+    def test_cx7_transfer_requires_both_exact_markers_and_guest_success(self):
+        rc = "CX7_RDMA_RC_VERIFIED endpoint=2 bytes=262144\n"
+        payload = "CX7_RDMA_PAYLOAD_VERIFIED endpoint=2 bytes=8192\n"
+        result = "GPU_VFIO_TEST_RESULT=0\n"
+        prefix = "virtual-gpu-test login: [   13.727593] cloud-init[226]: "
+        for transcript in (
+            payload + result,
+            prefix + rc + result,
+            prefix + rc.replace("endpoint=2", "endpoint=1") + payload + result,
+            prefix + rc.replace("bytes=262144", "bytes=262145") + payload + result,
+            prefix + rc + payload.replace("endpoint=2", "endpoint=1") + result,
+            prefix + rc + payload.replace("bytes=8192", "bytes=8193") + result,
+            "virtual-gpu-test login: " + rc + payload + result,
+            "unrelated output " + prefix + rc + payload + result,
+        ):
+            with self.subTest(transcript=transcript), self.assertRaisesRegex(
+                RuntimeError, "CX7 RC endpoint 2 did not verify its transfer"
+            ):
+                runner.check_cx7_transfer_result(transcript, 2)
+        for unsuccessful in ("", "GPU_VFIO_TEST_RESULT=1\n"):
+            with self.subTest(result=unsuccessful), self.assertRaisesRegex(
+                RuntimeError, "guest VM did not report a passing result"
+            ):
+                runner.check_cx7_transfer_result(prefix + rc + payload + unsuccessful, 2)
+
     def test_nested_guest_requires_success_and_reattachment_results(self):
         outer = "GPU_VFIO_TEST_RESULT=0\n"
         inner = "GPU_NESTED_CUDA_RESULT=0\n"

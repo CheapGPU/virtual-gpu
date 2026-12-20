@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 
+use crate::atomic_memory::SystemAtomic;
 use crate::dma::DmaMappings;
 use crate::gpu::bar2::{Bar2, VirtualDirectory};
 use crate::gpu::Model;
@@ -168,6 +169,11 @@ impl<'a> Memory<'a> {
     fn compare_exchange_u32(&self, address: u64, compare: u32, value: u32) -> io::Result<u32> {
         self.bar
             .compare_exchange_virtual_u32(self.directory, address, compare, value, self.dma)
+    }
+
+    fn system_atomic(&self, address: u64, operation: SystemAtomic) -> io::Result<u64> {
+        self.bar
+            .system_atomic(self.directory, address, operation, self.dma)
     }
 }
 

@@ -37,6 +37,83 @@ pub(super) fn execute(code: &[(u64, u64)], threads: u32, setup: impl FnOnce(&mut
 }
 
 #[test]
+fn memory_fences_order_prior_stores_at_their_scope() {
+    for (fence, visible_to_other_workers) in [
+        (0x000f_ec00_0000_8000, 0),  // MEMBAR.ALL.CTA from CCCL.
+        (0x000f_ec00_0000_2000, 17), // MEMBAR.SC.GPU from CCCL.
+    ] {
+        check_fence_store_order(fence, visible_to_other_workers);
+    }
+}
+
+fn check_fence_store_order(fence: u64, visible_to_other_workers: u32) {
+    let model = Model::RTX_5090;
+    let framebuffer = File::from(memfd_create("gpu-cta-fence", MemfdFlags::CLOEXEC).unwrap());
+    framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+    let bar = Bar2::new(framebuffer, model);
+    bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+        .unwrap();
+    let dma = DmaMappings::default();
+    let memory = Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+    let program = 0x3000;
+    let address = 0x4000;
+    let code = [
+        (0x0000_0004_0200_7986u64, 0x0c10_1900u64), // STG.E [R2.64], R4.
+        (0x0000_0000_0000_7992, fence),
+        (0x0000_0000_0206_7980, 0x0c10_1900), // LDG.E R6, [R2.64].
+        (0x0000_0005_0200_7986, 0x0c10_1900), // STG.E [R2.64], R5.
+        EXIT,
+    ];
+    let code: Vec<_> = code
+        .into_iter()
+        .flat_map(|(low, high)| low.to_le_bytes().into_iter().chain(high.to_le_bytes()))
+        .collect();
+    memory.write(program, &code).unwrap();
+
+    let mut grid = Grid::new(program, Default::default(), [1; 3], [1; 3], 0, [1; 3]).unwrap();
+    let lane = &mut grid.ctas[0].lanes[0];
+    set_pair(&mut lane.registers, 2, address).unwrap();
+    lane.registers[4..6].copy_from_slice(&[17, 29]);
+
+    let mut value = [0; 4];
+    assert!(!grid.step(&memory, &mut 1).unwrap());
+    memory.read(address, &mut value).unwrap();
+    assert_eq!(u32::from_le_bytes(value), 0);
+
+    assert!(!grid.step(&memory, &mut 1).unwrap());
+    assert!(grid.step(&memory, &mut 16).unwrap());
+    assert_eq!(grid.ctas[0].lanes[0].registers[6], 17);
+    memory.read(address, &mut value).unwrap();
+    assert_eq!(u32::from_le_bytes(value), visible_to_other_workers);
+
+    let mut budget = 16;
+    assert!(grid.validate_writes(&memory, &mut budget).unwrap());
+    assert!(grid.publish(&memory, &mut budget).unwrap());
+    memory.read(address, &mut value).unwrap();
+    assert_eq!(u32::from_le_bytes(value), 29);
+}
+
+#[test]
+fn uniform_all_vote_reduces_each_warps_participating_predicates() {
+    let code = [
+        (0x0000_0000_00ff_7886, 0x000f_e200_0000_0000), // VOTEU.ALL UP0, P0 from CCCL.
+        (0x0000_0000_00ff_1886, 0x000f_e200_0404_0000), // @P1 VOTEU.ALL UP2, !P0.
+        EXIT,
+    ];
+    let grid = execute(&code, 64, |grid| {
+        for (thread, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.predicates[0] = thread != 1;
+            lane.predicates[1] = thread % 32 == 1;
+            lane.uniform_predicates[2] = true;
+        }
+    });
+    for (thread, lane) in grid.ctas[0].lanes.iter().enumerate() {
+        assert_eq!(lane.uniform_predicates[0], thread >= 32);
+        assert_eq!(lane.uniform_predicates[2], thread != 33);
+    }
+}
+
+#[test]
 fn predicated_branch_and_relative_return_select_each_lanes_result() {
     let code = [
         (0x0000_0000_0008_7947, 0), // BRA P0, +2 instructions from the successor.
@@ -55,6 +132,26 @@ fn predicated_branch_and_relative_return_select_each_lanes_result() {
     });
     assert_eq!(grid.ctas[0].lanes[0].registers[8], 0x11);
     assert_eq!(grid.ctas[0].lanes[1].registers[8], 0x22);
+}
+
+#[test]
+fn blackwell_elect_and_any_branch_share_the_active_warp_result() {
+    let code = [
+        (0x0000_0000_00ff_082f, 0x000f_e200_0382_0000), // @P0 ELECT P1, URZ, PT.
+        (0x0000_0000_0008_1947, 0x0390_0000),           // @P1 BRA.U.ANY to the second MOV.
+        (0x0000_0011_0008_7802, 0xf00),
+        EXIT,
+        (0x0000_0022_0008_7802, 0xf00),
+        EXIT,
+    ];
+    let grid = execute(&code, 4, |grid| {
+        grid.ctas[0].lanes[1].predicates[0] = true;
+        grid.ctas[0].lanes[2].predicates[0] = true;
+    });
+    for (index, lane) in grid.ctas[0].lanes.iter().enumerate() {
+        assert_eq!(lane.predicates[1], index == 1);
+        assert_eq!(lane.registers[8], 0x22);
+    }
 }
 
 #[test]
@@ -91,4 +188,35 @@ fn block_barriers_make_the_writer_warps_shared_store_visible() {
             );
         }
     }
+}
+
+#[test]
+fn global_async_proxy_fence_publishes_generic_stores() {
+    let model = Model::RTX_5090;
+    let framebuffer = File::from(memfd_create("gpu-proxy-fence", MemfdFlags::CLOEXEC).unwrap());
+    framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+    let bar = Bar2::new(framebuffer, model);
+    bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+        .unwrap();
+    let dma = DmaMappings::default();
+    let memory = Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+    let mut grid = Grid::new(0, Default::default(), [1; 3], [1; 3], 0, [1; 3]).unwrap();
+    let address = 0x4000;
+    let mut value = [0; 4];
+    grid.writes.stage(address, &[29]).unwrap();
+    grid.entry_instructions[0] = Some(CachedInstruction::Encoded {
+        low: 0x73c6,
+        high: 0x000e_6200_0000_0100,
+    });
+    grid.entry_instructions[1] = Some(CachedInstruction::Encoded {
+        low: EXIT.0,
+        high: EXIT.1,
+    });
+
+    assert!(!grid.step(&memory, &mut 1).unwrap());
+    memory.read(address, &mut value).unwrap();
+    assert_eq!(u32::from_le_bytes(value), 0);
+    assert!(grid.step(&memory, &mut 16).unwrap());
+    memory.read(address, &mut value).unwrap();
+    assert_eq!(u32::from_le_bytes(value), 29);
 }
