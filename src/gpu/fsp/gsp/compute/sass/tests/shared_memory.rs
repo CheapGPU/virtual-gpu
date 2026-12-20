@@ -84,7 +84,8 @@ fn shared_memory_instructions_preserve_width_and_addressing() {
             }
             memory.write(program, &code).unwrap();
 
-            let mut grid = Grid::new(program, Vec::new(), [1; 3], [2, 1, 1], 96, [1; 3]).unwrap();
+            let mut grid =
+                Grid::new(program, Default::default(), [1; 3], [2, 1, 1], 96, [1; 3]).unwrap();
             grid.ctas[0].shared.fill(sentinel_byte);
             let mut expected_shared = [sentinel_byte; 96];
             for ((lane, target), registers) in
