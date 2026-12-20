@@ -47,7 +47,7 @@ jobs:
           inputs=$(sed -nE 's/^.*(OUTER_TOPOLOGY_INPUTS kernel=[a-f0-9]{64} initramfs=[a-f0-9]{64})\r*$/\1/p' \
             "$RUNNER_TEMP"/topology-[ABC].log)
           if [[ $(printf '%s\n' "$inputs" | wc -l) != 3 || $(sort -u <<< "$inputs" | wc -l) != 1 ]]; then
-            printf '%s\n' 'Couldn't verify identical kernel and initramfs for all three boots.' >&2
+            printf '%s\n' 'Kernel and initramfs hashes must match across all three boots.' >&2
             status=1
           fi
           exit "$status"
