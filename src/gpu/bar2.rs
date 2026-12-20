@@ -9,7 +9,7 @@ use rustix::fs::{fallocate, FallocateFlags};
 use rustix::io::{pread, Errno};
 
 use super::Model;
-use crate::atomic_memory::SystemAtomic;
+use crate::atomic_memory::AtomicOperation;
 use crate::dma::DmaMappings;
 use crate::fabric::GpuEndpoint;
 
@@ -449,46 +449,50 @@ impl Bar2 {
         }
     }
 
-    pub(crate) fn compare_exchange_virtual_u32(
+    pub(crate) fn worker_atomic(
         &self,
         directory: VirtualDirectory,
         address: u64,
-        compare: u32,
-        value: u32,
+        operation: AtomicOperation,
         dma: &DmaMappings,
-    ) -> io::Result<u32> {
-        let accesses = self.accesses(directory, address, 4, true, dma)?;
-        // The GPU worker owns SM-scoped atomics. Peer and MMIO accesses
-        // would require synchronization outside this worker.
-        let mut bytes = [0; 4];
-        match accesses.as_slice() {
-            [(Address::System(physical), 4)] => {
-                dma.read_exact(*physical, &mut bytes)?;
-                if u32::from_le_bytes(bytes) == compare {
-                    dma.write_all(*physical, &value.to_le_bytes())?;
+    ) -> io::Result<u64> {
+        let width = operation.width();
+        let accesses = self.accesses(directory, address, width, true, dma)?;
+        // The GPU worker serializes SM- and GPU-scoped atomic operations.
+        let mut word = [0; 8];
+        let previous = match accesses.as_slice() {
+            [(Address::System(physical), count)] if *count == width => {
+                dma.read_exact(*physical, &mut word[..width])?;
+                let previous = u64::from_le_bytes(word);
+                if let Some(value) = operation.replacement(previous) {
+                    dma.write_all(*physical, &value.to_le_bytes()[..width])?;
                 }
+                previous
             }
-            [(Address::Video(physical), 4)] => {
-                self.framebuffer.read_exact_at(&mut bytes, *physical)?;
-                if u32::from_le_bytes(bytes) == compare {
+            [(Address::Video(physical), count)] if *count == width => {
+                self.framebuffer
+                    .read_exact_at(&mut word[..width], *physical)?;
+                let previous = u64::from_le_bytes(word);
+                if let Some(value) = operation.replacement(previous) {
                     self.framebuffer
-                        .write_all_at(&value.to_le_bytes(), *physical)?;
+                        .write_all_at(&value.to_le_bytes()[..width], *physical)?;
                 }
+                previous
             }
             _ => {
                 return Err(invalid(
-                    "SM-scoped CAS requires local video or mapped host memory",
+                    "GPU-scoped atomics require local video or mapped host memory",
                 ))
             }
-        }
-        Ok(u32::from_le_bytes(bytes))
+        };
+        Ok(previous)
     }
 
     pub(crate) fn system_atomic(
         &self,
         directory: VirtualDirectory,
         address: u64,
-        operation: SystemAtomic,
+        operation: AtomicOperation,
         dma: &DmaMappings,
     ) -> io::Result<u64> {
         let width = operation.width();
