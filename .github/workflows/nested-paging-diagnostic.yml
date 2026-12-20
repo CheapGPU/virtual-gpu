@@ -1,15 +1,15 @@
-name: Nested paging diagnostic
+name: Nested KVM exit timing
 
 on:
   push:
-    branches: [test/observe-nested-paging-380]
+    branches: [test/measure-kvm-exits-380]
 
 permissions:
   contents: read
 
 jobs:
   gb102:
-    name: Observe KVM paging during GB102 R580 acceptance
+    name: Measure KVM exit time during GB102 R580 acceptance
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     env:

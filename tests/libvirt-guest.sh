@@ -40,6 +40,13 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get -qq update
 apt-get -qq install -y --no-install-recommends busybox-static cpio \
     pciutils libvirt-clients libvirt-daemon-system qemu-system-x86
+if apt-get -qq install -y --no-install-recommends linux-perf; then
+    if ! mountpoint -q /sys/kernel/tracing && ! mount -t tracefs tracefs /sys/kernel/tracing; then
+        echo 'KVM_VMEXIT unavailable: could not mount tracefs'
+    fi
+else
+    echo 'KVM_VMEXIT unavailable: could not install linux-perf'
+fi
 systemctl start libvirtd
 modprobe vfio_pci
 modprobe e1000
@@ -197,12 +204,8 @@ run_domain() {
     virsh define "$scratch/domain.xml" || return 1
     status=0
     if virsh start "$guest_domain" --paused &&
-        python3 "$profile" domain "$guest_domain" "$inner_vcpus" &&
-        virsh resume "$guest_domain"; then
-        if [ "$scenario" = cuda ]; then
-            echo 'VFIO_NESTED_CUDA_STARTED'
-        fi
-        python3 /root/wait_for_domain.py "$guest_domain" "$@" || status=$?
+        python3 "$profile" domain "$guest_domain" "$inner_vcpus"; then
+        python3 /root/profile-kvm-exits.py "$guest_domain" "$scenario" "$@" || status=$?
     else
         if [ "$scenario" = cuda ]; then
             echo 'VFIO_NESTED_CUDA_STATE=start failed'
