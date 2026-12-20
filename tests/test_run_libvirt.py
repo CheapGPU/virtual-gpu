@@ -61,16 +61,18 @@ class TestCcclResults(unittest.TestCase):
             lit_roster.write_text(f"{name}\n")
             lit = work / "lit.json"
             command = [sys.executable, ROOT / "tests/cccl-results.py", ctest_roster, ctest, lit_roster, lit]
-            for ctest_status, device_output, expected_status, expected_lit in (
-                ("run", "Exited after the expected device assertion", 0, "PASS"),
-                ("run", "CUDA ERROR: cudaErrorNoDevice: no CUDA-capable device is detected", 1, "NO_DEVICE"),
-                ("notrun", "Exited after the expected device assertion", 1, "PASS"),
-                ("disabled", "Exited after the expected device assertion", 1, "PASS"),
+            for ctest_status, lit_status, device_output, expected_status, expected_lit in (
+                ("run", "PASS", "Exited after the expected device assertion", 0, "PASS"),
+                ("run", "PASS", "CUDA ERROR: cudaErrorNoDevice: no CUDA-capable device is detected", 1, "NO_DEVICE"),
+                ("notrun", "PASS", "Exited after the expected device assertion", 1, "PASS"),
+                ("disabled", "PASS", "Exited after the expected device assertion", 1, "PASS"),
+                ("run", "UNSUPPORTED", "", 1, "UNSUPPORTED"),
+                ("run", "UNRESOLVED", "", 1, "UNRESOLVED"),
             ):
-                with self.subTest(ctest=ctest_status, lit=expected_lit):
+                with self.subTest(ctest=ctest_status, lit=lit_status):
                     ctest.write_text(f'<testsuite><testcase name="cub.test.block.scan_api" '
                                      f'status="{ctest_status}"/></testsuite>')
-                    lit.write_text(json.dumps({"tests": [{"name": name, "code": "PASS", "output": device_output}]}))
+                    lit.write_text(json.dumps({"tests": [{"name": name, "code": lit_status, "output": device_output}]}))
                     result = subprocess.run(command, check=False, text=True, capture_output=True)
                     self.assertEqual(result.returncode, expected_status, result.stderr)
                     self.assertIn(f"CCCL_CTEST_CASE\tcub.test.block.scan_api\t{ctest_status}", result.stdout)
