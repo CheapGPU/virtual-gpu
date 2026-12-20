@@ -7,6 +7,75 @@ fn words(value: u64) -> [u32; 2] {
 }
 
 #[test]
+fn gb202_align_uses_full_width_uniform_subtraction_comparison_and_selection() {
+    let code = [
+        // The subtraction and both selections are from the SM120 std::align kernel.
+        (0x8000_0006_0404_7297, 0x000f_c800_0fff_e0ff), // UIADD3.64 UR4, UPT, UPT, UR4, -UR6, URZ.
+        (0x0000_000a_0400_788c, 0x000f_e200_0bf1_4070), // UISETP.GT.U64.AND UP0, UPT, UR4, 10, UPT.
+        (0x0000_0014_2424_7487, 0x000f_e200_0c00_0000), // USEL.64 UR36, UR36, 20, !UP0.
+        (0x0000_00ff_0406_7c87, 0x000f_e200_0c00_0000), // USEL.64 UR6, UR4, URZ, !UP0.
+        EXIT,
+    ];
+    let remaining = 0x0123_4567_89ab_cdef;
+    for (left, right, difference, greater) in [
+        (0x1_0000_0000, 0xffff_ffff, 1, false),
+        (0x2_0000_0000, 0x1_ffff_fff6, 10, false),
+        (0x2_0000_0000, 0x1_ffff_fff5, 11, true),
+        (0, 1, u64::MAX, true),
+    ] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[4..6].copy_from_slice(&words(left));
+            lane.uniform[6..8].copy_from_slice(&words(right));
+            lane.uniform[36..38].copy_from_slice(&words(remaining));
+        });
+        let lane = &grid.ctas[0].lanes[0];
+        assert_eq!(lane.uniform[4..6], words(difference));
+        assert_eq!(lane.uniform_predicates[0], greater);
+        assert_eq!(
+            lane.uniform[36..38],
+            words(if greater { 20 } else { remaining })
+        );
+        assert_eq!(
+            lane.uniform[6..8],
+            words(if greater { 0 } else { difference })
+        );
+    }
+}
+
+#[test]
+fn gb202_align_wrapper_uses_uniform_predicates_for_guarded_instructions() {
+    let code = [
+        (0x0000_0000_0008_789c, 0x000f_e200_03f2_f070), // UPLOP3.LUT sets UP1 to true.
+        (0x0000_0003_2a2e_7892, 0x000f_c600_0f8e_fcff), // ULOP3.LUT UR46, UR42, 3, URZ, 0xfc, !UPT.
+        (0x0000_00ff_0400_828c, 0x000f_e200_0bf3_2070), // @!UP0 UISETP.EQ.U64.AND UP1, UPT, UR4, URZ, UPT.
+        (0x0000_0004_2c24_8297, 0x000f_c600_0fff_e0ff), // @!UP0 UIADD3.64 UR36, UPT, UPT, UR44, UR4, URZ.
+        (0x0000_0024_0026_8c82, 0x000f_cc00_0801_0000), // @!UP0 UMOV.64 UR38, UR36.
+        EXIT,
+    ];
+    let grid = execute(&code, 2, |grid| {
+        for (thread, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.predicates[0] = thread == 0;
+            lane.uniform_predicates[0] = thread != 0;
+            lane.uniform[4] = 7;
+            lane.uniform[36..40].copy_from_slice(&[41, 42, 43, 44]);
+            lane.uniform[42] = 0x120;
+            lane.uniform[44..46].copy_from_slice(&words(0x1_ffff_fffc));
+        }
+    });
+    let [enabled, disabled] = grid.ctas[0].lanes.as_slice() else {
+        unreachable!();
+    };
+    assert!(!enabled.uniform_predicates[1]);
+    assert!(disabled.uniform_predicates[1]);
+    assert_eq!(enabled.uniform[36..38], words(0x2_0000_0003));
+    assert_eq!(enabled.uniform[38..40], words(0x2_0000_0003));
+    assert_eq!(disabled.uniform[36..40], [41, 42, 43, 44]);
+    assert_eq!(enabled.uniform[46], 0x123);
+    assert_eq!(disabled.uniform[46], 0x123);
+}
+
+#[test]
 fn uniform_move_64_from_urz_clears_both_destination_words() {
     let code = [
         (0x0000_00ff_0026_7c82, 0x000f_ce00_0801_0000), // UMOV.64 UR38, URZ.

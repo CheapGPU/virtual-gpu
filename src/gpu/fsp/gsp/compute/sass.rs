@@ -215,6 +215,7 @@ impl Grid {
                                 dispatch,
                                 decoded.predicate,
                                 decoded.inverted,
+                                decoded.uniform_predicate,
                             );
                             decoded.instruction = Instruction::Elect {
                                 target,
@@ -226,6 +227,7 @@ impl Grid {
                                 dispatch,
                                 decoded.predicate,
                                 decoded.inverted,
+                                decoded.uniform_predicate,
                             );
                             decoded.instruction = if taken == 0 {
                                 Instruction::Nop
@@ -245,6 +247,7 @@ impl Grid {
                                     dispatch,
                                     decoded.predicate,
                                     decoded.inverted,
+                                    decoded.uniform_predicate,
                                 );
                                 cta.clear_reconvergence(dispatch.warp, id, enabled);
                                 decoded.instruction = Instruction::Nop;
@@ -255,8 +258,12 @@ impl Grid {
                         }
                         Instruction::RestoreReconvergence { id, src } => {
                             let cta = &mut self.ctas[self.rank];
-                            let enabled =
-                                cta.predicated_lanes(dispatch, decoded.predicate, decoded.inverted);
+                            let enabled = cta.predicated_lanes(
+                                dispatch,
+                                decoded.predicate,
+                                decoded.inverted,
+                                decoded.uniform_predicate,
+                            );
                             if enabled != 0 {
                                 let thread = dispatch.warp * WARP_THREADS
                                     + enabled.trailing_zeros() as usize;
@@ -280,6 +287,7 @@ impl Grid {
                             dispatch,
                             decoded.predicate,
                             decoded.inverted,
+                            decoded.uniform_predicate,
                         );
                         let value = if enabled == 0 {
                             0
@@ -298,12 +306,17 @@ impl Grid {
                     };
                     if let Some(predicate) = vote_predicate {
                         let cta = &self.ctas[self.rank];
-                        let participants =
-                            cta.predicated_lanes(dispatch, decoded.predicate, decoded.inverted);
+                        let participants = cta.predicated_lanes(
+                            dispatch,
+                            decoded.predicate,
+                            decoded.inverted,
+                            decoded.uniform_predicate,
+                        );
                         let votes = cta.predicated_lanes(
                             dispatch,
                             usize::from(predicate & 7),
                             predicate & 8 != 0,
+                            false,
                         );
                         // Capture the whole warp's vote before work slicing.
                         let mask = participants & votes;
@@ -358,6 +371,7 @@ impl Grid {
                     dispatch,
                     decoded.predicate,
                     decoded.inverted,
+                    decoded.uniform_predicate,
                 ) != 0
             {
                 // An atomic must observe earlier writes to its
@@ -403,7 +417,7 @@ impl Grid {
                 decoded.instruction,
                 Instruction::Tensor(_)
                     | Instruction::Yield
-                    | Instruction::Exit
+                    | Instruction::Exit(_)
                     | Instruction::BlockBarrier { .. }
                     | Instruction::ClusterArrive
                     | Instruction::ClusterWait
@@ -516,7 +530,11 @@ impl Grid {
             if lane.enabled(decoded) {
                 match decoded.instruction {
                     Instruction::Yield => yielded = true,
-                    Instruction::Exit => self.exit_cluster_lane(dispatch.warp, bit)?,
+                    Instruction::Exit(condition) => {
+                        if predicate_value(&lane.predicates, condition) {
+                            self.exit_cluster_lane(dispatch.warp, bit)?;
+                        }
+                    }
                     Instruction::ClusterArrive
                     | Instruction::ClusterWait
                     | Instruction::LoadClusterShared { .. }
@@ -874,10 +892,13 @@ impl Grid {
         };
         let predicate = ((low >> 12) & 7) as usize;
         let inverted = low & 0x8000 != 0;
+        let uniform_predicate = Instruction::uses_uniform_predicate(low);
         // A later warp or block may enable this instruction. Retain its
         // encoding in the entry cache so disabled warps need no new page
         // walk, and defer decoding until a lane actually executes it.
-        if self.ctas[self.rank].predicated_lanes(dispatch, predicate, inverted) == 0 {
+        if self.ctas[self.rank].predicated_lanes(dispatch, predicate, inverted, uniform_predicate)
+            == 0
+        {
             if let (Some(offset), None) = (entry_index, cached) {
                 self.entry_instructions[offset] = Some(CachedInstruction::Encoded { low, high });
             }
@@ -885,6 +906,7 @@ impl Grid {
                 instruction: Instruction::Nop,
                 predicate,
                 inverted,
+                uniform_predicate,
             });
         }
         let instruction = Instruction::decode(low, high)
@@ -1529,14 +1551,22 @@ impl ScalarOperand {
 }
 
 impl Lane {
-    fn enabled(&self, decoded: Decoded) -> bool {
-        let predicates = match decoded.instruction {
-            Instruction::Tensor(tensor::TensorInstruction::InitializeBarrier { .. }) => {
-                &self.uniform_predicates
-            }
-            _ => &self.predicates,
+    fn predicate_enabled(&self, predicate: usize, inverted: bool, uniform: bool) -> bool {
+        let bank = if uniform {
+            &self.uniform_predicates
+        } else {
+            &self.predicates
         };
-        predicates[decoded.predicate] != decoded.inverted
+        bank[predicate] != inverted
+    }
+
+    fn enabled(&self, decoded: Decoded) -> bool {
+        let uniform = decoded.uniform_predicate
+            || matches!(
+                decoded.instruction,
+                Instruction::Tensor(tensor::TensorInstruction::InitializeBarrier { .. })
+            );
+        self.predicate_enabled(decoded.predicate, decoded.inverted, uniform)
     }
 
     fn execute(
@@ -1628,6 +1658,10 @@ impl Lane {
             }
             Instruction::MoveUniform(dst, src) => {
                 uniform[usize::from(dst)] = uniform[usize::from(src)];
+            }
+            Instruction::MoveUniformPair(dst, src) => {
+                let value = pair(uniform, src)?;
+                set_pair(uniform, dst, value)?;
             }
             Instruction::MultiplyAdd {
                 dst,
@@ -1739,15 +1773,21 @@ impl Lane {
                 left,
                 right,
                 negate_left,
+                negate_right,
             } => {
                 let left = pair(uniform, left)?;
+                let right = right.wide_value(uniform, true)?;
                 let left = if negate_left {
                     left.wrapping_neg()
                 } else {
                     left
                 };
-                let value = left.wrapping_add(right.wide_value(uniform, true)?);
-                set_pair(uniform, dst, value)?;
+                let right = if negate_right {
+                    right.wrapping_neg()
+                } else {
+                    right
+                };
+                set_pair(uniform, dst, left.wrapping_add(right))?;
             }
             Instruction::ShiftLeftHigh {
                 dst,
@@ -1866,8 +1906,14 @@ impl Lane {
             Instruction::UniformShiftRightSigned(dst, src, shift) => {
                 uniform[usize::from(dst)] = ((uniform[usize::from(src)] as i32) >> shift) as u32;
             }
-            Instruction::UniformAnd { dst, src, mask } => {
-                uniform[usize::from(dst)] = uniform[usize::from(src)] & mask
+            Instruction::UniformBitwiseImmediate {
+                dst,
+                src,
+                operand,
+                or,
+            } => {
+                let value = uniform[usize::from(src)];
+                uniform[usize::from(dst)] = if or { value | operand } else { value & operand };
             }
             Instruction::UniformSelect {
                 dst,
@@ -2027,20 +2073,31 @@ impl Lane {
                 output,
                 tables,
                 uniform_input,
+                uniform_destination,
             } => {
-                let a = predicate_value(predicates, input[0]);
-                let b = predicate_value(predicates, input[1]);
+                let bank = if uniform_destination {
+                    &*uniform_predicates
+                } else {
+                    &*predicates
+                };
+                let a = predicate_value(bank, input[0]);
+                let b = predicate_value(bank, input[1]);
                 let c = predicate_value(
                     if uniform_input {
                         uniform_predicates
                     } else {
-                        predicates
+                        bank
                     },
                     input[2],
                 );
                 let index = (u8::from(a) << 2) | (u8::from(b) << 1) | u8::from(c);
+                let bank = if uniform_destination {
+                    &mut *uniform_predicates
+                } else {
+                    &mut *predicates
+                };
                 for (destination, table) in output.into_iter().zip(tables) {
-                    predicates[destination] = table & (1 << index) != 0;
+                    bank[destination] = table & (1 << index) != 0;
                 }
             }
             Instruction::Compare {
@@ -2217,13 +2274,24 @@ impl Lane {
                 right,
                 condition,
                 uniform_right,
+                uniform_destination,
             } => {
-                let value = if predicate_value(predicates, condition) {
-                    pair(registers, left)?
+                let (left_bank, condition_bank) = if uniform_destination {
+                    (&uniform[..], &*uniform_predicates)
+                } else {
+                    (&registers[..], &*predicates)
+                };
+                let value = if predicate_value(condition_bank, condition) {
+                    pair(left_bank, left)?
                 } else {
                     right.wide_value(if uniform_right { uniform } else { registers }, true)?
                 };
-                set_pair(registers, dst, value)?;
+                let destination = if uniform_destination {
+                    &mut uniform[..]
+                } else {
+                    &mut registers[..]
+                };
+                set_pair(destination, dst, value)?;
             }
             Instruction::IntegerPairMinMax {
                 dst,
@@ -2724,7 +2792,7 @@ impl Lane {
             Instruction::Tensor(_)
             | Instruction::BranchWarpAny(_)
             | Instruction::Yield
-            | Instruction::Exit
+            | Instruction::Exit(_)
             | Instruction::BlockBarrier { .. }
             | Instruction::ClusterArrive
             | Instruction::ClusterWait
@@ -3423,7 +3491,7 @@ mod tests {
         let mut grid = Grid::new(0, Default::default(), [1; 3], [2, 1, 1], 0, [1; 3]).unwrap();
         grid.ctas[0].lanes[0].predicates[0] = true;
         for (cached, (instruction, predicate)) in grid.entry_instructions.iter_mut().zip([
-            (Instruction::Exit, 0),
+            (Instruction::Exit(TRUE_PREDICATE as u8), 0),
             (Instruction::MoveImmediate(4, 17), TRUE_PREDICATE),
             (
                 Instruction::LoadConstant {
@@ -3441,6 +3509,7 @@ mod tests {
                 instruction,
                 predicate,
                 inverted: false,
+                uniform_predicate: false,
             }));
         }
 
@@ -3506,6 +3575,7 @@ mod tests {
                     },
                     predicate: 0,
                     inverted: false,
+                    uniform_predicate: false,
                 },
             ));
 
@@ -3556,6 +3626,7 @@ mod tests {
             },
             predicate: 0,
             inverted: false,
+            uniform_predicate: false,
         };
         grid.dispatch = Some((dispatch, load));
         grid
@@ -4069,7 +4140,7 @@ mod tests {
             let second = grid.ctas[0].dispatch().unwrap();
             let active = grid.instruction(&memory, second);
             if supported {
-                assert!(matches!(active.unwrap().instruction, Instruction::Exit));
+                assert!(matches!(active.unwrap().instruction, Instruction::Exit(7)));
             } else {
                 assert_eq!(active.err().unwrap().kind(), ErrorKind::InvalidData);
             }

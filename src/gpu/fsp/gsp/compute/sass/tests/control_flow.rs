@@ -37,6 +37,25 @@ pub(super) fn execute(code: &[(u64, u64)], threads: u32, setup: impl FnOnce(&mut
 }
 
 #[test]
+fn exit_requires_both_the_instruction_and_source_predicate() {
+    let code = [
+        (0x094d, 0x000f_ea00_0080_0000), // @P0 EXIT P1 from SM120 std::align.
+        (0x0000_0022_0008_7802, 0x0f00), // MOV R8, 0x22.
+        EXIT,
+    ];
+    let predicates = [(false, false), (false, true), (true, false), (true, true)];
+    let grid = execute(&code, predicates.len() as u32, |grid| {
+        for (lane, (p0, p1)) in grid.ctas[0].lanes.iter_mut().zip(predicates) {
+            lane.predicates[0] = p0;
+            lane.predicates[1] = p1;
+        }
+    });
+    for (lane, (p0, p1)) in grid.ctas[0].lanes.iter().zip(predicates) {
+        assert_eq!(lane.registers[8], if p0 && p1 { 0 } else { 0x22 });
+    }
+}
+
+#[test]
 fn instruction_execution_continues_after_the_external_cache_fills() {
     let mut code = vec![(0x7918, 0); ENTRY_CACHE_INSTRUCTIONS + EXTERNAL_CACHE_INSTRUCTIONS];
     code.push((0x0000_0022_0008_7802, 0x0f00)); // MOV R8, 0x22.
