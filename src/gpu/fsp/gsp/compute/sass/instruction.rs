@@ -356,6 +356,7 @@ pub(super) enum Instruction {
     },
     ReadClusterSizeMode(u8),
     ReadSharedWindow(u8),
+    ReadUniformSharedSize(u8),
     MoveUniformImmediate(u8, u32),
     MoveUniformPredicates(u8, u8),
     ShiftLeft(u8, u8, u8),
@@ -1719,6 +1720,9 @@ impl Instruction {
             0x7919 if mode == 0x2f00 && src == 0 && operand == 0 => Self::ReadSharedWindow(dst),
             0x79c3 if mode == 0x2f00 && src == 0 && operand == 0 && dst < 64 => {
                 Self::MoveUniformImmediate(dst, super::SHARED_WINDOW_HIGH)
+            }
+            0x79c3 if mode == 0x3200 && src == 0 && operand == 0 && dst < 64 => {
+                Self::ReadUniformSharedSize(dst)
             }
             0x7805 if mode == 0x8a00 && src == 0 && operand == 0 => Self::ReadClusterSizeMode(dst),
             0x7919 if mode == 0x8800 && src == 0 && operand == 0 => Self::ReadClusterBlock {

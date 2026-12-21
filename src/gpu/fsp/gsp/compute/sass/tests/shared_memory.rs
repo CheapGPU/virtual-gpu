@@ -3,6 +3,21 @@
 use super::*;
 
 #[test]
+fn cccl_fabric_reads_the_configured_shared_memory_size() {
+    // S2UR UR4, SR_SMEMSZ from the released SM120 fabric.atomic_block case.
+    let code = [
+        (0x0000_0000_0004_79c3, 0x000e_6200_0000_3200),
+        control_flow::EXIT,
+    ];
+    for size in [32usize, 128] {
+        let grid = control_flow::execute(&code, 1, |grid| {
+            grid.ctas[0].shared.resize(size, 0);
+        });
+        assert_eq!(grid.ctas[0].lanes[0].uniform[4], size as u32);
+    }
+}
+
+#[test]
 fn generic_memory_instructions_alias_cta_shared_memory() {
     let code = [
         (0x0000_0000_02ff_73aa, 0x0500),      // QSPC.E.S P0, RZ, [R2]

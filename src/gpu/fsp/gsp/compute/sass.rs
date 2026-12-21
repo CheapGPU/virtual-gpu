@@ -2043,6 +2043,9 @@ impl Lane {
             Instruction::ReadSharedWindow(dst) => {
                 registers[usize::from(dst)] = SHARED_WINDOW_HIGH;
             }
+            Instruction::ReadUniformSharedSize(dst) => {
+                uniform[usize::from(dst)] = shared.len() as u32;
+            }
             Instruction::ReadClusterSizeMode(dst) => {
                 // The modeled GPC clusters use the standard constant bank,
                 // rather than the alternate bank selected by the large-CGA mode.
