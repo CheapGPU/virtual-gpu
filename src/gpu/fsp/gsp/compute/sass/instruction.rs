@@ -19,6 +19,7 @@ pub(super) struct Decoded {
 #[derive(Clone, Copy)]
 pub(super) enum ShuffleMode {
     Up,
+    Down,
     Index,
 }
 
@@ -923,6 +924,16 @@ impl Instruction {
                     clamp: ScalarOperand::Register(mode as u8),
                     predicate: ((mode >> 17) & 7) as usize,
                     mode: ShuffleMode::Up,
+                }
+            }
+            0x7989 if mode & !0x000e_00ff == 0 && operand & !(31 << 21) == 0x0800_0000 => {
+                Self::Shuffle {
+                    dst,
+                    src,
+                    lane: ScalarOperand::Immediate((operand >> 21) & 31),
+                    clamp: ScalarOperand::Register(mode as u8),
+                    predicate: ((mode >> 17) & 7) as usize,
+                    mode: ShuffleMode::Down,
                 }
             }
             0x7f89 if mode & !0x000e_0000 == 0 && operand & !0x03ff_ff00 == 0 => Self::Shuffle {

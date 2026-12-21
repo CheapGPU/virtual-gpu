@@ -708,6 +708,9 @@ impl Grid {
                             instruction::ShuffleMode::Up => lane_index
                                 .checked_sub(selector)
                                 .filter(|&source| source >= bound),
+                            instruction::ShuffleMode::Down => lane_index
+                                .checked_add(selector)
+                                .filter(|&source| source <= bound),
                             instruction::ShuffleMode::Index => {
                                 let source = segment_base | (selector & lane_bits);
                                 (source <= bound).then_some(source)
@@ -5825,6 +5828,33 @@ mod tests {
                 assert_eq!(lane.registers[6], lane_id as u32);
                 assert_eq!(lane.registers[destination], 100 + source as u32);
                 assert_eq!(lane.predicates[0], valid);
+            }
+        }
+
+        // Released CCCL PSTL: SHFL.DOWN PT, R52, R31, 0x1, R42.
+        let down = (0x0820_0000_1f34_7989, 0x001e_2200_000e_002a);
+        for bound in [31u32, 3] {
+            let mut grid = Grid::new(0, Default::default(), [1; 3], [32, 1, 1], 0, [1; 3]).unwrap();
+            for (slot, (low, high)) in grid
+                .entry_instructions
+                .iter_mut()
+                .zip([down, (0x794d, 0x0380_0000)])
+            {
+                *slot = Some(CachedInstruction::Encoded { low, high });
+            }
+            for (thread, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+                lane.registers[31] = 100 + thread as u32;
+                lane.registers[42] = bound;
+            }
+            let mut budget = 64;
+            assert!(grid.step(&memory, &mut budget).unwrap());
+            for (thread, lane) in grid.ctas[0].lanes.iter().enumerate() {
+                let source = if (thread as u32) < bound {
+                    thread + 1
+                } else {
+                    thread
+                };
+                assert_eq!(lane.registers[52], 100 + source as u32);
             }
         }
     }
