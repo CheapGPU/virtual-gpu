@@ -36,9 +36,10 @@ const MAX_CTA_THREADS: u32 = 1024;
 // instructions in one thread but passes 14,156 assertions at this bound (#454).
 // Keep the per-grid bound below to cap total work across threads.
 const MAX_INSTRUCTIONS_PER_THREAD: usize = 1 << 21;
-// The stock 256 MiB initialization fill launches 32,768 blocks of 512
-// threads. Its real instructions must fit while each service slice stays small.
-const MAX_INSTRUCTIONS_PER_GRID: usize = 1 << 31;
+// Released CCCL v3.6.1 initializes 1,441,398,784 bytes in a 703,808 x 256
+// grid. It exhausted the old bound after 466,033 blocks. Keep a finite grid
+// budget and the independent per-thread instruction limit.
+const MAX_INSTRUCTIONS_PER_GRID: usize = 1 << 33;
 // Most instructions are near the entry point. Cache called code by GPU
 // virtual address and bound it independently of the execution budget.
 const ENTRY_CACHE_INSTRUCTIONS: usize = 4096;
@@ -46,9 +47,10 @@ const EXTERNAL_CACHE_INSTRUCTIONS: usize = 4096;
 const STAGING_PAGE_BYTES: usize = 4096;
 const WORDS_PER_PAGE: usize = STAGING_PAGE_BYTES / size_of::<u32>();
 const DIRTY_MASK_BITS: usize = u64::BITS as usize;
-// The largest observed stock initialization grid fills 256 MiB. Uniform
-// dirty words share a value per page, while mixed pages use at most 64 MiB.
-const MAX_STAGED_PAGES: usize = (256 * 1024 * 1024) / STAGING_PAGE_BYTES;
+// Released CCCL v3.6.1 mdspan copy fills 1,441,398,784 bytes in one grid.
+// Permit that validated uniform fill while bounding staged pages to 2 GiB.
+// Mixed pages retain their separate 64 MiB bound.
+const MAX_STAGED_PAGES: usize = (2 * 1024 * 1024 * 1024) / STAGING_PAGE_BYTES;
 const MAX_MIXED_PAGES: usize = (64 * 1024 * 1024) / STAGING_PAGE_BYTES;
 const MAX_GLOBAL_LOAD_BYTES: usize = 32;
 // CUDA compute capabilities supported by the emulator allow 512 KiB per thread.
@@ -3784,11 +3786,20 @@ mod tests {
             ([1; 3], [1, 2, 0]),
             ([1; 3], [32, 16, 3]),
             ([u32::MAX, 2, 1], [1; 3]),
-            ([1 << 29, 1, 1], [2, 2, 2]),
+            ([1 << 29, 1, 1], [4, 4, 2]),
         ] {
             assert!(Grid::new(0, Default::default(), grid, block, 0, [1; 3]).is_err());
         }
         assert!(Grid::new(0, Default::default(), [2, 2, 2], [16, 8, 8], 0, [1; 3]).is_ok());
+        assert!(Grid::new(
+            0,
+            Default::default(),
+            [703_808, 1, 1],
+            [256, 1, 1],
+            0,
+            [1; 3]
+        )
+        .is_ok());
     }
 
     #[test]
