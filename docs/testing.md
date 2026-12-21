@@ -343,6 +343,13 @@ the same revision and driver branch. Each test uses its own guest disks,
 sockets, and serial log.
 The RTX 5090 run summary includes guest timings for boot, driver setup, and CUDA.
 
+Each direct or outer VM has up to five minutes to start the guest script.
+Package installation and tests use the remaining scenario budget. After the
+script reports its exit code, cloud-init has up to 90 seconds to request
+poweroff. QEMU then has up to 90 seconds to exit cleanly. Neither window
+extends the original deadline. The runner logs the observed durations in
+`VM_PHASE_SECONDS` and identifies the expired phase on failure.
+
 Both PCI cycles share a 12-minute deadline measured from the outer VM's boot.
 The PCI fixture uses `loglevel=6` to limit serial I/O during nested startup.
 It retains early kernel notices, warnings, errors and the fixture's own
@@ -350,7 +357,7 @@ progress messages. The CUDA guest keeps its stock console settings.
 
 The PCI and CUDA guests request their own poweroff. Once the controller sees
 that request, it allows up to 90 seconds for a clean libvirt shutdown, using
-the [shared QEMU exit limit](https://github.com/CheapGPU/github-actions/blob/fb54340ca4f964e3d7c196a658e195272ccb97d6/actions/capture-vm-console/qemu_shutdown.py).
+the [shared QEMU exit limit](https://github.com/CheapGPU/github-actions/blob/2818b7536638791dd389f45cb94ed344cfd9bdc4/actions/capture-vm-console/qemu_shutdown.py).
 The earlier scenario deadline still applies. The controller reserves one exit
 window for device reattachment and outer VM shutdown.
 

@@ -210,7 +210,6 @@ jobs:
         with:
           executable-artifact-id: ${{ needs.build-virtual-gpu.outputs[matrix.target.coverage_source && 'coverage-artifact-id' || 'executable-artifact-id'] }}
           executable-sha256: ${{ needs.build-virtual-gpu.outputs[matrix.target.coverage_source && 'coverage-sha256' || 'executable-sha256'] }}
-          nested-console: ${{ matrix.profile == 'vfio-passthrough' }}
       - name: Enable QEMU acceptance coverage
         if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.coverage_source
         run: |
