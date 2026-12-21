@@ -144,6 +144,7 @@ pub(super) enum Instruction {
         negate_left: bool,
         negate_right: bool,
         carry_out: Option<usize>,
+        carry_in: Option<u8>,
     },
     AddUniformPair {
         dst: u8,
@@ -1195,6 +1196,7 @@ impl Instruction {
                     negate_left: mode & 0x100 != 0,
                     negate_right: opcode == 0x7235 && operand & 0x8000_0000 != 0,
                     carry_out: None,
+                    carry_in: None,
                 }
             }
             0x7c35 if mode & !0x000e_0100 == 0x0f80_0200 && operand & !0x8000_003f == 0 => {
@@ -1206,6 +1208,19 @@ impl Instruction {
                     negate_left: mode & 0x100 != 0,
                     negate_right: operand & 0x8000_0000 != 0,
                     carry_out: (((mode >> 17) & 7) < 7).then_some(((mode >> 17) & 7) as usize),
+                    carry_in: None,
+                }
+            }
+            0x7c35 if mode & !0x0380_0100 == 0x080e_0600 && operand & !0x8000_003f == 0 => {
+                Self::AddWide {
+                    dst,
+                    left: src,
+                    right: ScalarOperand::Register(operand as u8),
+                    uniform_right: true,
+                    negate_left: mode & 0x100 != 0,
+                    negate_right: operand & 0x8000_0000 != 0,
+                    carry_out: None,
+                    carry_in: Some(((mode >> 23) & 7) as u8),
                 }
             }
             0x7297 | 0x7897

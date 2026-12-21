@@ -1881,6 +1881,7 @@ impl Lane {
                 negate_left,
                 negate_right,
                 carry_out,
+                carry_in,
             } => {
                 let left = pair(registers, left)?;
                 let right =
@@ -1896,9 +1897,12 @@ impl Lane {
                     right
                 };
                 let (value, carry) = left.overflowing_add(right);
+                let (value, extra_carry) = value.overflowing_add(u64::from(
+                    carry_in.is_some_and(|encoded| predicate_value(predicates, encoded)),
+                ));
                 set_pair(registers, dst, value)?;
                 if let Some(target) = carry_out {
-                    predicates[target] = carry;
+                    predicates[target] = carry || extra_carry;
                 }
             }
             Instruction::AddUniformPair {
@@ -4049,6 +4053,20 @@ mod tests {
             .unwrap();
         assert_eq!(pair(&lane.registers, 16).unwrap(), 0);
         assert!(lane.predicates[4]);
+
+        // Released CCCL PSTL: IADD.64.X R18, R24, UR10, P4.
+        let extended = Instruction::decode(0x0000_000a_1812_7c35, 0x000f_e400_0a0e_0600).unwrap();
+        set_pair(&mut lane.registers, 24, 10).unwrap();
+        set_pair(&mut lane.uniform, 10, 5).unwrap();
+        lane.predicates[4] = true;
+        lane.execute_for_test(&extended, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 18).unwrap(), 16);
+        assert!(lane.predicates[4]);
+        lane.predicates[4] = false;
+        lane.execute_for_test(&extended, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 18).unwrap(), 15);
     }
 
     #[test]
