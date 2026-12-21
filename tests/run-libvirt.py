@@ -36,8 +36,8 @@ from cuda_peer_cases import PEER_COPY_LENGTHS, gpu_pci_address, peer_pairs
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 UBUNTU_ARCHIVE = "https://azure.archive.ubuntu.com/ubuntu"
 VM_TOOLS_URL = "https://raw.githubusercontent.com/CheapGPU/github-actions"
-VM_CPU_PROFILES_REF = "23c30b7c99bbcbae53146b10b84b8019659254c9"
-VM_CPU_PROFILES_SHA256 = "98cc4ef49105019346627d34af89914cd58d975b42076cd55f08daacd6ca5804"
+VM_CPU_PROFILES_REF = "be737b55f195f801989da9b69a4f92de8288668c"
+VM_CPU_PROFILES_SHA256 = "596eba2e39e1d6cc5d824797089ee7058c21c77858c33ee3ea85bf468c8ff1d2"
 VM_CONSOLE_REF = "2818b7536638791dd389f45cb94ed344cfd9bdc4"
 QEMU_SHUTDOWN_SHA256 = "34291256d292338754d6de7ef1511383bf1cab22273808ef06bef9dac5b9c98e"
 BOOT_FAILURE_DETECTOR_SHA256 = "44678a6b9643accae74c677bcaa0863e9afdd91bf9209a2564d3b5cc1662fe3a"

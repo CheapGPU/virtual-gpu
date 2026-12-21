@@ -39,6 +39,7 @@ apt-get -qq update
 apt-get -qq install -y --no-install-recommends busybox-static cpio \
     pciutils libvirt-clients libvirt-daemon-system qemu-system-x86
 systemctl start libvirtd
+python3 "$profile" install-nested-memory-hook
 modprobe vfio_pci
 modprobe e1000
 
@@ -196,8 +197,6 @@ node_name() {
 run_domain() {
     # Keep the definition until we can verify the exit reason. A failed
     # domstate query on a transient domain could also mean a libvirt error.
-    # Stage the disk first, then free contiguous RAM before VFIO pins it.
-    python3 "$profile" prepare-nested-memory || return 1
     virsh define "$scratch/domain.xml" || return 1
     status=0
     if virsh start "$guest_domain" --paused &&
