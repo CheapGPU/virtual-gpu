@@ -143,6 +143,7 @@ pub(super) enum Instruction {
         uniform_right: bool,
         negate_left: bool,
         negate_right: bool,
+        carry_out: Option<usize>,
     },
     AddUniformPair {
         dst: u8,
@@ -1193,9 +1194,10 @@ impl Instruction {
                     uniform_right: false,
                     negate_left: mode & 0x100 != 0,
                     negate_right: opcode == 0x7235 && operand & 0x8000_0000 != 0,
+                    carry_out: None,
                 }
             }
-            0x7c35 if mode & !0x100 == 0x0f8e_0200 && operand & !0x8000_003f == 0 => {
+            0x7c35 if mode & !0x000e_0100 == 0x0f80_0200 && operand & !0x8000_003f == 0 => {
                 Self::AddWide {
                     dst,
                     left: src,
@@ -1203,6 +1205,7 @@ impl Instruction {
                     uniform_right: true,
                     negate_left: mode & 0x100 != 0,
                     negate_right: operand & 0x8000_0000 != 0,
+                    carry_out: (((mode >> 17) & 7) < 7).then_some(((mode >> 17) & 7) as usize),
                 }
             }
             0x7297 | 0x7897

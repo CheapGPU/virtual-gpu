@@ -1880,6 +1880,7 @@ impl Lane {
                 uniform_right,
                 negate_left,
                 negate_right,
+                carry_out,
             } => {
                 let left = pair(registers, left)?;
                 let right =
@@ -1894,7 +1895,11 @@ impl Lane {
                 } else {
                     right
                 };
-                set_pair(registers, dst, left.wrapping_add(right))?;
+                let (value, carry) = left.overflowing_add(right);
+                set_pair(registers, dst, value)?;
+                if let Some(target) = carry_out {
+                    predicates[target] = carry;
+                }
             }
             Instruction::AddUniformPair {
                 dst,
@@ -3967,7 +3972,7 @@ mod tests {
     }
 
     #[test]
-    fn wide_uniform_multiply_covers_zero_addend_and_carry_output() {
+    fn wide_uniform_arithmetic_covers_released_cccl_carry_modes() {
         let model = Model::H100_SXM;
         let framebuffer =
             File::from(memfd_create("gpu-uniform-multiply", MemfdFlags::CLOEXEC).unwrap());
@@ -4029,6 +4034,21 @@ mod tests {
         lane.execute_for_test(&carry_input, &memory, &mut StagedWrites::default())
             .unwrap();
         assert_eq!(pair(&lane.registers, 24).unwrap(), 10);
+
+        // Released CCCL PSTL: IADD.64 R16, P4, R16, UR8.
+        let add = Instruction::decode(0x0000_0008_1010_7c35, 0x004f_e400_0f88_0200).unwrap();
+        set_pair(&mut lane.registers, 16, 5).unwrap();
+        set_pair(&mut lane.uniform, 8, 7).unwrap();
+        lane.execute_for_test(&add, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 16).unwrap(), 12);
+        assert!(!lane.predicates[4]);
+        set_pair(&mut lane.registers, 16, u64::MAX).unwrap();
+        set_pair(&mut lane.uniform, 8, 1).unwrap();
+        lane.execute_for_test(&add, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 16).unwrap(), 0);
+        assert!(lane.predicates[4]);
     }
 
     #[test]
