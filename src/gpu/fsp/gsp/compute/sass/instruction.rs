@@ -2118,7 +2118,7 @@ impl Instruction {
                     signed: false,
                 }
             }
-            0x72ca if mode == 0x000e_0000 && operand == 0 && dst < 64 => {
+            0x72ca if matches!(mode, 0x000e_0000 | 0x008e_0000) && operand == 0 && dst < 64 => {
                 Self::MoveToUniform(dst, src)
             }
             0x7890 if mode == 0x0fff_e0ff && dst < 64 && src < 64 => {
@@ -2251,22 +2251,28 @@ impl Instruction {
                     completed_bulk: false,
                 })
             }
-            0x75a7 if matches!(mode, 0x0800_11ff | 0x0802_11ff) && dst < 7 && operand < 256 => {
+            0x75a7
+                if mode & !0x000e_0000 == 0x0800_11ff
+                    && ((mode >> 17) & 7) < 7
+                    && dst < 7
+                    && operand < 256 =>
+            {
                 Self::Tensor(TensorInstruction::TryWait {
-                    dst: ((mode >> 12) & 7) as usize,
+                    dst: ((mode >> 17) & 7) as usize,
                     address: src,
                     token: operand as u8,
                     uniform_address: false,
                 })
             }
             0x75a7
-                if mode & !0x3f == 0x0802_1100
+                if mode & !0x000e_003f == 0x0800_1100
+                    && ((mode >> 17) & 7) < 7
                     && src == ZERO_REGISTER
                     && dst < 7
                     && operand < 256 =>
             {
                 Self::Tensor(TensorInstruction::TryWait {
-                    dst: ((mode >> 12) & 7) as usize,
+                    dst: ((mode >> 17) & 7) as usize,
                     address: (mode & 0x3f) as u8,
                     token: operand as u8,
                     uniform_address: true,
