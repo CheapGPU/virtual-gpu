@@ -196,6 +196,8 @@ node_name() {
 run_domain() {
     # Keep the definition until we can verify the exit reason. A failed
     # domstate query on a transient domain could also mean a libvirt error.
+    # Stage the disk first, then free contiguous RAM before VFIO pins it.
+    python3 "$profile" prepare-nested-memory || return 1
     virsh define "$scratch/domain.xml" || return 1
     status=0
     if virsh start "$guest_domain" --paused &&
