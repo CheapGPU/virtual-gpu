@@ -2909,6 +2909,7 @@ impl Lane {
                 let left = f64::from_bits(pair(registers, left)?);
                 let right = f64::from_bits(pair(registers, right)?);
                 predicates[target] = match comparison {
+                    FloatComparison::Greater => left > right,
                     FloatComparison::GreaterUnordered => {
                         left.is_nan() || right.is_nan() || left > right
                     }
@@ -5177,6 +5178,22 @@ mod tests {
                 &mut StagedWrites::default(),
             )
             .unwrap();
+            assert_eq!(lane.predicates[0], expected);
+        }
+
+        let greater_register =
+            Instruction::decode(0x0000_0052_0200_722a, 0x008e_e200_03f0_4000).unwrap();
+        for (left, right, expected) in [
+            (2.0f64, 1.0f64, true),
+            (1.0, 1.0, false),
+            (-1.0, 1.0, false),
+            (f64::NAN, 1.0, false),
+        ] {
+            let mut lane = Lane::default();
+            set_pair(&mut lane.registers, 2, left.to_bits()).unwrap();
+            set_pair(&mut lane.registers, 82, right.to_bits()).unwrap();
+            lane.execute_for_test(&greater_register, &memory, &mut StagedWrites::default())
+                .unwrap();
             assert_eq!(lane.predicates[0], expected);
         }
 
