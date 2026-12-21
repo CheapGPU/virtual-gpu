@@ -20,6 +20,7 @@ mod nvlink;
 mod rm_alloc;
 mod rm_control;
 mod static_info;
+use compute::SharedCompute;
 use static_info::StaticInfo;
 
 fn gpu_time_ns() -> u64 {
@@ -448,6 +449,9 @@ pub(super) struct Gsp {
     running: bool,
     pending_inband: Option<Vec<u8>>,
     scheduled: VecDeque<ScheduledChannel>,
+    // QMD dependency state is shared by channels using the same virtual
+    // address space. Channel-local compute registers stay on each channel.
+    shared_compute: HashMap<(u32, VirtualDirectory), SharedCompute>,
     fault_buffer: fault_buffer::FaultBuffer,
     replay_epoch: u64,
 }
@@ -511,6 +515,7 @@ impl Gsp {
             running: true,
             pending_inband: None,
             scheduled: VecDeque::new(),
+            shared_compute: HashMap::new(),
             fault_buffer: fault_buffer::FaultBuffer::default(),
             replay_epoch: 0,
         })
@@ -653,7 +658,18 @@ impl Gsp {
         }
 
         let mut budget = GPU_WORK_SLICE;
-        let result = channel.service(&self.bar2, directory, dma, &mut job.work, &mut budget);
+        let shared = self
+            .shared_compute
+            .entry((job.client, directory))
+            .or_default();
+        let result = channel.service(
+            &self.bar2,
+            directory,
+            dma,
+            shared,
+            &mut job.work,
+            &mut budget,
+        );
         if channel.take_fault_replay() {
             self.replay_epoch = self.replay_epoch.wrapping_add(1);
         }
@@ -909,7 +925,32 @@ impl Gsp {
                     &controls,
                     self.status_sequence,
                 ),
-                FREE => rm_alloc::free(&rpc, &mut root_client, self.status_sequence),
+                FREE => {
+                    let object = rpc.payload().get(8..12).map(|bytes| word(bytes, 0));
+                    let directory = object.and_then(|handle| {
+                        root_client.as_ref()?.compute_directory_for_vaspace(handle)
+                    });
+                    let (reply, status) =
+                        rm_alloc::free(&rpc, &mut root_client, self.status_sequence);
+                    if status == NV_OK {
+                        if let Some(client) = client_handle {
+                            if let Some(directory) = directory {
+                                if !root_client.as_ref().is_some_and(|root| {
+                                    root.compute_directory_is_present(directory)
+                                }) {
+                                    self.shared_compute.remove(&(client, directory));
+                                }
+                            }
+                            if root_client
+                                .as_ref()
+                                .is_none_or(|root| !root.device_is_present())
+                            {
+                                self.shared_compute.retain(|(owner, _), _| *owner != client);
+                            }
+                        }
+                    }
+                    (reply, status)
+                }
                 UNLOADING_GUEST_DRIVER => {
                     let params = rpc.payload();
                     let status = if params.len() != UNLOAD_PARAMS_SIZE {
