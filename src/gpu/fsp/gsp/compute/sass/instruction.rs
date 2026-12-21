@@ -130,6 +130,7 @@ pub(super) enum Instruction {
         dst: u8,
         left: u8,
         right: u8,
+        third: Option<u8>,
         negate_left: bool,
         negate_right: bool,
         carry_in: Option<usize>,
@@ -543,6 +544,7 @@ pub(super) enum Instruction {
         target: usize,
         left: u8,
         right: ScalarOperand,
+        uniform_right: bool,
         comparison: FloatComparison,
         absolute_left: bool,
         flush_subnormal: bool,
@@ -553,7 +555,11 @@ pub(super) enum Instruction {
         right: u64,
         comparison: FloatComparison,
     },
-    DoubleNotEqualUniform(u8, u8),
+    DoubleNotEqualUniform {
+        left: u8,
+        right: u8,
+        target: usize,
+    },
     DoubleAddImmediate(u8, u8, u64),
     FloatExtremumImmediate {
         dst: u8,
@@ -568,7 +574,12 @@ pub(super) enum Instruction {
         bfloat: bool,
         greater_or_equal_unordered: bool,
     },
-    BfloatNotEqualUniform(u8, u8),
+    PackedHalfNotEqualUniform {
+        left: u8,
+        right: u8,
+        bfloat: bool,
+        target: usize,
+    },
     FloatDivideRangeCheck(u8, u8, usize),
     PackFloatToHalf(u8, u8, u8),
     PackBfloatFromFloatImmediate(u8, u8, u32),
@@ -582,6 +593,16 @@ pub(super) enum Instruction {
         src: u8,
         format: IntToFloatFormat,
         uniform: bool,
+        destination_uniform: bool,
+        rounding: Round,
+    },
+    IntToDoubleUniform(u8, u8),
+    IntToNarrowFloat {
+        dst: u8,
+        src: u8,
+        bfloat: bool,
+        source_uniform: bool,
+        destination_uniform: bool,
     },
     UnsignedToFloat(u8, u8, Round),
     UniformUnsignedToFloatUpward(u8, u8),
@@ -1016,6 +1037,7 @@ impl Instruction {
                     dst,
                     left: src,
                     right: operand as u8,
+                    third: None,
                     negate_left: mode & 0x100 != 0,
                     negate_right: operand & 0x8000_0000 != 0,
                     carry_in: None,
@@ -1027,17 +1049,30 @@ impl Instruction {
                     dst,
                     left: src,
                     right: (operand & 0x3f) as u8,
+                    third: None,
                     negate_left: false,
                     negate_right: operand & 0x8000_0000 != 0,
                     carry_in: Some(((mode >> 23) & 7) as usize),
                     carry_out: TRUE_PREDICATE,
                 }
             }
+            // CCCL mdspan uses both PT carry destinations and a lane third source.
+            0x7c10 if mode & !0xff == 0x0fff_e000 && operand < 64 => Self::AddUniform {
+                dst,
+                left: src,
+                right: operand as u8,
+                third: Some(mode as u8),
+                negate_left: false,
+                negate_right: false,
+                carry_in: None,
+                carry_out: TRUE_PREDICATE,
+            },
             0x7c35 if mode & !0x100 == 0x0f8e_0000 && operand & !0x8000_003f == 0 => {
                 Self::AddUniform {
                     dst,
                     left: src,
                     right: operand as u8,
+                    third: None,
                     negate_left: mode & 0x100 != 0,
                     negate_right: operand & 0x8000_0000 != 0,
                     carry_in: None,
@@ -1615,6 +1650,7 @@ impl Instruction {
                 dst,
                 left: src,
                 right: operand as u8,
+                third: None,
                 negate_left: false,
                 negate_right: operand & 0x8000_0000 != 0,
                 carry_in: None,
@@ -2082,7 +2118,7 @@ impl Instruction {
                     signed: false,
                 }
             }
-            0x72ca if mode == 0x000e_0000 && operand == 0 && dst < 64 => {
+            0x72ca if matches!(mode, 0x000e_0000 | 0x008e_0000) && operand == 0 && dst < 64 => {
                 Self::MoveToUniform(dst, src)
             }
             0x7890 if mode == 0x0fff_e0ff && dst < 64 && src < 64 => {
@@ -2215,22 +2251,28 @@ impl Instruction {
                     completed_bulk: false,
                 })
             }
-            0x75a7 if matches!(mode, 0x0800_11ff | 0x0802_11ff) && dst < 7 && operand < 256 => {
+            0x75a7
+                if mode & !0x000e_0000 == 0x0800_11ff
+                    && ((mode >> 17) & 7) < 7
+                    && dst < 7
+                    && operand < 256 =>
+            {
                 Self::Tensor(TensorInstruction::TryWait {
-                    dst: ((mode >> 12) & 7) as usize,
+                    dst: ((mode >> 17) & 7) as usize,
                     address: src,
                     token: operand as u8,
                     uniform_address: false,
                 })
             }
             0x75a7
-                if mode & !0x3f == 0x0802_1100
+                if mode & !0x000e_003f == 0x0800_1100
+                    && ((mode >> 17) & 7) < 7
                     && src == ZERO_REGISTER
                     && dst < 7
                     && operand < 256 =>
             {
                 Self::Tensor(TensorInstruction::TryWait {
-                    dst: ((mode >> 12) & 7) as usize,
+                    dst: ((mode >> 17) & 7) as usize,
                     address: (mode & 0x3f) as u8,
                     token: operand as u8,
                     uniform_address: true,
@@ -2433,11 +2475,12 @@ impl Instruction {
                     },
                 }
             }
-            0x720b | 0x780b
+            0x720b | 0x780b | 0x7c0b
                 if dst == 0
-                    && (opcode == 0x780b || operand < 256)
+                    && (opcode == 0x780b || operand < if opcode == 0x7c0b { 64 } else { 256 })
+                    && (mode & 0x0800_0000 != 0) == (opcode == 0x7c0b)
                     && matches!(
-                        mode & !0x000e_0200,
+                        mode & !0x080e_0200,
                         0x03f0_4000 | 0x03f0_d000 | 0x03f0_e000 | 0x03f1_c000 | 0x03f1_d000
                     ) =>
             {
@@ -2450,6 +2493,7 @@ impl Instruction {
                     target: ((mode >> 17) & 7) as usize,
                     left: src,
                     right,
+                    uniform_right: opcode == 0x7c0b,
                     comparison: match mode & 0xf000 {
                         0x4000 => FloatComparison::Greater,
                         0xe000 => FloatComparison::GreaterOrEqualUnordered,
@@ -2475,10 +2519,19 @@ impl Instruction {
                     greater_or_equal_unordered: mode & 0x8000 != 0,
                 }
             }
-            // Both BF16 operands broadcast their low half; the second SASS
-            // predicate destination is PT and the input predicate is PT.
-            0x7e34 if dst == 0 && operand & !0x3f == 0x2000_0000 && mode == 0x0bf0_d802 => {
-                Self::BfloatNotEqualUniform(src, operand as u8)
+            // Both operands broadcast their low half; the second predicate
+            // destination and the input predicate are PT.
+            0x7e34
+                if dst == 0
+                    && operand & !0x3f == 0x2000_0000
+                    && matches!(mode & !0x000e_0000, 0x0bf0_d800 | 0x0bf0_d802) =>
+            {
+                Self::PackedHalfNotEqualUniform {
+                    left: src,
+                    right: operand as u8,
+                    bfloat: mode & 2 != 0,
+                    target: ((mode >> 17) & 7) as usize,
+                }
             }
             0x742a
                 if dst == 0
@@ -2496,8 +2549,12 @@ impl Instruction {
                 }
             }
             0x7429 if mode == 0 => Self::DoubleAddImmediate(dst, src, u64::from(operand) << 32),
-            0x7e2a if dst == 0 && operand < 64 && mode == 0x0bf0_d000 => {
-                Self::DoubleNotEqualUniform(src, operand as u8)
+            0x7e2a if dst == 0 && operand < 64 && mode & !0x000e_0000 == 0x0bf0_d000 => {
+                Self::DoubleNotEqualUniform {
+                    left: src,
+                    right: operand as u8,
+                    target: ((mode >> 17) & 7) as usize,
+                }
             }
             0x7809 if mode & !0x0780_0000 == 0x0002_0000 => Self::FloatExtremumImmediate {
                 dst,
@@ -2545,6 +2602,47 @@ impl Instruction {
                     src: operand as u8,
                     format,
                     uniform: opcode == 0x7d06,
+                    destination_uniform: false,
+                    rounding: Round::TowardPositive,
+                }
+            }
+            0x7c45 if mode == 0x0820_1400 && src == 0 && operand < 64 => Self::IntToFloat {
+                dst,
+                src: operand as u8,
+                format: IntToFloatFormat::S32,
+                uniform: true,
+                destination_uniform: false,
+                rounding: Round::NearestTiesToEven,
+            },
+            0x725e if mode == 0x0820_1400 && src == 0 && dst < 64 && operand < 64 => {
+                Self::IntToFloat {
+                    dst,
+                    src: operand as u8,
+                    format: IntToFloatFormat::S32,
+                    uniform: true,
+                    destination_uniform: true,
+                    rounding: Round::NearestTiesToEven,
+                }
+            }
+            0x7d12 if mode == 0x0820_1c00 && src == 0 && operand < 64 && dst & 1 == 0 => {
+                Self::IntToDoubleUniform(dst, operand as u8)
+            }
+            0x7306 | 0x7d06 | 0x725a
+                if src == 0
+                    && operand < if opcode == 0x7306 { 256 } else { 64 }
+                    && (opcode != 0x725a || dst < 64)
+                    && if opcode == 0x7306 {
+                        matches!(mode, 0x0020_2400 | 0x0020_0c00)
+                    } else {
+                        matches!(mode, 0x0820_2400 | 0x0820_0c00)
+                    } =>
+            {
+                Self::IntToNarrowFloat {
+                    dst,
+                    src: operand as u8,
+                    bfloat: mode & 0x2000 != 0,
+                    source_uniform: opcode != 0x7306,
+                    destination_uniform: opcode == 0x725a,
                 }
             }
             0x7305 if matches!(mode, 0x0020_f000 | 0x0021_f000) && src == 0 && operand < 256 => {

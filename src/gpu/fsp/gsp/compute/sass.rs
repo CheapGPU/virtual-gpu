@@ -289,14 +289,20 @@ impl Grid {
                             decoded.inverted,
                             decoded.uniform_predicate,
                         );
-                        let value = if enabled == 0 {
-                            0
-                        } else {
+                        if enabled != 0 {
                             let thread =
                                 dispatch.warp * WARP_THREADS + enabled.trailing_zeros() as usize;
-                            self.ctas[self.rank].lanes[thread].registers[usize::from(src)]
-                        };
-                        decoded.instruction = Instruction::MoveUniformImmediate(dst, value);
+                            let cta = &mut self.ctas[self.rank];
+                            let value = cta.lanes[thread].registers[usize::from(src)];
+                            let start = dispatch.warp * WARP_THREADS;
+                            let end = (start + WARP_THREADS).min(cta.lanes.len());
+                            // Uniform registers belong to the warp, including lanes
+                            // that did not satisfy the instruction predicate.
+                            for lane in &mut cta.lanes[start..end] {
+                                lane.uniform[usize::from(dst)] = value;
+                            }
+                        }
+                        decoded.instruction = Instruction::Nop;
                     }
                     let reduction = match decoded.instruction {
                         Instruction::ReduceWarpAnd(dst, src) => Some((dst, src, 0)),
@@ -1817,6 +1823,7 @@ impl Lane {
                 dst,
                 left,
                 right,
+                third,
                 negate_left,
                 negate_right,
                 carry_in,
@@ -1825,6 +1832,7 @@ impl Lane {
                 let extended = carry_in.is_some();
                 let value = integer_addend(registers[usize::from(left)], negate_left, extended)
                     + integer_addend(uniform[usize::from(right)], negate_right, extended)
+                    + third.map_or(0, |index| u64::from(registers[usize::from(index)]))
                     + u64::from(carry_in.is_some_and(|index| predicates[index]));
                 registers[usize::from(dst)] = value as u32;
                 predicates[carry_out] = value >> 32 != 0;
@@ -2680,13 +2688,22 @@ impl Lane {
                 target,
                 left,
                 right,
+                uniform_right,
                 comparison,
                 absolute_left,
                 flush_subnormal: ftz,
             } => {
                 let left = flush_subnormal(f32::from_bits(registers[usize::from(left)]), ftz);
                 let left = if absolute_left { left.abs() } else { left };
-                let right = flush_subnormal(f32::from_bits(right.value(registers)), ftz);
+                let right_word = if uniform_right {
+                    match right {
+                        ScalarOperand::Register(index) => uniform[usize::from(index)],
+                        ScalarOperand::Immediate(_) => unreachable!(),
+                    }
+                } else {
+                    right.value(registers)
+                };
+                let right = flush_subnormal(f32::from_bits(right_word), ftz);
                 let unordered = left.is_nan() || right.is_nan();
                 predicates[target] = match comparison {
                     FloatComparison::Greater => left > right,
@@ -2711,8 +2728,12 @@ impl Lane {
                     FloatComparison::NotEqualUnordered => left != right,
                 };
             }
-            Instruction::DoubleNotEqualUniform(left, right) => {
-                predicates[0] =
+            Instruction::DoubleNotEqualUniform {
+                left,
+                right,
+                target,
+            } => {
+                predicates[target] =
                     f64::from_bits(pair(registers, left)?) != f64::from_bits(pair(uniform, right)?);
             }
             Instruction::DoubleAddImmediate(dst, left, right) => {
@@ -2761,10 +2782,25 @@ impl Lane {
                     left > right
                 };
             }
-            Instruction::BfloatNotEqualUniform(left, right) => {
-                let left = f32::from_bits((registers[usize::from(left)] & 0xffff) << 16);
-                let right = f32::from_bits((uniform[usize::from(right)] & 0xffff) << 16);
-                predicates[0] = left != right;
+            Instruction::PackedHalfNotEqualUniform {
+                left,
+                right,
+                bfloat,
+                target,
+            } => {
+                let decode = |word: u32| {
+                    let bits = word & 0xffff;
+                    if bfloat {
+                        f32::from_bits(bits << 16)
+                    } else {
+                        let half = Half::from_bits(u128::from(bits));
+                        let single: Single = half.convert(&mut false).value;
+                        f32::from_bits(single.to_bits() as u32)
+                    }
+                };
+                let left = decode(registers[usize::from(left)]);
+                let right = decode(uniform[usize::from(right)]);
+                predicates[target] = left != right;
             }
             Instruction::FloatDivideRangeCheck(left, right, target) => {
                 let numerator = f32::from_bits(registers[usize::from(left)]);
@@ -2807,28 +2843,57 @@ impl Lane {
                 src,
                 format,
                 uniform: source_is_uniform,
+                destination_uniform,
+                rounding,
             } => {
                 let word = if source_is_uniform {
                     uniform[usize::from(src)]
                 } else {
                     registers[usize::from(src)]
                 };
-                let value = match format {
-                    IntToFloatFormat::U16 => f64::from(word as u16),
-                    IntToFloatFormat::U32 => f64::from(word),
-                    IntToFloatFormat::S32 => f64::from(word as i32),
+                let result = match format {
+                    IntToFloatFormat::U16 => Single::from_u128_r(u128::from(word as u16), rounding),
+                    IntToFloatFormat::U32 => Single::from_u128_r(u128::from(word), rounding),
+                    IntToFloatFormat::S32 => Single::from_i128_r(i128::from(word as i32), rounding),
                 };
-                // Rounding upward matters for the 32-bit forms. U16 values are exact in f32.
-                let rounded = value as f32;
-                registers[usize::from(dst)] = if f64::from(rounded) < value {
-                    if rounded.is_sign_negative() {
-                        rounded.to_bits() - 1
-                    } else {
-                        rounded.to_bits() + 1
-                    }
+                if destination_uniform {
+                    uniform[usize::from(dst)] = result.value.to_bits() as u32;
                 } else {
-                    rounded.to_bits()
+                    registers[usize::from(dst)] = result.value.to_bits() as u32;
+                }
+            }
+            Instruction::IntToDoubleUniform(dst, src) => {
+                let value = i128::from(uniform[usize::from(src)] as i32);
+                let result = Double::from_i128_r(value, Round::NearestTiesToEven).value;
+                set_pair(registers, dst, result.to_bits() as u64)?;
+            }
+            Instruction::IntToNarrowFloat {
+                dst,
+                src,
+                bfloat,
+                source_uniform,
+                destination_uniform,
+            } => {
+                let word = if source_uniform {
+                    uniform[usize::from(src)]
+                } else {
+                    registers[usize::from(src)]
                 };
+                let value = i128::from(word as i32);
+                let result = if bfloat {
+                    BFloat::from_i128_r(value, Round::NearestTiesToEven)
+                        .value
+                        .to_bits() as u32
+                } else {
+                    Half::from_i128_r(value, Round::NearestTiesToEven)
+                        .value
+                        .to_bits() as u32
+                };
+                if destination_uniform {
+                    uniform[usize::from(dst)] = result;
+                } else {
+                    registers[usize::from(dst)] = result;
+                }
             }
             Instruction::UnsignedToFloat(dst, src, rounding) => {
                 let word = registers[usize::from(src)];
@@ -4203,6 +4268,17 @@ mod tests {
         assert_eq!(lane.registers[3], 0xffff_fffc);
         assert_eq!(lane.registers[2], 7);
         assert_eq!(lane.uniform[4], 3);
+
+        // IADD3 R18, PT, PT, R15, UR4, R8 from the released SM120 CCCL mdspan case.
+        let add = Instruction::decode(0x0000_0004_0f12_7c10, 0x000f_e200_0fff_e008).unwrap();
+        lane.registers[15] = u32::MAX;
+        lane.uniform[4] = 2;
+        lane.registers[8] = 3;
+        lane.execute_for_test(&add, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[18], 4);
+        assert_eq!(lane.registers[8], 3);
+        assert_eq!(lane.uniform[4], 2);
     }
 
     #[test]

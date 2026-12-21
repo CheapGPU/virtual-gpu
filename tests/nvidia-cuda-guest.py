@@ -156,6 +156,25 @@ WARP_MIN = b"""
 """
 
 
+WARP_SHUFFLE = b"""
+.version 8.8
+.target sm_120
+.address_size 64
+.visible .entry warp_shuffle(.param .u64 dst) {
+    .reg .b32 %lane, %partner, %result;
+    .reg .b64 %out, %offset;
+    mov.u32 %lane, %tid.x;
+    xor.b32 %partner, %lane, 1;
+    shfl.sync.idx.b32 %result, %lane, %partner, 0x1f, 0xffffffff;
+    ld.param.u64 %out, [dst];
+    mul.wide.u32 %offset, %lane, 4;
+    add.u64 %out, %out, %offset;
+    st.global.u32 [%out], %result;
+    ret;
+}
+"""
+
+
 def target_ptx(ptx, arch):
     ptx = ptx.replace(b"sm_MODEL", f"sm_{arch}".encode())
     if arch == "107":
@@ -302,13 +321,14 @@ def check_launch_coordinates(call, arch, board, report):
                     )
             report(f"CUDA_{board}_LAUNCH_{name}_READY (verified {len(expected)} threads)")
 
-def check_warp_reductions(call, report):
+def check_warp_collectives(call, report):
     words = c.c_uint32 * 32
     size = c.c_size_t(c.sizeof(words))
     for name, ptx, expected in (
         ("AND", WARP_AND, 0),
         ("SUM", WARP_SUM, 528),
         ("MIN", WARP_MIN, 1),
+        ("SHUFFLE", WARP_SHUFFLE, [lane ^ 1 for lane in range(32)]),
     ):
         with ExitStack() as resources:
             module = c.c_void_p()
@@ -324,9 +344,10 @@ def check_warp_reductions(call, report):
             call("cuCtxSynchronize")
             output = words()
             call("cuMemcpyDtoH_v2", output, output_ptr, size)
-            if any(value != expected for value in output):
+            wanted = expected if isinstance(expected, list) else [expected] * 32
+            if list(output) != wanted:
                 raise RuntimeError(
-                    f"CUDA warp {name} returned {list(output)} instead of {expected}"
+                    f"CUDA warp {name} returned {list(output)} instead of {wanted}"
                 )
             report(f"CUDA_RTX5090_WARP_{name}_READY")
 
@@ -404,7 +425,7 @@ def check_local_cuda(call, device, board, capability, report=print):
     report(f"CUDA_{board}_SHARED_MEMORY_READY")
     check_launch_coordinates(call, arch, board, report)
     if board == "RTX5090":
-        check_warp_reductions(call, report)
+        check_warp_collectives(call, report)
     copy_device_memory(call, report)
 
 

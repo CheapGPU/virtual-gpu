@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 
-use std::io;
+use std::{collections::BTreeMap, io};
 
 use super::{
     cluster::local_shared_range, cta::Cta, invalid, pair, set_pair, Memory, StagedWrites,
@@ -163,6 +163,23 @@ impl TransactionBarrier {
     }
 }
 
+fn ensure_transaction_barrier(
+    barriers: &mut BTreeMap<usize, TransactionBarrier>,
+    shared: &[u8],
+    offset: usize,
+) -> io::Result<()> {
+    if barriers.contains_key(&offset) {
+        return Ok(());
+    }
+    // CUB initializes a SYNCS barrier with STS.64 in shared memory.
+    let state = shared
+        .get(offset..offset + 8)
+        .ok_or_else(|| invalid("Blackwell tensor barrier exceeds shared memory"))?;
+    let state = u64::from_le_bytes(state.try_into().unwrap());
+    barriers.insert(offset, TransactionBarrier::initialize(state)?);
+    Ok(())
+}
+
 impl Cta {
     pub(super) fn execute_tensor(
         &mut self,
@@ -199,6 +216,7 @@ impl Cta {
                 };
                 let bytes = bytes.map_or(0, |register| lane.registers[usize::from(register)]);
                 let offset = local_shared_range(address, 0, 0, 8, rank)?.start;
+                ensure_transaction_barrier(&mut self.tensor_barriers, &self.shared, offset)?;
                 let barrier = self
                     .tensor_barriers
                     .get_mut(&offset)
@@ -225,6 +243,7 @@ impl Cta {
                     lane.registers[usize::from(address)]
                 };
                 let offset = local_shared_range(address, 0, 0, 8, rank)?.start;
+                ensure_transaction_barrier(&mut self.tensor_barriers, &self.shared, offset)?;
                 let barrier = self
                     .tensor_barriers
                     .get(&offset)
@@ -259,17 +278,24 @@ impl Cta {
                 let end = start
                     .checked_add(map.tile_bytes)
                     .ok_or_else(|| invalid("Blackwell tensor tile address wraps"))?;
+                let barrier_offset = if load {
+                    let barrier_address = *lane
+                        .uniform
+                        .get(usize::from(shared) + 1)
+                        .ok_or_else(|| invalid("Invalid Blackwell tensor barrier register"))?;
+                    let offset = local_shared_range(barrier_address, 0, 0, 8, rank)?.start;
+                    ensure_transaction_barrier(&mut self.tensor_barriers, &self.shared, offset)?;
+                    Some(offset)
+                } else {
+                    None
+                };
                 let tile = self
                     .shared
                     .get_mut(start..end)
                     .ok_or_else(|| invalid("Blackwell tensor tile exceeds shared memory"))?;
 
                 if load {
-                    let barrier_address = *lane
-                        .uniform
-                        .get(usize::from(shared) + 1)
-                        .ok_or_else(|| invalid("Invalid Blackwell tensor barrier register"))?;
-                    let offset = local_shared_range(barrier_address, 0, 0, 8, rank)?.start;
+                    let offset = barrier_offset.unwrap();
                     let barrier = self
                         .tensor_barriers
                         .get_mut(&offset)

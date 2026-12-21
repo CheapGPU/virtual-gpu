@@ -441,6 +441,56 @@ fn cccl_mdspan_bulk_copy_arrival_completes_the_uniform_barrier() {
 }
 
 #[test]
+fn cccl_cub_shared_store_initializes_tensor_barrier_before_wait() {
+    // The released CUB kernel stores this encoded 32-arrival state with STS.64,
+    // then waits on the same shared-memory address with SYNCS.PHASECHK.
+    let code = [
+        (0x0000_0002_0500_7988, 0x0023_e400_0800_0aff), // STS.64 [R5+URZ], R2.
+        (0x0000_0002_0500_75a7, 0x000e_a400_0800_11ff), // SYNCS.PHASECHK P0, [R5], R2.
+        EXIT,
+    ];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.registers[5] = 0x10;
+        lane.registers[2] = 0x001f_ffc0;
+        lane.registers[3] = 0x7fff_0000;
+    });
+    assert!(grid.ctas[0].tensor_barriers.contains_key(&0x10));
+    assert!(grid.ctas[0].lanes[0].predicates[0]);
+
+    // Another released CUB wait writes P3, encoded in mode bits 17..19.
+    let grid = execute(
+        &[(0x0000_0003_0200_75a7, 0x000f_2200_0806_11ff), EXIT],
+        1,
+        |grid| {
+            grid.ctas[0].shared[0x10..0x18]
+                .copy_from_slice(&0x7fff_0000_001f_ffc0u64.to_le_bytes());
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.registers[2] = 0x10;
+            lane.registers[3] = 0x001f_ffc0;
+        },
+    );
+    assert!(grid.ctas[0].lanes[0].predicates[3]);
+}
+
+#[test]
+fn cccl_cub_predicated_r2ur_broadcast_reaches_the_whole_warp() {
+    let code = [
+        (0x0000_0000_0509_02ca, 0x000f_e200_008e_0000), // @P0 R2UR.BROADCAST UR9, R5.
+        EXIT,
+    ];
+    let grid = execute(&code, 4, |grid| {
+        for (index, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.predicates[0] = index % 2 == 1;
+            lane.registers[5] = 10 + index as u32;
+        }
+    });
+    for lane in &grid.ctas[0].lanes {
+        assert_eq!(lane.uniform[9], 11);
+    }
+}
+
+#[test]
 fn cccl_reference_uniform_high_shift_and_barrier_signed_wide_compare() {
     let code = [
         // SHF.R.U32.HI R18, RZ, UR38, R5 from reference_cuda.

@@ -88,20 +88,44 @@ fn cccl_cub_adds_uniform_and_lane_floats() {
 }
 
 #[test]
-fn cccl_pstl_compares_broadcast_bfloat_halves_unordered() {
+fn cccl_pstl_compares_broadcast_packed_halves_unordered() {
     with_memory(|memory| {
-        let compare = Instruction::decode(0x2000_0008_0400_7e34, 0x001f_da00_0bf0_d802).unwrap();
-        for (left, right, expected) in [
-            (0x1234_3f80, 0x5678_3f80, false),
-            (0x1234_3fc0, 0x5678_3f80, true),
-            (0x1234_7fc0, 0x5678_7fc0, true),
+        for (mode, cases) in [
+            (
+                0x001f_da00_0bf0_d802,
+                [
+                    (0x1234_3f80, 0x5678_3f80, false),
+                    (0x1234_3fc0, 0x5678_3f80, true),
+                    (0x1234_7fc0, 0x5678_7fc0, true),
+                    (0x1234_8000, 0x5678_0000, false),
+                ],
+            ),
+            (
+                0x001f_da00_0bf0_d800,
+                [
+                    (0x1234_3c00, 0x5678_3c00, false),
+                    (0x1234_4000, 0x5678_3c00, true),
+                    (0x1234_7e00, 0x5678_7e00, true),
+                    (0x1234_8000, 0x5678_0000, false),
+                ],
+            ),
         ] {
-            let mut lane = Lane::default();
-            lane.registers[4] = left;
-            lane.uniform[8] = right;
-            lane.execute_for_test(&compare, memory, &mut StagedWrites::default())
-                .unwrap();
-            assert_eq!(lane.predicates[0], expected);
+            for target in [0, 2] {
+                let selected_mode = mode | ((target as u64) << 17);
+                let compare = Instruction::decode(0x2000_0008_0400_7e34, selected_mode).unwrap();
+                for (left, right, expected) in cases {
+                    let mut lane = Lane::default();
+                    lane.registers[4] = left;
+                    lane.uniform[8] = right;
+                    lane.execute_for_test(&compare, memory, &mut StagedWrites::default())
+                        .unwrap();
+                    assert_eq!(
+                        lane.predicates[target], expected,
+                        "mode {selected_mode:08x}"
+                    );
+                    assert!(!lane.predicates[if target == 0 { 2 } else { 0 }]);
+                }
+            }
         }
     });
 }
@@ -109,18 +133,21 @@ fn cccl_pstl_compares_broadcast_bfloat_halves_unordered() {
 #[test]
 fn cccl_pstl_compares_double_with_uniform_pair_unordered() {
     with_memory(|memory| {
-        let compare = Instruction::decode(0x0000_0008_0200_7e2a, 0x001e_2400_0bf0_d000).unwrap();
-        for (left, right, expected) in [
-            (1.0f64.to_bits(), 1.0f64.to_bits(), false),
-            (2.0f64.to_bits(), 1.0f64.to_bits(), true),
-            (f64::NAN.to_bits(), f64::NAN.to_bits(), true),
-        ] {
-            let mut lane = Lane::default();
-            set_pair(&mut lane.registers, 2, left).unwrap();
-            set_pair(&mut lane.uniform, 8, right).unwrap();
-            lane.execute_for_test(&compare, memory, &mut StagedWrites::default())
-                .unwrap();
-            assert_eq!(lane.predicates[0], expected);
+        for (mode, target) in [(0x001e_2400_0bf0_d000, 0), (0x001e_2400_0bf4_d000, 2)] {
+            let compare = Instruction::decode(0x0000_0008_0200_7e2a, mode).unwrap();
+            for (left, right, expected) in [
+                (1.0f64.to_bits(), 1.0f64.to_bits(), false),
+                (2.0f64.to_bits(), 1.0f64.to_bits(), true),
+                (f64::NAN.to_bits(), f64::NAN.to_bits(), true),
+            ] {
+                let mut lane = Lane::default();
+                set_pair(&mut lane.registers, 2, left).unwrap();
+                set_pair(&mut lane.uniform, 8, right).unwrap();
+                lane.execute_for_test(&compare, memory, &mut StagedWrites::default())
+                    .unwrap();
+                assert_eq!(lane.predicates[target], expected, "target P{target}");
+                assert!(!lane.predicates[if target == 0 { 2 } else { 0 }]);
+            }
         }
     });
 }
@@ -246,6 +273,130 @@ fn blackwell_i2f_u16_converts_the_low_halfword_to_float() {
             lane.execute_for_test(&instruction, memory, &mut writes)
                 .unwrap();
             assert_eq!(lane.registers[4], expected.to_bits(), "input {input:08x}");
+        }
+    });
+}
+
+#[test]
+fn cccl_pstl_i2f_narrow_modes_round_signed_integers() {
+    with_memory(|memory| {
+        // The released CCCL PSTL fill binary uses the same low word for both modes.
+        let low = 0x0000_000b_000c_7306;
+        let bfloat = Instruction::decode(low, 0x002e_6200_0020_2400).unwrap();
+        let half = Instruction::decode(low, 0x002e_6200_0020_0c00).unwrap();
+        let mut writes = StagedWrites::default();
+        for (input, expected_bfloat, expected_half) in [
+            (0, 0x0000, 0x0000),
+            (1, 0x3f80, 0x3c00),
+            (-1, 0xbf80, 0xbc00),
+            (2048, 0x4500, 0x6800),
+            (2049, 0x4500, 0x6800),
+            (-2049, 0xc500, 0xe800),
+            (100_000, 0x47c3, 0x7c00),
+        ] {
+            let mut lane = Lane::default();
+            lane.registers[11] = input as u32;
+            lane.execute_for_test(&bfloat, memory, &mut writes).unwrap();
+            assert_eq!(lane.registers[12], expected_bfloat, "BF16 input {input}");
+            lane.execute_for_test(&half, memory, &mut writes).unwrap();
+            assert_eq!(lane.registers[12], expected_half, "F16 input {input}");
+        }
+    });
+}
+
+#[test]
+fn cccl_pstl_uniform_narrow_conversions_write_the_selected_register_file() {
+    with_memory(|memory| {
+        for (mode, expected) in [(0x0820_2400, 0x4500), (0x0820_0c00, 0x6800)] {
+            let to_lane = Instruction::decode(0x0000_0004_0007_7d06, mode).unwrap();
+            let to_uniform = Instruction::decode(0x0000_0004_0007_725a, mode).unwrap();
+            let mut lane = Lane::default();
+            lane.uniform[4] = 2049;
+            lane.registers[4] = 9;
+            lane.execute_for_test(&to_lane, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[7], expected);
+            assert_eq!(lane.uniform[7], 0);
+            lane.execute_for_test(&to_uniform, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.uniform[7], expected);
+        }
+    });
+}
+
+#[test]
+fn cccl_pstl_float_not_equal_reads_uniform_operand() {
+    with_memory(|memory| {
+        // FSETP.NEU.AND P0, PT, R4, UR8, PT in the released PSTL fill binary.
+        let instruction =
+            Instruction::decode(0x0000_0008_0400_7c0b, 0x001f_da00_0bf0_d000).unwrap();
+        let mut writes = StagedWrites::default();
+        for (left, right, expected) in [
+            (1.0f32, 1.0f32, false),
+            (1.0, 2.0, true),
+            (f32::NAN, 1.0, true),
+            (1.0, f32::NAN, true),
+        ] {
+            let mut lane = Lane::default();
+            lane.registers[4] = left.to_bits();
+            lane.registers[8] = 7.0f32.to_bits();
+            lane.uniform[8] = right.to_bits();
+            lane.execute_for_test(&instruction, memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.predicates[0], expected);
+        }
+    });
+}
+
+#[test]
+fn cccl_pstl_i2fp_converts_signed_uniform_with_nearest_rounding() {
+    with_memory(|memory| {
+        // I2FP.F32.S32 R4, UR4 from the unchanged released PSTL fill executable.
+        let nearest = Instruction::decode(0x0000_0004_0004_7c45, 0x002f_d200_0820_1400).unwrap();
+        let to_uniform = Instruction::decode(0x0000_0004_0004_725e, 0x010f_e200_0820_1400).unwrap();
+        let upward = Instruction::decode(0x0000_0004_0004_7306, 0x002e_6200_0020_9400).unwrap();
+        let mut writes = StagedWrites::default();
+        for (input, expected) in [
+            (0i32, 0.0f32),
+            (1, 1.0),
+            (-1, -1.0),
+            (16_777_217, 16_777_216.0),
+            (-16_777_217, -16_777_216.0),
+            (i32::MAX, 2_147_483_648.0),
+            (i32::MIN, -2_147_483_648.0),
+        ] {
+            let mut lane = Lane::default();
+            lane.uniform[4] = input as u32;
+            lane.registers[4] = 0x7fc0_0000;
+            lane.execute_for_test(&nearest, memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.registers[4], expected.to_bits(), "input {input}");
+            lane.execute_for_test(&to_uniform, memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.uniform[4], expected.to_bits(), "uniform input {input}");
+        }
+        let mut lane = Lane::default();
+        lane.registers[4] = 16_777_217;
+        lane.execute_for_test(&upward, memory, &mut writes).unwrap();
+        assert_eq!(lane.registers[4], 16_777_218.0f32.to_bits());
+    });
+}
+
+#[test]
+fn cccl_pstl_i2f_f64_writes_an_exact_register_pair() {
+    with_memory(|memory| {
+        let instruction =
+            Instruction::decode(0x0000_0004_0004_7d12, 0x002e_7400_0820_1c00).unwrap();
+        for input in [0i32, -1, 16_777_217, i32::MAX, i32::MIN] {
+            let mut lane = Lane::default();
+            lane.uniform[4] = input as u32;
+            lane.registers[4] = 0x7fc0_0000;
+            lane.execute_for_test(&instruction, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(
+                pair(&lane.registers, 4).unwrap(),
+                f64::from(input).to_bits()
+            );
         }
     });
 }
