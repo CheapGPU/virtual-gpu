@@ -1713,6 +1713,9 @@ impl Instruction {
             // Shared memory and forwarded stores are already visible within
             // the same CTA. Wider fences publish staged stores to other workers.
             0x7992 if low >> 16 == 0 && matches!(mode, 0 | 0x8000) => Self::Nop,
+            // PREEXIT is a dependent-task launch hint. Child launches are not
+            // modeled by this interpreter, so it has no execution effect.
+            0x782d if low >> 16 == 0 && mode == 0 => Self::Nop,
             0x7992 if low >> 16 == 0 && matches!(mode, 0x2000 | 0x3000 | 0xa000 | 0xb000) => {
                 Self::MemoryFence
             }
