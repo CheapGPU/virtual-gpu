@@ -255,7 +255,13 @@ impl Grid {
                                 cta.clear_reconvergence(dispatch.warp, id, enabled);
                                 decoded.instruction = Instruction::Nop;
                             } else {
-                                let token = cta.save_reconvergence(dispatch.warp, id)?;
+                                let enabled = cta.predicated_lanes(
+                                    dispatch,
+                                    decoded.predicate,
+                                    decoded.inverted,
+                                    decoded.uniform_predicate,
+                                );
+                                let token = cta.save_reconvergence(dispatch.warp, id, enabled)?;
                                 decoded.instruction = Instruction::MoveImmediate(dst, token);
                             }
                         }
@@ -271,7 +277,7 @@ impl Grid {
                                 let thread = dispatch.warp * WARP_THREADS
                                     + enabled.trailing_zeros() as usize;
                                 let token = cta.lanes[thread].registers[usize::from(src)];
-                                cta.restore_reconvergence(dispatch.warp, id, token)?;
+                                cta.restore_reconvergence(dispatch.warp, id, token, enabled)?;
                             }
                             decoded.instruction = Instruction::Nop;
                         }
