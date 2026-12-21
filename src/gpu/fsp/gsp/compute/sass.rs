@@ -369,7 +369,8 @@ impl Grid {
                         Instruction::VoteUniformAll { predicate, .. }
                         | Instruction::VoteUniformAny { predicate, .. }
                         | Instruction::VoteUniformMask(_, predicate)
-                        | Instruction::VoteAny { predicate, .. } => Some(predicate),
+                        | Instruction::VoteAny { predicate, .. }
+                        | Instruction::VoteAll { predicate, .. } => Some(predicate),
                         _ => None,
                     };
                     if let Some(predicate) = vote_predicate {
@@ -398,9 +399,18 @@ impl Grid {
                             Instruction::VoteUniformMask(dst, _) => {
                                 Instruction::MoveUniformImmediate(dst, mask)
                             }
-                            Instruction::VoteAny { dst, target, .. } => {
-                                Instruction::WriteVote { dst, target, mask }
-                            }
+                            Instruction::VoteAny { dst, target, .. } => Instruction::WriteVote {
+                                dst,
+                                target,
+                                mask,
+                                value: mask != 0,
+                            },
+                            Instruction::VoteAll { dst, target, .. } => Instruction::WriteVote {
+                                dst,
+                                target,
+                                mask,
+                                value: mask == participants,
+                            },
                             _ => unreachable!("not a vote instruction"),
                         };
                     }
@@ -708,6 +718,9 @@ impl Grid {
                             instruction::ShuffleMode::Up => lane_index
                                 .checked_sub(selector)
                                 .filter(|&source| source >= bound),
+                            instruction::ShuffleMode::Down => lane_index
+                                .checked_add(selector)
+                                .filter(|&source| source <= bound),
                             instruction::ShuffleMode::Index => {
                                 let source = segment_base | (selector & lane_bits);
                                 (source <= bound).then_some(source)
@@ -1703,7 +1716,7 @@ impl Lane {
                 let offset =
                     uniform[usize::from(index) & UNIFORM_ZERO_REGISTER].wrapping_add_signed(offset);
                 let start = usize::from(dst);
-                if width == 2 {
+                if width <= 2 {
                     let register = uniform
                         .get_mut(start)
                         .ok_or_else(|| invalid("Invalid uniform destination register"))?;
@@ -1749,6 +1762,9 @@ impl Lane {
             }
             Instruction::ReadLowerLaneMask(dst) => {
                 registers[usize::from(dst)] = (1 << (thread % WARP_THREADS as u32)) - 1;
+            }
+            Instruction::ReadGreaterEqualLaneMask(dst) => {
+                registers[usize::from(dst)] = u32::MAX << (thread % WARP_THREADS as u32);
             }
             Instruction::ReadVirtualWarpId(dst) => {
                 let warp = thread / WARP_THREADS as u32;
@@ -1862,13 +1878,16 @@ impl Lane {
                 third,
                 negate_left,
                 negate_right,
+                negate_third,
                 carry_in,
                 carry_out,
             } => {
                 let extended = carry_in.is_some();
                 let value = integer_addend(registers[usize::from(left)], negate_left, extended)
                     + integer_addend(uniform[usize::from(right)], negate_right, extended)
-                    + third.map_or(0, |index| u64::from(registers[usize::from(index)]))
+                    + third.map_or(0, |index| {
+                        integer_addend(registers[usize::from(index)], negate_third, extended)
+                    })
                     + u64::from(carry_in.is_some_and(|index| predicates[index]));
                 registers[usize::from(dst)] = value as u32;
                 predicates[carry_out] = value >> 32 != 0;
@@ -1880,6 +1899,8 @@ impl Lane {
                 uniform_right,
                 negate_left,
                 negate_right,
+                carry_out,
+                carry_in,
             } => {
                 let left = pair(registers, left)?;
                 let right =
@@ -1894,7 +1915,14 @@ impl Lane {
                 } else {
                     right
                 };
-                set_pair(registers, dst, left.wrapping_add(right))?;
+                let (value, carry) = left.overflowing_add(right);
+                let (value, extra_carry) = value.overflowing_add(u64::from(
+                    carry_in.is_some_and(|encoded| predicate_value(predicates, encoded)),
+                ));
+                set_pair(registers, dst, value)?;
+                if let Some(target) = carry_out {
+                    predicates[target] = carry || extra_carry;
+                }
             }
             Instruction::AddUniformPair {
                 dst,
@@ -2004,11 +2032,19 @@ impl Lane {
                 left,
                 right,
                 addend,
+                carry_out,
+                carry_in,
             } => {
                 let value = u64::from(registers[usize::from(left)])
                     * u64::from(uniform[usize::from(right)]);
-                let value = value.wrapping_add(pair(registers, addend)?);
+                let (value, carry) = value.overflowing_add(pair(registers, addend)?);
+                let (value, extra_carry) = value.overflowing_add(u64::from(
+                    carry_in.is_some_and(|encoded| predicate_value(predicates, encoded)),
+                ));
                 set_pair(registers, dst, value)?;
+                if let Some(target) = carry_out {
+                    predicates[target] = carry || extra_carry;
+                }
             }
             Instruction::UniformNegate { dst, src, extended } => {
                 let value = uniform[usize::from(src)];
@@ -2149,9 +2185,16 @@ impl Lane {
             }
             Instruction::MoveUniformImmediate(dst, value) => uniform[usize::from(dst)] = value,
             Instruction::SetUniformPredicate(dst, value) => uniform_predicates[dst] = value,
-            Instruction::WriteVote { dst, target, mask } => {
-                registers[usize::from(dst)] = mask;
-                predicates[target] = mask != 0;
+            Instruction::WriteVote {
+                dst,
+                target,
+                mask,
+                value,
+            } => {
+                if dst != ZERO_REGISTER {
+                    registers[usize::from(dst)] = mask;
+                }
+                predicates[target] = value;
             }
             Instruction::FindLeadingBit(dst, src, uniform_source) => {
                 let source = if uniform_source {
@@ -3431,6 +3474,7 @@ impl Lane {
             | Instruction::RestoreReconvergence { .. }
             | Instruction::VoteUniformMask(..)
             | Instruction::VoteAny { .. }
+            | Instruction::VoteAll { .. }
             | Instruction::VoteUniformAny { .. }
             | Instruction::VoteUniformAll { .. } => {
                 unreachable!("instruction is handled by warp dispatch")
@@ -3818,6 +3862,8 @@ mod tests {
         let memory =
             Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
         let program = 0x3000;
+        // Released CCCL PSTL: S2R R45, SR_GEMASK.
+        let gemask = (0x0000_0000_002d_7919, 0x000e_2200_0000_3c00);
         let instructions = [
             (0x0000_7919u64, 0x2100u64), // S2R R0, SR_TID.X
             (0x0001_7919, 0x2200),       // S2R R1, SR_TID.Y
@@ -3829,7 +3875,8 @@ mod tests {
             (0x0001_79c3, 0x2600),       // S2UR UR1, SR_CTAID.Y
             (0x0002_79c3, 0x2700),       // S2UR UR2, SR_CTAID.Z
             (0x0006_7919, 0),            // S2R R6, SR_LANEID
-            (0x794d, 0x0380_0000),       // EXIT
+            gemask,
+            (0x794d, 0x0380_0000), // EXIT
         ];
         for (pc, (low, high)) in instructions.into_iter().enumerate() {
             let address = program + pc as u64 * INSTRUCTION_BYTES;
@@ -3853,6 +3900,7 @@ mod tests {
                         assert_eq!(&lane.registers[3..6], &[x, y, z]);
                         assert_eq!(&lane.uniform[..3], &[x, y, z]);
                         assert_eq!(lane.registers[6], thread % 32);
+                        assert_eq!(lane.registers[45], u32::MAX << (thread % 32));
                     }
                     let mut budget = threads;
                     assert_eq!(
@@ -3959,7 +4007,7 @@ mod tests {
     }
 
     #[test]
-    fn wide_uniform_multiply_uses_zero_register_as_addend() {
+    fn wide_uniform_arithmetic_covers_released_cccl_carry_modes() {
         let model = Model::H100_SXM;
         let framebuffer =
             File::from(memfd_create("gpu-uniform-multiply", MemfdFlags::CLOEXEC).unwrap());
@@ -3979,6 +4027,77 @@ mod tests {
 
             assert_eq!(&lane.uniform[4..6], &[0x10, 1]);
         }
+
+        // Released CCCL PSTL: IMAD.WIDE.U32 R24, P4, R18, UR5, R16.
+        let instruction =
+            Instruction::decode(0x0000_0005_1218_7c25, 0x000f_c800_0f88_0010).unwrap();
+        let mut lane = Lane::default();
+        lane.registers[18] = 2;
+        lane.uniform[5] = 3;
+        set_pair(&mut lane.registers, 16, 5).unwrap();
+        lane.predicates[4] = true;
+        lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 24).unwrap(), 11);
+        assert!(!lane.predicates[4]);
+
+        lane.registers[18] = u32::MAX;
+        lane.uniform[5] = u32::MAX;
+        set_pair(&mut lane.registers, 16, u64::MAX).unwrap();
+        lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 24).unwrap(), 0xffff_fffe_0000_0000);
+        assert!(lane.predicates[4]);
+
+        let no_carry_output =
+            Instruction::decode(0x0000_0005_1218_7c25, 0x000f_c800_0f8e_0010).unwrap();
+        lane.execute_for_test(&no_carry_output, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert!(lane.predicates[4]);
+
+        // Released CCCL PSTL: IMAD.WIDE.U32.X R24, R19, UR5, R26, P4.
+        let carry_input =
+            Instruction::decode(0x0000_0005_1318_7c25, 0x000f_e200_0a0e_041a).unwrap();
+        lane.registers[19] = 0;
+        lane.uniform[5] = 0;
+        set_pair(&mut lane.registers, 26, 10).unwrap();
+        lane.predicates[4] = true;
+        lane.execute_for_test(&carry_input, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 24).unwrap(), 11);
+        lane.predicates[4] = false;
+        lane.execute_for_test(&carry_input, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 24).unwrap(), 10);
+
+        // Released CCCL PSTL: IADD.64 R16, P4, R16, UR8.
+        let add = Instruction::decode(0x0000_0008_1010_7c35, 0x004f_e400_0f88_0200).unwrap();
+        set_pair(&mut lane.registers, 16, 5).unwrap();
+        set_pair(&mut lane.uniform, 8, 7).unwrap();
+        lane.execute_for_test(&add, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 16).unwrap(), 12);
+        assert!(!lane.predicates[4]);
+        set_pair(&mut lane.registers, 16, u64::MAX).unwrap();
+        set_pair(&mut lane.uniform, 8, 1).unwrap();
+        lane.execute_for_test(&add, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 16).unwrap(), 0);
+        assert!(lane.predicates[4]);
+
+        // Released CCCL PSTL: IADD.64.X R18, R24, UR10, P4.
+        let extended = Instruction::decode(0x0000_000a_1812_7c35, 0x000f_e400_0a0e_0600).unwrap();
+        set_pair(&mut lane.registers, 24, 10).unwrap();
+        set_pair(&mut lane.uniform, 10, 5).unwrap();
+        lane.predicates[4] = true;
+        lane.execute_for_test(&extended, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 18).unwrap(), 16);
+        assert!(lane.predicates[4]);
+        lane.predicates[4] = false;
+        lane.execute_for_test(&extended, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 18).unwrap(), 15);
     }
 
     #[test]
@@ -4024,6 +4143,17 @@ mod tests {
         lane.execute_for_test(&word_load, &memory, &mut writes)
             .unwrap();
         assert_eq!(lane.registers[6], 0xabcd_5e11);
+
+        // Released CCCL PSTL: LD.E.64.STRONG.GPU R30, desc[UR12][R42.64+0x100].
+        let strong_load =
+            Instruction::decode(0x0001_000c_2a1e_7980, 0x000e_e200_0c10_fb00).unwrap();
+        memory
+            .write(address + 0x100, &0x1234_5678_9abc_def0u64.to_le_bytes())
+            .unwrap();
+        set_pair(&mut lane.registers, 42, address).unwrap();
+        lane.execute_for_test(&strong_load, &memory, &mut writes)
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 30).unwrap(), 0x1234_5678_9abc_def0);
         let mut bytes = [0; 4];
         memory.read(address, &mut bytes).unwrap();
         assert_eq!(bytes, [0x11, 0x22, 0x33, 0x44]);
@@ -4336,6 +4466,7 @@ mod tests {
             (0x0000_0000_ff0a_7b82, 0x0000_0400),       // LDC.U16 R10, c[0][0x0]
             (0x0000_e300_ff00_7b82, 0x0000_0000),       // LDC.U8 R0, c[0][0x38c]
             (0x0000_7040_ff0c_77ac, 0x0800_0400),       // LDCU.U16 UR12, c[0][0x382]
+            (0x0000_7700_ff07_77ac, 0x000e_6200_0800_0000), // LDCU.U8 UR7, c[0][0x3b8]
             (0x0000_0000_0000_794d, 0x0380_0000),       // EXIT
         ]
         .into_iter()
@@ -4348,6 +4479,7 @@ mod tests {
         let mut constants = ConstantBanks::default();
         constants[0] = vec![0xff; 0x400];
         constants[0][0x382..0x384].copy_from_slice(&0x1234u16.to_le_bytes());
+        constants[0][0x3b8] = 0x80;
         constants[4] = [0u32, 0, 0, 0, 11, 22, 33, 44]
             .into_iter()
             .flat_map(u32::to_le_bytes)
@@ -4363,8 +4495,8 @@ mod tests {
         };
         assert_eq!(&enabled.registers[2..4], &[11, 22]);
         assert_eq!(&disabled.registers[2..4], &[0, 0]);
-        assert_eq!(&enabled.uniform[4..8], &[11, 22, 33, 44]);
-        assert_eq!(&disabled.uniform[4..8], &[11, 22, 33, 44]);
+        assert_eq!(&enabled.uniform[4..8], &[11, 22, 33, 0x80]);
+        assert_eq!(&disabled.uniform[4..8], &[11, 22, 33, 0x80]);
         assert_eq!(enabled.registers[8], 11);
         assert_eq!(disabled.registers[8], 22);
         assert_eq!(enabled.registers[10], 0xffff);
@@ -4373,6 +4505,19 @@ mod tests {
         assert_eq!(disabled.registers[0], 0xff);
         assert_eq!(enabled.uniform[12], 0x1234);
         assert_eq!(disabled.uniform[12], 0x1234);
+
+        let mut short_byte_constants = constants.clone();
+        short_byte_constants[0].truncate(0x3b8);
+        let mut short_byte_grid =
+            Grid::new(program, short_byte_constants, [1; 3], [2, 1, 1], 0, [1; 3]).unwrap();
+        assert!(!short_byte_grid.step(&memory, &mut 1).unwrap());
+        assert_eq!(
+            short_byte_grid
+                .step(&memory, &mut 16)
+                .unwrap_err()
+                .to_string(),
+            "constant load exceeds its buffer"
+        );
 
         let mut short_constants = constants.clone();
         short_constants[0].truncate(0x38c);
@@ -4629,6 +4774,26 @@ mod tests {
         assert_eq!(lane.registers[18], 4);
         assert_eq!(lane.registers[8], 3);
         assert_eq!(lane.uniform[4], 2);
+
+        // IADD3 R31, PT, PT, R40, UR7, -R31 from the released SM120 PSTL case.
+        let add = Instruction::decode(0x0000_0007_281f_7c10, 0x000f_ca00_0fff_e81f).unwrap();
+        lane.registers[40] = 23;
+        lane.uniform[7] = 19;
+        lane.registers[31] = 7;
+        lane.execute_for_test(&add, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[31], 35);
+        assert_eq!(lane.registers[40], 23);
+        assert_eq!(lane.uniform[7], 19);
+
+        // IADD3 R28, PT, PT, -R6, UR8, -R43 from the same released PSTL kernel.
+        let add = Instruction::decode(0x0000_0008_061c_7c10, 0x000f_e200_0fff_e92b).unwrap();
+        lane.registers[6] = 7;
+        lane.uniform[8] = 30;
+        lane.registers[43] = 4;
+        lane.execute_for_test(&add, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[28], 19);
     }
 
     #[test]
@@ -5704,6 +5869,88 @@ mod tests {
                 assert_eq!(lane.registers[6], lane_id as u32);
                 assert_eq!(lane.registers[destination], 100 + source as u32);
                 assert_eq!(lane.predicates[0], valid);
+            }
+        }
+
+        // Released CCCL PSTL: SHFL.DOWN PT, R52, R31, 0x1, R42.
+        let down = (0x0820_0000_1f34_7989, 0x001e_2200_000e_002a);
+        for bound in [31u32, 3] {
+            let mut grid = Grid::new(0, Default::default(), [1; 3], [32, 1, 1], 0, [1; 3]).unwrap();
+            for (slot, (low, high)) in grid
+                .entry_instructions
+                .iter_mut()
+                .zip([down, (0x794d, 0x0380_0000)])
+            {
+                *slot = Some(CachedInstruction::Encoded { low, high });
+            }
+            for (thread, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+                lane.registers[31] = 100 + thread as u32;
+                lane.registers[42] = bound;
+            }
+            let mut budget = 64;
+            assert!(grid.step(&memory, &mut budget).unwrap());
+            for (thread, lane) in grid.ctas[0].lanes.iter().enumerate() {
+                let source = if (thread as u32) < bound {
+                    thread + 1
+                } else {
+                    thread
+                };
+                assert_eq!(lane.registers[52], 100 + source as u32);
+            }
+        }
+
+        // Released PSTL scan: SHFL.DOWN P2, R52, R31, R51, R30.
+        let register_down = (0x0800_0033_1f34_7389, 0x0000_6400_0004_001e);
+        for bound in [31u32, 3] {
+            let mut grid = Grid::new(0, Default::default(), [1; 3], [32, 1, 1], 0, [1; 3]).unwrap();
+            for (slot, (low, high)) in grid
+                .entry_instructions
+                .iter_mut()
+                .zip([register_down, (0x794d, 0x0380_0000)])
+            {
+                *slot = Some(CachedInstruction::Encoded { low, high });
+            }
+            for (thread, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+                lane.registers[31] = 100 + thread as u32;
+                lane.registers[51] = 2;
+                lane.registers[30] = bound;
+            }
+            let mut budget = 64;
+            assert!(grid.step(&memory, &mut budget).unwrap());
+            for (thread, lane) in grid.ctas[0].lanes.iter().enumerate() {
+                let valid = (thread as u32) + 2 <= bound;
+                assert_eq!(
+                    lane.registers[52],
+                    100 + thread as u32 + u32::from(valid) * 2
+                );
+                assert_eq!(lane.predicates[2], valid);
+            }
+        }
+    }
+
+    #[test]
+    fn released_cccl_vote_all_uses_each_warps_original_predicates() {
+        let model = Model::H100_SXM;
+        let framebuffer = File::from(memfd_create("gpu-vote-all", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        for missing in [None, Some(7)] {
+            let mut grid = Grid::new(0, Default::default(), [1; 3], [64, 1, 1], 0, [1; 3]).unwrap();
+            for (slot, (low, high)) in grid.entry_instructions.iter_mut().zip([
+                (0x0000_0000_00ff_7806, 0x000f_e200_0000_0000), // Released CCCL VOTE.ALL P0, P0
+                (0x794d, 0x0380_0000),
+            ]) {
+                *slot = Some(CachedInstruction::Encoded { low, high });
+            }
+            for (thread, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+                lane.predicates[0] = Some(thread) != missing;
+            }
+            let mut budget = 128;
+            assert!(grid.step(&memory, &mut budget).unwrap());
+            for (thread, lane) in grid.ctas[0].lanes.iter().enumerate() {
+                assert_eq!(lane.predicates[0], missing.is_none() || thread >= 32);
             }
         }
     }
