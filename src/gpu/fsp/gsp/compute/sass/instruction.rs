@@ -387,6 +387,21 @@ pub(super) enum Instruction {
     MoveUniformPredicates(u8, u8),
     ShiftLeft(u8, u8, u8),
     UniformAddressAdd(u8, u8, ScalarOperand, u32),
+    UniformAddressAddCarry {
+        dst: u8,
+        src: u8,
+        base: u8,
+        shift: u32,
+        carry: usize,
+    },
+    UniformAddressAddHigh {
+        dst: u8,
+        low: u8,
+        high: u8,
+        base: u8,
+        shift: u32,
+        carry: usize,
+    },
     Logic {
         dst: u8,
         left: u8,
@@ -619,7 +634,7 @@ pub(super) enum Instruction {
         negate_right: bool,
     },
     DoubleMultiplyImmediate(u8, u8, u64),
-    DoubleMultiplyRegister(u8, u8, u8),
+    DoubleMultiplyRegister(u8, u8, u8, Round),
     DoubleRoundTruncate(u8, u8),
     FloatExtremumImmediate {
         dst: u8,
@@ -992,14 +1007,14 @@ impl Instruction {
                 carry_in: None,
                 carry_out: None,
             },
-            0x7825 if matches!(mode & !0xff, 0x0780_0000 | 0x0782_0000) => Self::MultiplyAddWide {
+            0x7825 if mode & !0x000e_00ff == 0x0780_0000 => Self::MultiplyAddWide {
                 dst,
                 multiplicand: src,
                 immediate: operand,
                 addend: mode as u8,
                 signed: false,
                 carry_in: None,
-                carry_out: Some(((mode >> 17) & 7) as usize),
+                carry_out: (((mode >> 17) & 7) < 7).then_some(((mode >> 17) & 7) as usize),
             },
             0x7825 if mode & !0x0380_00ff == 0x000e_0400 => Self::MultiplyAddWide {
                 dst,
@@ -1071,36 +1086,37 @@ impl Instruction {
                 }
             }
             0x7290 | 0x7890
-                if dst < 64
+                if (dst < 64 || dst == 255)
                     && (src < 64 || src == ZERO_REGISTER)
                     && (opcode == 0x7890
-                        || operand < 64
+                        || operand & !0x8000_003f == 0
                         || (operand == u32::from(ZERO_REGISTER)
                             && (mode == 0x0fff_e1ff || mode & !0x0380_0000 == 0x087f_e4ff)))
-                    && (matches!(mode, 0x0ff1_e03f | 0x0fff_e03f | 0x087f_e43f)
+                    && (matches!(mode, 0x0ff1_e03f | 0x0fff_e03f | 0x087f_e43f | 0x0ff1_e0ff)
                         || matches!(mode, 0x0ff1_e0ff | 0x087f_e4ff)
                         || mode & !0x000e_0000 == 0x0ff1_e0ff
+                        || mode & !0x000e_00ff == 0x0ff1_e000
                         || mode & !0x0380_0000 == 0x087f_e4ff
                         || mode == 0x0fff_e1ff
                         || (opcode == 0x7290 && matches!(mode, 0x0ff1_e1ff | 0x087f_e5ff))) =>
             {
                 let extended = mode & 0x400 != 0;
                 Self::Add3 {
-                    dst,
+                    dst: dst & UNIFORM_ZERO_REGISTER as u8,
                     left: src & UNIFORM_ZERO_REGISTER as u8,
                     right: if opcode == 0x7890 {
                         ScalarOperand::Immediate(operand)
                     } else {
                         ScalarOperand::Register((operand as u8) & UNIFORM_ZERO_REGISTER as u8)
                     },
-                    third: 63,
+                    third: (mode as u8) & UNIFORM_ZERO_REGISTER as u8,
                     carry_in: if extended {
                         [((mode >> 23) & 15) as u8, ((mode >> 13) & 15) as u8]
                     } else {
                         [15; 2]
                     },
                     carry_out: [((mode >> 17) & 7) as usize, TRUE_PREDICATE],
-                    negated: ((mode >> 8) & 1) as u8,
+                    negated: (((mode >> 8) & 1) | ((operand >> 30) & 2)) as u8,
                     extended,
                     uniform: true,
                 }
@@ -1979,6 +1995,29 @@ impl Instruction {
             }
             0x7819 if mode == 0x6ff && operand < 32 => Self::ShiftLeft(dst, src, operand as u8),
             0x7291
+                if dst < 64 && src < 64 && operand < 64 && mode & !0x000e_f800 == 0x0f80_00ff =>
+            {
+                Self::UniformAddressAddCarry {
+                    dst,
+                    src,
+                    base: operand as u8,
+                    shift: (mode >> 11) & 31,
+                    carry: ((mode >> 17) & 7) as usize,
+                }
+            }
+            0x7291
+                if dst < 64 && src < 64 && operand < 64 && mode & !0x0380_f8ff == 0x080f_0400 =>
+            {
+                Self::UniformAddressAddHigh {
+                    dst,
+                    low: src,
+                    high: mode as u8,
+                    base: operand as u8,
+                    shift: (mode >> 11) & 31,
+                    carry: ((mode >> 23) & 7) as usize,
+                }
+            }
+            0x7291
                 if matches!(mode & !(31 << 11), 0x0f8e_003f | 0x0f8e_00ff)
                     && dst < 64
                     && src < 64
@@ -2081,6 +2120,7 @@ impl Instruction {
                         && matches!(
                             mode & !0x000e_0000,
                             0x0870_2070
+                                | 0x0871_2470
                                 | 0x0c70_2070
                                 | 0x08f0_5470
                                 | 0x0bf0_2070
@@ -2688,7 +2728,7 @@ impl Instruction {
                 }
             }
             0x7c2b | 0x7e2b
-                if mode & !0xff == 0x0800_0000
+                if mode & !0x8ff == 0x0800_0000
                     && dst & 1 == 0
                     && src & 1 == 0
                     && operand & !0x8000_003f == 0
@@ -2710,7 +2750,8 @@ impl Instruction {
                         operand as u8
                     }),
                     negate_left: false,
-                    negate_right: opcode == 0x7c2b && operand & 0x8000_0000 != 0,
+                    negate_right: opcode == 0x7c2b && operand & 0x8000_0000 != 0
+                        || opcode == 0x7e2b && mode & 0x800 != 0,
                     negate_addend: opcode == 0x7e2b && operand & 0x8000_0000 != 0,
                     right_uniform: opcode == 0x7c2b,
                     addend_uniform: opcode == 0x7e2b,
@@ -2722,7 +2763,12 @@ impl Instruction {
                     && (mode & 0x0800_0000 != 0) == (opcode == 0x7c0b)
                     && matches!(
                         mode & !0x080e_0200,
-                        0x03f0_4000 | 0x03f0_d000 | 0x03f0_e000 | 0x03f1_c000 | 0x03f1_d000
+                        0x03f0_4000
+                            | 0x03f0_c000
+                            | 0x03f0_d000
+                            | 0x03f0_e000
+                            | 0x03f1_c000
+                            | 0x03f1_d000
                     ) =>
             {
                 let right = if opcode == 0x780b {
@@ -2778,7 +2824,13 @@ impl Instruction {
                 if dst == 0
                     && matches!(
                         mode & !0x038e_0000,
-                        0x0070_4000 | 0x0070_c000 | 0x0070_d000 | 0x0070_d200 | 0x0070_e000
+                        0x0070_4000
+                            | 0x0070_4200
+                            | 0x0070_c000
+                            | 0x0070_c200
+                            | 0x0070_d000
+                            | 0x0070_d200
+                            | 0x0070_e000
                     ) =>
             {
                 Self::DoubleCompareImmediate {
@@ -2849,10 +2901,19 @@ impl Instruction {
                 if dst == 0
                     && src & 1 == 0
                     && (operand == u32::from(ZERO_REGISTER)
-                        || operand < 255 && operand & 1 == 0)
+                        || (operand & !0x4000_00ff == 0
+                            && operand as u8 != ZERO_REGISTER
+                            && operand & 1 == 0
+                            && (operand & 0x4000_0000 == 0 || mode & 0xf000 == 0x8000)))
                     && matches!(
                         mode & !0x000e_0000,
-                        0x03f0_4000 | 0x03f0_6000 | 0x03f0_8000 | 0x03f0_c000 | 0x03f0_d000
+                        0x03f0_4000
+                            | 0x03f0_6000
+                            | 0x03f0_8000
+                            | 0x03f0_8200
+                            | 0x03f0_c000
+                            | 0x03f0_d000
+                            | 0x03f0_e000
                     ) =>
             {
                 Self::DoubleCompareRegister {
@@ -2864,6 +2925,7 @@ impl Instruction {
                         0x6000 => FloatComparison::GreaterOrEqual,
                         0x8000 => FloatComparison::Nan,
                         0xc000 => FloatComparison::GreaterUnordered,
+                        0xe000 => FloatComparison::GreaterOrEqualUnordered,
                         _ => FloatComparison::NotEqualUnordered,
                     },
                 }
@@ -2872,13 +2934,22 @@ impl Instruction {
                 Self::DoubleMultiplyImmediate(dst, src, u64::from(operand) << 32)
             }
             0x7228
-                if mode == 0
+                if matches!(mode, 0 | 0x8000)
                     && dst & 1 == 0
                     && src & 1 == 0
                     && operand < 255
                     && operand & 1 == 0 =>
             {
-                Self::DoubleMultiplyRegister(dst, src, operand as u8)
+                Self::DoubleMultiplyRegister(
+                    dst,
+                    src,
+                    operand as u8,
+                    if mode == 0x8000 {
+                        Round::TowardPositive
+                    } else {
+                        Round::NearestTiesToEven
+                    },
+                )
             }
             0x7313
                 if src == 0
