@@ -289,14 +289,20 @@ impl Grid {
                             decoded.inverted,
                             decoded.uniform_predicate,
                         );
-                        let value = if enabled == 0 {
-                            0
-                        } else {
+                        if enabled != 0 {
                             let thread =
                                 dispatch.warp * WARP_THREADS + enabled.trailing_zeros() as usize;
-                            self.ctas[self.rank].lanes[thread].registers[usize::from(src)]
-                        };
-                        decoded.instruction = Instruction::MoveUniformImmediate(dst, value);
+                            let cta = &mut self.ctas[self.rank];
+                            let value = cta.lanes[thread].registers[usize::from(src)];
+                            let start = dispatch.warp * WARP_THREADS;
+                            let end = (start + WARP_THREADS).min(cta.lanes.len());
+                            // Uniform registers belong to the warp, including lanes
+                            // that did not satisfy the instruction predicate.
+                            for lane in &mut cta.lanes[start..end] {
+                                lane.uniform[usize::from(dst)] = value;
+                            }
+                        }
+                        decoded.instruction = Instruction::Nop;
                     }
                     let reduction = match decoded.instruction {
                         Instruction::ReduceWarpAnd(dst, src) => Some((dst, src, 0)),

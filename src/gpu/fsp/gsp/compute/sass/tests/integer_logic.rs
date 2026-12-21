@@ -474,7 +474,7 @@ fn cccl_cub_shared_store_initializes_tensor_barrier_before_wait() {
 }
 
 #[test]
-fn cccl_cub_predicated_r2ur_broadcast_uses_first_active_lane() {
+fn cccl_cub_predicated_r2ur_broadcast_reaches_the_whole_warp() {
     let code = [
         (0x0000_0000_0509_02ca, 0x000f_e200_008e_0000), // @P0 R2UR.BROADCAST UR9, R5.
         EXIT,
@@ -485,8 +485,8 @@ fn cccl_cub_predicated_r2ur_broadcast_uses_first_active_lane() {
             lane.registers[5] = 10 + index as u32;
         }
     });
-    for (index, lane) in grid.ctas[0].lanes.iter().enumerate() {
-        assert_eq!(lane.uniform[9], if index % 2 == 1 { 11 } else { 0 });
+    for lane in &grid.ctas[0].lanes {
+        assert_eq!(lane.uniform[9], 11);
     }
 }
 
