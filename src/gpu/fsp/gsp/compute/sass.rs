@@ -369,7 +369,8 @@ impl Grid {
                         Instruction::VoteUniformAll { predicate, .. }
                         | Instruction::VoteUniformAny { predicate, .. }
                         | Instruction::VoteUniformMask(_, predicate)
-                        | Instruction::VoteAny { predicate, .. } => Some(predicate),
+                        | Instruction::VoteAny { predicate, .. }
+                        | Instruction::VoteAll { predicate, .. } => Some(predicate),
                         _ => None,
                     };
                     if let Some(predicate) = vote_predicate {
@@ -398,9 +399,18 @@ impl Grid {
                             Instruction::VoteUniformMask(dst, _) => {
                                 Instruction::MoveUniformImmediate(dst, mask)
                             }
-                            Instruction::VoteAny { dst, target, .. } => {
-                                Instruction::WriteVote { dst, target, mask }
-                            }
+                            Instruction::VoteAny { dst, target, .. } => Instruction::WriteVote {
+                                dst,
+                                target,
+                                mask,
+                                value: mask != 0,
+                            },
+                            Instruction::VoteAll { dst, target, .. } => Instruction::WriteVote {
+                                dst,
+                                target,
+                                mask,
+                                value: mask == participants,
+                            },
                             _ => unreachable!("not a vote instruction"),
                         };
                     }
@@ -2172,9 +2182,16 @@ impl Lane {
             }
             Instruction::MoveUniformImmediate(dst, value) => uniform[usize::from(dst)] = value,
             Instruction::SetUniformPredicate(dst, value) => uniform_predicates[dst] = value,
-            Instruction::WriteVote { dst, target, mask } => {
-                registers[usize::from(dst)] = mask;
-                predicates[target] = mask != 0;
+            Instruction::WriteVote {
+                dst,
+                target,
+                mask,
+                value,
+            } => {
+                if dst != ZERO_REGISTER {
+                    registers[usize::from(dst)] = mask;
+                }
+                predicates[target] = value;
             }
             Instruction::FindLeadingBit(dst, src, uniform_source) => {
                 let source = if uniform_source {
@@ -3454,6 +3471,7 @@ impl Lane {
             | Instruction::RestoreReconvergence { .. }
             | Instruction::VoteUniformMask(..)
             | Instruction::VoteAny { .. }
+            | Instruction::VoteAll { .. }
             | Instruction::VoteUniformAny { .. }
             | Instruction::VoteUniformAll { .. } => {
                 unreachable!("instruction is handled by warp dispatch")
@@ -5855,6 +5873,33 @@ mod tests {
                     thread
                 };
                 assert_eq!(lane.registers[52], 100 + source as u32);
+            }
+        }
+    }
+
+    #[test]
+    fn released_cccl_vote_all_uses_each_warps_original_predicates() {
+        let model = Model::H100_SXM;
+        let framebuffer = File::from(memfd_create("gpu-vote-all", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        for missing in [None, Some(7)] {
+            let mut grid = Grid::new(0, Default::default(), [1; 3], [64, 1, 1], 0, [1; 3]).unwrap();
+            for (slot, (low, high)) in grid.entry_instructions.iter_mut().zip([
+                (0x0000_0000_00ff_7806, 0x000f_e200_0000_0000), // Released CCCL VOTE.ALL P0, P0
+                (0x794d, 0x0380_0000),
+            ]) {
+                *slot = Some(CachedInstruction::Encoded { low, high });
+            }
+            for (thread, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+                lane.predicates[0] = Some(thread) != missing;
+            }
+            let mut budget = 128;
+            assert!(grid.step(&memory, &mut budget).unwrap());
+            for (thread, lane) in grid.ctas[0].lanes.iter().enumerate() {
+                assert_eq!(lane.predicates[0], missing.is_none() || thread >= 32);
             }
         }
     }

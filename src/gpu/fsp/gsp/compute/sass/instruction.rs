@@ -455,10 +455,16 @@ pub(super) enum Instruction {
         target: usize,
         predicate: u8,
     },
+    VoteAll {
+        dst: u8,
+        target: usize,
+        predicate: u8,
+    },
     WriteVote {
         dst: u8,
         target: usize,
         mask: u32,
+        value: bool,
     },
     FindLeadingBit(u8, u8, bool),
     UniformFindLeadingBit(u8, u8),
@@ -3246,6 +3252,11 @@ impl Instruction {
                     predicate: ((mode >> 23) & 0xf) as u8,
                 }
             }
+            0x7806 if src == 0 && operand == 0 && mode & !0x078e_0000 == 0 => Self::VoteAll {
+                dst,
+                target: ((mode >> 17) & 7) as usize,
+                predicate: ((mode >> 23) & 0xf) as u8,
+            },
             0x72bf if dst < 64 && src == 0 && operand < 64 && mode == 0x0800_0000 => {
                 Self::UniformPopulationCount(dst, operand as u8)
             }
