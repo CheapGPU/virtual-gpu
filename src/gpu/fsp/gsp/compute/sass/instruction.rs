@@ -1541,7 +1541,9 @@ impl Instruction {
             }
             0x73c4 if dst < 64 && operand == 0 && mode == 0 => Self::ReduceWarpAnd(dst, src),
             0x73c4 if dst < 64 && operand == 0 && mode == 0x10000 => Self::ReduceWarpMin(dst, src),
-            0x73c4 if dst < 64 && operand == 0 && mode == 0xc200 => Self::ReduceWarpSum(dst, src),
+            0x73c4 if dst < 64 && operand == 0 && matches!(mode, 0xc000 | 0xc200) => {
+                Self::ReduceWarpSum(dst, src)
+            }
             0x7892
                 if dst < 64
                     && src < 64

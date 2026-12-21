@@ -9,6 +9,7 @@ fn cccl_barrier_uniform_or_and_unsigned_warp_reduction() {
         (0x0000_0006_0406_7292, 0x000f_e200_0f8e_fcff), // ULOP3.LUT OR UR6, UR4, UR6.
         (0x0000_0000_0005_73c4, 0x000e_2400_0000_0000), // REDUX.AND UR5, R0.
         (0x0000_0000_0708_73c4, 0x000f_f000_0000_c200), // REDUX.SUM.S32 UR8, R7.
+        (0x0000_0000_0709_73c4, 0x000e_2400_0000_c000), // REDUX.SUM UR9, R7.
         EXIT,
     ];
     let grid = execute(&code, 4, |grid| {
@@ -23,6 +24,7 @@ fn cccl_barrier_uniform_or_and_unsigned_warp_reduction() {
         assert_eq!(lane.uniform[6], 0x21);
         assert_eq!(lane.uniform[5], 0x0f0f);
         assert_eq!(lane.uniform[8], 6);
+        assert_eq!(lane.uniform[9], 6);
     }
 }
 
