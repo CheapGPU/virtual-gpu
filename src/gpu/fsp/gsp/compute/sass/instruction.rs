@@ -595,10 +595,11 @@ pub(super) enum Instruction {
         left: u8,
         target: usize,
     },
-    DoubleNotEqualRegister {
+    DoubleCompareRegister {
         left: u8,
         right: u8,
         target: usize,
+        comparison: FloatComparison,
     },
     DoubleAddImmediate(u8, u8, u64, bool),
     DoubleAddRegister {
@@ -2754,7 +2755,7 @@ impl Instruction {
                 if dst == 0
                     && matches!(
                         mode & !0x038e_0000,
-                        0x0070_4000 | 0x0070_d000 | 0x0070_d200 | 0x0070_e000
+                        0x0070_4000 | 0x0070_c000 | 0x0070_d000 | 0x0070_d200 | 0x0070_e000
                     ) =>
             {
                 Self::DoubleCompareImmediate {
@@ -2764,6 +2765,7 @@ impl Instruction {
                     right: u64::from(operand) << 32,
                     comparison: match mode & 0xf000 {
                         0x4000 => FloatComparison::Greater,
+                        0xc000 => FloatComparison::GreaterUnordered,
                         0xe000 => FloatComparison::GreaterOrEqualUnordered,
                         _ => FloatComparison::NotEqualUnordered,
                     },
@@ -2821,12 +2823,17 @@ impl Instruction {
                     && src & 1 == 0
                     && (operand == u32::from(ZERO_REGISTER)
                         || operand < 255 && operand & 1 == 0)
-                    && mode & !0x000e_0000 == 0x03f0_d000 =>
+                    && matches!(mode & !0x000e_0000, 0x03f0_c000 | 0x03f0_d000) =>
             {
-                Self::DoubleNotEqualRegister {
+                Self::DoubleCompareRegister {
                     left: src,
                     right: operand as u8,
                     target: ((mode >> 17) & 7) as usize,
+                    comparison: if mode & 0xf000 == 0xc000 {
+                        FloatComparison::GreaterUnordered
+                    } else {
+                        FloatComparison::NotEqualUnordered
+                    },
                 }
             }
             0x7828 if mode == 0 && dst & 1 == 0 && src & 1 == 0 => {

@@ -2899,13 +2899,21 @@ impl Lane {
                 let value = f64::from_bits(pair(registers, left)?);
                 predicates[target] = !value.is_nan() && value != 0.0;
             }
-            Instruction::DoubleNotEqualRegister {
+            Instruction::DoubleCompareRegister {
                 left,
                 right,
                 target,
+                comparison,
             } => {
-                predicates[target] = f64::from_bits(pair(registers, left)?)
-                    != f64::from_bits(pair(registers, right)?);
+                let left = f64::from_bits(pair(registers, left)?);
+                let right = f64::from_bits(pair(registers, right)?);
+                predicates[target] = match comparison {
+                    FloatComparison::GreaterUnordered => {
+                        left.is_nan() || right.is_nan() || left > right
+                    }
+                    FloatComparison::NotEqualUnordered => left != right,
+                    _ => unreachable!(),
+                };
             }
             Instruction::DoubleAddImmediate(dst, left, right, negate_left) => {
                 let left = pair(registers, left)? ^ (u64::from(negate_left) << 63);
@@ -5142,6 +5150,33 @@ mod tests {
             lane.execute_for_test(&unordered_nonzero, &memory, &mut StagedWrites::default())
                 .unwrap();
             assert_eq!(lane.predicates[1], expected);
+        }
+        let greater_unordered =
+            Instruction::decode(0x0000_00ff_4400_722a, 0x001e_2400_03f0_c000).unwrap();
+        for (value, expected) in [
+            (-1.0f64, false),
+            (0.0, false),
+            (1.0, true),
+            (f64::NAN, true),
+        ] {
+            let mut lane = Lane::default();
+            set_pair(&mut lane.registers, 68, value.to_bits()).unwrap();
+            lane.execute_for_test(&greater_unordered, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.predicates[0], expected);
+        }
+        let greater_than_one_unordered =
+            Instruction::decode(0x3ff0_0000_0200_742a, 0x008e_e400_03f0_c000).unwrap();
+        for (value, expected) in [(0.0f64, false), (1.0, false), (2.0, true), (f64::NAN, true)] {
+            let mut lane = Lane::default();
+            set_pair(&mut lane.registers, 2, value.to_bits()).unwrap();
+            lane.execute_for_test(
+                &greater_than_one_unordered,
+                &memory,
+                &mut StagedWrites::default(),
+            )
+            .unwrap();
+            assert_eq!(lane.predicates[0], expected);
         }
 
         let absolute = Instruction::decode(0x0000_0000_ff04_7229, 0x000e_2200_0000_0502).unwrap();
