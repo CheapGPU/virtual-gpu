@@ -333,13 +333,19 @@ struct WaitingGrid {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct ComputeQueue {
-    waiting: HashMap<u64, WaitingGrid>,
-    completed_latches: HashSet<u32>,
-    latch_order: VecDeque<u32>,
     pub(super) local_memory_window: Option<u64>,
 }
 
-impl ComputeQueue {
+// QMD dependencies and latches belong to the address space, so submissions on
+// different channels can satisfy the same pending grid.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct SharedCompute {
+    waiting: HashMap<u64, WaitingGrid>,
+    completed_latches: HashSet<u32>,
+    latch_order: VecDeque<u32>,
+}
+
+impl SharedCompute {
     fn arrive_latch(&mut self, id: u32) {
         if !self.completed_latches.insert(id) {
             self.latch_order.retain(|&existing| existing != id);
@@ -424,9 +430,10 @@ impl Execution {
         directory: VirtualDirectory,
         dma: &DmaMappings,
         model: Model,
-        queue: &mut ComputeQueue,
+        queues: (&mut ComputeQueue, &mut SharedCompute),
         budget: &mut usize,
     ) -> io::Result<bool> {
+        let (queue, shared) = queues;
         let memory = Memory::new(bar, directory, dma, model)?;
         while *budget != 0 {
             if let Some(active) = &mut self.active {
@@ -441,7 +448,7 @@ impl Execution {
                         return Ok(false);
                     }
                 }
-                self.complete(&memory, queue)?;
+                self.complete(&memory, shared)?;
                 if *budget == 0 {
                     return Ok(self.tasks.is_empty());
                 }
@@ -452,11 +459,19 @@ impl Execution {
             *budget -= 1;
             match task {
                 Task::Schedule(address) => {
-                    self.schedule(&memory, queue, address, Qmd::read(&memory, address)?)?;
+                    self.schedule(
+                        &memory,
+                        queue,
+                        shared,
+                        address,
+                        Qmd::read(&memory, address)?,
+                    )?;
                 }
-                Task::Submit(address, qmd) => self.schedule(&memory, queue, address, *qmd)?,
+                Task::Submit(address, qmd) => {
+                    self.schedule(&memory, queue, shared, address, *qmd)?
+                }
                 Task::Decrement(address) => {
-                    if !queue.waiting.contains_key(&address) {
+                    if !shared.waiting.contains_key(&address) {
                         // A dependent can decrement a resident NULL QMD before
                         // the driver explicitly schedules it on this channel.
                         let target = Qmd::read(&memory, address)?;
@@ -464,10 +479,10 @@ impl Execution {
                         if target.grid_type() != GRID_NULL || pending == 0 {
                             return Err(invalid("QMD dependency was not scheduled"));
                         }
-                        if queue.waiting.len() >= MAX_PENDING_GRIDS {
+                        if shared.waiting.len() >= MAX_PENDING_GRIDS {
                             return Err(invalid("Too many pending grids"));
                         }
-                        queue.waiting.insert(
+                        shared.waiting.insert(
                             address,
                             WaitingGrid {
                                 remaining: pending,
@@ -475,14 +490,14 @@ impl Execution {
                             },
                         );
                     }
-                    let waiting = queue
+                    let waiting = shared
                         .waiting
                         .get_mut(&address)
                         .ok_or_else(|| invalid("QMD dependency was not scheduled"))?;
                     waiting.remaining -= 1;
                     if waiting.remaining == 0 {
-                        let mut waiting = queue.waiting.remove(&address).unwrap();
-                        self.begin(&memory, queue, &waiting.qmd)?;
+                        let mut waiting = shared.waiting.remove(&address).unwrap();
+                        self.begin(&memory, queue, shared, &waiting.qmd)?;
                         let qmd = &waiting.qmd;
                         if qmd
                             .layout
@@ -503,17 +518,18 @@ impl Execution {
         &mut self,
         memory: &Memory,
         queue: &mut ComputeQueue,
+        shared: &mut SharedCompute,
         address: u64,
         qmd: Qmd,
     ) -> io::Result<()> {
         let pending = qmd.bits(qmd.layout.grid_control, 16) as u16;
         if qmd.grid_type() == GRID_NULL && pending != 0 {
-            if queue.waiting.len() >= MAX_PENDING_GRIDS && !queue.waiting.contains_key(&address) {
+            if shared.waiting.len() >= MAX_PENDING_GRIDS && !shared.waiting.contains_key(&address) {
                 return Err(invalid("Too many pending grids"));
             }
             // Scheduling captures the descriptor. The driver can reuse its
             // storage while this grid is still waiting on its dependencies.
-            queue.waiting.insert(
+            shared.waiting.insert(
                 address,
                 WaitingGrid {
                     remaining: pending,
@@ -525,14 +541,20 @@ impl Execution {
         if pending != 0 {
             return Err(invalid("Unsupported compute grid dependencies"));
         }
-        self.begin(memory, queue, &qmd)
+        self.begin(memory, queue, shared, &qmd)
     }
 
-    fn begin(&mut self, memory: &Memory, queue: &ComputeQueue, qmd: &Qmd) -> io::Result<()> {
+    fn begin(
+        &mut self,
+        memory: &Memory,
+        queue: &ComputeQueue,
+        shared: &SharedCompute,
+        qmd: &Qmd,
+    ) -> io::Result<()> {
         // Bound the total work, including cycles in dependent QMDs.
         let wait_on_latch = qmd.bits(qmd.layout.wait_on_latch, 1);
         let latch_ready = qmd.layout.version == QMD_5_0.version
-            && queue
+            && shared
                 .completed_latches
                 .contains(&(qmd.bits(QMD5_WAIT_LATCH_ID, 32) as u32));
         if self.remaining == 0 || (wait_on_latch != 0 && !latch_ready) {
@@ -581,17 +603,17 @@ impl Execution {
         Ok(())
     }
 
-    fn complete(&mut self, memory: &Memory, queue: &mut ComputeQueue) -> io::Result<()> {
+    fn complete(&mut self, memory: &Memory, shared: &mut SharedCompute) -> io::Result<()> {
         let active = self.active.take().unwrap();
         for (address, value, width) in active.releases.into_iter().flatten() {
             memory.write(address, &value.to_le_bytes()[..width])?;
         }
         if let Some(latch) = active.arrive_latch {
-            queue.arrive_latch(latch);
+            shared.arrive_latch(latch);
         }
         // A self-copy puts the NULL QMD back into its initial dependency state.
         if let Some((address, waiting)) = active.self_copy {
-            queue.waiting.insert(address, waiting);
+            shared.waiting.insert(address, waiting);
         }
         // A dependent and its descendants retire before the next dependent.
         for (action, address) in active.dependents.into_iter().rev().flatten() {
@@ -686,9 +708,17 @@ mod tests {
             memory.write(0x7000, &[0xff; 32]).unwrap();
 
             let mut queue = ComputeQueue::default();
+            let mut shared = SharedCompute::default();
             let mut execution = Execution::scheduled(0x3000);
             assert!((0..100).any(|_| execution
-                .step(&bar, directory, &dma, model, &mut queue, &mut 1)
+                .step(
+                    &bar,
+                    directory,
+                    &dma,
+                    model,
+                    (&mut queue, &mut shared),
+                    &mut 1
+                )
                 .unwrap()));
             let mut result = [0; 16];
             memory.read(0x7000, &mut result).unwrap();
@@ -733,9 +763,17 @@ mod tests {
         memory.write(0x3200, &target).unwrap();
 
         let mut queue = ComputeQueue::default();
+        let mut shared = SharedCompute::default();
         let mut execute = |mut work: Execution| {
             assert!(work
-                .step(&bar, directory, &dma, model, &mut queue, &mut 32)
+                .step(
+                    &bar,
+                    directory,
+                    &dma,
+                    model,
+                    (&mut queue, &mut shared),
+                    &mut 32
+                )
                 .unwrap());
         };
         execute(Execution::scheduled(0x3000));
@@ -790,9 +828,17 @@ mod tests {
         memory.write(0x3000, &parent).unwrap();
 
         let mut queue = ComputeQueue::default();
+        let mut shared = SharedCompute::default();
         assert_eq!(
             Execution::scheduled(0x3200)
-                .step(&bar, directory, &dma, model, &mut queue, &mut 32)
+                .step(
+                    &bar,
+                    directory,
+                    &dma,
+                    model,
+                    (&mut queue, &mut shared),
+                    &mut 32
+                )
                 .unwrap_err()
                 .to_string(),
             "Unsupported QMD dependency chain"
@@ -801,22 +847,50 @@ mod tests {
         independent[42] = 0;
         memory.write(0x3000, &independent).unwrap();
         assert!(Execution::scheduled(0x3000)
-            .step(&bar, directory, &dma, model, &mut queue, &mut 32)
+            .step(
+                &bar,
+                directory,
+                &dma,
+                model,
+                (&mut queue, &mut shared),
+                &mut 32
+            )
             .unwrap());
         assert!(Execution::scheduled(0x3200)
-            .step(&bar, directory, &dma, model, &mut queue, &mut 32)
+            .step(
+                &bar,
+                directory,
+                &dma,
+                model,
+                (&mut queue, &mut shared),
+                &mut 32
+            )
             .unwrap());
 
         memory.write(0x3000, &parent).unwrap();
         assert!(Execution::scheduled(0x3000)
-            .step(&bar, directory, &dma, model, &mut queue, &mut 32)
+            .step(
+                &bar,
+                directory,
+                &dma,
+                model,
+                (&mut queue, &mut shared),
+                &mut 32
+            )
             .unwrap());
 
         put_word(&mut child, 84, 0x3c);
         memory.write(0x3200, &child).unwrap();
         assert_eq!(
             Execution::scheduled(0x3000)
-                .step(&bar, directory, &dma, model, &mut queue, &mut 32)
+                .step(
+                    &bar,
+                    directory,
+                    &dma,
+                    model,
+                    (&mut queue, &mut shared),
+                    &mut 32
+                )
                 .unwrap_err()
                 .to_string(),
             "Unsupported QMD dependency chain"
@@ -852,10 +926,18 @@ mod tests {
         memory.write(0x3000, &parent).unwrap();
 
         let mut queue = ComputeQueue::default();
+        let mut shared = SharedCompute::default();
         let mut released = [0; 4];
         for expected in [0, 42] {
             assert!(Execution::scheduled(0x3000)
-                .step(&bar, directory, &dma, model, &mut queue, &mut 32)
+                .step(
+                    &bar,
+                    directory,
+                    &dma,
+                    model,
+                    (&mut queue, &mut shared),
+                    &mut 32
+                )
                 .unwrap());
             memory.read(0x7000, &mut released).unwrap();
             assert_eq!(u32::from_le_bytes(released), expected);
@@ -918,6 +1000,7 @@ mod tests {
         memory.write(0x6010, &92u32.to_le_bytes()).unwrap();
         memory.write(0x6014, &93u32.to_le_bytes()).unwrap();
         let mut queue = ComputeQueue::default();
+        let mut shared = SharedCompute::default();
 
         let read_word = |address| {
             let mut bytes = [0; 4];
@@ -926,11 +1009,25 @@ mod tests {
         };
         let mut rejected = Execution::scheduled(0x3000);
         assert!(!rejected
-            .step(&bar, directory, &dma, model, &mut queue, &mut 8)
+            .step(
+                &bar,
+                directory,
+                &dma,
+                model,
+                (&mut queue, &mut shared),
+                &mut 8
+            )
             .unwrap());
         assert_eq!(read_word(0x7000), 0);
         assert!(rejected
-            .step(&bar, directory, &dma, model, &mut queue, &mut 3)
+            .step(
+                &bar,
+                directory,
+                &dma,
+                model,
+                (&mut queue, &mut shared),
+                &mut 3
+            )
             .is_err());
         assert_eq!(read_word(0x7000), 0);
         assert_eq!(read_word(0x8000), 0);
@@ -941,7 +1038,14 @@ mod tests {
         memory.write(0x3000, &qmd).unwrap();
         assert_eq!(
             Execution::scheduled(0x3000)
-                .step(&bar, directory, &dma, model, &mut queue, &mut 128)
+                .step(
+                    &bar,
+                    directory,
+                    &dma,
+                    model,
+                    (&mut queue, &mut shared),
+                    &mut 128
+                )
                 .unwrap_err()
                 .to_string(),
             "Unsupported QMD cluster dimensions"
@@ -953,23 +1057,51 @@ mod tests {
         memory.write(0x3000, &qmd).unwrap();
         let mut valid = Execution::scheduled(0x3000);
         assert!(!valid
-            .step(&bar, directory, &dma, model, &mut queue, &mut 8)
+            .step(
+                &bar,
+                directory,
+                &dma,
+                model,
+                (&mut queue, &mut shared),
+                &mut 8
+            )
             .unwrap());
         assert_eq!(read_word(0x7000), 0);
         assert_eq!(read_word(0x8000), 0);
         assert!(!valid
-            .step(&bar, directory, &dma, model, &mut queue, &mut 2)
+            .step(
+                &bar,
+                directory,
+                &dma,
+                model,
+                (&mut queue, &mut shared),
+                &mut 2
+            )
             .unwrap());
         assert_eq!(read_word(0x7000), 0);
         assert_eq!(read_word(0x8000), 0);
         assert!(!valid
-            .step(&bar, directory, &dma, model, &mut queue, &mut 1)
+            .step(
+                &bar,
+                directory,
+                &dma,
+                model,
+                (&mut queue, &mut shared),
+                &mut 1
+            )
             .unwrap());
         assert_eq!(read_word(0x7000), 92);
         assert_eq!(read_word(0x7004), 0);
         assert_eq!(read_word(0x8000), 0);
         assert!(valid
-            .step(&bar, directory, &dma, model, &mut queue, &mut 1)
+            .step(
+                &bar,
+                directory,
+                &dma,
+                model,
+                (&mut queue, &mut shared),
+                &mut 1
+            )
             .unwrap());
         assert_eq!(read_word(0x7000), 92);
         assert_eq!(read_word(0x7004), 93);
@@ -984,20 +1116,48 @@ mod tests {
         memory.write(0x8000, &0u32.to_le_bytes()).unwrap();
         let mut visible = Execution::scheduled(0x3000);
         assert!(!visible
-            .step(&bar, directory, &dma, model, &mut queue, &mut 6)
+            .step(
+                &bar,
+                directory,
+                &dma,
+                model,
+                (&mut queue, &mut shared),
+                &mut 6
+            )
             .unwrap());
         assert_eq!(read_word(0x7008), 0);
         assert!(!visible
-            .step(&bar, directory, &dma, model, &mut queue, &mut 1)
+            .step(
+                &bar,
+                directory,
+                &dma,
+                model,
+                (&mut queue, &mut shared),
+                &mut 1
+            )
             .unwrap());
         assert!(!visible
-            .step(&bar, directory, &dma, model, &mut queue, &mut 2)
+            .step(
+                &bar,
+                directory,
+                &dma,
+                model,
+                (&mut queue, &mut shared),
+                &mut 2
+            )
             .unwrap());
         assert_eq!(read_word(0x7008), 92);
         assert_eq!(read_word(0x700c), 0);
         assert_eq!(read_word(0x8000), 0);
         assert!(visible
-            .step(&bar, directory, &dma, model, &mut queue, &mut 32)
+            .step(
+                &bar,
+                directory,
+                &dma,
+                model,
+                (&mut queue, &mut shared),
+                &mut 32
+            )
             .unwrap());
         assert_eq!(read_word(0x700c), 93);
         assert_eq!(read_word(0x8000), 7);
@@ -1014,7 +1174,14 @@ mod tests {
         memory.write(0x8000, &0u32.to_le_bytes()).unwrap();
         let mut atomic = Execution::scheduled(0x3000);
         assert!(atomic
-            .step(&bar, directory, &dma, model, &mut queue, &mut 32)
+            .step(
+                &bar,
+                directory,
+                &dma,
+                model,
+                (&mut queue, &mut shared),
+                &mut 32
+            )
             .unwrap());
         assert_eq!(read_word(0x7010), 185);
         assert_eq!(read_word(0x8000), 7);
@@ -1039,7 +1206,14 @@ mod tests {
         memory.write(0x5000, &cas_code).unwrap();
         memory.write(0x6000, &0x7010u64.to_le_bytes()).unwrap();
         assert!(Execution::scheduled(0x3000)
-            .step(&bar, directory, &dma, model, &mut queue, &mut 32)
+            .step(
+                &bar,
+                directory,
+                &dma,
+                model,
+                (&mut queue, &mut shared),
+                &mut 32
+            )
             .unwrap());
         assert_eq!(read_word(0x7010), 97);
         assert_eq!(read_word(0x7014), 92);
@@ -1066,7 +1240,14 @@ mod tests {
             .write(0x6008, &0x0000_0009_0000_0005u64.to_le_bytes())
             .unwrap();
         assert!(Execution::scheduled(0x3000)
-            .step(&bar, directory, &dma, model, &mut queue, &mut 32)
+            .step(
+                &bar,
+                directory,
+                &dma,
+                model,
+                (&mut queue, &mut shared),
+                &mut 32
+            )
             .unwrap());
         assert_eq!(read_word(0x7020), 11);
 
@@ -1091,18 +1272,39 @@ mod tests {
         memory.write(0x7040, &[0xff; 16]).unwrap();
         let mut batched = Execution::scheduled(0x3000);
         assert!(!batched
-            .step(&bar, directory, &dma, model, &mut queue, &mut 3)
+            .step(
+                &bar,
+                directory,
+                &dma,
+                model,
+                (&mut queue, &mut shared),
+                &mut 3
+            )
             .unwrap());
         assert_eq!(
             batched
-                .step(&bar, directory, &dma, model, &mut queue, &mut 128)
+                .step(
+                    &bar,
+                    directory,
+                    &dma,
+                    model,
+                    (&mut queue, &mut shared),
+                    &mut 128
+                )
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::WouldBlock
         );
         assert_eq!(read_word(0x7040), u32::MAX);
         assert!(batched
-            .step(&bar, directory, &dma, model, &mut queue, &mut 128)
+            .step(
+                &bar,
+                directory,
+                &dma,
+                model,
+                (&mut queue, &mut shared),
+                &mut 128
+            )
             .unwrap());
         for lane in 0..4 {
             assert_eq!(read_word(0x7040 + 4 * lane), lane as u32);

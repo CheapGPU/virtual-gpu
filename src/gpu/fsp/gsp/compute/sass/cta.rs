@@ -43,7 +43,7 @@ struct Warp {
     next_lane: u32,
     shared_pc: bool,
     active_reconvergence: u32,
-    reconvergence: [Reconvergence; BARRIERS],
+    reconvergence: [Vec<Reconvergence>; BARRIERS],
     warp_synchronizations: Vec<Reconvergence>,
     saved_reconvergence: Vec<SavedReconvergence>,
     next_reconvergence_token: u32,
@@ -224,11 +224,19 @@ impl Cta {
         !self.warps[warp].live
     }
 
-    pub fn save_reconvergence(&mut self, warp: usize, id: usize) -> io::Result<u32> {
+    pub fn save_reconvergence(&mut self, warp: usize, id: usize, lanes: u32) -> io::Result<u32> {
         let warp = &mut self.warps[warp];
-        if warp.reconvergence[id].participating == 0 {
-            return Ok(0);
+        let mut selected = None;
+        for (index, point) in warp.reconvergence[id].iter().enumerate() {
+            if point.participating & lanes != 0 && selected.replace(index).is_some() {
+                return Err(invalid(
+                    "warp convergence register has multiple lane groups",
+                ));
+            }
         }
+        let Some(index) = selected else {
+            return Ok(0);
+        };
         // BMOV can spill through local memory and restore into a different
         // register. The token identifies the saved software reconvergence point.
         let token = warp
@@ -238,8 +246,10 @@ impl Cta {
         warp.saved_reconvergence
             .try_reserve(1)
             .map_err(io::Error::other)?;
-        let point = std::mem::take(&mut warp.reconvergence[id]);
-        warp.active_reconvergence &= !(1 << id);
+        let point = warp.reconvergence[id].remove(index);
+        if warp.reconvergence[id].is_empty() {
+            warp.active_reconvergence &= !(1 << id);
+        }
         warp.next_reconvergence_token = token;
         warp.saved_reconvergence
             .push(SavedReconvergence { token, point });
@@ -248,13 +258,26 @@ impl Cta {
 
     pub fn clear_reconvergence(&mut self, warp: usize, id: usize, lanes: u32) {
         let warp = &mut self.warps[warp];
-        warp.reconvergence[id].participating &= !lanes;
-        Self::release_warp(warp, id);
+        for index in (0..warp.reconvergence[id].len()).rev() {
+            let point = &mut warp.reconvergence[id][index];
+            point.participating &= !lanes;
+            point.arrived &= !lanes;
+            Self::release_warp(warp, id, index);
+        }
     }
 
-    pub fn restore_reconvergence(&mut self, warp: usize, id: usize, token: u32) -> io::Result<()> {
+    pub fn restore_reconvergence(
+        &mut self,
+        warp: usize,
+        id: usize,
+        token: u32,
+        lanes: u32,
+    ) -> io::Result<()> {
         let warp = &mut self.warps[warp];
-        if warp.reconvergence[id].participating != 0 {
+        if warp.reconvergence[id]
+            .iter()
+            .any(|point| point.participating & lanes != 0)
+        {
             return Err(invalid("warp convergence register is still active"));
         }
         if token != 0 {
@@ -263,10 +286,18 @@ impl Cta {
                 .iter()
                 .rposition(|saved| saved.token == token)
                 .ok_or_else(|| invalid("warp convergence register has no saved state"))?;
+            if warp.reconvergence[id].iter().any(|point| {
+                point.participating & warp.saved_reconvergence[index].point.participating != 0
+            }) {
+                return Err(invalid(
+                    "restored warp convergence point overlaps active lanes",
+                ));
+            }
             let saved = warp.saved_reconvergence.remove(index);
-            warp.reconvergence[id] = saved.point;
+            warp.reconvergence[id].push(saved.point);
             warp.active_reconvergence |= 1 << id;
-            Self::release_warp(warp, id);
+            let index = warp.reconvergence[id].len() - 1;
+            Self::release_warp(warp, id, index);
         }
         Ok(())
     }
@@ -324,26 +355,32 @@ impl Cta {
             .checked_add_signed(offset)
             .ok_or_else(|| invalid("warp reconvergence target underflows"))?;
         let warp = &mut self.warps[dispatch.warp];
-        let point = &mut warp.reconvergence[id];
-        if point.participating != 0 {
-            if point.source != dispatch.pc
-                || point.target != target
-                || point.participating & participating != 0
-            {
-                return Err(invalid("warp reconvergence point is already active"));
-            }
-            // Independently scheduled paths can enter the same BSSY in
-            // separate dispatches while earlier lanes are still inside it.
+        if warp.reconvergence[id]
+            .iter()
+            .any(|point| point.participating & participating != 0)
+        {
+            return Err(invalid("warp reconvergence point is already active"));
+        }
+        if let Some(point) = warp.reconvergence[id]
+            .iter_mut()
+            .find(|point| point.source == dispatch.pc && point.target == target)
+        {
+            // Independently scheduled paths can enter one BSSY in separate
+            // dispatches. Different BSSY sites may also use the same B
+            // register while their lane groups are disjoint.
             point.participating |= participating;
             return Ok(());
         }
+        warp.reconvergence[id]
+            .try_reserve(1)
+            .map_err(io::Error::other)?;
         warp.active_reconvergence |= 1 << id;
-        *point = Reconvergence {
+        warp.reconvergence[id].push(Reconvergence {
             source: dispatch.pc,
             target,
             participating,
             arrived: 0,
-        };
+        });
         Ok(())
     }
 
@@ -488,34 +525,44 @@ impl Cta {
         pc: usize,
     ) -> io::Result<()> {
         let warp = &mut self.warps[warp];
-        let point = &mut warp.reconvergence[id];
+        let index = warp.reconvergence[id]
+            .iter()
+            .position(|point| point.participating & bit != 0)
+            .ok_or_else(|| invalid("lane reached an invalid warp reconvergence point"))?;
+        let point = &mut warp.reconvergence[id][index];
         if point.target != pc || point.participating & bit == 0 || point.arrived & bit != 0 {
             return Err(invalid("lane reached an invalid warp reconvergence point"));
         }
         warp.ready &= !bit;
         point.arrived |= bit;
-        Self::release_warp(warp, id);
+        Self::release_warp(warp, id, index);
         Ok(())
     }
 
     pub fn break_reconvergence(&mut self, warp: usize, lane: u32, id: usize) -> io::Result<()> {
         let warp = &mut self.warps[warp];
-        let point = &mut warp.reconvergence[id];
+        let index = warp.reconvergence[id]
+            .iter()
+            .position(|point| point.participating & lane != 0)
+            .ok_or_else(|| invalid("lane left an invalid warp reconvergence point"))?;
+        let point = &mut warp.reconvergence[id][index];
         if point.participating & lane == 0 || point.arrived & lane != 0 {
             return Err(invalid("lane left an invalid warp reconvergence point"));
         }
         point.participating &= !lane;
-        Self::release_warp(warp, id);
+        Self::release_warp(warp, id, index);
         Ok(())
     }
 
-    fn release_warp(warp: &mut Warp, id: usize) {
-        let point = &mut warp.reconvergence[id];
+    fn release_warp(warp: &mut Warp, id: usize, index: usize) {
+        let point = &warp.reconvergence[id][index];
         if point.participating == point.arrived {
             warp.ready |= point.arrived;
             warp.shared_pc = false;
-            warp.active_reconvergence &= !(1 << id);
-            *point = Reconvergence::default();
+            warp.reconvergence[id].remove(index);
+            if warp.reconvergence[id].is_empty() {
+                warp.active_reconvergence &= !(1 << id);
+            }
         }
     }
 
@@ -604,8 +651,14 @@ impl Cta {
         while reconvergence != 0 {
             let id = reconvergence.trailing_zeros() as usize;
             reconvergence &= reconvergence - 1;
-            warp.reconvergence[id].participating &= !bit;
-            Self::release_warp(warp, id);
+            if let Some(index) = warp.reconvergence[id]
+                .iter()
+                .position(|point| point.participating & bit != 0)
+            {
+                warp.reconvergence[id][index].participating &= !bit;
+                warp.reconvergence[id][index].arrived &= !bit;
+                Self::release_warp(warp, id, index);
+            }
         }
         self.resume_collective(warp_index);
         self.live -= 1;
@@ -700,7 +753,9 @@ mod tests {
         block.synchronize_warp(0, 1, 0, 4).unwrap();
         let inner_dispatch = block.dispatch().unwrap();
         assert_eq!(inner_dispatch.lanes, 2);
-        let saved = block.save_reconvergence(0, 0).unwrap();
+        let saved = block
+            .save_reconvergence(0, 0, inner_dispatch.lanes)
+            .unwrap();
         let inner = Decoded {
             instruction: Instruction::BeginReconvergence { id: 0, offset: 0 },
             ..begin
@@ -711,7 +766,9 @@ mod tests {
         block
             .synchronize_warp(0, inner_dispatch.lanes, 0, 1)
             .unwrap();
-        block.restore_reconvergence(0, 1, saved).unwrap();
+        block
+            .restore_reconvergence(0, 1, saved, inner_dispatch.lanes)
+            .unwrap();
 
         block.exit(0, 2).unwrap();
         assert_eq!(block.dispatch().unwrap().lanes, 4);
@@ -787,9 +844,6 @@ mod tests {
         };
         block.open_reconvergence(first, begin).unwrap();
         assert!(block.open_reconvergence(first, begin).is_err());
-        assert!(block
-            .open_reconvergence(Dispatch { pc: 1, ..second }, begin)
-            .is_err());
         block.open_reconvergence(second, begin).unwrap();
         block.lanes[0].pc = 4;
         block.lanes[1].pc = 4;
@@ -797,6 +851,32 @@ mod tests {
         assert_eq!(block.dispatch().unwrap().lanes, 2);
         block.synchronize_warp(0, 2, 0, 4).unwrap();
         assert_eq!(block.dispatch().unwrap().lanes, 3);
+
+        // The released CCCL batch kernel enters different BSSY sites with
+        // disjoint lanes while both sites use the same B register.
+        let mut split = Cta::new(2, 0, 0);
+        split.open_reconvergence(first, begin).unwrap();
+        split
+            .open_reconvergence(Dispatch { pc: 1, ..second }, begin)
+            .unwrap();
+        assert_eq!(split.warps[0].reconvergence[0].len(), 2);
+        split.synchronize_warp(0, 1, 0, 4).unwrap();
+        assert_eq!(split.warps[0].reconvergence[0].len(), 1);
+        split.synchronize_warp(0, 2, 0, 5).unwrap();
+        assert!(split.warps[0].reconvergence[0].is_empty());
+
+        let mut spilled = Cta::new(2, 0, 0);
+        spilled.open_reconvergence(first, begin).unwrap();
+        spilled
+            .open_reconvergence(Dispatch { pc: 1, ..second }, begin)
+            .unwrap();
+        let token = spilled.save_reconvergence(0, 0, 1).unwrap();
+        assert_eq!(spilled.warps[0].reconvergence[0].len(), 1);
+        spilled.restore_reconvergence(0, 1, token, 1).unwrap();
+        spilled.synchronize_warp(0, 1, 1, 4).unwrap();
+        spilled.synchronize_warp(0, 2, 0, 5).unwrap();
+        assert!(spilled.warps[0].reconvergence[0].is_empty());
+        assert!(spilled.warps[0].reconvergence[1].is_empty());
     }
 
     #[test]

@@ -677,6 +677,27 @@ impl RootClient {
         Some((&mut channel.fifo, directory))
     }
 
+    pub(super) fn compute_directory_for_vaspace(&self, handle: u32) -> Option<VirtualDirectory> {
+        let space = self.device.as_ref()?.private_vaspaces.get(&handle)?;
+        space.external_directory.or_else(|| space.directory?.root())
+    }
+
+    pub(super) fn compute_directory_is_present(&self, directory: VirtualDirectory) -> bool {
+        self.device.as_ref().is_some_and(|device| {
+            device.private_vaspaces.values().any(|space| {
+                space
+                    .external_directory
+                    .or_else(|| space.directory.and_then(|d| d.root()))
+                    == Some(directory)
+            }) || (device.copy_channel.is_some()
+                && device.server_directory.and_then(|d| d.root()) == Some(directory))
+        })
+    }
+
+    pub(super) fn device_is_present(&self) -> bool {
+        self.device.is_some()
+    }
+
     pub(super) fn channel_mut(&mut self, handle: u32) -> Result<&mut GpfifoChannel, u32> {
         let device = self.device.as_mut().ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
         if let Some(channel) = device

@@ -40,7 +40,7 @@ pub(crate) struct Bar2 {
     fabric: Option<GpuEndpoint>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Address {
     Video(u64),
     Peer { id: u8, address: u64 },
@@ -62,7 +62,7 @@ impl Address {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct VirtualDirectory {
     address: Address,
     shift: u8,
