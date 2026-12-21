@@ -13,6 +13,7 @@ pub(super) struct Decoded {
     pub(super) instruction: Instruction,
     pub(super) predicate: usize,
     pub(super) inverted: bool,
+    pub(super) uniform_predicate: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -97,6 +98,7 @@ pub(super) enum Instruction {
     MovePair(u8, u8),
     MoveUniformToPair(u8, u8),
     MoveUniform(u8, u8),
+    MoveUniformPair(u8, u8),
     MultiplyAdd {
         dst: u8,
         multiplicand: u8,
@@ -144,6 +146,7 @@ pub(super) enum Instruction {
         left: u8,
         right: ScalarOperand,
         negate_left: bool,
+        negate_right: bool,
     },
     ShiftLeftHigh {
         dst: u8,
@@ -226,10 +229,11 @@ pub(super) enum Instruction {
         shift: u32,
         high_result: bool,
     },
-    UniformAnd {
+    UniformBitwiseImmediate {
         dst: u8,
         src: u8,
-        mask: u32,
+        operand: u32,
+        or: bool,
     },
     UniformXor(u8, u8, u8),
     UniformOr(u8, u8, u8),
@@ -365,6 +369,7 @@ pub(super) enum Instruction {
         output: [usize; 2],
         tables: [u8; 2],
         uniform_input: bool,
+        uniform_destination: bool,
     },
     Compare {
         left: u8,
@@ -473,6 +478,7 @@ pub(super) enum Instruction {
         right: ScalarOperand,
         condition: u8,
         uniform_right: bool,
+        uniform_destination: bool,
     },
     PredicatesToRegister(u8, u8, u8),
     IntegerPairMinMax {
@@ -583,7 +589,7 @@ pub(super) enum Instruction {
     ExtractLowBits(u8, u8, ScalarOperand),
     Yield,
     Nop,
-    Exit,
+    Exit(u8),
     MoveImmediatePair(u8, [u32; 2]),
     MoveUniformImmediatePair(u8, [u32; 2]),
     MoveUniformImmediateQuad(u8, [u32; 4]),
@@ -635,6 +641,19 @@ pub(super) enum FloatComparison {
 }
 
 impl Instruction {
+    pub(super) fn uses_uniform_predicate(low: u64) -> bool {
+        // Read the guard before decoding so a disabled lane can skip the instruction.
+        matches!(
+            0x7000 | (low as u16 & 0x0fff),
+            0x7297 | 0x7897            // UIADD3.64
+                | 0x728c | 0x788c     // UISETP
+                | 0x7287 | 0x7487 | 0x7c87 // USEL
+                | 0x7892              // ULOP3
+                | 0x789c              // UPLOP3
+                | 0x7c82 // UMOV
+        )
+    }
+
     pub(super) fn decode(low: u64, high: u64) -> io::Result<Decoded> {
         // A lane executes in order, so scoreboard fields need no separate
         // pipeline state. The low word carries its instruction predicate.
@@ -792,15 +811,14 @@ impl Instruction {
                     axis: ((mode >> 8) - 0x25) as u8,
                 }
             }
-            // URZ supplies zero for both words of UMOV.64.
             0x7c82
                 if dst < 64
                     && dst.is_multiple_of(2)
                     && src == 0
                     && mode == 0x0801_0000
-                    && operand == u32::from(ZERO_REGISTER) =>
+                    && (operand < 64 || operand == u32::from(ZERO_REGISTER)) =>
             {
-                Self::MoveUniformImmediatePair(dst, [0; 2])
+                Self::MoveUniformPair(dst, operand as u8 & UNIFORM_ZERO_REGISTER as u8)
             }
             0x7c82
                 if dst < 64
@@ -1000,7 +1018,7 @@ impl Instruction {
                 if mode & !0x100 == 0x0fff_e0ff
                     && dst < 64
                     && src < 64
-                    && (opcode == 0x7897 || operand < 64) =>
+                    && (opcode == 0x7897 || operand & !0x8000_003f == 0) =>
             {
                 // UIADD3.64 with URZ as the third source and both carry outputs discarded.
                 Self::AddUniformPair {
@@ -1012,6 +1030,7 @@ impl Instruction {
                         ScalarOperand::Register(operand as u8)
                     },
                     negate_left: mode & 0x100 != 0,
+                    negate_right: opcode == 0x7297 && operand & 0x8000_0000 != 0,
                 }
             }
             0x7819 if matches!(mode & !0xff, 0x0001_0200 | 0x0001_0e00) && operand < 64 => {
@@ -1417,11 +1436,16 @@ impl Instruction {
                 Self::UniformOr(dst, src, operand as u8)
             }
             0x73c4 if dst < 64 && operand == 0 && mode == 0 => Self::ReduceWarpAnd(dst, src),
-            0x7892 if dst < 64 && src < 64 && matches!(mode, 0x0f8e_c03f | 0x0f8e_c0ff) => {
-                Self::UniformAnd {
+            0x7892
+                if dst < 64
+                    && src < 64
+                    && matches!(mode, 0x0f8e_c03f | 0x0f8e_c0ff | 0x0f8e_fcff) =>
+            {
+                Self::UniformBitwiseImmediate {
                     dst,
                     src,
-                    mask: operand,
+                    operand,
+                    or: mode == 0x0f8e_fcff,
                 }
             }
             0x7287
@@ -1663,7 +1687,7 @@ impl Instruction {
                     predicate_input: ((mode >> 23) & 15) as u8,
                 }
             }
-            0x781c if src == 0 && operand == 0 && mode & !0x07ff_ffff == 0 => {
+            0x781c | 0x789c if src == 0 && operand == 0 && mode & !0x07ff_ffff == 0 => {
                 // Predicate LUTs encode the first table in two fields and
                 // the second in the low word. All sources are read before
                 // either output is written.
@@ -1676,6 +1700,7 @@ impl Instruction {
                     output: [((mode >> 17) & 7) as usize, ((mode >> 20) & 7) as usize],
                     tables: [((mode & 7) | ((mode >> 5) & 0xf8)) as u8, dst],
                     uniform_input: mode & 8 != 0,
+                    uniform_destination: opcode == 0x789c,
                 }
             }
             0x720c | 0x780c | 0x7c0c
@@ -1707,10 +1732,9 @@ impl Instruction {
             }
             0x728c | 0x788c
                 if (mode & !0x000e_0200 == 0x0bf0_5070
+                    || matches!(mode & !0x000e_0000, 0x0bf1_2070 | 0x0bf1_4070 | 0x0bf1_5070)
                     || (opcode == 0x728c
-                        && (mode & !0x000e_0000 == 0x0bf1_4070
-                            || mode & !0x078e_0000 == 0x0871_3470
-                            || mode & !0x000e_0000 == 0x0bf1_5070))
+                        && matches!(mode & !0x078e_0000, 0x0871_2470 | 0x0871_3470))
                     || (opcode == 0x788c
                         && matches!(
                             mode & !0x000e_0000,
@@ -1721,7 +1745,6 @@ impl Instruction {
                                 | 0x0bf0_4270
                                 | 0x0bf0_6270
                                 | 0x0bf1_6270
-                                | 0x0bf1_5070
                                 | 0x0bf1_4270
                         )))
                     && dst == 0
@@ -2047,23 +2070,38 @@ impl Instruction {
                     condition: ((mode >> 23) & 15) as u8,
                 }
             }
-            0x7407 | 0x7607 | 0x7e07
+            0x7407 | 0x7607 | 0x7e07 | 0x7487 | 0x7c87
                 if match opcode {
                     0x7e07 => mode & !0x0780_0000 == 0x0800_0000 && operand < 64,
                     0x7607 => mode & !0x0780_0000 == 0 && operand < 256,
+                    0x7487 | 0x7c87 => {
+                        mode & !0x0780_0000 == 0x0800_0000
+                            && dst < 64
+                            && (src < 64 || src == ZERO_REGISTER)
+                            && (opcode == 0x7487
+                                || operand < 64
+                                || operand == u32::from(ZERO_REGISTER))
+                    }
                     _ => mode & !0x0780_0000 == 0,
                 } =>
             {
                 Self::SelectPair {
                     dst,
-                    left: src,
-                    right: if opcode == 0x7407 {
-                        ScalarOperand::Immediate(operand)
+                    left: if matches!(opcode, 0x7487 | 0x7c87) {
+                        src & UNIFORM_ZERO_REGISTER as u8
                     } else {
-                        ScalarOperand::Register(operand as u8)
+                        src
+                    },
+                    right: match opcode {
+                        0x7407 | 0x7487 => ScalarOperand::Immediate(operand),
+                        0x7c87 => {
+                            ScalarOperand::Register(operand as u8 & UNIFORM_ZERO_REGISTER as u8)
+                        }
+                        _ => ScalarOperand::Register(operand as u8),
                     },
                     condition: ((mode >> 23) & 15) as u8,
-                    uniform_right: opcode == 0x7e07,
+                    uniform_right: matches!(opcode, 0x7e07 | 0x7c87),
+                    uniform_destination: matches!(opcode, 0x7487 | 0x7c87),
                 }
             }
             // IMNMX.64 and UIMNMX.64 with discarded predicate outputs and no second result.
@@ -2426,7 +2464,9 @@ impl Instruction {
                 offset: (operand as i32) >> 8,
                 width: local_or_shared_width(mode)?,
             },
-            0x794d if low >> 16 == 0 && matches!(mode, 0x0080_0000 | 0x0380_0000) => Self::Exit,
+            0x794d if low >> 16 == 0 && mode & !0x0780_0000 == 0 => {
+                Self::Exit(((mode >> 23) & 15) as u8)
+            }
             _ => {
                 log::debug!(
                     "Unsupported SASS instruction opcode={opcode:#06x}, encoding={low:#018x}/{high:#018x}"
@@ -2438,6 +2478,7 @@ impl Instruction {
             instruction,
             predicate,
             inverted,
+            uniform_predicate: Self::uses_uniform_predicate(low),
         })
     }
 }
