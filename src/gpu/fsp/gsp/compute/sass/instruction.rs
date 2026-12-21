@@ -943,6 +943,14 @@ impl Instruction {
                     mode: ShuffleMode::Down,
                 }
             }
+            0x7389 if mode & !0x000e_00ff == 0 && operand & !0xff == 0x0800_0000 => Self::Shuffle {
+                dst,
+                src,
+                lane: ScalarOperand::Register(operand as u8),
+                clamp: ScalarOperand::Register(mode as u8),
+                predicate: ((mode >> 17) & 7) as usize,
+                mode: ShuffleMode::Down,
+            },
             0x7f89 if mode & !0x000e_0000 == 0 && operand & !0x03ff_ff00 == 0 => Self::Shuffle {
                 dst,
                 src,
@@ -1181,13 +1189,13 @@ impl Instruction {
                     carry_out: TRUE_PREDICATE,
                 }
             }
-            // CCCL mdspan uses both PT carry destinations and a lane third source.
-            0x7c10 if mode & !0x8ff == 0x0fff_e000 && operand < 64 => Self::AddUniform {
+            // CCCL mdspan and PSTL use PT carry destinations and lane third sources.
+            0x7c10 if mode & !0x9ff == 0x0fff_e000 && operand < 64 => Self::AddUniform {
                 dst,
                 left: src,
                 right: operand as u8,
                 third: Some(mode as u8),
-                negate_left: false,
+                negate_left: mode & 0x100 != 0,
                 negate_right: false,
                 negate_third: mode & 0x800 != 0,
                 carry_in: None,

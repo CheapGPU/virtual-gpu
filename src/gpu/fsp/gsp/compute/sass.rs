@@ -4785,6 +4785,15 @@ mod tests {
         assert_eq!(lane.registers[31], 35);
         assert_eq!(lane.registers[40], 23);
         assert_eq!(lane.uniform[7], 19);
+
+        // IADD3 R28, PT, PT, -R6, UR8, -R43 from the same released PSTL kernel.
+        let add = Instruction::decode(0x0000_0008_061c_7c10, 0x000f_e200_0fff_e92b).unwrap();
+        lane.registers[6] = 7;
+        lane.uniform[8] = 30;
+        lane.registers[43] = 4;
+        lane.execute_for_test(&add, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[28], 19);
     }
 
     #[test]
@@ -5887,6 +5896,34 @@ mod tests {
                     thread
                 };
                 assert_eq!(lane.registers[52], 100 + source as u32);
+            }
+        }
+
+        // Released PSTL scan: SHFL.DOWN P2, R52, R31, R51, R30.
+        let register_down = (0x0800_0033_1f34_7389, 0x0000_6400_0004_001e);
+        for bound in [31u32, 3] {
+            let mut grid = Grid::new(0, Default::default(), [1; 3], [32, 1, 1], 0, [1; 3]).unwrap();
+            for (slot, (low, high)) in grid
+                .entry_instructions
+                .iter_mut()
+                .zip([register_down, (0x794d, 0x0380_0000)])
+            {
+                *slot = Some(CachedInstruction::Encoded { low, high });
+            }
+            for (thread, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+                lane.registers[31] = 100 + thread as u32;
+                lane.registers[51] = 2;
+                lane.registers[30] = bound;
+            }
+            let mut budget = 64;
+            assert!(grid.step(&memory, &mut budget).unwrap());
+            for (thread, lane) in grid.ctas[0].lanes.iter().enumerate() {
+                let valid = (thread as u32) + 2 <= bound;
+                assert_eq!(
+                    lane.registers[52],
+                    100 + thread as u32 + u32::from(valid) * 2
+                );
+                assert_eq!(lane.predicates[2], valid);
             }
         }
     }
