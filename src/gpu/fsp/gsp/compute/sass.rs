@@ -4086,7 +4086,7 @@ mod tests {
     }
 
     #[test]
-    fn uniform_iadd3_can_negate_the_lane_source() {
+    fn mixed_uniform_adds_can_negate_the_lane_source() {
         let model = Model::H100_SXM;
         let framebuffer = File::from(memfd_create("gpu-uniform-add", MemfdFlags::CLOEXEC).unwrap());
         let bar = Bar2::new(framebuffer, model);
@@ -4103,6 +4103,16 @@ mod tests {
         assert_eq!(lane.registers[34], 0xffff_fffc);
         assert_eq!(lane.registers[19], 7);
         assert_eq!(lane.uniform[5], 3);
+
+        // IADD R3, -R2, UR4 from the released SM120 CUB run-length decoder.
+        let add = Instruction::decode(0x0000_0004_0203_7c35, 0x042f_e200_0f8e_0100).unwrap();
+        lane.registers[2] = 7;
+        lane.uniform[4] = 3;
+        lane.execute_for_test(&add, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[3], 0xffff_fffc);
+        assert_eq!(lane.registers[2], 7);
+        assert_eq!(lane.uniform[4], 3);
     }
 
     #[test]

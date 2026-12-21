@@ -998,15 +998,17 @@ impl Instruction {
                     carry_out: TRUE_PREDICATE,
                 }
             }
-            0x7c35 if mode == 0x0f8e_0000 && operand & !0x8000_003f == 0 => Self::AddUniform {
-                dst,
-                left: src,
-                right: operand as u8,
-                negate_left: false,
-                negate_right: operand & 0x8000_0000 != 0,
-                carry_in: None,
-                carry_out: TRUE_PREDICATE,
-            },
+            0x7c35 if mode & !0x100 == 0x0f8e_0000 && operand & !0x8000_003f == 0 => {
+                Self::AddUniform {
+                    dst,
+                    left: src,
+                    right: operand as u8,
+                    negate_left: mode & 0x100 != 0,
+                    negate_right: operand & 0x8000_0000 != 0,
+                    carry_in: None,
+                    carry_out: TRUE_PREDICATE,
+                }
+            }
             0x7235 | 0x7835
                 if mode & !0x100 == 0x078e_0200
                     && (opcode == 0x7835 || operand & !0x8000_00ff == 0) =>
