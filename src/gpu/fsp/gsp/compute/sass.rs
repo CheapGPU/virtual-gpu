@@ -6,7 +6,7 @@ use std::ops::Bound::{Excluded, Unbounded};
 use std::ops::Range;
 
 use rustc_apfloat::{
-    ieee::{Double, Half, Single},
+    ieee::{BFloat, Double, Half, Single},
     Float, FloatConvert, Round,
 };
 
@@ -2005,6 +2005,13 @@ impl Lane {
                 };
                 uniform[usize::from(dst)] = uniform[usize::from(src)];
             }
+            Instruction::UniformSelectAllOnes(dst, src) => {
+                uniform[usize::from(dst)] = if uniform_predicates[0] {
+                    uniform[usize::from(src)]
+                } else {
+                    u32::MAX
+                };
+            }
             Instruction::AddressAdd {
                 dst,
                 src,
@@ -2613,6 +2620,11 @@ impl Lane {
                     + flush_subnormal(f32::from_bits(right), ftz);
                 registers[usize::from(dst)] = flush_subnormal(sum, ftz).to_bits();
             }
+            Instruction::FloatAddUniform(dst, left, right) => {
+                let sum = f32::from_bits(registers[usize::from(left)])
+                    + f32::from_bits(uniform[usize::from(right)]);
+                registers[usize::from(dst)] = sum.to_bits();
+            }
             Instruction::FloatMultiply {
                 dst,
                 left,
@@ -2748,6 +2760,14 @@ impl Lane {
                 let low = Single::from_bits(u128::from(registers[usize::from(low)]));
                 let high: Half = high.convert(&mut false).value;
                 let low: Half = low.convert(&mut false).value;
+                registers[usize::from(dst)] =
+                    ((high.to_bits() as u32) << 16) | low.to_bits() as u32;
+            }
+            Instruction::PackBfloatFromFloatImmediate(dst, high, low) => {
+                let high = Single::from_bits(u128::from(registers[usize::from(high)]));
+                let low = Single::from_bits(u128::from(low));
+                let high: BFloat = high.convert(&mut false).value;
+                let low: BFloat = low.convert(&mut false).value;
                 registers[usize::from(dst)] =
                     ((high.to_bits() as u32) << 16) | low.to_bits() as u32;
             }
@@ -3984,6 +4004,13 @@ mod tests {
             Instruction::decode(0x0000_0004_0c15_7981, 0x0000_a200_0c1e_9100).unwrap();
         assert!(!byte_grid.step(&memory, &mut 1).unwrap());
         assert_eq!(byte_grid.ctas[0].lanes[0].registers[21], 2);
+
+        let mut half_grid = pending_load(&[0x3004], 2);
+        set_pair(&mut half_grid.ctas[0].lanes[0].registers, 4, 0x3004).unwrap();
+        half_grid.dispatch.as_mut().unwrap().1 =
+            Instruction::decode(0x0000_000a_0404_7981, 0x000e_a200_0c1e_1500).unwrap();
+        assert!(!half_grid.step(&memory, &mut 1).unwrap());
+        assert_eq!(half_grid.ctas[0].lanes[0].registers[4], 2);
 
         // CCCL PSTL fills use a predicated 64-bit strong GPU descriptor load.
         let mut wide_grid = pending_load(&[0x3000], 8);

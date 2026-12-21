@@ -43,6 +43,22 @@ fn cccl_pstl_redux_sum_uses_predicated_lanes() {
 }
 
 #[test]
+fn cccl_mdspan_selects_uniform_or_all_ones() {
+    let code = [
+        (0xffff_ffff_0404_7887, 0x000f_e200_0800_0000), // USEL UR4, UR4, -1, UP0.
+        EXIT,
+    ];
+    let grid = execute(&code, 2, |grid| {
+        for (index, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.uniform[4] = 17;
+            lane.uniform_predicates[0] = index == 0;
+        }
+    });
+    assert_eq!(grid.ctas[0].lanes[0].uniform[4], 17);
+    assert_eq!(grid.ctas[0].lanes[1].uniform[4], u32::MAX);
+}
+
+#[test]
 fn cccl_barrier_sleep_encodings_yield() {
     use super::super::instruction::Instruction;
     for (low, high) in [

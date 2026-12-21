@@ -246,6 +246,7 @@ pub(super) enum Instruction {
         when_false: u8,
         inverted: bool,
     },
+    UniformSelectAllOnes(u8, u8),
     AddressAdd {
         dst: u8,
         src: u8,
@@ -518,6 +519,7 @@ pub(super) enum Instruction {
         negate_right: bool,
         flush_subnormal: bool,
     },
+    FloatAddUniform(u8, u8, u8),
     FloatMultiply {
         dst: u8,
         left: u8,
@@ -562,6 +564,7 @@ pub(super) enum Instruction {
     },
     FloatDivideRangeCheck(u8, u8, usize),
     PackFloatToHalf(u8, u8, u8),
+    PackBfloatFromFloatImmediate(u8, u8, u32),
     HalfToFloat {
         dst: u8,
         src: u8,
@@ -1173,7 +1176,7 @@ impl Instruction {
                 let width = match (opcode, mode) {
                     (0x7980, 0x0c10_1100) | (0x7981, 0x0c1e_1300 | 0x0c1e_1100 | 0x0c1e_9100) => 1,
                     (0x7980, 0x0c10_1500) => 2,
-                    (0x7981, 0x0c1f_5500) => 2,
+                    (0x7981, 0x0c1e_1500 | 0x0c1f_5500) => 2,
                     (0x7981, 0x0c1e_1900 | 0x0c1e_9900 | 0x0c1e_f900 | 0x0c1f_5900)
                     | (0x7980, 0x0c10_1900 | 0x0c10_b900 | 0x0c11_5900) => 4,
                     (0x7981, 0x0c1e_1b00 | 0x0c1e_fb00 | 0x0c1f_5100 | 0x0c1f_5b00)
@@ -1547,6 +1550,9 @@ impl Instruction {
                     when_false: if operand == 255 { 63 } else { operand as u8 },
                     inverted: mode == 0x0c00_0000,
                 }
+            }
+            0x7887 if dst < 64 && src < 64 && operand == u32::MAX && mode == 0x0800_0000 => {
+                Self::UniformSelectAllOnes(dst, src)
             }
             0x7c11 if operand < 64 && mode & !0x000e_f800 == 0x0f80_00ff => Self::AddressAdd {
                 dst,
@@ -2351,6 +2357,9 @@ impl Instruction {
                     flush_subnormal: mode & 0x10000 != 0,
                 }
             }
+            0x7e21 if mode == 0x0800_0000 && operand < 64 => {
+                Self::FloatAddUniform(dst, src, operand as u8)
+            }
             0x7220 if operand < 256 && matches!(mode, 0x0040_0000 | 0x0040_c000) => {
                 Self::FloatMultiply {
                     dst,
@@ -2458,6 +2467,7 @@ impl Instruction {
             0x723e if mode == 0xff && operand < 256 => {
                 Self::PackFloatToHalf(dst, src, operand as u8)
             }
+            0x783e if mode == 0x10ff => Self::PackBfloatFromFloatImmediate(dst, src, operand),
             // HADD2.F32 with -RZ and either half broadcast is an exact widening.
             0x7230
                 if src == ZERO_REGISTER
