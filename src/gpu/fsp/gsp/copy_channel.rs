@@ -7,7 +7,7 @@ use crate::dma::DmaMappings;
 use crate::gpu::bar2::{Bar2, VirtualDirectory};
 use crate::gpu::Model;
 
-use super::compute::{ComputeQueue, Execution, QMD_BYTES};
+use super::compute::{ComputeQueue, Execution, SharedCompute, QMD_BYTES};
 use super::{
     double_word, gpu_time_ns, word, GMMU_V3_VA_SIZE, NV_ERR_INVALID_ADDRESS,
     NV_ERR_INVALID_ARGUMENT, NV_ERR_NOT_SUPPORTED, PAGE,
@@ -279,6 +279,7 @@ impl GpfifoChannel {
         bar2: &Bar2,
         directory: VirtualDirectory,
         dma: &DmaMappings,
+        shared: &mut SharedCompute,
         work: &mut Option<PushWork>,
         budget: &mut usize,
     ) -> io::Result<bool> {
@@ -289,7 +290,7 @@ impl GpfifoChannel {
             return Err(invalid("Copy channel put index is outside its ring"));
         }
         if !self.scrub {
-            return self.service_copy(bar2, directory, dma, put, work, budget);
+            return self.service_copy(bar2, directory, dma, shared, put, (work, budget));
         }
         let pushbuffer = self
             .fifo_va
@@ -331,10 +332,11 @@ impl GpfifoChannel {
         bar2: &Bar2,
         directory: VirtualDirectory,
         dma: &DmaMappings,
+        shared: &mut SharedCompute,
         put: u32,
-        work: &mut Option<PushWork>,
-        budget: &mut usize,
+        progress: (&mut Option<PushWork>, &mut usize),
     ) -> io::Result<bool> {
+        let (work, budget) = progress;
         while self.get != put && *budget != 0 {
             if work.is_none() {
                 *work = Some(self.decode_pushbuffer(bar2, directory, dma)?);
@@ -346,7 +348,7 @@ impl GpfifoChannel {
                     directory,
                     dma,
                     self.model,
-                    &mut push.state.compute.queue,
+                    (&mut push.state.compute.queue, shared),
                     budget,
                 )? {
                     return Ok(false);
@@ -681,6 +683,7 @@ impl CopyState {
                 commands.push(self.host_semaphore.release(false)?)
             }
             _ if Some(u32::from(self.subchannels[subchannel])) == copy_class => match method {
+                0x100 => (), // NVC7B5_NOP, retained by Blackwell copy classes.
                 0x240 if value < (1 << 25) => {
                     self.copy_semaphore.address = set_high(self.copy_semaphore.address, value)
                 }
@@ -758,6 +761,7 @@ impl CopyState {
         const SEMAPHORE_TYPE: u32 = 3 << 3;
         const RELEASE_WORD: u32 = 1 << 3;
         const RELEASE_TIMESTAMP: u32 = 2 << 3;
+        const NON_BLOCKING_INTERRUPT: u32 = 2 << 5;
         const FLUSH: u32 = (1 << 2) | (1 << 25);
         const DISABLE_PLC: u32 = 1 << 26;
         const REMAP: u32 = 1 << 10;
@@ -775,6 +779,7 @@ impl CopyState {
                 | LINEAR
                 | MULTI_LINE
                 | SEMAPHORE_TYPE
+                | NON_BLOCKING_INTERRUPT
                 | FLUSH
                 | DISABLE_PLC
                 | REMAP
@@ -1663,6 +1668,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bound_copy_engine_nop_preserves_the_command_stream() {
+        let mut state = CopyState::default();
+        let mut commands = Vec::new();
+        let copy_class = Model::RTX_5090.copy_object_class();
+        state
+            .method(4, 0, copy_class, Some(copy_class), None, &mut commands)
+            .unwrap();
+        state
+            .method(4, 0x100, 0, Some(copy_class), None, &mut commands)
+            .unwrap();
+        assert!(commands.is_empty());
+    }
+
+    #[test]
+    fn copy_release_with_nonblocking_interrupt_retains_timestamp_release() {
+        let mut state = CopyState::default();
+        state.copy_semaphore.address = 0x1000;
+        state.copy_semaphore.payload = 0x1234;
+        let mut commands = Vec::new();
+        state.launch(0x50, &mut commands).unwrap();
+        assert!(matches!(
+            commands.as_slice(),
+            [CopyCommand::Release {
+                timestamp: true,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
     fn uvm_replay_is_ordered_after_prior_push_commands() {
         let mut state = CopyState {
             uvm_allowed: true,
@@ -1705,7 +1740,7 @@ mod tests {
     }
 
     #[test]
-    fn pcas_decrement_completes_the_selected_qmd_in_a_large_pending_queue() {
+    fn pcas_decrement_completes_the_selected_qmd_across_channels_in_a_large_pending_queue() {
         let backing = 0x20_0000;
         let first_qmd = 0x3000;
         let qmd_address = first_qmd + 63 * 0x200;
@@ -1726,11 +1761,20 @@ mod tests {
         put_word(&mut qmd, 80, semaphore);
         put_word(&mut qmd, 88, 42);
 
-        let mut queue = ComputeQueue::default();
+        let mut scheduled_channel = ComputeQueue::default();
+        let mut other_channel = ComputeQueue::default();
+        let mut shared = SharedCompute::default();
         for address in (first_qmd..=qmd_address).step_by(0x200) {
             bar.write_framebuffer(backing + address, &qmd).unwrap();
             assert!(Execution::scheduled(address)
-                .step(&bar, directory, &dma, model, &mut queue, &mut 32)
+                .step(
+                    &bar,
+                    directory,
+                    &dma,
+                    model,
+                    (&mut scheduled_channel, &mut shared),
+                    &mut 32,
+                )
                 .unwrap());
         }
         bar.write_framebuffer(backing + qmd_address, &[0; QMD_BYTES])
@@ -1741,7 +1785,7 @@ mod tests {
         compute
             .method(0x02b4, (qmd_address >> 8) as u32, &mut commands)
             .unwrap();
-        for expected in [0, 42] {
+        for (expected, queue) in [(0, &mut scheduled_channel), (42, &mut other_channel)] {
             compute.method(0x02c0, 0x07, &mut commands).unwrap();
             let command = commands.pop().unwrap();
             command.validate(&bar, directory, &dma, model).unwrap();
@@ -1750,7 +1794,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(execution
-                .step(&bar, directory, &dma, model, &mut queue, &mut 32)
+                .step(&bar, directory, &dma, model, (queue, &mut shared), &mut 32)
                 .unwrap());
             let mut value = [0; 4];
             bar.read_framebuffer(backing + u64::from(semaphore), &mut value)
@@ -1998,6 +2042,7 @@ mod tests {
 
     #[test]
     fn retires_copy_and_semaphore_commands_in_pushbuffer_order() {
+        let mut shared = SharedCompute::default();
         let backing = 0x0020_0000u64;
         let system_address = 0x0040_0000u64;
         let framebuffer =
@@ -2094,7 +2139,9 @@ mod tests {
 
         assert_eq!(
             channel
-                .service(&bar2, directory, &dma, &mut None, &mut { usize::MAX })
+                .service(&bar2, directory, &dma, &mut shared, &mut None, &mut {
+                    usize::MAX
+                })
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::PermissionDenied
@@ -2116,7 +2163,9 @@ mod tests {
         let mut pending = None;
         assert_eq!(
             channel
-                .service(&bar2, directory, &dma, &mut pending, &mut { usize::MAX })
+                .service(&bar2, directory, &dma, &mut shared, &mut pending, &mut {
+                    usize::MAX
+                })
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::WouldBlock
@@ -2141,7 +2190,9 @@ mod tests {
         bar2.write_virtual(directory, acquire, &1u32.to_le_bytes(), &dma)
             .unwrap();
         assert!(channel
-            .service(&bar2, directory, &dma, &mut pending, &mut { usize::MAX })
+            .service(&bar2, directory, &dma, &mut shared, &mut pending, &mut {
+                usize::MAX
+            })
             .unwrap());
         dma.read_exact(system_address, &mut result).unwrap();
         assert_eq!(&result, b"copy");
@@ -2279,6 +2330,7 @@ mod tests {
     }
 
     fn check_scrub(model: Model) {
+        let mut shared = SharedCompute::default();
         let slot = 1u32;
         let file = File::from(memfd_create("scrub-framebuffer", MemfdFlags::CLOEXEC).unwrap());
         file.set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE).unwrap();
@@ -2353,7 +2405,9 @@ mod tests {
         program[last_byte] = 0;
         bar2.write_framebuffer(backing + push_va, &program).unwrap();
         assert!(channel
-            .service(&bar2, directory, &dma, &mut None, &mut { usize::MAX })
+            .service(&bar2, directory, &dma, &mut shared, &mut None, &mut {
+                usize::MAX
+            })
             .is_err());
         let mut region = [0; 64];
         bar2.read_framebuffer(destination, &mut region).unwrap();
@@ -2366,7 +2420,9 @@ mod tests {
         program[last_byte] = 1;
         bar2.write_framebuffer(backing + push_va, &program).unwrap();
         channel
-            .service(&bar2, directory, &dma, &mut None, &mut { usize::MAX })
+            .service(&bar2, directory, &dma, &mut shared, &mut None, &mut {
+                usize::MAX
+            })
             .unwrap();
         bar2.read_framebuffer(destination, &mut region).unwrap();
         assert_eq!(&region[..16], &[0xa5; 16]);
