@@ -21,7 +21,8 @@ const GRID_GPC_CGA: u64 = 3;
 const MAX_DEPENDENT_GRIDS: usize = 32;
 // Eight-rank R620 NCCL initialization retains more than 32 independent
 // QMDs on one channel. This queue has a separate bound from chain depth.
-const MAX_PENDING_GRIDS: usize = 128;
+// The driver can retain dependency descriptors across many sequential launches.
+const MAX_PENDING_GRIDS: usize = 4096;
 type ConstantBanks = [Vec<u8>; 8];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -111,6 +112,7 @@ struct Memory<'a> {
     dma: &'a DmaMappings,
     sass_version: u8,
     layout: &'static QmdLayout,
+    model: Model,
 }
 
 impl<'a> Memory<'a> {
@@ -138,6 +140,7 @@ impl<'a> Memory<'a> {
             dma,
             sass_version,
             layout,
+            model,
         })
     }
 
@@ -256,7 +259,7 @@ impl Qmd {
         &self,
         memory: &Memory,
         cluster_dimensions: [u32; 3],
-        local_memory_window: Option<u64>,
+        channel_local_memory_window: Option<u64>,
     ) -> io::Result<sass::Grid> {
         let layout = self.layout;
         let (program_address, program_width, program_shift) = layout.program;
@@ -295,6 +298,16 @@ impl Qmd {
         if constants[0].is_empty() {
             return Err(invalid("QMD has no constant bank zero"));
         }
+        // GB202's launch ABI supplies the generic local base in c[0][0x2f8].
+        // Other models use the channel's SET_LOCAL_MEMORY_WINDOW methods.
+        let local_memory_window = if memory.model.is_gb202() {
+            constants[0]
+                .get(0x2f8..0x300)
+                .map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap()))
+                .filter(|&address| address != 0)
+        } else {
+            channel_local_memory_window
+        };
         let (shared_start, shared_width, shared_shift) = layout.shared_memory;
         let shared = (self.bits(shared_start, shared_width) as usize) << shared_shift;
         let (local_fields, local_width, local_shift) = layout.thread_local_memory;

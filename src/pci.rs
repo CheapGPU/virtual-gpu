@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::fs::{fallocate, fcntl_add_seals, memfd_create, FallocateFlags, MemfdFlags, SealFlags};
 use vfio_bindings::bindings::vfio::{
     vfio_region_info, vfio_region_sparse_mmap_area, VFIO_IRQ_INFO_AUTOMASKED,
@@ -47,6 +48,10 @@ const SOFTWARE_VECTOR: u32 = 129;
 const SOFTWARE_LEAF: u64 = (SOFTWARE_VECTOR / 32) as u64 * 4;
 const SOFTWARE_BIT: u32 = 1 << (SOFTWARE_VECTOR % 32);
 const SOFTWARE_SUBTREE: u32 = 1 << (SOFTWARE_VECTOR / 64);
+const REPLAYABLE_FAULT_VECTOR: u32 = 64;
+const REPLAYABLE_FAULT_LEAF: u64 = (REPLAYABLE_FAULT_VECTOR / 32) as u64 * 4;
+const REPLAYABLE_FAULT_BIT: u32 = 1 << (REPLAYABLE_FAULT_VECTOR % 32);
+const REPLAYABLE_FAULT_SUBTREE: u32 = 1 << (REPLAYABLE_FAULT_VECTOR / 64);
 const PCI_STATUS: u64 = 0x06;
 const PCI_STATUS_INTERRUPT: u8 = 1 << 3;
 const INTR_LEAF: u64 = INTR_BASE + 0x1000 + SOFTWARE_LEAF;
@@ -59,32 +64,52 @@ const INTR_LEAF_TRIGGER: u64 = INTR_BASE + 0x1640;
 
 #[derive(Default)]
 struct SoftwareInterrupt {
-    top_enabled: bool,
+    top_enabled: u32,
     leaf_enabled: bool,
     pending: bool,
     delivered: bool,
+    fault_leaf_enabled: bool,
+    fault_pending: bool,
+    fault_delivered: bool,
     masked: bool,
 }
 
 impl SoftwareInterrupt {
     fn asserted(&self) -> bool {
-        self.pending && self.leaf_enabled && self.top_enabled
+        (self.pending && self.leaf_enabled && self.top_enabled & SOFTWARE_SUBTREE != 0)
+            || (self.fault_pending
+                && self.fault_leaf_enabled
+                && self.top_enabled & REPLAYABLE_FAULT_SUBTREE != 0)
     }
 
     fn read(&self, offset: u64) -> Option<u32> {
         Some(match offset {
-            INTR_TOP => u32::from(self.asserted()) * SOFTWARE_SUBTREE,
-            INTR_TOP_EN_SET | INTR_TOP_EN_CLEAR => u32::from(self.top_enabled) * SOFTWARE_SUBTREE,
+            INTR_TOP => {
+                ((u32::from(self.pending && self.leaf_enabled) * SOFTWARE_SUBTREE)
+                    | (u32::from(self.fault_pending && self.fault_leaf_enabled)
+                        * REPLAYABLE_FAULT_SUBTREE))
+                    & self.top_enabled
+            }
+            INTR_TOP_EN_SET | INTR_TOP_EN_CLEAR => self.top_enabled,
             INTR_LEAF => u32::from(self.pending) * SOFTWARE_BIT,
             INTR_LEAF_EN_SET | INTR_LEAF_EN_CLEAR => u32::from(self.leaf_enabled) * SOFTWARE_BIT,
+            offset if offset == INTR_BASE + 0x1000 + REPLAYABLE_FAULT_LEAF => {
+                u32::from(self.fault_pending) * REPLAYABLE_FAULT_BIT
+            }
+            offset
+                if offset == INTR_BASE + 0x1200 + REPLAYABLE_FAULT_LEAF
+                    || offset == INTR_BASE + 0x1400 + REPLAYABLE_FAULT_LEAF =>
+            {
+                u32::from(self.fault_leaf_enabled) * REPLAYABLE_FAULT_BIT
+            }
             _ => return None,
         })
     }
 
     fn write(&mut self, offset: u64, value: u32) -> bool {
         match offset {
-            INTR_TOP_EN_SET => self.top_enabled |= value & SOFTWARE_SUBTREE != 0,
-            INTR_TOP_EN_CLEAR => self.top_enabled &= value & SOFTWARE_SUBTREE == 0,
+            INTR_TOP_EN_SET => self.top_enabled |= value,
+            INTR_TOP_EN_CLEAR => self.top_enabled &= !value,
             INTR_LEAF_EN_SET => self.leaf_enabled |= value & SOFTWARE_BIT != 0,
             INTR_LEAF_EN_CLEAR => self.leaf_enabled &= value & SOFTWARE_BIT == 0,
             INTR_LEAF if value & SOFTWARE_BIT != 0 => {
@@ -93,6 +118,19 @@ impl SoftwareInterrupt {
             }
             INTR_LEAF => {}
             INTR_LEAF_TRIGGER if value == SOFTWARE_VECTOR => self.pending = true,
+            offset if offset == INTR_BASE + 0x1200 + REPLAYABLE_FAULT_LEAF => {
+                self.fault_leaf_enabled |= value & REPLAYABLE_FAULT_BIT != 0;
+            }
+            offset if offset == INTR_BASE + 0x1400 + REPLAYABLE_FAULT_LEAF => {
+                self.fault_leaf_enabled &= value & REPLAYABLE_FAULT_BIT == 0;
+            }
+            offset if offset == INTR_BASE + 0x1000 + REPLAYABLE_FAULT_LEAF => {
+                if value & REPLAYABLE_FAULT_BIT != 0 {
+                    log::debug!("Guest acknowledged replayable fault interrupt");
+                    self.fault_pending = false;
+                    self.fault_delivered = false;
+                }
+            }
             INTR_LEAF_TRIGGER => {}
             _ => return false,
         }
@@ -100,13 +138,44 @@ impl SoftwareInterrupt {
     }
 
     fn signal(&mut self, fd: Option<&File>, intx: bool) -> io::Result<()> {
-        if self.asserted() && (!intx || !self.masked) && !self.delivered {
+        let software =
+            self.pending && self.leaf_enabled && self.top_enabled & SOFTWARE_SUBTREE != 0;
+        let fault = self.fault_pending
+            && self.fault_leaf_enabled
+            && self.top_enabled & REPLAYABLE_FAULT_SUBTREE != 0;
+        if (software && !self.delivered || fault && !self.fault_delivered)
+            && (!intx || !self.masked)
+        {
             if let Some(mut fd) = fd {
                 fd.write_all(&1u64.to_ne_bytes())?;
-                self.delivered = true;
+                if fault && !self.fault_delivered {
+                    log::debug!("Delivered replayable GPU fault interrupt");
+                }
+                self.delivered |= software;
+                self.fault_delivered |= fault;
+                if intx {
+                    self.masked = true;
+                }
             }
         }
         Ok(())
+    }
+
+    fn raise_fault(&mut self) {
+        self.fault_pending = true;
+        log::debug!(
+            "Replayable GPU fault interrupt pending (leaf_enabled={}, top_enabled={})",
+            self.fault_leaf_enabled,
+            self.top_enabled & REPLAYABLE_FAULT_SUBTREE != 0
+        );
+    }
+
+    fn unmask_intx(&mut self) {
+        self.masked = false;
+        // INTx is level triggered. A pending leaf must be asserted again when
+        // QEMU resamples the line after the guest completes an interrupt.
+        self.delivered = false;
+        self.fault_delivered = false;
     }
 }
 
@@ -390,6 +459,8 @@ pub struct Device {
     cx7: Option<Cx7>,
     dma: DmaMappings,
     interrupts: [Option<File>; VFIO_PCI_NUM_IRQS as usize],
+    intx_mask_event: Option<File>,
+    intx_unmask_event: Option<File>,
     software_interrupt: SoftwareInterrupt,
 }
 
@@ -405,6 +476,8 @@ impl Device {
             cx7: matches!(profile, Profile::Cx7).then(Cx7::default),
             dma: DmaMappings::default(),
             interrupts: Default::default(),
+            intx_mask_event: None,
+            intx_unmask_event: None,
             software_interrupt: SoftwareInterrupt::default(),
         };
         for bar in profile.bars().iter().filter(|bar| bar.file_backed) {
@@ -543,6 +616,35 @@ impl Device {
         }
         let intx = self.interrupts[VFIO_PCI_INTX_IRQ_INDEX as usize].as_ref();
         self.software_interrupt.signal(intx, true)
+    }
+
+    fn poll_intx_events(&mut self) -> io::Result<()> {
+        fn notified(event: &File) -> io::Result<bool> {
+            let mut fds = [PollFd::new(event, PollFlags::IN)];
+            let now = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            if poll(&mut fds, Some(&now))? == 0 {
+                return Ok(false);
+            }
+            let mut bytes = [0; 8];
+            let mut event = event;
+            event.read_exact(&mut bytes)?;
+            Ok(true)
+        }
+
+        if let Some(event) = &self.intx_mask_event {
+            if notified(event)? {
+                self.software_interrupt.masked = true;
+            }
+        }
+        if let Some(event) = &self.intx_unmask_event {
+            if notified(event)? {
+                self.software_interrupt.unmask_intx();
+            }
+        }
+        Ok(())
     }
 
     fn bar(&self, index: u32) -> Option<&Bar> {
@@ -801,7 +903,7 @@ impl ServerBackend for Device {
         flags: u32,
         start: u32,
         count: u32,
-        fds: Vec<File>,
+        mut fds: Vec<File>,
     ) -> io::Result<()> {
         if let (VFIO_PCI_MSIX_IRQ_INDEX, Some(cx7)) = (index, &mut self.cx7) {
             if flags & VFIO_IRQ_SET_ACTION_TRIGGER != 0 {
@@ -822,7 +924,7 @@ impl ServerBackend for Device {
                         "Invalid PCI interrupt range",
                     ));
                 }
-                *current = fds.into_iter().next();
+                *current = fds.pop();
             }
         }
         if index == VFIO_PCI_MSI_IRQ_INDEX {
@@ -836,9 +938,29 @@ impl ServerBackend for Device {
         }
         if index == VFIO_PCI_INTX_IRQ_INDEX && self.fsp.is_some() {
             if flags & VFIO_IRQ_SET_ACTION_MASK != 0 {
-                self.software_interrupt.masked = true;
+                if flags & VFIO_IRQ_SET_DATA_EVENTFD != 0 {
+                    if start != 0 || count != 1 || fds.len() > 1 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "Invalid INTx mask event",
+                        ));
+                    }
+                    self.intx_mask_event = fds.pop();
+                } else {
+                    self.software_interrupt.masked = true;
+                }
             } else if flags & VFIO_IRQ_SET_ACTION_UNMASK != 0 {
-                self.software_interrupt.masked = false;
+                if flags & VFIO_IRQ_SET_DATA_EVENTFD != 0 {
+                    if start != 0 || count != 1 || fds.len() > 1 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "Invalid INTx unmask event",
+                        ));
+                    }
+                    self.intx_unmask_event = fds.pop();
+                } else {
+                    self.software_interrupt.unmask_intx();
+                }
             }
             self.signal_software_interrupt()?;
         }
@@ -855,9 +977,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replayable_fault_interrupt_uses_the_uvm_leaf() {
+        let mut interrupt = SoftwareInterrupt::default();
+        let leaf = INTR_BASE + 0x1000 + REPLAYABLE_FAULT_LEAF;
+        let enable = INTR_BASE + 0x1200 + REPLAYABLE_FAULT_LEAF;
+        assert!(interrupt.write(INTR_TOP_EN_SET, REPLAYABLE_FAULT_SUBTREE));
+        assert!(interrupt.write(enable, REPLAYABLE_FAULT_BIT));
+        interrupt.raise_fault();
+        assert!(interrupt.asserted());
+        assert_eq!(interrupt.read(INTR_TOP), Some(REPLAYABLE_FAULT_SUBTREE));
+        assert_eq!(interrupt.read(leaf), Some(REPLAYABLE_FAULT_BIT));
+        assert_eq!(interrupt.read(INTR_LEAF), Some(0));
+        assert!(interrupt.write(leaf, REPLAYABLE_FAULT_BIT));
+        assert!(!interrupt.asserted());
+    }
+
+    #[test]
     fn nvidia_signals_the_armed_software_vector_and_clears_it_on_acknowledgement() {
         check_software_interrupt(Model::RTX_5090, VFIO_PCI_INTX_IRQ_INDEX);
         check_software_interrupt(Model::Gr100, VFIO_PCI_MSIX_IRQ_INDEX);
+    }
+
+    #[test]
+    fn pending_intx_fault_is_signaled_again_after_guest_unmasks() {
+        use rustix::event::{eventfd, EventfdFlags};
+
+        let model = Model::RTX_5090;
+        let mut device = Device::new(Profile::Nvidia(model), model.identity()).unwrap();
+        let trigger = File::from(eventfd(0, EventfdFlags::CLOEXEC).unwrap());
+        let mut trigger_reader = trigger.try_clone().unwrap();
+        device
+            .set_irqs(
+                VFIO_PCI_INTX_IRQ_INDEX,
+                VFIO_IRQ_SET_ACTION_TRIGGER | VFIO_IRQ_SET_DATA_EVENTFD,
+                0,
+                1,
+                vec![trigger],
+            )
+            .unwrap();
+        let unmask = File::from(eventfd(0, EventfdFlags::CLOEXEC).unwrap());
+        let mut unmask_writer = unmask.try_clone().unwrap();
+        device
+            .set_irqs(
+                VFIO_PCI_INTX_IRQ_INDEX,
+                VFIO_IRQ_SET_ACTION_UNMASK | VFIO_IRQ_SET_DATA_EVENTFD,
+                0,
+                1,
+                vec![unmask],
+            )
+            .unwrap();
+        device
+            .software_interrupt
+            .write(INTR_TOP_EN_SET, REPLAYABLE_FAULT_SUBTREE);
+        device.software_interrupt.write(
+            INTR_BASE + 0x1200 + REPLAYABLE_FAULT_LEAF,
+            REPLAYABLE_FAULT_BIT,
+        );
+        device.software_interrupt.raise_fault();
+        device.signal_software_interrupt().unwrap();
+        let mut count = [0; 8];
+        trigger_reader.read_exact(&mut count).unwrap();
+        assert_eq!(u64::from_ne_bytes(count), 1);
+        assert!(device.software_interrupt.masked);
+
+        unmask_writer.write_all(&1u64.to_ne_bytes()).unwrap();
+        device.poll_intx_events().unwrap();
+        assert!(!device.software_interrupt.masked);
+        device.signal_software_interrupt().unwrap();
+        trigger_reader.read_exact(&mut count).unwrap();
+        assert_eq!(u64::from_ne_bytes(count), 1);
     }
 
     fn check_software_interrupt(model: Model, index: u32) {

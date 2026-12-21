@@ -298,8 +298,26 @@ impl Grid {
                         };
                         decoded.instruction = Instruction::MoveUniformImmediate(dst, value);
                     }
+                    if let Instruction::ReduceWarpAnd(dst, src) = decoded.instruction {
+                        let cta = &self.ctas[self.rank];
+                        let mut participants = cta.predicated_lanes(
+                            dispatch,
+                            decoded.predicate,
+                            decoded.inverted,
+                            decoded.uniform_predicate,
+                        );
+                        let mut value = u32::MAX;
+                        while participants != 0 {
+                            let lane = participants.trailing_zeros() as usize;
+                            value &= cta.lanes[dispatch.warp * WARP_THREADS + lane].registers
+                                [usize::from(src)];
+                            participants &= participants - 1;
+                        }
+                        decoded.instruction = Instruction::MoveUniformImmediate(dst, value);
+                    }
                     let vote_predicate = match decoded.instruction {
                         Instruction::VoteUniformAll { predicate, .. }
+                        | Instruction::VoteUniformAny { predicate, .. }
                         | Instruction::VoteUniformMask(_, predicate)
                         | Instruction::VoteAny { predicate, .. } => Some(predicate),
                         _ => None,
@@ -323,6 +341,9 @@ impl Grid {
                         decoded.instruction = match decoded.instruction {
                             Instruction::VoteUniformAll { dst, .. } => {
                                 Instruction::SetUniformPredicate(dst, mask == participants)
+                            }
+                            Instruction::VoteUniformAny { dst, .. } => {
+                                Instruction::SetUniformPredicate(dst, mask != 0)
                             }
                             Instruction::VoteUniformMask(dst, _) => {
                                 Instruction::MoveUniformImmediate(dst, mask)
@@ -404,13 +425,22 @@ impl Grid {
             {
                 continue;
             }
-            if matches!(decoded.instruction, Instruction::LoadGlobal { .. })
-                && self.try_local_load(memory, &mut dispatch, &decoded, count)?
-            {
-                if dispatch.lanes != 0 {
-                    self.dispatch = Some((dispatch, decoded));
+            if matches!(decoded.instruction, Instruction::LoadGlobal { .. }) {
+                match self.try_local_load(memory, &mut dispatch, &decoded, count) {
+                    Ok(true) => {
+                        if dispatch.lanes != 0 {
+                            self.dispatch = Some((dispatch, decoded));
+                        }
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        *budget += count;
+                        self.remaining += count;
+                        self.dispatch = Some((dispatch, decoded));
+                        return Err(error);
+                    }
                 }
-                continue;
             }
             let mut yielded = false;
             if matches!(
@@ -475,15 +505,34 @@ impl Grid {
                     // A full dispatch selects all 32 lanes in order. Iterate the
                     // slice directly to avoid selecting a bit for each lane.
                     for (index, lane) in lanes[..WARP_THREADS].iter_mut().enumerate() {
-                        issue(index, lane)?;
+                        let (pc, remaining) = (lane.pc, lane.remaining);
+                        if let Err(error) = issue(index, lane) {
+                            lane.pc = pc;
+                            lane.remaining = remaining;
+                            *budget += count - index;
+                            self.remaining += count - index;
+                            dispatch.lanes = u32::MAX << index;
+                            self.dispatch = Some((dispatch, decoded));
+                            return Err(error);
+                        }
                     }
                     dispatch.lanes = 0;
                 } else {
                     let mut selected = dispatch.lanes;
-                    for _ in 0..count {
+                    for completed in 0..count {
                         let lane_index = selected.trailing_zeros() as usize;
+                        let lane = &mut lanes[lane_index];
+                        let (pc, remaining) = (lane.pc, lane.remaining);
+                        if let Err(error) = issue(lane_index, lane) {
+                            lane.pc = pc;
+                            lane.remaining = remaining;
+                            *budget += count - completed;
+                            self.remaining += count - completed;
+                            dispatch.lanes = selected;
+                            self.dispatch = Some((dispatch, decoded));
+                            return Err(error);
+                        }
                         selected &= selected - 1;
-                        issue(lane_index, &mut lanes[lane_index])?;
                     }
                     dispatch.lanes = selected;
                 }
@@ -2039,6 +2088,10 @@ impl Lane {
                 uniform[usize::from(dst)] =
                     uniform[usize::from(left)] ^ uniform[usize::from(right)];
             }
+            Instruction::UniformOr(dst, left, right) => {
+                uniform[usize::from(dst)] =
+                    uniform[usize::from(left)] | uniform[usize::from(right)];
+            }
             Instruction::Logic {
                 dst,
                 left,
@@ -2182,6 +2235,21 @@ impl Lane {
                     value.checked_shl(shift).unwrap_or(0)
                 };
             }
+            Instruction::ShiftLeftUniform(dst, src, shift) => {
+                registers[usize::from(dst)] = registers[usize::from(src)]
+                    .checked_shl(uniform[usize::from(shift)])
+                    .unwrap_or(0);
+            }
+            Instruction::ShiftRightHighUniform(dst, high, shift) => {
+                registers[usize::from(dst)] = registers[usize::from(high)]
+                    .checked_shr(uniform[usize::from(shift)])
+                    .unwrap_or(0);
+            }
+            Instruction::UniformShiftLeftRegister(dst, src, shift) => {
+                uniform[usize::from(dst)] = uniform[usize::from(src)]
+                    .checked_shl(uniform[usize::from(shift)])
+                    .unwrap_or(0);
+            }
             Instruction::ShiftRightLow {
                 dst,
                 low,
@@ -2210,6 +2278,7 @@ impl Lane {
                 left,
                 right,
                 negate_left,
+                negate_right,
             } => {
                 let left = uniform[usize::from(left)];
                 let left = if negate_left {
@@ -2217,7 +2286,13 @@ impl Lane {
                 } else {
                     left
                 };
-                uniform[usize::from(dst)] = left.wrapping_add(uniform[usize::from(right)]);
+                let right = uniform[usize::from(right)];
+                let right = if negate_right {
+                    right.wrapping_neg()
+                } else {
+                    right
+                };
+                uniform[usize::from(dst)] = left.wrapping_add(right);
             }
             Instruction::AddImmediate(dst, src, value) => {
                 registers[usize::from(dst)] = registers[usize::from(src)].wrapping_add(value);
@@ -2333,20 +2408,37 @@ impl Lane {
                 selector,
                 uniform_right,
                 signed,
+                packed_u16,
             } => {
                 let left = registers[usize::from(left)];
                 let right = right.value(if uniform_right { uniform } else { registers });
-                let left_is_less = if signed {
-                    (left as i32) < (right as i32)
+                if packed_u16 {
+                    let select_minimum = predicate_value(predicates, selector);
+                    let mut result = 0u32;
+                    for shift in [0, 16] {
+                        let a = ((left >> shift) & 0xffff) as u16;
+                        let b = ((right >> shift) & 0xffff) as u16;
+                        let less = if signed {
+                            (a as i16) < (b as i16)
+                        } else {
+                            a < b
+                        };
+                        result |= u32::from(if less == select_minimum { a } else { b }) << shift;
+                    }
+                    registers[usize::from(dst)] = result;
                 } else {
-                    left < right
-                };
-                let select_minimum = predicate_value(predicates, selector);
-                registers[usize::from(dst)] = if left_is_less == select_minimum {
-                    left
-                } else {
-                    right
-                };
+                    let left_is_less = if signed {
+                        (left as i32) < (right as i32)
+                    } else {
+                        left < right
+                    };
+                    let select_minimum = predicate_value(predicates, selector);
+                    registers[usize::from(dst)] = if left_is_less == select_minimum {
+                        left
+                    } else {
+                        right
+                    };
+                }
             }
             Instruction::PredicatesToRegister(dst, src, mask) => {
                 let bits = predicates
@@ -2422,6 +2514,9 @@ impl Lane {
                 }
             }
             Instruction::ReadClock(dst) => set_pair(registers, dst, gpu_time_ns())?,
+            Instruction::ReadUniformClockLow(dst) => {
+                uniform[usize::from(dst)] = gpu_time_ns() as u32;
+            }
             Instruction::ClearPair(dst) => set_pair(registers, dst, 0)?,
             Instruction::Absolute(dst, src) => {
                 registers[usize::from(dst)] = (registers[usize::from(src)] as i32).unsigned_abs();
@@ -2807,10 +2902,12 @@ impl Lane {
             | Instruction::EndCollective
             | Instruction::BranchIfDivergent { .. }
             | Instruction::MoveToUniform(..)
+            | Instruction::ReduceWarpAnd(..)
             | Instruction::SaveReconvergence { .. }
             | Instruction::RestoreReconvergence { .. }
             | Instruction::VoteUniformMask(..)
             | Instruction::VoteAny { .. }
+            | Instruction::VoteUniformAny { .. }
             | Instruction::VoteUniformAll { .. } => {
                 unreachable!("instruction is handled by warp dispatch")
             }
@@ -2984,15 +3081,21 @@ impl Lane {
                 }
             }
             Instruction::ReduceAdd64 {
+                system,
                 src,
                 address,
                 descriptor,
                 offset,
             } => {
                 let address = global_address(registers, uniform, address, descriptor, offset, 8)?;
-                inputs
-                    .memory
-                    .add_global_u64(address, pair(registers, src)?)?;
+                let value = pair(registers, src)?;
+                if system {
+                    inputs
+                        .memory
+                        .system_atomic(address, AtomicOperation::Add64(value))?;
+                } else {
+                    inputs.memory.add_global_u64(address, value)?;
+                }
             }
             Instruction::Atomic {
                 system,
@@ -3017,6 +3120,15 @@ impl Lane {
                     AtomicOperands::And32(value) => {
                         AtomicOperation::And32(registers[usize::from(value)])
                     }
+                    AtomicOperands::And64(value) => AtomicOperation::And64(pair(registers, value)?),
+                    AtomicOperands::Or32(value) => {
+                        AtomicOperation::Or32(registers[usize::from(value)])
+                    }
+                    AtomicOperands::Or64(value) => AtomicOperation::Or64(pair(registers, value)?),
+                    AtomicOperands::Xor32(value) => {
+                        AtomicOperation::Xor32(registers[usize::from(value)])
+                    }
+                    AtomicOperands::Xor64(value) => AtomicOperation::Xor64(pair(registers, value)?),
                     AtomicOperands::Extremum {
                         src,
                         wide,
@@ -3048,6 +3160,9 @@ impl Lane {
                             compare: pair(registers, compare)?,
                             value: pair(registers, value)?,
                         }
+                    }
+                    AtomicOperands::Exchange32(value) => {
+                        AtomicOperation::Exchange32(registers[usize::from(value)])
                     }
                     AtomicOperands::Exchange64(value) => {
                         AtomicOperation::Exchange64(pair(registers, value)?)

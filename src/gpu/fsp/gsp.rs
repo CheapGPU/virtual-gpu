@@ -7,12 +7,13 @@ use std::time::Instant;
 
 use crate::dma::DmaMappings;
 use crate::fabric::GpuEndpoint;
-use crate::gpu::bar2::{Bar2, VirtualDirectory, DIRECTORY_SHIFT, RPC_BAR_TYPE};
+use crate::gpu::bar2::{Bar2, PageFault, VirtualDirectory, DIRECTORY_SHIFT, RPC_BAR_TYPE};
 use crate::gpu::Model;
 use crate::pci::PciIdentity;
 
 mod compute;
 mod copy_channel;
+mod fault_buffer;
 mod global_va;
 mod msgq;
 mod nvlink;
@@ -428,6 +429,7 @@ struct ScheduledChannel {
     token: u32,
     generation: u64,
     work: Option<copy_channel::PushWork>,
+    faulted_page: Option<(u64, u64)>,
 }
 
 pub(super) struct Gsp {
@@ -446,6 +448,8 @@ pub(super) struct Gsp {
     running: bool,
     pending_inband: Option<Vec<u8>>,
     scheduled: VecDeque<ScheduledChannel>,
+    fault_buffer: fault_buffer::FaultBuffer,
+    replay_epoch: u64,
 }
 
 impl Gsp {
@@ -507,6 +511,8 @@ impl Gsp {
             running: true,
             pending_inband: None,
             scheduled: VecDeque::new(),
+            fault_buffer: fault_buffer::FaultBuffer::default(),
+            replay_epoch: 0,
         })
     }
 
@@ -516,6 +522,9 @@ impl Gsp {
     }
 
     pub(super) fn read(&self, offset: u64) -> Option<u32> {
+        if let Some(value) = self.fault_buffer.read(offset) {
+            return Some(value);
+        }
         if let Some(registers) = &self.queues.msgq {
             match offset {
                 COMMAND_QUEUE_HEAD => return Some(registers.command_head),
@@ -550,6 +559,9 @@ impl Gsp {
     }
 
     pub(super) fn write(&mut self, offset: u64, value: u32, dma: &DmaMappings) -> bool {
+        if self.fault_buffer.write(offset, value) {
+            return true;
+        }
         match offset {
             FALCON_OS => self.os_version = value,
             STATUS_QUEUE_TAIL if self.queues.msgq.is_some() => {
@@ -601,11 +613,16 @@ impl Gsp {
             token,
             generation,
             work: None,
+            faulted_page: None,
         });
     }
 
     pub(super) fn has_gpu_work(&self) -> bool {
         !self.scheduled.is_empty()
+    }
+
+    pub(super) fn take_replayable_fault_interrupt(&mut self) -> bool {
+        self.fault_buffer.take_interrupt()
     }
 
     pub(super) fn step_gpu_work(&mut self, dma: &DmaMappings) -> bool {
@@ -624,15 +641,73 @@ impl Gsp {
             self.scheduled.push_back(job);
             return false;
         }
+        // A replayable fault stalls the channel until UVM orders a replay.
+        // Retrying the same instruction before that point cannot observe a
+        // newly mapped page and can monopolize the GPU worker.
+        if job
+            .faulted_page
+            .is_some_and(|(_, epoch)| epoch == self.replay_epoch)
+        {
+            self.scheduled.push_back(job);
+            return false;
+        }
 
         let mut budget = GPU_WORK_SLICE;
-        match channel.service(&self.bar2, directory, dma, &mut job.work, &mut budget) {
+        let result = channel.service(&self.bar2, directory, dma, &mut job.work, &mut budget);
+        if channel.take_fault_replay() {
+            self.replay_epoch = self.replay_epoch.wrapping_add(1);
+        }
+        match result {
             Ok(true) => true,
             Ok(false) => {
+                job.faulted_page = None;
                 self.scheduled.push_back(job);
                 true
             }
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                self.scheduled.push_back(job);
+                false
+            }
+            Err(error)
+                if error
+                    .get_ref()
+                    .and_then(|inner| inner.downcast_ref::<PageFault>())
+                    .is_some()
+                    && self.model.is_gb202()
+                    && self.controls.replayable_fault_page().is_some() =>
+            {
+                let fault = *error
+                    .get_ref()
+                    .and_then(|inner| inner.downcast_ref::<PageFault>())
+                    .unwrap();
+                let page = fault.address & !0xfff;
+                if job.faulted_page != Some((page, self.replay_epoch)) {
+                    log::debug!(
+                        "GPU fault channel={:#x} instance={:#x} address={:#x}",
+                        job.token,
+                        channel.instance,
+                        fault.address,
+                    );
+                    let ring_page = self.controls.replayable_fault_page().unwrap();
+                    match self.fault_buffer.emit(
+                        ring_page,
+                        channel.instance,
+                        channel.ve_id,
+                        fault,
+                        dma,
+                    ) {
+                        Ok(true) => job.faulted_page = Some((page, self.replay_epoch)),
+                        Ok(false) => {
+                            self.scheduled.push_back(job);
+                            return false;
+                        }
+                        Err(error) => {
+                            log::debug!("Replayable fault buffer unavailable: {error}");
+                            let _ = channel.report_error(dma);
+                            return true;
+                        }
+                    }
+                }
                 self.scheduled.push_back(job);
                 false
             }
@@ -889,6 +964,8 @@ impl Gsp {
                 }
             }
             self.controls = controls;
+            self.fault_buffer
+                .sync_page(self.controls.replayable_fault_page());
             self.command_read_index = next_command;
             self.command_sequence = self.command_sequence.wrapping_add(1);
             self.status_sequence = self.status_sequence.wrapping_add(1);
@@ -922,6 +999,7 @@ impl Gsp {
                 self.root_clients.clear();
                 self.controls =
                     rm_control::State::with_wire_layout(self.model, self.queues.msgq.is_some());
+                self.fault_buffer.sync_page(None);
                 self.running = false;
                 return Ok(());
             }

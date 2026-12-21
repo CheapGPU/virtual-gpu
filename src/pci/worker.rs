@@ -28,13 +28,25 @@ impl State {
             .fsp
             .as_ref()
             .is_some_and(|fsp| fsp.has_gpu_work())
+            || (self.device.software_interrupt.asserted()
+                && self.device.intx_unmask_event.is_some())
     }
 
     fn step_gpu_work(&mut self) -> bool {
-        self.device
-            .fsp
-            .as_mut()
-            .is_some_and(|fsp| fsp.step_gpu_work(&self.device.dma))
+        if let Err(error) = self.device.poll_intx_events() {
+            log::warn!("GPU INTx resample failed: {error}");
+        }
+        let mut progress = false;
+        if let Some(fsp) = self.device.fsp.as_mut() {
+            progress = fsp.step_gpu_work(&self.device.dma);
+            if fsp.take_replayable_fault_interrupt() {
+                self.device.software_interrupt.raise_fault();
+            }
+        }
+        if let Err(error) = self.device.signal_software_interrupt() {
+            log::warn!("GPU interrupt delivery failed: {error}");
+        }
+        progress
     }
 }
 

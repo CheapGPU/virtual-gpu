@@ -517,6 +517,10 @@ impl State {
         }
     }
 
+    pub(super) fn replayable_fault_page(&self) -> Option<u64> {
+        self.replayable_fault_page
+    }
+
     #[cfg(test)]
     pub(super) fn new(model: Model) -> Self {
         Self::with_wire_layout(model, model == Model::Gr100)
