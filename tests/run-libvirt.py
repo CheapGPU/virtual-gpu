@@ -285,6 +285,13 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         cccl_fabric_all_gpus=False):
     fabric = FABRIC_MODELS.get(model)
     nested_cuda = not driver and model in NESTED_CUDA_PCI_IDS
+    pci_kernel_probe = os.environ.get("VIRTUAL_GPU_PCI_KERNEL_PROBE")
+    if pci_kernel_probe and (
+        pci_kernel_probe not in {"baseline", "alternate"}
+        or not nested_cuda or model != "gb102" or driver_branch != "580"
+        or os.environ.get("VIRTUAL_GPU_ACCEPTANCE_RESULT")
+    ):
+        raise ValueError("The PCI kernel probe is only for GB102 R580 diagnostic runs")
     nvidia_packages = ("nvidia-packages-guest.sh",)
     driver_and_cuda = (*nvidia_packages, "nvidia-cuda-guest.py", "cuda_local_cases.py", "cuda_peer_cases.py")
     test_arguments = []
@@ -382,8 +389,14 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
                      driver_and_cuda, seed_files, name="inner-seed.iso",
                      result_marker="GPU_NESTED_CUDA_RESULT", driver_branch=driver_branch)
         inner_timeout = timeout_seconds - NESTED_CUDA_SETUP_SECONDS
+        seed_files = ("inner-seed.iso",)
+        if pci_kernel_probe:
+            alternate_kernel = "pci-alternate-kernel"
+            shutil.copyfile(ROOT / ".work/pci-kernel-ab" / alternate_kernel, work / alternate_kernel)
+            seed_files += (alternate_kernel,)
+            kvm_env += (f"VIRTUAL_GPU_PCI_KERNEL_PROBE={pci_kernel_probe}",)
         prepare_disks(work, image, "libvirt-guest.sh", [*identity, model, str(inner_timeout)],
-                      (*vm_scripts, detector), seed_files=("inner-seed.iso",), guest_env=kvm_env)
+                      (*vm_scripts, detector), seed_files=seed_files, guest_env=kvm_env)
     else:
         prepare_disks(work, image, "libvirt-guest.sh", [*identity, model],
                       vm_scripts, guest_env=kvm_env)
@@ -474,6 +487,9 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
                 device_transcript = device_console.read_text(errors="replace")
                 print(device_transcript, end="", flush=True)
         transcript = console.read_text(errors="replace")
+        if pci_kernel_probe:
+            check_guest_result(transcript)
+            return []
         inner_log = inner_console.read_text(errors="replace") if nested_cuda else None
         cuda_transcript = check_guest_result(transcript, inner_log=inner_log)
         sample_gpus = []

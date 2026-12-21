@@ -75,7 +75,17 @@ fi
 
 mkdir -p "$scratch/initramfs/bin" "$scratch/initramfs/proc" "$scratch/initramfs/sys"
 install /bin/busybox "$scratch/initramfs/bin/busybox"
-install -m 0644 "/boot/vmlinuz-$(uname -r)" "$scratch/vmlinuz"
+kernel="/boot/vmlinuz-$(uname -r)"
+if [ -n "${VIRTUAL_GPU_PCI_KERNEL_PROBE:-}" ]; then
+    mkdir "$scratch/probe-seed"
+    mount -o ro /dev/disk/by-label/cidata "$scratch/probe-seed"
+    install -m 0644 "$scratch/probe-seed/pci-alternate-kernel" "$scratch/alternate-vmlinuz"
+    umount "$scratch/probe-seed"
+    if [ "$VIRTUAL_GPU_PCI_KERNEL_PROBE" = alternate ]; then
+        kernel="$scratch/alternate-vmlinuz"
+    fi
+fi
+install -m 0644 "$kernel" "$scratch/vmlinuz"
 cat > "$scratch/initramfs/init" <<EOF
 #!/bin/busybox sh
 echo VFIO_TEST_CARD_GUEST_INIT_STARTED
@@ -114,7 +124,21 @@ echo VFIO_TEST_CARD_GUEST_POWEROFF_REQUESTED
 /bin/busybox poweroff -f
 EOF
 chmod +x "$scratch/initramfs/init"
-(cd "$scratch/initramfs" && find . | cpio -o -H newc --quiet) > "$scratch/initrd"
+if [ -n "${VIRTUAL_GPU_PCI_KERNEL_PROBE:-}" ]; then
+    # Keep the archive identical across the two fresh supplier VMs.
+    (
+        cd "$scratch/initramfs"
+        find . -exec touch -h -d @0 {} +
+        find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --reproducible --quiet
+    ) > "$scratch/initrd"
+    kernel_digest=$(sha256sum "$scratch/vmlinuz")
+    initrd_digest=$(sha256sum "$scratch/initrd")
+    packages=$(dpkg-query -W -f='${Version} ' busybox-static libvirt-daemon-system qemu-system-x86)
+    printf 'PCI_KERNEL_PROBE_INPUTS kernel=%s initramfs=%s\n' "${kernel_digest%% *}" "${initrd_digest%% *}"
+    printf 'PCI_KERNEL_PROBE_PACKAGES %s\n' "$packages"
+else
+    (cd "$scratch/initramfs" && find . | cpio -o -H newc --quiet) > "$scratch/initrd"
+fi
 
 write_domain() {
     address=$(basename "$1")
@@ -257,6 +281,10 @@ virsh nodedev-reattach "$node"
 test "$(readlink "$shared/driver" || true)" = "$original_driver"
 test "$(basename "$(readlink "$peer/driver")")" = e1000
 echo "VFIO_TEST_CARD_SHARED_GROUP_REJECTED"
+
+if [ -n "${VIRTUAL_GPU_PCI_KERNEL_PROBE:-}" ]; then
+    exit 0
+fi
 
 if [ "$model" != pci ]; then
     apt-get -qq install -y --no-install-recommends qemu-utils

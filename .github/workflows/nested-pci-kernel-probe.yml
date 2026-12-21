@@ -1,0 +1,83 @@
+name: Compare nested KVM PCI kernels
+
+on:
+  push:
+    branches: [test/compare-vfio-pci-kernels-380]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Compare GB102 R580 PCI boots on one runner
+    runs-on: ubuntu-26.04
+    timeout-minutes: 85
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install QEMU dependencies
+        uses: CheapGPU/github-actions/actions/setup-libvirt@a4c6bbe4691b7ec895bbd488b6538ec7ca470a9c
+        with:
+          mode: qemu
+          packages: build-essential curl python3
+      - name: Enable KVM on the GitHub-hosted runner
+        run: sh .github/configure-kvm-access.sh
+      - name: Set up VM console redaction
+        id: redaction
+        uses: CheapGPU/github-actions/actions/setup-diagnostic-redaction@1c7bec7c4f421e613974674addf868661caf665f
+      - name: Capture the nested VM console
+        uses: CheapGPU/github-actions/actions/capture-vm-console@fb54340ca4f964e3d7c196a658e195272ccb97d6
+        with:
+          redactor: ${{ steps.redaction.outputs.script }}
+      - name: Build Virtual GPU once
+        run: scripts/build.sh
+      - name: Extract the verified Ubuntu 24.04 GA kernel
+        shell: bash
+        run: |
+          probe=.work/pci-kernel-ab
+          mkdir -p "$probe"
+          package=linux-image-6.8.0-155-generic_6.8.0-155.155_amd64.deb
+          curl --fail --silent --show-error --location --retry 3 -o "$probe/$package" \
+            "https://archive.ubuntu.com/ubuntu/pool/main/l/linux-signed/$package"
+          printf '%s  %s\n' eab1d540837a2c00ef51d32292eeaebff4513356c8de77de90889c989b1723fd "$probe/$package" \
+            | sha256sum --check
+          dpkg-deb -x "$probe/$package" "$probe/noble"
+          install -m 0644 "$probe/noble/boot/vmlinuz-6.8.0-155-generic" "$probe/pci-alternate-kernel"
+      - name: Run both PCI comparisons
+        shell: bash
+        env:
+          VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.redaction.outputs.script }}
+        run: |
+          probe=.work/pci-kernel-ab
+          for variant in baseline alternate; do
+            status=0
+            VIRTUAL_GPU_PCI_KERNEL_PROBE="$variant" scripts/smoke-test.sh \
+              --gpu-binary build/virtual-gpu --profile vfio-passthrough --model gb102 --driver-branch 580 \
+              | tee "$probe/$variant.log" || status=$?
+            printf '%s\n' "$status" > "$probe/$variant.status"
+          done
+
+          markers='PCI_KERNEL_PROBE_INPUTS kernel=[a-f0-9]{64} initramfs=[a-f0-9]{64}|VFIO_TEST_CARD_WAIT cycle=[12] outcome=[a-z_]+ last_phase=[a-z_]+ elapsed_seconds=[0-9.]+ shutdown_seconds=(unobserved|[0-9.]+)|VFIO_TEST_CARD_RELEASED cycle=[12]|VFIO_TEST_CARD_SHARED_GROUP_REJECTED'
+          {
+            printf '### GB102 R580 nested PCI kernel comparison\n'
+            for variant in baseline alternate; do
+              printf '\n**%s** (exit %s)\n\n' "$variant" "$(cat "$probe/$variant.status")"
+              sed -nE "s/^.*($markers)\r*$/- \1/p" "$probe/$variant.log"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for variant in baseline alternate; do
+            sed -nE 's/^.*PCI_KERNEL_PROBE_INPUTS kernel=([a-f0-9]{64}) initramfs=([a-f0-9]{64})\r*$/\1 \2/p' \
+              "$probe/$variant.log" > "$probe/$variant.inputs"
+            sed -nE 's/^.*PCI_KERNEL_PROBE_PACKAGES (.*)\r?$/\1/p' \
+              "$probe/$variant.log" > "$probe/$variant.packages"
+            test "$(wc -l < "$probe/$variant.inputs")" -eq 1
+            test "$(wc -l < "$probe/$variant.packages")" -eq 1
+          done
+          read -r baseline_kernel baseline_initramfs < "$probe/baseline.inputs"
+          read -r alternate_kernel alternate_initramfs < "$probe/alternate.inputs"
+          test "$baseline_kernel" != "$alternate_kernel"
+          test "$baseline_initramfs" = "$alternate_initramfs"
+          cmp "$probe/baseline.packages" "$probe/alternate.packages"
+          exit "$(cat "$probe/alternate.status")"
