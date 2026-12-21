@@ -580,6 +580,7 @@ pub(super) enum Instruction {
     },
     DoubleCompareImmediate {
         target: usize,
+        input_predicate: usize,
         left: u8,
         right: u64,
         comparison: FloatComparison,
@@ -599,7 +600,7 @@ pub(super) enum Instruction {
         right: u8,
         target: usize,
     },
-    DoubleAddImmediate(u8, u8, u64),
+    DoubleAddImmediate(u8, u8, u64, bool),
     DoubleAddRegister {
         dst: u8,
         left: u8,
@@ -2752,12 +2753,13 @@ impl Instruction {
             0x742a
                 if dst == 0
                     && matches!(
-                        mode & !0x000e_0000,
-                        0x03f0_4000 | 0x03f0_d000 | 0x03f0_d200 | 0x03f0_e000
+                        mode & !0x038e_0000,
+                        0x0070_4000 | 0x0070_d000 | 0x0070_d200 | 0x0070_e000
                     ) =>
             {
                 Self::DoubleCompareImmediate {
                     target: ((mode >> 17) & 7) as usize,
+                    input_predicate: ((mode >> 23) & 7) as usize,
                     left: src,
                     right: u64::from(operand) << 32,
                     comparison: match mode & 0xf000 {
@@ -2768,7 +2770,9 @@ impl Instruction {
                     absolute_left: mode & 0x200 != 0,
                 }
             }
-            0x7429 if mode == 0 => Self::DoubleAddImmediate(dst, src, u64::from(operand) << 32),
+            0x7429 if matches!(mode, 0 | 0x100) => {
+                Self::DoubleAddImmediate(dst, src, u64::from(operand) << 32, mode == 0x100)
+            }
             0x7229
                 if operand == 0
                     && dst & 1 == 0

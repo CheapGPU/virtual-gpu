@@ -2868,6 +2868,7 @@ impl Lane {
             }
             Instruction::DoubleCompareImmediate {
                 target,
+                input_predicate,
                 left,
                 right,
                 comparison,
@@ -2877,12 +2878,14 @@ impl Lane {
                 let left = if absolute_left { left.abs() } else { left };
                 let right = f64::from_bits(right);
                 let unordered = left.is_nan() || right.is_nan();
-                predicates[target] = match comparison {
+                let compared = match comparison {
                     FloatComparison::Greater => left > right,
                     FloatComparison::GreaterOrEqualUnordered => unordered || left >= right,
                     FloatComparison::GreaterUnordered => unordered || left > right,
                     FloatComparison::NotEqualUnordered => left != right,
                 };
+                predicates[target] =
+                    compared && (input_predicate == 7 || predicates[input_predicate]);
             }
             Instruction::DoubleNotEqualUniform {
                 left,
@@ -2904,8 +2907,9 @@ impl Lane {
                 predicates[target] = f64::from_bits(pair(registers, left)?)
                     != f64::from_bits(pair(registers, right)?);
             }
-            Instruction::DoubleAddImmediate(dst, left, right) => {
-                let left = Double::from_bits(u128::from(pair(registers, left)?));
+            Instruction::DoubleAddImmediate(dst, left, right, negate_left) => {
+                let left = pair(registers, left)? ^ (u64::from(negate_left) << 63);
+                let left = Double::from_bits(u128::from(left));
                 let right = Double::from_bits(u128::from(right));
                 let result = left.add_r(right, Round::NearestTiesToEven).value;
                 set_pair(registers, dst, result.to_bits() as u64)?;
@@ -5102,6 +5106,21 @@ mod tests {
                 .unwrap();
             assert_eq!(lane.predicates[2], expected);
         }
+        let gated_compare =
+            Instruction::decode(0x3fe0_0000_1000_742a, 0x000e_e200_00f0_d200).unwrap();
+        for (value, input_predicate, expected) in [
+            (-0.75f64, false, false),
+            (-0.75, true, true),
+            (-0.5, true, false),
+            (f64::NAN, true, true),
+        ] {
+            let mut lane = Lane::default();
+            set_pair(&mut lane.registers, 16, value.to_bits()).unwrap();
+            lane.predicates[1] = input_predicate;
+            lane.execute_for_test(&gated_compare, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.predicates[0], expected);
+        }
         let not_equal = Instruction::decode(0x0000_0006_1000_722a, 0x001e_2600_03f2_d000).unwrap();
         for (left, right, expected) in [
             (1.0f64, 1.0f64, false),
@@ -5157,6 +5176,14 @@ mod tests {
         lane.execute_for_test(&subtract_uniform, &memory, &mut StagedWrites::default())
             .unwrap();
         assert_eq!(pair(&lane.registers, 4).unwrap(), 2.0f64.to_bits());
+
+        let subtract_from_one =
+            Instruction::decode(0x3ff0_0000_0202_7429, 0x000e_2200_0000_0100).unwrap();
+        let mut lane = Lane::default();
+        set_pair(&mut lane.registers, 2, 3.0f64.to_bits()).unwrap();
+        lane.execute_for_test(&subtract_from_one, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 2).unwrap(), (-2.0f64).to_bits());
 
         let wide_multiply =
             Instruction::decode(0xd2e7_470e_0414_78a5, 0x000f_e200_0f82_000e).unwrap();
