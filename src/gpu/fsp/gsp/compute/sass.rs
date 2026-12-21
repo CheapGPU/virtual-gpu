@@ -3139,6 +3139,30 @@ impl Lane {
                 });
                 predicates[target] = left != right;
             }
+            Instruction::PackedHalfAddUniform {
+                dst,
+                left,
+                right,
+                left_broadcast,
+            } => {
+                let source = registers[usize::from(left)];
+                let add = |bits: u16| {
+                    Half::from_bits(u128::from(bits))
+                        .add_r(
+                            Half::from_bits(u128::from(uniform[usize::from(right)] as u16)),
+                            Round::NearestTiesToEven,
+                        )
+                        .value
+                        .to_bits() as u32
+                };
+                let low = add(source as u16);
+                let high = add(if left_broadcast {
+                    source as u16
+                } else {
+                    (source >> 16) as u16
+                });
+                registers[usize::from(dst)] = low | (high << 16);
+            }
             Instruction::FloatDivideRangeCheck(left, right, target) => {
                 let numerator = f32::from_bits(registers[usize::from(left)]);
                 let denominator = f32::from_bits(registers[usize::from(right)]);

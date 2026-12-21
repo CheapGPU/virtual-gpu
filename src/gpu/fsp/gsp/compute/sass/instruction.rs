@@ -670,6 +670,12 @@ pub(super) enum Instruction {
         target: usize,
         right_uniform: bool,
     },
+    PackedHalfAddUniform {
+        dst: u8,
+        left: u8,
+        right: u8,
+        left_broadcast: bool,
+    },
     FloatDivideRangeCheck(u8, u8, usize),
     PackFloatToHalf(u8, u8, u8),
     PackBfloatFromFloatImmediate(u8, u8, u32),
@@ -3074,6 +3080,16 @@ impl Instruction {
                     dst,
                     src: operand as u8,
                     high: operand & 0x1000_0000 != 0,
+                }
+            }
+            0x7e30
+                if matches!(mode, 0x0800_0000 | 0x0800_0800) && operand & !0x3f == 0x2000_0000 =>
+            {
+                Self::PackedHalfAddUniform {
+                    dst,
+                    left: src,
+                    right: operand as u8,
+                    left_broadcast: mode & 0x800 != 0,
                 }
             }
             0x7306 | 0x7d06

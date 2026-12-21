@@ -234,6 +234,10 @@ fn packed_half_conversion_preserves_rounding_and_signed_zero() {
         let pack = Instruction::decode(0x0000_0005_0408_723e, 0xff).unwrap();
         // HADD2.F32 widens the low half of R8 into R10.
         let widen = Instruction::decode(0x2000_0008_ff0a_7230, 0x4100).unwrap();
+        // HADD2 R13, R12, UR4.H0_H0 and HADD2 R7, R10.H0_H0, UR4.H0_H0.
+        let add_pair = Instruction::decode(0x2000_0004_0c0d_7e30, 0x002f_c400_0800_0000).unwrap();
+        let add_broadcast =
+            Instruction::decode(0x2000_0004_0a07_7e30, 0x000f_e200_0800_0800).unwrap();
         let mut writes = StagedWrites::default();
         for (inputs, packed, expanded) in [
             // The midpoints around 1 + 2^-10 round to the even half on each side.
@@ -253,6 +257,16 @@ fn packed_half_conversion_preserves_rounding_and_signed_zero() {
             lane.execute_for_test(&widen, memory, &mut writes).unwrap();
             assert_eq!(lane.registers[10], expanded, "widen {packed:08x}");
         }
+        let mut lane = Lane::default();
+        lane.uniform[4] = 0xdead_3c00; // Only UR4.H0 contributes to either half.
+        lane.registers[12] = 0x4000_3c00;
+        lane.registers[10] = 0xc000_3800;
+        lane.execute_for_test(&add_pair, memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.registers[13], 0x4200_4000);
+        lane.execute_for_test(&add_broadcast, memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.registers[7], 0x3e00_3e00);
     });
 }
 
