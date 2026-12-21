@@ -391,7 +391,10 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
     timeout_seconds += cccl_minutes * 60 * cccl_devices
     profiles = load_vm_cpu_profiles(work)
     profile_name = "direct" if driver else "nested"
-    profile = profiles["select_profile"](profile_name, vcpus=4 if fabric else None)
+    # Only fabric guests opt into the shared policy for trapped GPU writes.
+    profile = profiles["select_profile"](
+        profile_name, vcpus=4 if fabric else None, virtual_gpu=fabric is not None,
+    )
     profiles["report_cpu"]("runner", profile_name, profile.vcpus)
     shutdown = load_vm_tool(work, VM_CONSOLE_REF, "capture-vm-console/qemu_shutdown.py", QEMU_SHUTDOWN_SHA256)
     phases = runpy.run_path(str(shutdown))["VmPhases"]
@@ -468,11 +471,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
     if not driver:
         # Interrupt remapping for nested VFIO requires the split irqchip.
         machine += ",kernel-irqchip=split"
-    cpu_model = profile.qemu_cpu
-    if fabric:
-        # Use wide stores for the fabric guest's writes to trapped GPU BARs.
-        cpu_model += ",fsrm=off,fsrs=off"
-    qemu = guest_qemu(machine, memory, cpu_model, str(profile.vcpus), system_disk,
+    qemu = guest_qemu(machine, memory, profile.qemu_cpu, str(profile.vcpus), system_disk,
                       nested_sku=profiles["NESTED_VM_SKU"] if not driver else None)
     if nested_cuda:
         # AMD-IOMMU runs can fail during GB202 firmware DMA setup (#60).
