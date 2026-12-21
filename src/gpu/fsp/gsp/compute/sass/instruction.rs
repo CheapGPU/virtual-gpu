@@ -148,6 +148,7 @@ pub(super) enum Instruction {
         dst: u8,
         left: u8,
         right: ScalarOperand,
+        third: Option<u8>,
         negate_left: bool,
         negate_right: bool,
     },
@@ -305,17 +306,31 @@ pub(super) enum Instruction {
     EndCollective,
     BlockBarrier {
         id: usize,
-        count: Option<u8>,
+        count: Option<ScalarOperand>,
     },
     BlockBarrierRedOr(usize),
     BarrierResultPredicate,
     ClusterArrive,
     ClusterWait,
+    CancelClusterLaunchControl {
+        result: u8,
+        barrier: u8,
+    },
     MemoryFence,
     BulkCopyGlobalToShared {
         shared: u8,
         global: u8,
         size: u8,
+    },
+    BulkCopySharedToGlobal {
+        global: u8,
+        shared: u8,
+        size: u8,
+    },
+    BulkCopySharedToGlobalMasked {
+        global: u8,
+        shared: u8,
+        mask: u8,
     },
     LoadClusterShared {
         dst: u8,
@@ -623,6 +638,7 @@ pub(super) enum Instruction {
         low: u8,
         high: u8,
         base: ScalarOperand,
+        negate_base: bool,
         uniform_base: bool,
         shift: u32,
         output_high: bool,
@@ -698,6 +714,7 @@ impl Instruction {
         matches!(
             0x7000 | (low as u16 & 0x0fff),
             0x7297 | 0x7897            // UIADD3.64
+                | 0x73ba              // UBLKCP uses a uniform guard
                 | 0x728c | 0x788c     // UISETP
                 | 0x7287 | 0x7487 | 0x7c87 // USEL
                 | 0x7892              // ULOP3
@@ -1107,12 +1124,16 @@ impl Instruction {
                 }
             }
             0x7297 | 0x7897
-                if mode & !0x100 == 0x0fff_e0ff
+                if mode & !0x1ff == 0x0fff_e000
                     && dst < 64
                     && src < 64
+                    && (mode as u8 == 0xff
+                        || (opcode == 0x7297
+                            && (mode as u8) < 64
+                            && (mode as u8).is_multiple_of(2)))
                     && (opcode == 0x7897 || operand & !0x8000_003f == 0) =>
             {
-                // UIADD3.64 with URZ as the third source and both carry outputs discarded.
+                // UIADD3.64 with discarded carry outputs. URZ encodes as 0xff.
                 Self::AddUniformPair {
                     dst,
                     left: src,
@@ -1121,6 +1142,7 @@ impl Instruction {
                     } else {
                         ScalarOperand::Register(operand as u8)
                     },
+                    third: (mode as u8 != 0xff).then_some(mode as u8),
                     negate_left: mode & 0x100 != 0,
                     negate_right: opcode == 0x7297 && operand & 0x8000_0000 != 0,
                 }
@@ -1265,6 +1287,7 @@ impl Instruction {
                     0x0c11_5500 => (2, true),
                     0x0c10_1900 | 0x0c10_b900 => (4, false),
                     0x0c10_1b00 => (8, false),
+                    0x0c10_fb00 => (8, true),
                     0x0c10_1d00 | 0x0c10_bd00 | 0x0c10_fd00 => (16, false),
                     0x0c11_5100 | 0x0c11_5900 => (4, true),
                     0x0c11_5b00 => (8, true),
@@ -1639,6 +1662,7 @@ impl Instruction {
                 low: src,
                 high: ZERO_REGISTER,
                 base: ScalarOperand::Register(operand as u8),
+                negate_base: false,
                 uniform_base: true,
                 shift: (mode >> 11) & 31,
                 output_high: true,
@@ -1781,6 +1805,18 @@ impl Instruction {
                     count: None,
                 }
             }
+            0x7b1d
+                if mode == 0x10000
+                    && dst == 0
+                    && src == 0
+                    && operand & !0x03ff_fc00 == 0
+                    && operand & 0x003f_fc00 != 0 =>
+            {
+                Self::BlockBarrier {
+                    id: (operand >> 22) as usize,
+                    count: Some(ScalarOperand::Immediate((operand >> 10) & 0xfff)),
+                }
+            }
             0x7b1d if mode == 0x14800 && dst == 0 && src == 0 && operand & !0x03c0_0000 == 0 => {
                 Self::BlockBarrierRedOr((operand >> 22) as usize)
             }
@@ -1790,11 +1826,17 @@ impl Instruction {
             0x791d if mode == 0x10000 && dst == 0 && src == 0 && operand & !0x03c0_00ff == 0 => {
                 Self::BlockBarrier {
                     id: (operand >> 22) as usize,
-                    count: Some(operand as u8),
+                    count: Some(ScalarOperand::Register(operand as u8)),
                 }
             }
             0x79c7 if mode == 0x0800_0000 && low >> 16 == 0 => Self::ClusterArrive,
             0x7dc7 if mode == 0x0800_0000 && low >> 16 == 0 => Self::ClusterWait,
+            0x73ca if mode == 0x0800_0000 && dst == 0 && src < 63 && operand == 0 => {
+                Self::CancelClusterLaunchControl {
+                    result: src,
+                    barrier: src + 1,
+                }
+            }
             // Shared memory and forwarded stores are already visible within
             // the same CTA. Wider fences publish staged stores to other workers.
             0x7992 if low >> 16 == 0 && matches!(mode, 0 | 0x8000) => Self::Nop,
@@ -1814,6 +1856,34 @@ impl Instruction {
                     shared: operand as u8,
                     global: src,
                     size: (mode & 0x3f) as u8,
+                }
+            }
+            0x73ba
+                if dst == 0
+                    && src < 64
+                    && operand < 63
+                    && operand.is_multiple_of(2)
+                    && mode & !0x3f == 0x0800_0400 =>
+            {
+                Self::BulkCopySharedToGlobal {
+                    global: operand as u8,
+                    shared: src,
+                    size: (mode & 0x3f) as u8,
+                }
+            }
+            // The released scan's cp.async.bulk.global.shared::cta.bulk_group.cp_mask
+            // copies one aligned 16-byte region with one bit per destination byte.
+            0x73ba
+                if dst == 0
+                    && src < 64
+                    && operand < 63
+                    && operand.is_multiple_of(2)
+                    && mode & !0x3f == 0x0810_0400 =>
+            {
+                Self::BulkCopySharedToGlobalMasked {
+                    global: operand as u8,
+                    shared: src,
+                    mask: (mode & 0x3f) as u8,
                 }
             }
             // The interpreter completes memory operations in order and has no
@@ -2131,7 +2201,7 @@ impl Instruction {
             0x7805 if mode == 0x0001_ff00 && src == 0 && operand == 0 => Self::ClearPair(dst),
             0x7836 if mode == 0 => Self::AddImmediate(dst, src, operand),
             0x7211
-                if operand < 256
+                if operand & !0x8000_00ff == 0
                     && mode & !0x07ff_feff == 0
                     && (mode & 0x10000 != 0
                         || (mode as u8 == ZERO_REGISTER && mode & 0x200 == 0)) =>
@@ -2141,6 +2211,7 @@ impl Instruction {
                     low: src,
                     high: mode as u8,
                     base: ScalarOperand::Register(operand as u8),
+                    negate_base: operand & 0x8000_0000 != 0,
                     uniform_base: false,
                     shift: (mode >> 11) & 31,
                     output_high: mode & 0x10000 != 0,
@@ -2158,6 +2229,7 @@ impl Instruction {
                 low: src,
                 high: ZERO_REGISTER,
                 base: ScalarOperand::Immediate(operand),
+                negate_base: false,
                 uniform_base: false,
                 shift: (mode >> 11) & 31,
                 output_high: mode & 0x10000 != 0,
@@ -2224,6 +2296,17 @@ impl Instruction {
                     dst,
                     address: src,
                     bytes: Some(operand as u8),
+                    uniform_address: false,
+                    completed_bulk: false,
+                })
+            }
+            0x79a7
+                if mode == 0x0810_00ff && dst == ZERO_REGISTER && src < 64 && operand == 0xff =>
+            {
+                Self::Tensor(TensorInstruction::Arrive {
+                    dst,
+                    address: src,
+                    bytes: None,
                     uniform_address: false,
                     completed_bulk: false,
                 })
@@ -2934,6 +3017,41 @@ mod tests {
                 .unwrap()
                 .instruction,
             Instruction::VoteUniformAny { .. }
+        ));
+        assert!(matches!(
+            Instruction::decode(0x000000ff03ff79a7, 0x0045e200081000ff)
+                .unwrap()
+                .instruction,
+            Instruction::Tensor(TensorInstruction::Arrive {
+                dst: ZERO_REGISTER,
+                address: 3,
+                bytes: None,
+                uniform_address: false,
+                completed_bulk: false,
+            })
+        ));
+        assert!(matches!(
+            Instruction::decode(0x0042000000007b1d, 0x000fec0000010000)
+                .unwrap()
+                .instruction,
+            Instruction::BlockBarrier {
+                id: 1,
+                count: Some(ScalarOperand::Immediate(128))
+            }
+        ));
+        assert!(matches!(
+            Instruction::decode(0x0000000402007986, 0x0003e4000c10fb24)
+                .unwrap()
+                .instruction,
+            Instruction::StoreGlobal {
+                src: 4,
+                address: 2,
+                descriptor: 36,
+                width: 8,
+                system: true,
+                generic: false,
+                ..
+            }
         ));
     }
 }

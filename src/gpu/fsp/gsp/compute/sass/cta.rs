@@ -661,6 +661,29 @@ mod tests {
     }
 
     #[test]
+    fn partial_block_barrier_releases_only_after_its_declared_count() {
+        let mut block = Cta::new(160, 0, 0);
+        for warp in 0..4 {
+            for lane in 0..32 {
+                if warp == 3 && lane == 31 {
+                    continue;
+                }
+                block
+                    .synchronize_block(warp, 1 << lane, 1, Some(128))
+                    .unwrap();
+            }
+        }
+        let pending = block.dispatch().unwrap();
+        assert_eq!(pending.warp, 3);
+        assert_eq!(pending.lanes, 1 << 31);
+        block.synchronize_block(3, 1 << 31, 1, Some(128)).unwrap();
+        assert_eq!(block.dispatch().unwrap().warp, 4);
+        let released = block.dispatch().unwrap();
+        assert_eq!(released.warp, 0);
+        assert_eq!(released.lanes, u32::MAX);
+    }
+
+    #[test]
     fn divergent_warp_restores_saved_waiters_and_releases_surviving_lanes() {
         let mut block = Cta::new(3, 0, 0);
         let dispatch = block.dispatch().unwrap();
