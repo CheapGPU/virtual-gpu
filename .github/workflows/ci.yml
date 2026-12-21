@@ -313,7 +313,7 @@ jobs:
 
   qemu-acceptance-coverage:
     name: QEMU acceptance coverage (${{ matrix.target.model }}, R${{ matrix.driver_branch }})
-    needs: [rust-quality, acceptance, build-virtual-gpu]
+    needs: [rust-quality, acceptance, build-virtual-gpu, cuda-compatibility]
     if: >-
       ${{ !cancelled() && needs.rust-quality.outputs.docs-only == 'false' &&
         needs.build-virtual-gpu.result == 'success' }}
@@ -340,6 +340,13 @@ jobs:
         with:
           name: qemu-profiles-${{ matrix.target.model }}-${{ matrix.driver_branch }}-driver
           path: build/qemu-profiles/qemu-profiles-${{ matrix.target.model }}-${{ matrix.driver_branch }}-driver
+          digest-mismatch: error
+      - name: Download CUDA compatibility coverage profiles
+        if: matrix.target.model == 'gb202'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: qemu-profiles-compatibility-gb202-${{ matrix.driver_branch }}-driver
+          path: build/qemu-profiles/qemu-profiles-compatibility-gb202-${{ matrix.driver_branch }}-driver
           digest-mismatch: error
       - name: Download nested VFIO coverage profiles
         if: matrix.target.nested_cuda && (inputs.release_tag || inputs.vfio_passthrough)
@@ -370,9 +377,11 @@ jobs:
           shopt -s nullglob
           prefix="build/qemu-profiles/qemu-profiles-$COVERAGE_MODEL-$DRIVER_BRANCH"
           driver=("$prefix-driver"/device-*.profraw)
+          compatibility=("build/qemu-profiles/qemu-profiles-compatibility-gb202-$DRIVER_BRANCH-driver"/device-*.profraw)
           nested=("$prefix-vfio-passthrough"/device-*.profraw)
           pci=("$prefix-vfio-passthrough"/pci-*.profraw)
           if (( ${#driver[@]} == 0 )) ||
+             { [[ "$COVERAGE_MODEL" == gb202 ]] && (( ${#compatibility[@]} == 0 )); } ||
              { [[ "$COVERAGE_NESTED_GPU" == true ]] && (( ${#nested[@]} == 0 )); } ||
              { [[ "$COVERAGE_NESTED_PCI" == true ]] && (( ${#pci[@]} == 0 )); }; then
             printf 'Missing required QEMU coverage profiles for %s R%s\n' "$COVERAGE_MODEL" "$DRIVER_BRANCH" >&2
@@ -381,12 +390,15 @@ jobs:
           # A partial rerun may reuse a profile artifact from an earlier attempt.
           # Merge only profiles produced by this exact instrumented executable.
           if [[ $(cat "$prefix-driver/executable.sha256") != "$COVERAGE_EXECUTABLE_SHA256" ]] ||
+             { [[ "$COVERAGE_MODEL" == gb202 ]] &&
+               [[ $(cat "build/qemu-profiles/qemu-profiles-compatibility-gb202-$DRIVER_BRANCH-driver/executable.sha256") != "$COVERAGE_EXECUTABLE_SHA256" ]]; } ||
              { [[ "$COVERAGE_NESTED_GPU" == true ]] &&
                [[ $(cat "$prefix-vfio-passthrough/executable.sha256") != "$COVERAGE_EXECUTABLE_SHA256" ]]; }; then
             printf 'QEMU coverage profiles for %s R%s use a different executable\n' "$COVERAGE_MODEL" "$DRIVER_BRANCH" >&2
             exit 1
           fi
           profiles=("${driver[@]}")
+          if [[ "$COVERAGE_MODEL" == gb202 ]]; then profiles+=("${compatibility[@]}"); fi
           if [[ "$COVERAGE_NESTED_GPU" == true ]]; then profiles+=("${nested[@]}"); fi
           if [[ "$COVERAGE_NESTED_PCI" == true ]]; then profiles+=("${pci[@]}"); fi
           profile=build/qemu-profiles/device.profdata
@@ -394,6 +406,9 @@ jobs:
 
           object=(build/virtual-gpu "-instr-profile=$profile")
           scenarios="$COVERAGE_MODEL stock driver R$DRIVER_BRANCH"
+          if [[ "$COVERAGE_MODEL" == gb202 ]]; then
+            scenarios+=", $COVERAGE_MODEL CUDA compatibility"
+          fi
           if [[ "$COVERAGE_NESTED_GPU" == true ]]; then
             scenarios+=", $COVERAGE_MODEL nested VFIO and CUDA"
           fi
@@ -730,8 +745,14 @@ jobs:
         id: preparation
         uses: ./.github/actions/prepare-gpu-acceptance
         with:
-          executable-artifact-id: ${{ needs.build-virtual-gpu.outputs.executable-artifact-id }}
-          executable-sha256: ${{ needs.build-virtual-gpu.outputs.executable-sha256 }}
+          # Reuse the same instrumented executable as the stock GB202 coverage job.
+          executable-artifact-id: ${{ needs.build-virtual-gpu.outputs[matrix.target.model == 'gb202' && 'coverage-artifact-id' || 'executable-artifact-id'] }}
+          executable-sha256: ${{ needs.build-virtual-gpu.outputs[matrix.target.model == 'gb202' && 'coverage-sha256' || 'executable-sha256'] }}
+      - name: Enable CUDA compatibility QEMU coverage
+        if: matrix.target.model == 'gb202'
+        run: |
+          mkdir -p build/qemu-profiles
+          printf 'LLVM_PROFILE_FILE=%s/build/qemu-profiles/device-%%p%%c.profraw\n' "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
       - name: Run CUDA compatibility probes
         env:
           VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.preparation.outputs.redactor }}
@@ -749,6 +770,16 @@ jobs:
           fi
           scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" --driver-branch "$DRIVER_BRANCH" \
             --cuda-compatibility-suite build/cuda-compatibility.tar.gz "${options[@]}"
+      - name: Retain CUDA compatibility QEMU coverage profiles
+        if: matrix.target.model == 'gb202'
+        run: sha256sum build/virtual-gpu | cut -d ' ' -f 1 > build/qemu-profiles/executable.sha256
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        if: matrix.target.model == 'gb202'
+        with:
+          name: qemu-profiles-compatibility-gb202-${{ matrix.driver_branch }}-driver
+          path: build/qemu-profiles/
+          if-no-files-found: error
+          overwrite: true
       - name: Upload CUDA compatibility acceptance results
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:

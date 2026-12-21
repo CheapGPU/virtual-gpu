@@ -88,6 +88,7 @@ pub(super) struct Grid {
     block_dimensions: [u32; 3],
     thread_local_memory: ThreadLocalLayout,
     block: u32,
+    next_unlaunched: u32,
     cluster_dimensions: [u32; 3],
     ctas: Vec<Cta>,
     rank: usize,
@@ -144,6 +145,7 @@ impl Grid {
             thread_local_memory: ThreadLocalLayout::default(),
             cluster_dimensions,
             block: 0,
+            next_unlaunched: cluster_size,
             ctas: (0..cluster_size)
                 .map(|rank| {
                     let mut cta = Cta::new(threads, shared, entry);
@@ -301,6 +303,25 @@ impl Grid {
                             for lane in &mut cta.lanes[start..end] {
                                 lane.uniform[usize::from(dst)] = value;
                             }
+                        }
+                        decoded.instruction = Instruction::Nop;
+                    }
+                    if let Instruction::CancelClusterLaunchControl { result, barrier } =
+                        decoded.instruction
+                    {
+                        let enabled = self.ctas[self.rank].predicated_lanes(
+                            dispatch,
+                            decoded.predicate,
+                            decoded.inverted,
+                            decoded.uniform_predicate,
+                        );
+                        if enabled != 0 {
+                            let thread =
+                                dispatch.warp * WARP_THREADS + enabled.trailing_zeros() as usize;
+                            let lane = &self.ctas[self.rank].lanes[thread];
+                            let result_address = lane.uniform[usize::from(result)];
+                            let barrier_address = lane.uniform[usize::from(barrier)];
+                            self.cancel_next_cluster(result_address, barrier_address)?;
                         }
                         decoded.instruction = Instruction::Nop;
                     }
@@ -625,7 +646,7 @@ impl Grid {
                         )?;
                     }
                     Instruction::BlockBarrier { id, count } => {
-                        let count = count.map(|register| lane.registers[usize::from(register)]);
+                        let count = count.map(|operand| operand.value(&lane.registers));
                         self.ctas[self.rank].synchronize_block(dispatch.warp, bit, id, count)?;
                     }
                     Instruction::BlockBarrierRedOr(id) => {
@@ -689,7 +710,7 @@ impl Grid {
                         }
                     }
                     Instruction::StoreGlobal { system: true, .. } => {
-                        // Make system-scope stores visible before issuing
+                        // Make strong GPU or system-scope stores visible before
                         // another warp instruction, including a peer poll.
                         self.store_publication = Some(StorePublication::Validate);
                         let inputs = DispatchInputs {
@@ -1315,6 +1336,7 @@ struct Lane {
     predicates: [bool; 8],
     uniform_predicates: [bool; 8],
     barrier_result: Option<bool>,
+    completed_bulk_copy_bytes: usize,
 }
 
 impl Default for Lane {
@@ -1333,6 +1355,7 @@ impl Default for Lane {
             predicates: [false, false, false, false, false, false, false, true],
             uniform_predicates: [false, false, false, false, false, false, false, true],
             barrier_result: None,
+            completed_bulk_copy_bytes: 0,
         }
     }
 }
@@ -1864,11 +1887,16 @@ impl Lane {
                 dst,
                 left,
                 right,
+                third,
                 negate_left,
                 negate_right,
             } => {
                 let left = pair(uniform, left)?;
                 let right = right.wide_value(uniform, true)?;
+                let third = third
+                    .map(|third| pair(uniform, third))
+                    .transpose()?
+                    .unwrap_or(0);
                 let left = if negate_left {
                     left.wrapping_neg()
                 } else {
@@ -1879,7 +1907,7 @@ impl Lane {
                 } else {
                     right
                 };
-                set_pair(uniform, dst, left.wrapping_add(right))?;
+                set_pair(uniform, dst, left.wrapping_add(right).wrapping_add(third))?;
             }
             Instruction::ShiftLeftHigh {
                 dst,
@@ -2170,6 +2198,80 @@ impl Lane {
                     .get_mut(start..end)
                     .ok_or_else(|| invalid("Bulk copy exceeds CTA shared allocation"))?;
                 inputs.memory.read(pair(uniform, source)?, bytes)?;
+                // UBLKCP.S.G has completed by the time its issuing lane
+                // reaches the following transaction-barrier arrival.
+                self.completed_bulk_copy_bytes = size;
+            }
+            Instruction::BulkCopySharedToGlobal {
+                global,
+                shared: source,
+                size,
+            } => {
+                let destination = pair(uniform, global)?;
+                if !destination.is_multiple_of(16) {
+                    return Err(invalid("Unaligned bulk copy destination"));
+                }
+                let size = (uniform[usize::from(size)] as usize)
+                    .checked_mul(16)
+                    .ok_or_else(|| invalid("Bulk copy size wraps"))?;
+                let start =
+                    local_shared_range(uniform[usize::from(source)], 0, 0, 1, inputs.cluster_rank)?
+                        .start;
+                let end = start
+                    .checked_add(size)
+                    .ok_or_else(|| invalid("Bulk copy shared range wraps"))?;
+                let bytes = shared
+                    .get(start..end)
+                    .ok_or_else(|| invalid("Bulk copy exceeds CTA shared allocation"))?;
+                for (index, word) in bytes.chunks_exact(4).enumerate() {
+                    let address = destination
+                        .checked_add((index * 4) as u64)
+                        .ok_or_else(|| invalid("Bulk copy destination wraps"))?;
+                    writes.stage(address, &[u32::from_le_bytes(word.try_into().unwrap())])?;
+                }
+            }
+            Instruction::BulkCopySharedToGlobalMasked {
+                global,
+                shared: source,
+                mask,
+            } => {
+                let destination = pair(uniform, global)?;
+                if !destination.is_multiple_of(16) {
+                    return Err(invalid("Unaligned masked bulk copy destination"));
+                }
+                // SASS packs the 16-byte unit count in bits 0..15 and the
+                // PTX byte mask in bits 16..31. CUDA 13.5 lowers a 16-byte
+                // copy with PTX mask 0x000f to a UBLKCP control of 0x000f0001.
+                let control = uniform[usize::from(mask)];
+                let units = (control & 0xffff) as usize;
+                let mask = (control >> 16) as u16;
+                let size = units
+                    .checked_mul(16)
+                    .ok_or_else(|| invalid("Masked bulk copy size wraps"))?;
+                if size == 0 {
+                    return Ok(());
+                }
+                let source = local_shared_range(
+                    uniform[usize::from(source)],
+                    0,
+                    0,
+                    size,
+                    inputs.cluster_rank,
+                )?;
+                let bytes = shared
+                    .get(source)
+                    .ok_or_else(|| invalid("Masked bulk copy exceeds CTA shared allocation"))?;
+                for unit in 0..units {
+                    for byte in 0..16 {
+                        if mask & (1 << byte) != 0 {
+                            let index = unit * 16 + byte;
+                            let address = destination
+                                .checked_add(index as u64)
+                                .ok_or_else(|| invalid("Masked bulk copy destination wraps"))?;
+                            writes.stage_subword(address, &bytes[index..index + 1])?;
+                        }
+                    }
+                }
             }
             Instruction::UniformXor(dst, left, right) => {
                 uniform[usize::from(dst)] =
@@ -2394,6 +2496,7 @@ impl Lane {
                 low,
                 high,
                 base,
+                negate_base,
                 uniform_base,
                 shift,
                 output_high,
@@ -2414,6 +2517,11 @@ impl Lane {
                     shifted as u32
                 };
                 let base = base.value(if uniform_base { uniform } else { registers });
+                let base = if negate_base {
+                    base.wrapping_neg()
+                } else {
+                    base
+                };
                 let result = u64::from(value)
                     + u64::from(base)
                     + u64::from(predicate_value(predicates, carry_in));
@@ -3093,6 +3201,7 @@ impl Lane {
             | Instruction::BlockBarrierRedOr(..)
             | Instruction::ClusterArrive
             | Instruction::ClusterWait
+            | Instruction::CancelClusterLaunchControl { .. }
             | Instruction::MemoryFence
             | Instruction::LoadClusterShared { .. }
             | Instruction::StoreClusterShared { .. }
@@ -4282,6 +4391,28 @@ mod tests {
     }
 
     #[test]
+    fn released_cub_lea_high_subtracts_its_register_base() {
+        let model = Model::H100_SXM;
+        let framebuffer =
+            File::from(memfd_create("gpu-cub-lea-high", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let instruction =
+            Instruction::decode(0x8000_002d_0233_7211, 0x000f_e400_078f_60ff).unwrap();
+        let mut lane = Lane::default();
+        lane.registers[2] = 0x1234_5678;
+        lane.registers[45] = 5;
+
+        lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+            .unwrap();
+
+        assert_eq!(lane.registers[51], 0x11e);
+        assert_eq!(lane.registers[45], 5);
+    }
+
+    #[test]
     fn nccl_allgather_funnel_shift_wraps_the_register_count() {
         let model = Model::H100_SXM;
         let framebuffer =
@@ -4400,6 +4531,122 @@ mod tests {
                 }
                 assert_eq!(pair(&lane.uniform, 6).unwrap(), remaining);
             }
+        }
+
+        // The released CUB scan later adds three wide uniform operands
+        // before issuing a global bulk copy. Preserve carry into bit 32.
+        let three_way = Instruction::decode(0x0000_0006_0404_7297, 0x000f_e400_0fff_e008).unwrap();
+        let mut lane = Lane::default();
+        set_pair(&mut lane.uniform, 4, 0x0000_0001_ffff_fffe).unwrap();
+        set_pair(&mut lane.uniform, 6, 3).unwrap();
+        set_pair(&mut lane.uniform, 8, 5).unwrap();
+        lane.execute_for_test(&three_way, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(pair(&lane.uniform, 4).unwrap(), 0x0000_0002_0000_0006);
+    }
+
+    #[test]
+    fn cub_masked_bulk_store_writes_only_selected_bytes() {
+        let model = Model::H100_SXM;
+        let framebuffer =
+            File::from(memfd_create("gpu-cub-masked-store", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+            .unwrap();
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let decoded = Instruction::decode(0x0000_0004_0600_73ba, 0x0005_e200_0810_0407).unwrap();
+        let mut lane = Lane::default();
+        set_pair(&mut lane.uniform, 4, 0x2000).unwrap();
+        lane.uniform[6] = 16;
+        lane.uniform[7] = 0x800f_0001;
+        let mut shared = [0; 32];
+        shared[16..32].copy_from_slice(b"abcdefghijklmnop");
+        let inputs = DispatchInputs {
+            instruction: &decoded.instruction,
+            constants: &Default::default(),
+            memory: &memory,
+            block_coordinates: [0; 3],
+            block_dimensions: [1; 3],
+            thread_local_memory: ThreadLocalLayout::default(),
+            cluster_rank: 0,
+            exited_lanes: 0,
+        };
+        let mut writes = StagedWrites::default();
+        lane.execute(&inputs, 0, &mut writes, &mut shared).unwrap();
+        assert_eq!(
+            writes.read(0x2000),
+            Some((u32::from_le_bytes(*b"abcd"), 0xf))
+        );
+        assert_eq!(writes.read(0x2004), None);
+        assert_eq!(writes.read(0x2008), None);
+        assert_eq!(writes.read(0x200c), Some((u32::from(b'p') << 24, 0x8)));
+
+        // The low half of the SASS control counts 16-byte chunks; the
+        // byte mask in the high half applies to each chunk.
+        set_pair(&mut lane.uniform, 4, 0x4000).unwrap();
+        lane.uniform[6] = 0;
+        lane.uniform[7] = 0x000f_0002;
+        shared[..16].copy_from_slice(b"ABCDEFGHIJKLMNOP");
+        let mut repeated = StagedWrites::default();
+        lane.execute(&inputs, 0, &mut repeated, &mut shared)
+            .unwrap();
+        assert_eq!(
+            repeated.read(0x4000),
+            Some((u32::from_le_bytes(*b"ABCD"), 0xf))
+        );
+        assert_eq!(
+            repeated.read(0x4010),
+            Some((u32::from_le_bytes(*b"abcd"), 0xf))
+        );
+        assert_eq!(repeated.read(0x4004), None);
+
+        let unmasked = Instruction::decode(0x0000_0006_0500_73ba, 0x0003_e200_0800_0404).unwrap();
+        lane.uniform[4] = 2; // two 16-byte units
+        lane.uniform[5] = 0;
+        set_pair(&mut lane.uniform, 6, 0x3000).unwrap();
+        shared[..16].copy_from_slice(b"ABCDEFGHIJKLMNOP");
+        let inputs = DispatchInputs {
+            instruction: &unmasked.instruction,
+            constants: &Default::default(),
+            memory: &memory,
+            block_coordinates: [0; 3],
+            block_dimensions: [1; 3],
+            thread_local_memory: ThreadLocalLayout::default(),
+            cluster_rank: 0,
+            exited_lanes: 0,
+        };
+        let mut whole = StagedWrites::default();
+        lane.execute(&inputs, 0, &mut whole, &mut shared).unwrap();
+        assert_eq!(
+            whole.read(0x3000),
+            Some((u32::from_le_bytes(*b"ABCD"), 0xf))
+        );
+        assert_eq!(
+            whole.read(0x301c),
+            Some((u32::from_le_bytes(*b"mnop"), 0xf))
+        );
+
+        // The released CUB instruction at 0x7a50 is guarded by UP0. The
+        // ordinary P0 intentionally disagrees in both cases.
+        let program = 0x3000;
+        let low = 0x0000_0006_0500_03bau64;
+        let high = 0x0005_e200_0810_0404u64;
+        memory.write(program, &low.to_le_bytes()).unwrap();
+        memory.write(program + 8, &high.to_le_bytes()).unwrap();
+        for enabled in [false, true] {
+            let mut grid =
+                Grid::new(program, Default::default(), [1; 3], [1; 3], 32, [1; 3]).unwrap();
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[4] = 0x000f_0001;
+            lane.uniform[5] = 16;
+            set_pair(&mut lane.uniform, 6, 0x2000).unwrap();
+            lane.predicates[0] = !enabled;
+            lane.uniform_predicates[0] = enabled;
+            grid.ctas[0].shared[16..32].copy_from_slice(b"abcdefghijklmnop");
+            assert!(!grid.step(&memory, &mut 1).unwrap());
+            assert_eq!(grid.writes.read(0x2000).is_some(), enabled);
         }
     }
 

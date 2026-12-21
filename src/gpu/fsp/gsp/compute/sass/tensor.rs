@@ -181,6 +181,33 @@ fn ensure_transaction_barrier(
 }
 
 impl Cta {
+    pub(super) fn complete_cluster_launch_control(
+        &mut self,
+        result_address: u32,
+        barrier_address: u32,
+        response: [u32; 4],
+        rank: u32,
+    ) -> io::Result<()> {
+        let result = local_shared_range(result_address, 0, 0, 16, rank)?;
+        let barrier = local_shared_range(barrier_address, 0, 0, 8, rank)?;
+        if result.end > self.shared.len() || barrier.end > self.shared.len() {
+            return Err(invalid("Cluster launch control exceeds shared memory"));
+        }
+        if result.start < barrier.end && barrier.start < result.end {
+            return Err(invalid(
+                "Cluster launch control result overlaps its barrier",
+            ));
+        }
+        ensure_transaction_barrier(&mut self.tensor_barriers, &self.shared, barrier.start)?;
+        for (word, value) in self.shared[result].chunks_exact_mut(4).zip(response) {
+            word.copy_from_slice(&value.to_le_bytes());
+        }
+        self.tensor_barriers
+            .get_mut(&barrier.start)
+            .unwrap()
+            .update_transactions(-16)
+    }
+
     pub(super) fn execute_tensor(
         &mut self,
         instruction: TensorInstruction,
@@ -222,6 +249,13 @@ impl Cta {
                     .get_mut(&offset)
                     .ok_or_else(|| invalid("Blackwell tensor barrier was not initialized"))?;
                 let token = u64::from(barrier.arrive(bytes)?) << 32;
+                if !completed_bulk && bytes != 0 && lane.completed_bulk_copy_bytes == bytes as usize
+                {
+                    // The SASS bulk copy is synchronous in this interpreter.
+                    // Retire its expected transaction bytes at this arrival.
+                    barrier.update_transactions(-i64::from(bytes))?;
+                    lane.completed_bulk_copy_bytes = 0;
+                }
                 if completed_bulk {
                     // The bulk copy executes synchronously in the interpreter,
                     // so its transaction bytes have retired before this arrival.
@@ -248,7 +282,8 @@ impl Cta {
                     .tensor_barriers
                     .get(&offset)
                     .ok_or_else(|| invalid("Blackwell tensor barrier was not initialized"))?;
-                lane.predicates[dst] = lane.registers[usize::from(token)] != barrier.phase;
+                let token_value = lane.registers[usize::from(token)];
+                lane.predicates[dst] = token_value != barrier.phase;
             }
             TensorInstruction::Copy {
                 rank: dimensions,
@@ -350,6 +385,45 @@ mod tests {
         assert_eq!(barrier.phase, 1);
         barrier.update_transactions(-128).unwrap();
         assert_eq!(barrier.phase, 2);
+    }
+
+    #[test]
+    fn synchronous_bulk_copy_retires_expected_barrier_bytes() {
+        let model = Model::H100_SXM;
+        let framebuffer =
+            File::from(memfd_create("gpu-bulk-barrier", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let mut cta = Cta::new(1, 32, 0);
+        let initial = (1u64 << 20) - 1;
+        let encoded = (initial << 43) | (initial << 1);
+        cta.shared[16..24].copy_from_slice(&encoded.to_le_bytes());
+        cta.lanes[0].registers[0] = 16;
+        cta.lanes[0].registers[2] = 160;
+        cta.lanes[0].completed_bulk_copy_bytes = 160;
+        let mut writes = StagedWrites::default();
+
+        cta.execute_tensor(
+            TensorInstruction::Arrive {
+                dst: ZERO_REGISTER,
+                address: 0,
+                bytes: Some(2),
+                uniform_address: false,
+                completed_bulk: false,
+            },
+            0,
+            true,
+            0,
+            &memory,
+            &mut writes,
+        )
+        .unwrap();
+
+        assert_eq!(cta.tensor_barriers[&16].phase, 1);
+        assert_eq!(cta.tensor_barriers[&16].pending_bytes, 0);
+        assert_eq!(cta.lanes[0].completed_bulk_copy_bytes, 0);
     }
 
     #[test]

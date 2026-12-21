@@ -17,7 +17,8 @@ const SHARED_OFFSET_MASK: u32 = (1 << SHARED_RANK_SHIFT) - 1;
 
 impl Grid {
     pub(super) fn finish_cluster(&mut self) {
-        self.block += self.ctas.len() as u32;
+        self.block = self.next_unlaunched;
+        self.next_unlaunched += self.ctas.len() as u32;
         if self.block < self.blocks {
             let cluster = coordinates(self.block / self.ctas.len() as u32, self.grid_dimensions);
             let origin: [u32; 3] =
@@ -31,6 +32,30 @@ impl Grid {
             self.cluster_arrived = 0;
             self.cluster_live = (self.ctas.len() * self.ctas[0].lanes.len()) as u32;
         }
+    }
+
+    pub(super) fn cancel_next_cluster(
+        &mut self,
+        result_address: u32,
+        barrier_address: u32,
+    ) -> std::io::Result<()> {
+        // The released scan requests a one-dimensional, single-CTA cluster.
+        // Do not claim cancellation semantics for larger cluster shapes yet.
+        if self.ctas.len() != 1 || self.grid_dimensions[1..] != [1, 1] {
+            return Err(invalid("Unsupported cluster launch control grid"));
+        }
+        let next = (self.next_unlaunched < self.blocks).then_some(self.next_unlaunched);
+        let response = [next.unwrap_or(0), 0, u32::from(next.is_some()), 0];
+        self.ctas[self.rank].complete_cluster_launch_control(
+            result_address,
+            barrier_address,
+            response,
+            self.rank as u32,
+        )?;
+        if next.is_some() {
+            self.next_unlaunched += 1;
+        }
+        Ok(())
     }
 
     pub(super) fn next_dispatch(&mut self) -> io::Result<Dispatch> {
@@ -142,4 +167,56 @@ pub(super) fn local_shared_range(
         return Err(invalid("Local shared access names a different cluster CTA"));
     }
     shared_range(address & SHARED_OFFSET_MASK, width)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn initial_barrier() -> [u8; 8] {
+        let initial = (1u64 << 20) - 1;
+        ((initial << 43) | (initial << 1)).to_le_bytes()
+    }
+
+    #[test]
+    fn released_cluster_cancel_claims_each_future_block_once() {
+        assert!(matches!(
+            Instruction::decode(0x0000_0000_0400_73ca, 0x000f_ec00_0800_0000)
+                .unwrap()
+                .instruction,
+            Instruction::CancelClusterLaunchControl {
+                result: 4,
+                barrier: 5
+            }
+        ));
+        assert!(Instruction::decode(0x0000_0000_0400_73ca, 0x000f_ec00_0000_0000).is_err());
+
+        let mut grid =
+            Grid::new(0, Default::default(), [3, 1, 1], [1, 1, 1], 128, [1, 1, 1]).unwrap();
+        for (result, barrier, expected) in [
+            (0x10, 0x40, [1, 0, 1, 0]),
+            (0x20, 0x48, [2, 0, 1, 0]),
+            (0x30, 0x50, [0, 0, 0, 0]),
+        ] {
+            grid.ctas[0].shared[barrier..barrier + 8].copy_from_slice(&initial_barrier());
+            grid.cancel_next_cluster(result as u32, barrier as u32)
+                .unwrap();
+            let actual: Vec<u32> = grid.ctas[0].shared[result..result + 16]
+                .chunks_exact(4)
+                .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+                .collect();
+            assert_eq!(actual, expected);
+        }
+        grid.finish_cluster();
+        assert_eq!(grid.block, grid.blocks);
+    }
+
+    #[test]
+    fn invalid_cluster_cancel_result_does_not_claim_work() {
+        let mut grid =
+            Grid::new(0, Default::default(), [2, 1, 1], [1, 1, 1], 128, [1, 1, 1]).unwrap();
+        grid.ctas[0].shared[0x40..0x48].copy_from_slice(&initial_barrier());
+        assert!(grid.cancel_next_cluster(120, 0x40).is_err());
+        assert_eq!(grid.next_unlaunched, 1);
+    }
 }
