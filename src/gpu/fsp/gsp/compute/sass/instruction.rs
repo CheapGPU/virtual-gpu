@@ -753,9 +753,11 @@ pub(super) enum OperandSource {
 #[derive(Clone, Copy)]
 pub(super) enum FloatComparison {
     Greater,
+    GreaterOrEqual,
     GreaterOrEqualUnordered,
     GreaterUnordered,
     NotEqualUnordered,
+    Nan,
 }
 
 impl Instruction {
@@ -2846,7 +2848,10 @@ impl Instruction {
                     && src & 1 == 0
                     && (operand == u32::from(ZERO_REGISTER)
                         || operand < 255 && operand & 1 == 0)
-                    && matches!(mode & !0x000e_0000, 0x03f0_4000 | 0x03f0_c000 | 0x03f0_d000) =>
+                    && matches!(
+                        mode & !0x000e_0000,
+                        0x03f0_4000 | 0x03f0_6000 | 0x03f0_8000 | 0x03f0_c000 | 0x03f0_d000
+                    ) =>
             {
                 Self::DoubleCompareRegister {
                     left: src,
@@ -2854,6 +2859,8 @@ impl Instruction {
                     target: ((mode >> 17) & 7) as usize,
                     comparison: match mode & 0xf000 {
                         0x4000 => FloatComparison::Greater,
+                        0x6000 => FloatComparison::GreaterOrEqual,
+                        0x8000 => FloatComparison::Nan,
                         0xc000 => FloatComparison::GreaterUnordered,
                         _ => FloatComparison::NotEqualUnordered,
                     },

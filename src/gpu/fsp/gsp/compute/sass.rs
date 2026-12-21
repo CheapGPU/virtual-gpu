@@ -2862,9 +2862,11 @@ impl Lane {
                 let unordered = left.is_nan() || right.is_nan();
                 predicates[target] = match comparison {
                     FloatComparison::Greater => left > right,
+                    FloatComparison::GreaterOrEqual => left >= right,
                     FloatComparison::GreaterOrEqualUnordered => unordered || left >= right,
                     FloatComparison::GreaterUnordered => unordered || left > right,
                     FloatComparison::NotEqualUnordered => left != right,
+                    FloatComparison::Nan => unordered,
                 };
             }
             Instruction::DoubleCompareImmediate {
@@ -2881,9 +2883,11 @@ impl Lane {
                 let unordered = left.is_nan() || right.is_nan();
                 let compared = match comparison {
                     FloatComparison::Greater => left > right,
+                    FloatComparison::GreaterOrEqual => left >= right,
                     FloatComparison::GreaterOrEqualUnordered => unordered || left >= right,
                     FloatComparison::GreaterUnordered => unordered || left > right,
                     FloatComparison::NotEqualUnordered => left != right,
+                    FloatComparison::Nan => unordered,
                 };
                 predicates[target] =
                     compared && (input_predicate == 7 || predicates[input_predicate]);
@@ -2910,11 +2914,13 @@ impl Lane {
                 let right = f64::from_bits(pair(registers, right)?);
                 predicates[target] = match comparison {
                     FloatComparison::Greater => left > right,
+                    FloatComparison::GreaterOrEqual => left >= right,
                     FloatComparison::GreaterUnordered => {
                         left.is_nan() || right.is_nan() || left > right
                     }
                     FloatComparison::NotEqualUnordered => left != right,
-                    _ => unreachable!(),
+                    FloatComparison::Nan => left.is_nan() || right.is_nan(),
+                    FloatComparison::GreaterOrEqualUnordered => unreachable!(),
                 };
             }
             Instruction::DoubleAddImmediate(dst, left, right, negate_left) => {
@@ -5215,6 +5221,35 @@ mod tests {
             lane.execute_for_test(&greater_register, &memory, &mut StagedWrites::default())
                 .unwrap();
             assert_eq!(lane.predicates[0], expected);
+        }
+
+        let is_nan = Instruction::decode(0x0000_000e_0e00_722a, 0x000e_a400_03f0_8000).unwrap();
+        for (value, expected) in [(f64::NAN, true), (1.0, false), (f64::INFINITY, false)] {
+            let mut lane = Lane::default();
+            set_pair(&mut lane.registers, 14, value.to_bits()).unwrap();
+            lane.execute_for_test(&is_nan, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.predicates[0], expected);
+        }
+
+        let greater_or_equal =
+            Instruction::decode(0x0000_005e_6400_722a, 0x008e_e400_03f0_6000).unwrap();
+        let greater_or_equal_p2 =
+            Instruction::decode(0x0000_005e_6400_722a, 0x0010_7400_03f4_6000).unwrap();
+        for (left, right, expected) in [
+            (2.0f64, 1.0f64, true),
+            (1.0, 1.0, true),
+            (-1.0, 1.0, false),
+            (f64::NAN, 1.0, false),
+        ] {
+            for (instruction, target) in [(greater_or_equal, 0), (greater_or_equal_p2, 2)] {
+                let mut lane = Lane::default();
+                set_pair(&mut lane.registers, 100, left.to_bits()).unwrap();
+                set_pair(&mut lane.registers, 94, right.to_bits()).unwrap();
+                lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+                    .unwrap();
+                assert_eq!(lane.predicates[target], expected);
+            }
         }
 
         let absolute = Instruction::decode(0x0000_0000_ff04_7229, 0x000e_2200_0000_0502).unwrap();
