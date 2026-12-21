@@ -37,6 +37,21 @@ fn with_memory(test: impl FnOnce(&Memory<'_>)) {
 }
 
 #[test]
+fn cccl_fabric_widens_both_halves_of_a_packed_half_pair() {
+    with_memory(|memory| {
+        let low = Instruction::decode(0x2000_001a_ff00_7230, 0x002f_ca00_0000_4100).unwrap();
+        let high = Instruction::decode(0x3000_001a_ff1a_7230, 0x000f_ca00_0000_4100).unwrap();
+        let mut lane = Lane::default();
+        lane.registers[26] = 0x4000_3c00; // 2.0 in H1, 1.0 in H0.
+        let mut writes = StagedWrites::default();
+        lane.execute_for_test(&low, memory, &mut writes).unwrap();
+        lane.execute_for_test(&high, memory, &mut writes).unwrap();
+        assert_eq!(lane.registers[0], 1.0f32.to_bits());
+        assert_eq!(lane.registers[26], 2.0f32.to_bits());
+    });
+}
+
+#[test]
 fn blackwell_fsetp_gt_compares_absolute_input_in_order() {
     with_memory(|memory| {
         let mut writes = StagedWrites::default();
@@ -189,7 +204,7 @@ fn packed_half_comparisons_distinguish_ordered_and_unordered_conditions() {
 }
 
 #[test]
-fn blackwell_i2fp_rounds_unsigned_registers_toward_zero() {
+fn blackwell_i2fp_uses_encoded_rounding_for_unsigned_registers() {
     with_memory(|memory| {
         let mut writes = StagedWrites::default();
         // The first two words come from the unchanged CCCL 4D and 5D kernels.
@@ -214,6 +229,22 @@ fn blackwell_i2fp_rounds_unsigned_registers_toward_zero() {
                 assert_eq!(lane.registers[dst], expected, "R{dst}, R{src}: {input:08x}");
             }
         }
+        let nearest = Instruction::decode(0x0000_0002_0003_7245, 0x000f_c800_0020_1000).unwrap();
+        for (input, expected) in [
+            (0x0100_0003, 0x4b80_0002), // Tie rounds to the even FP32 value.
+            (u32::MAX, 0x4f80_0000),    // Nearest rounds up to 2^32.
+        ] {
+            let mut lane = Lane::default();
+            lane.registers[2] = input;
+            lane.execute_for_test(&nearest, memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.registers[3], expected);
+        }
+        let alias = Instruction::decode(0x0000_0002_0002_7245, 0x000f_c800_0020_1000).unwrap();
+        let mut lane = Lane::default();
+        lane.registers[2] = 0x0100_0003;
+        lane.execute_for_test(&alias, memory, &mut writes).unwrap();
+        assert_eq!(lane.registers[2], 0x4b80_0002);
     });
 }
 

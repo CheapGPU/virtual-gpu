@@ -562,14 +562,18 @@ pub(super) enum Instruction {
     },
     FloatDivideRangeCheck(u8, u8, usize),
     PackFloatToHalf(u8, u8, u8),
-    HalfToFloat(u8, u8),
+    HalfToFloat {
+        dst: u8,
+        src: u8,
+        high: bool,
+    },
     IntToFloat {
         dst: u8,
         src: u8,
         format: IntToFloatFormat,
         uniform: bool,
     },
-    UnsignedToFloatTowardZero(u8, u8),
+    UnsignedToFloat(u8, u8, Round),
     UniformUnsignedToFloatUpward(u8, u8),
     FloatToUnsigned(u8, u8),
     Reciprocal(u8, u8, bool),
@@ -721,6 +725,7 @@ impl Instruction {
             }
             0x77ac if (src < 64 || src == ZERO_REGISTER) && operand & 0xf800_001f == 0 => {
                 let width = match mode {
+                    0x0800_0400 => 2,
                     0x0800_0800 => 4,
                     0x0800_0a00 => 8,
                     0x0800_0c00 => 16,
@@ -1166,12 +1171,12 @@ impl Instruction {
             }
             0x7981 | 0x7980 if (operand as u8) < 64 => {
                 let width = match (opcode, mode) {
-                    (0x7980, 0x0c10_1100) | (0x7981, 0x0c1e_1300 | 0x0c1e_1100) => 1,
+                    (0x7980, 0x0c10_1100) | (0x7981, 0x0c1e_1300 | 0x0c1e_1100 | 0x0c1e_9100) => 1,
                     (0x7980, 0x0c10_1500) => 2,
                     (0x7981, 0x0c1f_5500) => 2,
                     (0x7981, 0x0c1e_1900 | 0x0c1e_9900 | 0x0c1e_f900 | 0x0c1f_5900)
                     | (0x7980, 0x0c10_1900 | 0x0c10_b900 | 0x0c11_5900) => 4,
-                    (0x7981, 0x0c1e_1b00 | 0x0c1f_5100 | 0x0c1f_5b00)
+                    (0x7981, 0x0c1e_1b00 | 0x0c1e_fb00 | 0x0c1f_5100 | 0x0c1f_5b00)
                     | (0x7980, 0x0c10_1b00 | 0x0c11_5b00) => 8,
                     (0x7981, 0x0c1e_1d00 | 0x0c1f_5d00)
                     | (0x7980, 0x0c10_1d00 | 0x0c10_bd00 | 0x0c10_fd00 | 0x0c11_5d00) => 16,
@@ -2453,9 +2458,17 @@ impl Instruction {
             0x723e if mode == 0xff && operand < 256 => {
                 Self::PackFloatToHalf(dst, src, operand as u8)
             }
-            // HADD2.F32 with -RZ and the low half broadcast is an exact widening.
-            0x7230 if src == ZERO_REGISTER && mode == 0x4100 && operand & !0xff == 0x2000_0000 => {
-                Self::HalfToFloat(dst, operand as u8)
+            // HADD2.F32 with -RZ and either half broadcast is an exact widening.
+            0x7230
+                if src == ZERO_REGISTER
+                    && mode == 0x4100
+                    && operand & !0x1000_00ff == 0x2000_0000 =>
+            {
+                Self::HalfToFloat {
+                    dst,
+                    src: operand as u8,
+                    high: operand & 0x1000_0000 != 0,
+                }
             }
             0x7306 | 0x7d06
                 if src == 0
@@ -2502,8 +2515,16 @@ impl Instruction {
                 };
                 Self::ReciprocalSquareRoot(dst, value)
             }
-            0x7245 if mode == 0x0020_d000 && src == 0 && operand < 256 => {
-                Self::UnsignedToFloatTowardZero(dst, operand as u8)
+            0x7245 if matches!(mode, 0x0020_1000 | 0x0020_d000) && src == 0 && operand < 256 => {
+                Self::UnsignedToFloat(
+                    dst,
+                    operand as u8,
+                    if mode == 0x0020_d000 {
+                        Round::TowardZero
+                    } else {
+                        Round::NearestTiesToEven
+                    },
+                )
             }
             0x725a if mode == 0x0820_9000 && dst < 64 && src == 0 && operand < 64 => {
                 Self::UniformUnsignedToFloatUpward(dst, operand as u8)

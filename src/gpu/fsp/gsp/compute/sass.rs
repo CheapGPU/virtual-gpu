@@ -1654,6 +1654,13 @@ impl Lane {
                 let offset =
                     uniform[usize::from(index) & UNIFORM_ZERO_REGISTER].wrapping_add_signed(offset);
                 let start = usize::from(dst);
+                if width == 2 {
+                    let register = uniform
+                        .get_mut(start)
+                        .ok_or_else(|| invalid("Invalid uniform destination register"))?;
+                    *register = constant_value(inputs.constants, bank, offset, width)? as u32;
+                    return Ok(());
+                }
                 let words = width / 4;
                 if start % words != 0 || start + words > uniform.len() {
                     return Err(invalid("Invalid uniform destination register"));
@@ -2744,8 +2751,10 @@ impl Lane {
                 registers[usize::from(dst)] =
                     ((high.to_bits() as u32) << 16) | low.to_bits() as u32;
             }
-            Instruction::HalfToFloat(dst, src) => {
-                let half = Half::from_bits(u128::from(registers[usize::from(src)] as u16));
+            Instruction::HalfToFloat { dst, src, high } => {
+                let word = registers[usize::from(src)];
+                let bits = if high { word >> 16 } else { word & 0xffff };
+                let half = Half::from_bits(u128::from(bits));
                 let single: Single = half.convert(&mut false).value;
                 registers[usize::from(dst)] = single.to_bits() as u32;
             }
@@ -2777,10 +2786,9 @@ impl Lane {
                     rounded.to_bits()
                 };
             }
-            Instruction::UnsignedToFloatTowardZero(dst, src) => {
+            Instruction::UnsignedToFloat(dst, src, rounding) => {
                 let word = registers[usize::from(src)];
-                // I2FP.F32.U32.RZ discards low bits that do not fit in FP32.
-                let value = Single::from_u128_r(u128::from(word), Round::TowardZero).value;
+                let value = Single::from_u128_r(u128::from(word), rounding).value;
                 registers[usize::from(dst)] = value.to_bits() as u32;
             }
             Instruction::UniformUnsignedToFloatUpward(dst, src) => {
@@ -3876,6 +3884,7 @@ mod tests {
             (0x013f_ff00_0608_7b82, 0x0000_0800),       // LDC R8, c[4][R6-0x4]
             (0x0000_0000_ff0a_7b82, 0x0000_0400),       // LDC.U16 R10, c[0][0x0]
             (0x0000_e300_ff00_7b82, 0x0000_0000),       // LDC.U8 R0, c[0][0x38c]
+            (0x0000_7040_ff0c_77ac, 0x0800_0400),       // LDCU.U16 UR12, c[0][0x382]
             (0x0000_0000_0000_794d, 0x0380_0000),       // EXIT
         ]
         .into_iter()
@@ -3887,6 +3896,7 @@ mod tests {
         }
         let mut constants = ConstantBanks::default();
         constants[0] = vec![0xff; 0x400];
+        constants[0][0x382..0x384].copy_from_slice(&0x1234u16.to_le_bytes());
         constants[4] = [0u32, 0, 0, 0, 11, 22, 33, 44]
             .into_iter()
             .flat_map(u32::to_le_bytes)
@@ -3910,6 +3920,8 @@ mod tests {
         assert_eq!(disabled.registers[10], 0xffff);
         assert_eq!(enabled.registers[0], 0xff);
         assert_eq!(disabled.registers[0], 0xff);
+        assert_eq!(enabled.uniform[12], 0x1234);
+        assert_eq!(disabled.uniform[12], 0x1234);
 
         let mut short_constants = constants.clone();
         short_constants[0].truncate(0x38c);
@@ -3962,6 +3974,25 @@ mod tests {
             constant_grid.ctas[0].lanes[0].registers[29..31],
             [2, u32::MAX]
         );
+
+        // CCCL mdspan uses the U8 constant-cache policy with a descriptor.
+        let mut byte_grid = pending_load(&[0x3004], 1);
+        let byte_lane = &mut byte_grid.ctas[0].lanes[0];
+        set_pair(&mut byte_lane.registers, 12, 0x3004).unwrap();
+        byte_lane.registers[21] = u32::MAX;
+        byte_grid.dispatch.as_mut().unwrap().1 =
+            Instruction::decode(0x0000_0004_0c15_7981, 0x0000_a200_0c1e_9100).unwrap();
+        assert!(!byte_grid.step(&memory, &mut 1).unwrap());
+        assert_eq!(byte_grid.ctas[0].lanes[0].registers[21], 2);
+
+        // CCCL PSTL fills use a predicated 64-bit strong GPU descriptor load.
+        let mut wide_grid = pending_load(&[0x3000], 8);
+        let wide_lane = &mut wide_grid.ctas[0].lanes[0];
+        set_pair(&mut wide_lane.registers, 2, 0x3000).unwrap();
+        wide_grid.dispatch.as_mut().unwrap().1 =
+            Instruction::decode(0x0000_000c_0202_9981, 0x004e_a200_0c1e_fb00).unwrap();
+        assert!(!wide_grid.step(&memory, &mut 1).unwrap());
+        assert_eq!(&wide_grid.ctas[0].lanes[0].registers[2..4], &[1, 2]);
 
         let mut grid = pending_load(&[0x3000, u64::MAX, 0x3004, 0x20_0000, 0x20_0004], 4);
         grid.ctas[0].lanes[1].predicates[0] = false;
