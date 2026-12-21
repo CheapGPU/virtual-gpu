@@ -50,11 +50,11 @@ run_suite() {
     lit_status=0
     verification_status=0
     report=$(mktemp -d)
-    # Four released CCCL CTest cases took 127-220 seconds on a physical
-    # RTX 5090 (#399). A 120-second bound rejects those known physical passes;
-    # retain a finite bound for workloads that hang after a launch failure.
+    # Released nvmath transpose spent 238 seconds on two valid R580 virtual
+    # grids before reaching later cases. Give that official CTest a finite
+    # bound that covers its remaining work and still catches stalled launches.
     ctest --test-dir "$build" --no-tests=error \
-        --tests-from-file "$root/ctest-tests.txt" --timeout 300 -j 1 \
+        --tests-from-file "$root/ctest-tests.txt" --timeout 1800 -j 1 \
         --output-on-failure --output-junit "$report/ctest.xml" || ctest_status=$?
     # The physical libcu++ replay did not need the longer CTest bound.
     lit --verbose -Dtest_executable_mode=replay --filter "$(cat "$root/lit-filter")" \
