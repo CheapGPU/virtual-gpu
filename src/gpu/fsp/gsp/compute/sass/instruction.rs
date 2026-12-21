@@ -135,6 +135,7 @@ pub(super) enum Instruction {
         third: Option<u8>,
         negate_left: bool,
         negate_right: bool,
+        negate_third: bool,
         carry_in: Option<usize>,
         carry_out: usize,
     },
@@ -1162,6 +1163,7 @@ impl Instruction {
                     third: None,
                     negate_left: mode & 0x100 != 0,
                     negate_right: operand & 0x8000_0000 != 0,
+                    negate_third: false,
                     carry_in: None,
                     carry_out: ((mode >> 17) & 7) as usize,
                 }
@@ -1174,18 +1176,20 @@ impl Instruction {
                     third: None,
                     negate_left: false,
                     negate_right: operand & 0x8000_0000 != 0,
+                    negate_third: false,
                     carry_in: Some(((mode >> 23) & 7) as usize),
                     carry_out: TRUE_PREDICATE,
                 }
             }
             // CCCL mdspan uses both PT carry destinations and a lane third source.
-            0x7c10 if mode & !0xff == 0x0fff_e000 && operand < 64 => Self::AddUniform {
+            0x7c10 if mode & !0x8ff == 0x0fff_e000 && operand < 64 => Self::AddUniform {
                 dst,
                 left: src,
                 right: operand as u8,
                 third: Some(mode as u8),
                 negate_left: false,
                 negate_right: false,
+                negate_third: mode & 0x800 != 0,
                 carry_in: None,
                 carry_out: TRUE_PREDICATE,
             },
@@ -1197,6 +1201,7 @@ impl Instruction {
                     third: None,
                     negate_left: mode & 0x100 != 0,
                     negate_right: operand & 0x8000_0000 != 0,
+                    negate_third: false,
                     carry_in: None,
                     carry_out: TRUE_PREDICATE,
                 }
@@ -1820,6 +1825,7 @@ impl Instruction {
                 third: None,
                 negate_left: false,
                 negate_right: operand & 0x8000_0000 != 0,
+                negate_third: false,
                 carry_in: None,
                 carry_out: TRUE_PREDICATE,
             },
