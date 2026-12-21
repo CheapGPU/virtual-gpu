@@ -112,6 +112,8 @@ pub(super) enum Instruction {
         immediate: u32,
         addend: u8,
         signed: bool,
+        carry_in: bool,
+        carry_out: bool,
     },
     Add3 {
         dst: u8,
@@ -239,6 +241,7 @@ pub(super) enum Instruction {
     UniformXor(u8, u8, u8),
     UniformOr(u8, u8, u8),
     ReduceWarpAnd(u8, u8),
+    ReduceWarpMin(u8, u8),
     ReduceWarpSum(u8, u8),
     UniformSelect {
         dst: u8,
@@ -303,6 +306,8 @@ pub(super) enum Instruction {
         id: usize,
         count: Option<u8>,
     },
+    BlockBarrierRedOr(usize),
+    BarrierResultPredicate,
     ClusterArrive,
     ClusterWait,
     MemoryFence,
@@ -548,6 +553,7 @@ pub(super) enum Instruction {
         right: u64,
         comparison: FloatComparison,
     },
+    DoubleNotEqualUniform(u8, u8),
     DoubleAddImmediate(u8, u8, u64),
     FloatExtremumImmediate {
         dst: u8,
@@ -562,6 +568,7 @@ pub(super) enum Instruction {
         bfloat: bool,
         greater_or_equal_unordered: bool,
     },
+    BfloatNotEqualUniform(u8, u8),
     FloatDivideRangeCheck(u8, u8, usize),
     PackFloatToHalf(u8, u8, u8),
     PackBfloatFromFloatImmediate(u8, u8, u32),
@@ -891,6 +898,26 @@ impl Instruction {
                 immediate: operand,
                 addend: mode as u8,
                 signed: mode & 0x200 != 0,
+                carry_in: false,
+                carry_out: false,
+            },
+            0x7825 if mode & !0xff == 0x0780_0000 => Self::MultiplyAddWide {
+                dst,
+                multiplicand: src,
+                immediate: operand,
+                addend: mode as u8,
+                signed: false,
+                carry_in: false,
+                carry_out: true,
+            },
+            0x7825 if mode & !0xff == 0x000e_0400 => Self::MultiplyAddWide {
+                dst,
+                multiplicand: src,
+                immediate: operand,
+                addend: mode as u8,
+                signed: false,
+                carry_in: true,
+                carry_out: false,
             },
             // IADD and IADD.X have two operands and one carry destination.
             0x7235 | 0x7835
@@ -1513,6 +1540,7 @@ impl Instruction {
                 Self::UniformOr(dst, src, operand as u8)
             }
             0x73c4 if dst < 64 && operand == 0 && mode == 0 => Self::ReduceWarpAnd(dst, src),
+            0x73c4 if dst < 64 && operand == 0 && mode == 0x10000 => Self::ReduceWarpMin(dst, src),
             0x73c4 if dst < 64 && operand == 0 && mode == 0xc200 => Self::ReduceWarpSum(dst, src),
             0x7892
                 if dst < 64
@@ -1714,6 +1742,12 @@ impl Instruction {
                     id: (operand >> 22) as usize,
                     count: None,
                 }
+            }
+            0x7b1d if mode == 0x14800 && dst == 0 && src == 0 && operand & !0x03c0_0000 == 0 => {
+                Self::BlockBarrierRedOr((operand >> 22) as usize)
+            }
+            0x731c if mode == 0x4000 && dst == ZERO_REGISTER && src == 0 && operand == 0 => {
+                Self::BarrierResultPredicate
             }
             0x791d if mode == 0x10000 && dst == 0 && src == 0 && operand & !0x03c0_00ff == 0 => {
                 Self::BlockBarrier {
@@ -2439,6 +2473,11 @@ impl Instruction {
                     greater_or_equal_unordered: mode & 0x8000 != 0,
                 }
             }
+            // Both BF16 operands broadcast their low half; the second SASS
+            // predicate destination is PT and the input predicate is PT.
+            0x7e34 if dst == 0 && operand & !0x3f == 0x2000_0000 && mode == 0x0bf0_d802 => {
+                Self::BfloatNotEqualUniform(src, operand as u8)
+            }
             0x742a
                 if dst == 0
                     && matches!(mode & !0x000e_0000, 0x03f0_4000 | 0x03f0_d000 | 0x03f0_e000) =>
@@ -2455,6 +2494,9 @@ impl Instruction {
                 }
             }
             0x7429 if mode == 0 => Self::DoubleAddImmediate(dst, src, u64::from(operand) << 32),
+            0x7e2a if dst == 0 && operand < 64 && mode == 0x0bf0_d000 => {
+                Self::DoubleNotEqualUniform(src, operand as u8)
+            }
             0x7809 if mode & !0x0780_0000 == 0x0002_0000 => Self::FloatExtremumImmediate {
                 dst,
                 src,
@@ -2663,11 +2705,15 @@ impl Instruction {
                 offset: (operand as i32) >> 8,
                 width: local_or_shared_width(mode & !0x0800_0000)?,
             },
-            0x7988 | 0x7388 if dst == 0 && mode & 0x0800_0000 != 0 && (mode as u8) < 64 => {
+            0x7988 | 0x7388
+                if dst == 0
+                    && mode & 0x0800_0000 != 0
+                    && ((mode as u8) < 64 || mode as u8 == 255) =>
+            {
                 Self::StoreShared {
                     src: operand as u8,
                     address: src,
-                    uniform: mode as u8,
+                    uniform: if mode as u8 == 255 { 63 } else { mode as u8 },
                     offset: (operand as i32) >> 8,
                     width: local_or_shared_width(mode & !0x0800_00ff)?,
                 }
@@ -2682,6 +2728,9 @@ impl Instruction {
             0x794d if low >> 16 == 0 && mode & !0x0780_0000 == 0 => {
                 Self::Exit(((mode >> 23) & 15) as u8)
             }
+            // SYNCS.CCTL.IVALL invalidates the hardware cache. This
+            // interpreter has no read cache to invalidate.
+            0x79b1 if low >> 16 == 0 && mode == 0 => Self::Nop,
             _ => {
                 log::debug!(
                     "Unsupported SASS instruction opcode={opcode:#06x}, encoding={low:#018x}/{high:#018x}"

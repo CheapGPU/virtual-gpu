@@ -18,6 +18,24 @@ fn cccl_fabric_reads_the_configured_shared_memory_size() {
 }
 
 #[test]
+fn cccl_cub_stores_eight_bytes_with_uniform_zero_base() {
+    let code = [
+        (0x0000_0002_0500_7988, 0x0023_e400_0800_0aff), // STS.64 [R5+URZ], R2.
+        (0x0000_0000_0508_7984, 0x0000_0000_0000_0a00), // LDS.64 R8, [R5].
+        control_flow::EXIT,
+    ];
+    let grid = control_flow::execute(&code, 1, |grid| {
+        grid.ctas[0].shared.resize(32, 0);
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.registers[2] = 0x1122_3344;
+        lane.registers[3] = 0x5566_7788;
+        lane.registers[5] = 8;
+    });
+    assert_eq!(grid.ctas[0].lanes[0].registers[8], 0x1122_3344);
+    assert_eq!(grid.ctas[0].lanes[0].registers[9], 0x5566_7788);
+}
+
+#[test]
 fn generic_memory_instructions_alias_cta_shared_memory() {
     let code = [
         (0x0000_0000_02ff_73aa, 0x0500),      // QSPC.E.S P0, RZ, [R2]

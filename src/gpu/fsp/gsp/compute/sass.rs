@@ -299,11 +299,12 @@ impl Grid {
                         decoded.instruction = Instruction::MoveUniformImmediate(dst, value);
                     }
                     let reduction = match decoded.instruction {
-                        Instruction::ReduceWarpAnd(dst, src) => Some((dst, src, false)),
-                        Instruction::ReduceWarpSum(dst, src) => Some((dst, src, true)),
+                        Instruction::ReduceWarpAnd(dst, src) => Some((dst, src, 0)),
+                        Instruction::ReduceWarpMin(dst, src) => Some((dst, src, 1)),
+                        Instruction::ReduceWarpSum(dst, src) => Some((dst, src, 2)),
                         _ => None,
                     };
-                    if let Some((dst, src, sum)) = reduction {
+                    if let Some((dst, src, operation)) = reduction {
                         let cta = &self.ctas[self.rank];
                         let mut participants = cta.predicated_lanes(
                             dispatch,
@@ -311,15 +312,15 @@ impl Grid {
                             decoded.inverted,
                             decoded.uniform_predicate,
                         );
-                        let mut value = if sum { 0u32 } else { u32::MAX };
+                        let mut value = if operation == 2 { 0u32 } else { u32::MAX };
                         while participants != 0 {
                             let lane = participants.trailing_zeros() as usize;
                             let operand = cta.lanes[dispatch.warp * WARP_THREADS + lane].registers
                                 [usize::from(src)];
-                            value = if sum {
-                                value.wrapping_add(operand)
-                            } else {
-                                value & operand
+                            value = match operation {
+                                0 => value & operand,
+                                1 => value.min(operand),
+                                _ => value.wrapping_add(operand),
                             };
                             participants &= participants - 1;
                         }
@@ -459,6 +460,7 @@ impl Grid {
                     | Instruction::Yield
                     | Instruction::Exit(_)
                     | Instruction::BlockBarrier { .. }
+                    | Instruction::BlockBarrierRedOr(..)
                     | Instruction::ClusterArrive
                     | Instruction::ClusterWait
                     | Instruction::MemoryFence
@@ -619,6 +621,10 @@ impl Grid {
                     Instruction::BlockBarrier { id, count } => {
                         let count = count.map(|register| lane.registers[usize::from(register)]);
                         self.ctas[self.rank].synchronize_block(dispatch.warp, bit, id, count)?;
+                    }
+                    Instruction::BlockBarrierRedOr(id) => {
+                        let value = lane.predicates[0];
+                        self.ctas[self.rank].reduce_block_or(dispatch.warp, bit, id, value)?;
                     }
                     Instruction::Reconverge(id) => {
                         self.ctas[self.rank].synchronize_warp(
@@ -1302,6 +1308,7 @@ struct Lane {
     uniform: [u32; 64],
     predicates: [bool; 8],
     uniform_predicates: [bool; 8],
+    barrier_result: Option<bool>,
 }
 
 impl Default for Lane {
@@ -1319,6 +1326,7 @@ impl Default for Lane {
             uniform: [0; 64],
             predicates: [false, false, false, false, false, false, false, true],
             uniform_predicates: [false, false, false, false, false, false, false, true],
+            barrier_result: None,
         }
     }
 }
@@ -1755,6 +1763,8 @@ impl Lane {
                 immediate,
                 addend,
                 signed,
+                carry_in,
+                carry_out,
             } => {
                 let left = registers[usize::from(multiplicand)];
                 let product = if signed {
@@ -1762,8 +1772,13 @@ impl Lane {
                 } else {
                     u64::from(left) * u64::from(immediate)
                 };
-                let value = product.wrapping_add(pair(registers, addend)?);
+                let (value, carry) = product.overflowing_add(pair(registers, addend)?);
+                let (value, extra_carry) =
+                    value.overflowing_add(u64::from(carry_in && predicates[0]));
                 set_pair(registers, dst, value)?;
+                if carry_out {
+                    predicates[0] = carry || extra_carry;
+                }
             }
             Instruction::Add3 {
                 dst,
@@ -2696,6 +2711,10 @@ impl Lane {
                     FloatComparison::NotEqualUnordered => left != right,
                 };
             }
+            Instruction::DoubleNotEqualUniform(left, right) => {
+                predicates[0] =
+                    f64::from_bits(pair(registers, left)?) != f64::from_bits(pair(uniform, right)?);
+            }
             Instruction::DoubleAddImmediate(dst, left, right) => {
                 let left = Double::from_bits(u128::from(pair(registers, left)?));
                 let right = Double::from_bits(u128::from(right));
@@ -2741,6 +2760,11 @@ impl Lane {
                 } else {
                     left > right
                 };
+            }
+            Instruction::BfloatNotEqualUniform(left, right) => {
+                let left = f32::from_bits((registers[usize::from(left)] & 0xffff) << 16);
+                let right = f32::from_bits((uniform[usize::from(right)] & 0xffff) << 16);
+                predicates[0] = left != right;
             }
             Instruction::FloatDivideRangeCheck(left, right, target) => {
                 let numerator = f32::from_bits(registers[usize::from(left)]);
@@ -2989,12 +3013,19 @@ impl Lane {
                     self.pc = branch_target(self.pc, delta)?;
                 }
             }
+            Instruction::BarrierResultPredicate => {
+                predicates[0] = self
+                    .barrier_result
+                    .take()
+                    .ok_or_else(|| invalid("barrier reduction result is not ready"))?;
+            }
             Instruction::BeginReconvergence { .. } | Instruction::Nop => {}
             Instruction::Tensor(_)
             | Instruction::BranchWarpAny(_)
             | Instruction::Yield
             | Instruction::Exit(_)
             | Instruction::BlockBarrier { .. }
+            | Instruction::BlockBarrierRedOr(..)
             | Instruction::ClusterArrive
             | Instruction::ClusterWait
             | Instruction::MemoryFence
@@ -3009,6 +3040,7 @@ impl Lane {
             | Instruction::BranchIfDivergent { .. }
             | Instruction::MoveToUniform(..)
             | Instruction::ReduceWarpAnd(..)
+            | Instruction::ReduceWarpMin(..)
             | Instruction::ReduceWarpSum(..)
             | Instruction::SaveReconvergence { .. }
             | Instruction::RestoreReconvergence { .. }

@@ -88,6 +88,44 @@ fn cccl_cub_adds_uniform_and_lane_floats() {
 }
 
 #[test]
+fn cccl_pstl_compares_broadcast_bfloat_halves_unordered() {
+    with_memory(|memory| {
+        let compare = Instruction::decode(0x2000_0008_0400_7e34, 0x001f_da00_0bf0_d802).unwrap();
+        for (left, right, expected) in [
+            (0x1234_3f80, 0x5678_3f80, false),
+            (0x1234_3fc0, 0x5678_3f80, true),
+            (0x1234_7fc0, 0x5678_7fc0, true),
+        ] {
+            let mut lane = Lane::default();
+            lane.registers[4] = left;
+            lane.uniform[8] = right;
+            lane.execute_for_test(&compare, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.predicates[0], expected);
+        }
+    });
+}
+
+#[test]
+fn cccl_pstl_compares_double_with_uniform_pair_unordered() {
+    with_memory(|memory| {
+        let compare = Instruction::decode(0x0000_0008_0200_7e2a, 0x001e_2400_0bf0_d000).unwrap();
+        for (left, right, expected) in [
+            (1.0f64.to_bits(), 1.0f64.to_bits(), false),
+            (2.0f64.to_bits(), 1.0f64.to_bits(), true),
+            (f64::NAN.to_bits(), f64::NAN.to_bits(), true),
+        ] {
+            let mut lane = Lane::default();
+            set_pair(&mut lane.registers, 2, left).unwrap();
+            set_pair(&mut lane.uniform, 8, right).unwrap();
+            lane.execute_for_test(&compare, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.predicates[0], expected);
+        }
+    });
+}
+
+#[test]
 fn blackwell_fsetp_gt_compares_absolute_input_in_order() {
     with_memory(|memory| {
         let mut writes = StagedWrites::default();
