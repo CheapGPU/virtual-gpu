@@ -2005,13 +2005,17 @@ impl Lane {
                 right,
                 addend,
                 carry_out,
+                carry_in,
             } => {
                 let value = u64::from(registers[usize::from(left)])
                     * u64::from(uniform[usize::from(right)]);
                 let (value, carry) = value.overflowing_add(pair(registers, addend)?);
+                let (value, extra_carry) = value.overflowing_add(u64::from(
+                    carry_in.is_some_and(|encoded| predicate_value(predicates, encoded)),
+                ));
                 set_pair(registers, dst, value)?;
                 if let Some(target) = carry_out {
-                    predicates[target] = carry;
+                    predicates[target] = carry || extra_carry;
                 }
             }
             Instruction::UniformNegate { dst, src, extended } => {
@@ -4010,6 +4014,21 @@ mod tests {
         lane.execute_for_test(&no_carry_output, &memory, &mut StagedWrites::default())
             .unwrap();
         assert!(lane.predicates[4]);
+
+        // Released CCCL PSTL: IMAD.WIDE.U32.X R24, R19, UR5, R26, P4.
+        let carry_input =
+            Instruction::decode(0x0000_0005_1318_7c25, 0x000f_e200_0a0e_041a).unwrap();
+        lane.registers[19] = 0;
+        lane.uniform[5] = 0;
+        set_pair(&mut lane.registers, 26, 10).unwrap();
+        lane.predicates[4] = true;
+        lane.execute_for_test(&carry_input, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 24).unwrap(), 11);
+        lane.predicates[4] = false;
+        lane.execute_for_test(&carry_input, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 24).unwrap(), 10);
     }
 
     #[test]

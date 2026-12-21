@@ -223,6 +223,7 @@ pub(super) enum Instruction {
         right: u8,
         addend: u8,
         carry_out: Option<usize>,
+        carry_in: Option<u8>,
     },
     UniformNegate {
         dst: u8,
@@ -1598,13 +1599,18 @@ impl Instruction {
                     carry_in: (mode & 0x400 != 0).then_some(((mode >> 23) & 7) as usize),
                 }
             }
-            0x7c25 if operand < 64 && mode & !0x000e_00ff == 0x0f80_0000 => {
+            0x7c25
+                if operand < 64
+                    && (mode & !0x000e_00ff == 0x0f80_0000
+                        || mode & !0x0380_00ff == 0x080e_0400) =>
+            {
                 Self::MultiplyWideByUniform {
                     dst,
                     left: src,
                     right: operand as u8,
                     addend: mode as u8,
                     carry_out: (((mode >> 17) & 7) < 7).then_some(((mode >> 17) & 7) as usize),
+                    carry_in: (mode & 0x400 != 0).then_some(((mode >> 23) & 7) as u8),
                 }
             }
             0x7290
