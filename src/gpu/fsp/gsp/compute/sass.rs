@@ -2290,6 +2290,11 @@ impl Lane {
                     .checked_shl(uniform[usize::from(shift)])
                     .unwrap_or(0);
             }
+            Instruction::UniformShiftRightRegister(dst, src, shift) => {
+                uniform[usize::from(dst)] = uniform[usize::from(src)]
+                    .checked_shr(uniform[usize::from(shift)])
+                    .unwrap_or(0);
+            }
             Instruction::ShiftRightLow {
                 dst,
                 low,
@@ -3463,6 +3468,24 @@ mod tests {
         lane.uniform[11] = i32::MIN as u32;
         lane.execute_for_test(&shift, &memory, &mut writes).unwrap();
         assert_eq!(lane.uniform[9], u32::MAX);
+
+        // CCCL mdspan emits a predicated register-count USHF.R.U32.HI.
+        let shift = Instruction::decode(0x0000_0024_ff24_8299, 0x004f_e200_0801_1625).unwrap();
+        assert_eq!(shift.predicate, 0);
+        assert!(shift.inverted);
+        assert!(shift.uniform_predicate);
+        for (count, expected) in [
+            (0, 0x8000_0001),
+            (1, 0x4000_0000),
+            (31, 1),
+            (32, 0),
+            (33, 0),
+        ] {
+            lane.uniform[36] = 0x8000_0001;
+            lane.uniform[37] = count;
+            lane.execute_for_test(&shift, &memory, &mut writes).unwrap();
+            assert_eq!(lane.uniform[36], expected);
+        }
     }
 
     #[test]

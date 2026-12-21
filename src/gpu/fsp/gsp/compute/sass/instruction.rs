@@ -424,6 +424,7 @@ pub(super) enum Instruction {
     ShiftLeftUniform(u8, u8, u8),
     ShiftRightHighUniform(u8, u8, u8),
     UniformShiftLeftRegister(u8, u8, u8),
+    UniformShiftRightRegister(u8, u8, u8),
     ShiftRightLow {
         dst: u8,
         low: u8,
@@ -664,6 +665,7 @@ impl Instruction {
                 | 0x728c | 0x788c     // UISETP
                 | 0x7287 | 0x7487 | 0x7c87 // USEL
                 | 0x7892              // ULOP3
+                | 0x7299              // USHF with register count
                 | 0x789c              // UPLOP3
                 | 0x7c82 // UMOV
         )
@@ -1438,6 +1440,16 @@ impl Instruction {
             }
             0x7299 if dst < 64 && src < 64 && operand < 64 && mode == 0x0800_06ff => {
                 Self::UniformShiftLeftRegister(dst, src, operand as u8)
+            }
+            0x7299
+                if dst < 64
+                    && src == ZERO_REGISTER
+                    && operand < 64
+                    && mode & !0x3f == 0x0801_1600 =>
+            {
+                // USHF.R.U32.HI with URZ as the low word is a checked
+                // uniform right shift of the high word by the register count.
+                Self::UniformShiftRightRegister(dst, operand as u8, (mode & 0x3f) as u8)
             }
             0x7899
                 if dst < 64
