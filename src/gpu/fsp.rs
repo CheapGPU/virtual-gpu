@@ -23,8 +23,7 @@ const COMMAND_HEAD: u64 = 0x8f2c00;
 const COMMAND_TAIL: u64 = 0x8f2c04;
 const MESSAGE_HEAD: u64 = 0x8f2c80;
 const MESSAGE_TAIL: u64 = 0x8f2c84;
-// NV_FUSE_OPT_SECURE_GSP_DEBUG_DIS and NV_PFSP_FUSE_ERROR_CHECK sit inside
-// the BAR0 PRAMIN address range on GB100, but are independent of its selector.
+// GB100 NV_FUSE_OPT_SECURE_GSP_DEBUG_DIS and NV_PFSP_FUSE_ERROR_CHECK.
 const GSP_DEBUG_DISABLE_FUSE: u64 = 0x82074c;
 const FSP_FUSE_STATUS: u64 = 0x8f033c;
 const EMEM_OFFSET: u32 = 0xfffc;
