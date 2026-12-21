@@ -1750,6 +1750,9 @@ impl Lane {
             Instruction::ReadLowerLaneMask(dst) => {
                 registers[usize::from(dst)] = (1 << (thread % WARP_THREADS as u32)) - 1;
             }
+            Instruction::ReadGreaterEqualLaneMask(dst) => {
+                registers[usize::from(dst)] = u32::MAX << (thread % WARP_THREADS as u32);
+            }
             Instruction::ReadVirtualWarpId(dst) => {
                 let warp = thread / WARP_THREADS as u32;
                 // VIRTID identifies the scheduler group and its local warp slot.
@@ -3835,6 +3838,8 @@ mod tests {
         let memory =
             Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
         let program = 0x3000;
+        // Released CCCL PSTL: S2R R45, SR_GEMASK.
+        let gemask = (0x0000_0000_002d_7919, 0x000e_2200_0000_3c00);
         let instructions = [
             (0x0000_7919u64, 0x2100u64), // S2R R0, SR_TID.X
             (0x0001_7919, 0x2200),       // S2R R1, SR_TID.Y
@@ -3846,7 +3851,8 @@ mod tests {
             (0x0001_79c3, 0x2600),       // S2UR UR1, SR_CTAID.Y
             (0x0002_79c3, 0x2700),       // S2UR UR2, SR_CTAID.Z
             (0x0006_7919, 0),            // S2R R6, SR_LANEID
-            (0x794d, 0x0380_0000),       // EXIT
+            gemask,
+            (0x794d, 0x0380_0000), // EXIT
         ];
         for (pc, (low, high)) in instructions.into_iter().enumerate() {
             let address = program + pc as u64 * INSTRUCTION_BYTES;
@@ -3870,6 +3876,7 @@ mod tests {
                         assert_eq!(&lane.registers[3..6], &[x, y, z]);
                         assert_eq!(&lane.uniform[..3], &[x, y, z]);
                         assert_eq!(lane.registers[6], thread % 32);
+                        assert_eq!(lane.registers[45], u32::MAX << (thread % 32));
                     }
                     let mut budget = threads;
                     assert_eq!(

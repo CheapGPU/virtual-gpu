@@ -69,6 +69,7 @@ pub(super) enum Instruction {
     },
     ReadLaneId(u8),
     ReadLowerLaneMask(u8),
+    ReadGreaterEqualLaneMask(u8),
     ReadVirtualWarpId(u8),
     ReadReturnPcLow(u8),
     WriteReturnPcLow(u8),
@@ -875,6 +876,9 @@ impl Instruction {
             }
             0x7919 if mode == 0 && src == 0 && operand == 0 => Self::ReadLaneId(dst),
             0x7919 if mode == 0x3900 && src == 0 && operand == 0 => Self::ReadLowerLaneMask(dst),
+            0x7919 if mode == 0x3c00 && src == 0 && operand == 0 => {
+                Self::ReadGreaterEqualLaneMask(dst)
+            }
             0x7919 if mode == 0x0300 && src == 0 && operand == 0 => Self::ReadVirtualWarpId(dst),
             // The interpreter schedules this GPU's work on one virtual SM.
             0x7919 if mode == 0x4300 && src == 0 && operand == 0 => Self::MoveImmediate(dst, 0),
