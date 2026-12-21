@@ -32,9 +32,10 @@ const MAX_CTA_THREADS: u32 = 1024;
 // Collective threads may poll a peer GPU until its independently scheduled
 // worker publishes a flag. Keep that polling bounded separately from each
 // short service slice and from the total work allowed for the grid.
-// The stock R620 allocator and upstream SM120 atomic extrema tests complete
-// a thread in up to 206,578 instructions, exceeding the previous 131,072.
-const MAX_INSTRUCTIONS_PER_THREAD: usize = 1 << 18;
+// The released CCCL SM120 sample's Method D to Method A case exceeds 262,144
+// instructions in one thread but passes 14,156 assertions at this bound (#454).
+// Keep the per-grid bound below to cap total work across threads.
+const MAX_INSTRUCTIONS_PER_THREAD: usize = 1 << 21;
 // The stock 256 MiB initialization fill launches 32,768 blocks of 512
 // threads. Its real instructions must fit while each service slice stays small.
 const MAX_INSTRUCTIONS_PER_GRID: usize = 1 << 31;
