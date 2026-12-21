@@ -35,11 +35,15 @@ from cuda_peer_cases import PEER_COPY_LENGTHS, gpu_pci_address, peer_pairs
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 UBUNTU_ARCHIVE = "https://azure.archive.ubuntu.com/ubuntu"
-VM_CPU_PROFILES_URL = (
-    "https://raw.githubusercontent.com/CheapGPU/github-actions/52665b61510172965c1273e76ba4554c03514771/"
-    "actions/vm-cpu-profiles/vm_cpu_profiles.py"
-)
+VM_TOOLS_URL = "https://raw.githubusercontent.com/CheapGPU/github-actions"
+VM_CPU_PROFILES_REF = "52665b61510172965c1273e76ba4554c03514771"
 VM_CPU_PROFILES_SHA256 = "f43b5c66e0bc1b3c640871b76438abfe815b482ac1403a4039e8c8678083a11f"
+VM_CONSOLE_REF = "fb54340ca4f964e3d7c196a658e195272ccb97d6"
+QEMU_SHUTDOWN_SHA256 = "3d3480f435f47a4e03aa1ac287c773d688f04ba30cf01158ebfeb486f1673196"
+BOOT_FAILURE_DETECTOR_SHA256 = "44678a6b9643accae74c677bcaa0863e9afdd91bf9209a2564d3b5cc1662fe3a"
+# Both PCI cycles share the existing standalone PCI scenario budget. Counting
+# 90 polls cut off the first kernel boot after 109–254 seconds in #380.
+PCI_TIMEOUT_MINUTES = 12
 # The outer VM installs libvirt and checks the PCI fixtures before booting CUDA.
 NESTED_CUDA_SETUP_SECONDS = 300
 FABRIC_COMPATIBILITY_SHARD_SIZE = 2
@@ -105,7 +109,7 @@ def prepare_seed(work, script, arguments, extra_files=(), seed_files=(), *,
             "conf": 'Acquire::ForceIPv4 "true";\n',
         },
         "write_files": [
-            {"path": f"/root/{file}", "content": (ROOT / "tests" / file).read_text()}
+            {"path": f"/root/{pathlib.Path(file).name}", "content": (ROOT / "tests" / file).read_text()}
             for file in (script, *extra_files)
         ],
         "runcmd": [
@@ -117,6 +121,12 @@ def prepare_seed(work, script, arguments, extra_files=(), seed_files=(), *,
         # second write to ttyS0 duplicates case markers in nested guests.
         "output": {"all": "| tee -a /var/log/cloud-init-output.log"},
     }
+    if result_marker == "GPU_NESTED_CUDA_RESULT":
+        # Mark cloud-init's poweroff request after the test and final modules.
+        # Even a broken console must let the guest proceed with shutdown.
+        config["power_state"]["condition"] = [
+            "sh", "-c", "echo VFIO_NESTED_CUDA_POWEROFF_REQUESTED >/dev/ttyS0 || true",
+        ]
     (work / "user-data").write_text("#cloud-config\n" + json.dumps(config))
     (work / "meta-data").write_text(
         f"instance-id: virtual-gpu-test\nlocal-hostname: {GUEST_HOSTNAME}\n"
@@ -150,7 +160,7 @@ def qemu_timeout_seconds(*, driver, nested_cuda, extended_nccl, compatibility_su
         # In #287 a 63-MB R620 package took about six minutes and the next
         # 91-MB package was still pending at the 15-minute inner deadline.
         # Allow 30 minutes for the inner guest and five for its supplier.
-        minutes = 35 if nested_cuda else 12
+        minutes = 35 if nested_cuda else PCI_TIMEOUT_MINUTES
     if extended_nccl:
         minutes += 10
     if compatibility_suites:
@@ -182,13 +192,25 @@ def vfio_device(socket, bus):
     })]
 
 
-def load_vm_cpu_profiles(work):
-    script = work / "vm_cpu_profiles.py"
-    with urllib.request.urlopen(VM_CPU_PROFILES_URL, timeout=30) as response:
-        content = response.read(65536)
-    if hashlib.sha256(content).hexdigest() != VM_CPU_PROFILES_SHA256:
-        raise RuntimeError("The shared VM CPU profiles do not match their pinned SHA256")
+def load_vm_tool(work, ref, path, checksum):
+    script = work / pathlib.Path(path).name
+    if path.startswith("capture-vm-console/") and os.environ.get("GITHUB_ACTIONS") == "true":
+        # The pinned console action bundles both helpers beside its detector.
+        detector = pathlib.Path(os.environ["VM_BOOT_FAILURE_DETECTOR"])
+        content = detector.with_name(script.name).read_bytes()
+    else:
+        # Keep the CPU profile loader's 30-second network bound for setup
+        # outside the VM deadline, including standalone console tool downloads.
+        with urllib.request.urlopen(f"{VM_TOOLS_URL}/{ref}/actions/{path}", timeout=30) as response:
+            content = response.read(65536)
+    if hashlib.sha256(content).hexdigest() != checksum:
+        raise RuntimeError(f"Shared VM tool {script.name} does not match its pinned SHA256")
     script.write_bytes(content)
+    return script
+
+
+def load_vm_cpu_profiles(work):
+    script = load_vm_tool(work, VM_CPU_PROFILES_REF, "vm-cpu-profiles/vm_cpu_profiles.py", VM_CPU_PROFILES_SHA256)
     return runpy.run_path(str(script))
 
 
@@ -313,6 +335,19 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
     if cccl_fabric_all_gpus:
         cccl_devices = 1
     timeout_seconds += cccl_minutes * 60 * cccl_devices
+    profiles = load_vm_cpu_profiles(work)
+    profile_name = "direct" if driver else "nested"
+    profile = profiles["select_profile"](profile_name, vcpus=4 if fabric else None)
+    profiles["report_cpu"]("runner", profile_name, profile.vcpus)
+    if not driver:
+        shutdown = load_vm_tool(work, VM_CONSOLE_REF, "capture-vm-console/qemu_shutdown.py", QEMU_SHUTDOWN_SHA256)
+        vm_scripts = (pathlib.Path(profiles["__file__"]), shutdown, "wait_for_domain.py")
+        kvm_env = (
+            f"VIRTUAL_GPU_INNER_VCPUS={profile.inner_vcpus}",
+            f"VIRTUAL_GPU_LIBVIRT_CPU_MODE={profiles['LIBVIRT_CPU_MODE']}",
+            f"VIRTUAL_GPU_PCI_TIMEOUT={PCI_TIMEOUT_MINUTES * 60}",
+            f"VIRTUAL_GPU_OUTER_TIMEOUT={timeout_seconds}",
+        )
     if fabric is not None:
         extra_files = (*driver_and_cuda, "nccl-packages.sh", "nvidia-nccl-guest.py", "install-nvlsm-guest.sh")
         nccl_seconds = 1200 if extended_nccl else 600
@@ -340,14 +375,18 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         prepare_disks(work, image, "nvidia-driver-guest.sh", [model, *test_arguments],
                       driver_and_cuda, seed_files, driver_branch=driver_branch, guest_env=guest_env)
     elif nested_cuda:
+        detector = load_vm_tool(
+            work, VM_CONSOLE_REF, "capture-vm-console/systemd_boot_failure.py", BOOT_FAILURE_DETECTOR_SHA256,
+        )
         prepare_seed(work, "nvidia-driver-guest.sh", [model, *test_arguments],
                      driver_and_cuda, seed_files, name="inner-seed.iso",
                      result_marker="GPU_NESTED_CUDA_RESULT", driver_branch=driver_branch)
         inner_timeout = timeout_seconds - NESTED_CUDA_SETUP_SECONDS
         prepare_disks(work, image, "libvirt-guest.sh", [*identity, model, str(inner_timeout)],
-                      seed_files=("inner-seed.iso",))
+                      (*vm_scripts, detector), seed_files=("inner-seed.iso",), guest_env=kvm_env)
     else:
-        prepare_disks(work, image, "libvirt-guest.sh", [*identity, model])
+        prepare_disks(work, image, "libvirt-guest.sh", [*identity, model],
+                      vm_scripts, guest_env=kvm_env)
 
     # Each GPU in a fabric guest boots a separate GSP instance.
     memory = fabric.memory if fabric else "2048M"
@@ -355,10 +394,6 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         # A 3-GiB outer guest OOM-killed the 2-GiB inner QEMU before driver load (#274).
         # Reserve 4 GiB for the pinned inner RAM plus the supplier kernel and libvirt.
         memory = "4096M"
-    profiles = load_vm_cpu_profiles(work)
-    profile_name = "direct" if driver else "nested"
-    profile = profiles["select_profile"](profile_name, vcpus=4 if fabric else None)
-    profiles["report_cpu"]("runner", profile_name, profile.vcpus)
     system_disk = None
     if nested_cuda:
         # SeaBIOS can pick the read-only inner image instead of the supplier disk.
@@ -697,6 +732,7 @@ def report_failure(console, args, error, *, inner_console=None):
     stage = "Preparing the guest VM"
     nested_cuda = args.profile == "vfio-passthrough" and args.model in NESTED_CUDA_PCI_IDS
     nested_state = "unavailable"
+    pci_failure = None
     exit_codes = {}
     try:
         transcript = console.read_text(errors="replace")
@@ -724,9 +760,18 @@ def report_failure(console, args, error, *, inner_console=None):
                 if re.match(r"\[\s*\d+\.\d+\] Linux version ", line):
                     stage = "Nested CUDA guest booted Linux"
                     continue
+            elif pci := re.fullmatch(
+                r"VFIO_TEST_CARD_WAIT cycle=([12]) outcome=(timed_out|failed) "
+                r"last_phase=(console_unavailable|early_console|kernel_boot|init_started|pci_device_found|poweroff_requested) "
+                r"elapsed_seconds=(\d{1,6}\.\d{2}) shutdown_seconds=(unobserved|\d{1,6}\.\d{2})", line,
+            ):
+                pci_failure = pci
+                continue
             elif nested_cuda:
                 if state := re.fullmatch(
-                    r"VFIO_NESTED_CUDA_STATE=(shut off(?: \([a-z -]{1,24}\))?|timed out|start failed|unavailable)",
+                    r"VFIO_NESTED_CUDA_STATE=(shut off(?: \([a-z -]{1,24}\))?|timed out|start failed|unavailable|"
+                    r"boot mount failed|required filesystem failed|systemd manager startup failed|"
+                    r"boot detection failed|shutdown timed out)",
                     line,
                 ):
                     nested_state = state[1]
@@ -739,6 +784,15 @@ def report_failure(console, args, error, *, inner_console=None):
                 marker = re.split(r"[ \t=]", line, maxsplit=1)[0]
                 stage = stages.get(marker, stage)
 
+    if pci_failure:
+        cycle, outcome, phase, elapsed, shutdown = pci_failure.groups()
+        stage = f"PCI cycle {cycle} {outcome.replace('_', ' ')} after {elapsed} s ({phase})"
+        if shutdown != "unobserved":
+            stage += f", {shutdown} s since poweroff request"
+    elif nested_state in {"boot mount failed", "required filesystem failed"}:
+        stage = "Nested CUDA guest reached systemd emergency mode during boot"
+    elif nested_state == "systemd manager startup failed":
+        stage = "Nested CUDA guest froze during systemd manager startup"
     details = [
         "### Virtual GPU acceptance failed",
         "",
@@ -754,7 +808,7 @@ def report_failure(console, args, error, *, inner_console=None):
         details.append(f"- Upstream CUDA tests {names}")
     exit_code = exit_codes.get("GPU_VFIO_TEST_RESULT", "unavailable")
     details.append(f"- Guest exit code `{exit_code}`")
-    if nested_cuda:
+    if nested_cuda and not pci_failure:
         details.append(f"- Nested CUDA domain state `{nested_state}`")
         details.append(f"- Nested CUDA guest exit code `{exit_codes.get('GPU_NESTED_CUDA_RESULT', 'unavailable')}`")
     if isinstance(error, subprocess.TimeoutExpired):

@@ -21,10 +21,13 @@ for test in ElementTree.parse(ctest).getroot().iter("testcase"):
     if name in expected:
         outcome = test.attrib.get("status", "missing")
         failure = test.find("failure")
+        error = test.find("error")
+        skipped = test.find("skipped")
         output = test.findtext("system-out") or ""
         if failure is not None and failure.get("message") == "Timeout":
             outcome = "timeout"
-        elif outcome in ("notrun", "disabled", "missing"):
+        elif outcome in ("notrun", "disabled", "missing") or skipped is not None:
+            outcome = "skipped" if skipped is not None else outcome
             unexercised.append(name)
         elif no_cuda_device(output):
             outcome = "no-device"
@@ -32,6 +35,12 @@ for test in ElementTree.parse(ctest).getroot().iter("testcase"):
         elif "No tests ran" in output or "No test cases matched" in output:
             outcome = "no-cases"
             unexercised.append(name)
+        elif failure is not None:
+            outcome = "failed"
+        elif error is not None:
+            outcome = "error"
+        elif outcome == "run":
+            outcome = "passed"
         print(f"CCCL_CTEST_CASE\t{name}\t{outcome}")
 missing = expected - actual
 if not expected or missing:

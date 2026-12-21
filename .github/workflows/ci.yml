@@ -10,9 +10,13 @@ on:
   workflow_dispatch:
     inputs:
       vfio_passthrough:
-        description: Also run the configurable PCI fixture's nested passthrough test
+        description: Run nested VFIO acceptance and the configurable PCI fixture
         type: boolean
         default: false
+      release_tag:
+        description: Publish this version from main after full KVM acceptance (for example, v0.11.0)
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -27,8 +31,17 @@ jobs:
     name: Rust formatting and lint
     runs-on: ubuntu-26.04
     outputs:
-      docs-only: ${{ fromJSON(steps.scope.outputs.selection)['gpu-acceptance'] == false }}
+      docs-only: ${{ !inputs.release_tag && !inputs.vfio_passthrough && fromJSON(steps.scope.outputs.selection)['gpu-acceptance'] == false }}
     steps:
+      - name: Validate the release request
+        if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main || ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf 'Select main and supply a version tag such as v0.11.0.\n' >&2
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The event base can be earlier than the candidate's immediate parent.
@@ -74,8 +87,11 @@ jobs:
           if-no-files-found: error
 
   acceptance:
-    needs: rust-quality
-    name: acceptance (${{ matrix.target.model }}${{ matrix.target.nccl_ranks && format(', {0} ranks', matrix.target.nccl_ranks) || '' }}${{ matrix.driver_branch == '580' && ', R580' || '' }})
+    needs: [rust-quality, build-virtual-gpu]
+    if: >-
+      ${{ !cancelled() && needs.rust-quality.result == 'success' &&
+        (needs.rust-quality.outputs.docs-only == 'true' || needs.build-virtual-gpu.result == 'success') }}
+    name: acceptance (${{ matrix.target.model }}${{ matrix.target.nccl_ranks && format(', {0} ranks', matrix.target.nccl_ranks) || '' }}${{ matrix.driver_branch == '580' && ', R580' || '' }}${{ matrix.profile == 'vfio-passthrough' && ', VFIO' || '' }})
     runs-on: ubuntu-26.04
     env:
       RUN_GPU_ACCEPTANCE: ${{ needs.rust-quality.outputs.docs-only != 'true' }}
@@ -84,73 +100,96 @@ jobs:
       fail-fast: false
       matrix:
         driver_branch: ['620', '580']
+        profile: ${{ fromJSON((inputs.release_tag || inputs.vfio_passthrough) && '["driver", "vfio-passthrough"]' || '["driver"]') }}
         target:
-          - model: gb202
+          - &stock_gb202
+            model: gb202
             nested_cuda: true
             coverage_source: src/gpu/fsp/gsp/compute/sass.rs
             coverage_line_minimum: 45 # R580 and R620 each measured 46.53%.
           - model: gb100
             mig: true
-            nested_cuda: true
           - model: gb102
             mig: true
-            nested_cuda: true
           - model: gh100
             mig: true
-            nested_cuda: true
           - model: h100-pcie
             mig: true
-            nested_cuda: true
           - model: h200-sxm
             mig: true
-            nested_cuda: true
           - model: rtx-pro-6000-server
             mig: true
-            nested_cuda: true
           - model: rtx-pro-6000-workstation
             mig: true
-            nested_cuda: true
           - model: gr100
             mig: true
-            nested_cuda: true
-          - model: gr100-nvlink
-          - model: ls10
+          - &stock_gr100_nvlink
+            model: gr100-nvlink
+          - &stock_ls10
+            model: ls10
             coverage_source: src/nvswitch.rs
             coverage_line_minimum: 65 # R580 and R620 each measured 71.89%.
-          - model: cx7-bridge
+          - &stock_cx7_bridge
+            model: cx7-bridge
             coverage_source: src/cx7/command.rs
             coverage_line_minimum: 80 # R580 and R620 each measured 85.43%.
-          - model: hgx-h100
-          - model: hgx-h100
+          - &stock_hgx_h100
+            model: hgx-h100
+          - &stock_hgx_h100_4
+            model: hgx-h100
             nccl_ranks: '4'
-          - model: hgx-h100
+          - &stock_hgx_h100_8
+            model: hgx-h100
             nccl_ranks: '8'
-          - model: hgx-h200
-          - model: hgx-h200
+          - &stock_hgx_h200
+            model: hgx-h200
+          - &stock_hgx_h200_4
+            model: hgx-h200
             nccl_ranks: '4'
-          - model: hgx-h200
+          - &stock_hgx_h200_8
+            model: hgx-h200
             nccl_ranks: '8'
-          - model: hgx-b200
-          - model: hgx-b200
+          - &stock_hgx_b200
+            model: hgx-b200
+          - &stock_hgx_b200_4
+            model: hgx-b200
             nccl_ranks: '4'
-          - model: hgx-b200
+          - &stock_hgx_b200_8
+            model: hgx-b200
             nccl_ranks: '8'
-          - model: hgx-b300
-          - model: hgx-b300
+          - &stock_hgx_b300
+            model: hgx-b300
+          - &stock_hgx_b300_4
+            model: hgx-b300
             nccl_ranks: '4'
-          - model: hgx-b300
+          - &stock_hgx_b300_8
+            model: hgx-b300
             nccl_ranks: '8'
         exclude:
+          - { profile: vfio-passthrough, target: *stock_gr100_nvlink }
+          - { profile: vfio-passthrough, target: *stock_ls10 }
+          - { profile: vfio-passthrough, target: *stock_cx7_bridge }
+          - { profile: vfio-passthrough, target: *stock_hgx_h100 }
+          - { profile: vfio-passthrough, target: *stock_hgx_h100_4 }
+          - { profile: vfio-passthrough, target: *stock_hgx_h100_8 }
+          - { profile: vfio-passthrough, target: *stock_hgx_h200 }
+          - { profile: vfio-passthrough, target: *stock_hgx_h200_4 }
+          - { profile: vfio-passthrough, target: *stock_hgx_h200_8 }
+          - { profile: vfio-passthrough, target: *stock_hgx_b200 }
+          - { profile: vfio-passthrough, target: *stock_hgx_b200_4 }
+          - { profile: vfio-passthrough, target: *stock_hgx_b200_8 }
+          - { profile: vfio-passthrough, target: *stock_hgx_b300 }
+          - { profile: vfio-passthrough, target: *stock_hgx_b300_4 }
+          - { profile: vfio-passthrough, target: *stock_hgx_b300_8 }
           # The Rubin GR100 fixtures use R620.
           - driver_branch: '580'
-            target: { model: gr100, mig: true, nested_cuda: true }
+            target: { model: gr100, mig: true }
           - driver_branch: '580'
             target: { model: gr100-nvlink }
     # Allow 50 minutes for the direct guest, or 35 for the nested host, plus
     # 10 minutes for runner setup and reports.
-    # Keep the existing GB202 budget while comparing the parallel tests,
-    # including 12 minutes for the opt-in PCI guest. Four- and eight-rank
-    # jobs add the 10 minutes from #56.
+    # Keep the existing GB202 budget, including 12 minutes for the opt-in PCI
+    # guest. Four- and eight-rank jobs add the 10 minutes from #56.
     timeout-minutes: >-
       ${{ matrix.target.model == 'gb202' && (
         github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough && 92 || 80
@@ -164,123 +203,67 @@ jobs:
         if: env.RUN_GPU_ACCEPTANCE == 'true'
         with:
           persist-credentials: false
-      - name: Install QEMU dependencies
+      - name: Prepare GPU acceptance
+        id: preparation
         if: env.RUN_GPU_ACCEPTANCE == 'true'
-        uses: CheapGPU/github-actions/actions/setup-libvirt@a4c6bbe4691b7ec895bbd488b6538ec7ca470a9c
+        uses: ./.github/actions/prepare-gpu-acceptance
         with:
-          mode: qemu
-          packages: build-essential curl python3
-      - name: Enable KVM on the GitHub-hosted runner
-        if: env.RUN_GPU_ACCEPTANCE == 'true'
-        run: sh .github/configure-kvm-access.sh
+          executable-artifact-id: ${{ needs.build-virtual-gpu.outputs[matrix.target.coverage_source && 'coverage-artifact-id' || 'executable-artifact-id'] }}
+          executable-sha256: ${{ needs.build-virtual-gpu.outputs[matrix.target.coverage_source && 'coverage-sha256' || 'executable-sha256'] }}
+          nested-console: ${{ matrix.profile == 'vfio-passthrough' }}
       - name: Enable QEMU acceptance coverage
         if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.coverage_source
         run: |
-          rustup component add llvm-tools-preview
           profiles=$(mktemp -d "$RUNNER_TEMP/qemu-profiles.XXXXXX")
           {
-            printf 'VIRTUAL_GPU_ACCEPTANCE_COVERAGE=1\n'
             printf 'QEMU_COVERAGE_PROFILES=%s\n' "$profiles"
             printf 'LLVM_PROFILE_FILE=%s/device-%%p%%c.profraw\n' "$profiles"
           } >> "$GITHUB_ENV"
-      - name: Test ${{ matrix.target.model }} with the stock driver
-        if: env.RUN_GPU_ACCEPTANCE == 'true' && !matrix.target.nested_cuda
-        env:
-          VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
-        uses: ./
-        with:
-          model: ${{ matrix.target.model }}
-          driver-branch: ${{ matrix.driver_branch }}
-          nccl-ranks: ${{ matrix.target.nccl_ranks }}
-          mig: ${{ matrix.target.mig == true }}
       - name: Test PCI passthrough and group rejection
-        id: nested_pci
-        if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.model == 'gb202' && matrix.driver_branch == '620' && github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough
-        uses: ./
-        with:
-          profile: vfio-passthrough
-          model: pci
-      - name: Test ${{ matrix.target.model }} with the stock driver and nested VFIO/CUDA in parallel
-        id: nested_cuda
-        if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.nested_cuda
+        if: >-
+          ${{ env.RUN_GPU_ACCEPTANCE == 'true' && matrix.profile == 'vfio-passthrough' &&
+            matrix.target.model == 'gb202' && matrix.driver_branch == '620' &&
+            github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough }}
         env:
-          VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
-          # The stock driver only reported a generic FSP boot error in #92.
-          # Record the device model's boot milestones and error kinds.
-          RUST_LOG: ${{ matrix.target.model == 'gb202' && 'virtual_gpu::fsp_boot=debug' || '' }}
-        uses: ./
-        with:
-          profile: driver-and-vfio
-          model: ${{ matrix.target.model }}
-          driver-branch: ${{ matrix.driver_branch }}
-          mig: ${{ matrix.target.mig == true }}
-      - name: Generate QEMU acceptance coverage
-        if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.coverage_source
+          VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.preparation.outputs.redactor }}
+        run: |
+          LLVM_PROFILE_FILE="$QEMU_COVERAGE_PROFILES/pci-%p%c.profraw" \
+            scripts/smoke-test.sh --gpu-binary build/virtual-gpu --profile vfio-passthrough --model pci
+      - name: Test ${{ matrix.target.model }} with ${{ matrix.profile }}
+        if: env.RUN_GPU_ACCEPTANCE == 'true'
         shell: bash
         env:
-          COVERAGE_MODEL: ${{ matrix.target.model }}
+          VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.preparation.outputs.redactor }}
+          VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
+          # Record FSP boot milestones and error kinds for GB202 (#92).
+          RUST_LOG: ${{ matrix.target.model == 'gb202' && 'virtual_gpu::fsp_boot=debug' || '' }}
+          GPU_MODEL: ${{ matrix.target.model }}
+          GPU_PROFILE: ${{ matrix.profile }}
           DRIVER_BRANCH: ${{ matrix.driver_branch }}
-          COVERAGE_NESTED_GPU: ${{ steps.nested_cuda.outcome == 'success' }}
-          COVERAGE_NESTED_PCI: ${{ steps.nested_pci.outcome == 'success' }}
+          NCCL_RANKS: ${{ matrix.target.nccl_ranks }}
+          CHECK_MIG: ${{ matrix.profile == 'driver' && matrix.target.mig == true }}
         run: |
-          shopt -s nullglob
-          profiles=("$QEMU_COVERAGE_PROFILES"/*.profraw)
-          if (( ${#profiles[@]} == 0 )); then
-            printf 'No LLVM coverage profiles were written by %s\n' "$COVERAGE_MODEL" >&2
-            exit 1
-          fi
-          host=$(rustc -vV | sed -n 's/^host: //p')
-          llvm="$(rustc --print sysroot)/lib/rustlib/$host/bin"
-          profile="$QEMU_COVERAGE_PROFILES/device.profdata"
-          "$llvm/llvm-profdata" merge -sparse "${profiles[@]}" -o "$profile"
-
-          object=(build/virtual-gpu "-instr-profile=$profile")
-          scenarios="$COVERAGE_MODEL stock driver R$DRIVER_BRANCH"
-          if [[ "$COVERAGE_NESTED_GPU" == true ]]; then
-            scenarios+=", $COVERAGE_MODEL nested VFIO and CUDA"
-          fi
-          if [[ "$COVERAGE_NESTED_PCI" == true ]]; then
-            scenarios+=", configurable PCI nested VFIO"
-          fi
-          "$llvm/llvm-cov" show "${object[@]}" -format=html -output-dir=build/qemu-coverage \
-            "-project-title=$scenarios ($GITHUB_SHA)"
-          "$llvm/llvm-cov" export "${object[@]}" -summary-only > build/qemu-coverage/summary.json
-          {
-            printf '### QEMU acceptance coverage\n\n%s at `%s`\n\n```text\n' "$scenarios" "$GITHUB_SHA"
-            "$llvm/llvm-cov" report "${object[@]}"
-            printf '```\n'
-          } >> "$GITHUB_STEP_SUMMARY"
-      - name: Enforce QEMU acceptance line coverage
+          options=()
+          if [[ -n "$NCCL_RANKS" ]]; then options+=(--nccl-ranks "$NCCL_RANKS"); fi
+          if [[ "$CHECK_MIG" == true ]]; then options+=(--mig); fi
+          scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" \
+            --driver-branch "$DRIVER_BRANCH" --profile "$GPU_PROFILE" "${options[@]}"
+      - name: Record the executable used for QEMU coverage
         if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.coverage_source
-        env:
-          COVERAGE_SOURCE: ${{ matrix.target.coverage_source }}
-          COVERAGE_LINE_MINIMUM: ${{ matrix.target.coverage_line_minimum }}
-        run: |
-          jq -er --arg source "$COVERAGE_SOURCE" --argjson minimum "$COVERAGE_LINE_MINIMUM" '
-            [.data[].files[]
-              | select(.filename == $source or (.filename | endswith("/" + $source)))
-              | .summary.lines]
-            | if length != 1 then error("Expected one coverage entry for \($source), found \(length)")
-              else .[0] end
-            | if .count <= 0 then error("No measurable lines in \($source)") else . end
-            | "\($source) covered \(.covered)/\(.count) lines (minimum \($minimum)%)" as $measurement
-            | if .covered * 100 >= .count * $minimum then $measurement
-              else error("QEMU coverage below minimum. \($measurement)") end
-          ' build/qemu-coverage/summary.json
-      - name: Upload QEMU acceptance coverage
-        if: >-
-          ${{ !cancelled() && env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.coverage_source &&
-            hashFiles('build/qemu-coverage/index.html') != '' }}
+        run: sha256sum build/virtual-gpu | cut -d ' ' -f 1 > "$QEMU_COVERAGE_PROFILES/executable.sha256"
+      - name: Retain the QEMU acceptance profiles
+        if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.coverage_source
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
-          name: qemu-coverage-${{ matrix.target.model }}${{ matrix.driver_branch == '580' && '-r580' || '' }}
-          path: build/qemu-coverage/
+          name: qemu-profiles-${{ matrix.target.model }}-${{ matrix.driver_branch }}-${{ matrix.profile }}
+          path: ${{ env.QEMU_COVERAGE_PROFILES }}/
           if-no-files-found: error
-      - name: Upload stock-driver acceptance results
+          overwrite: true
+      - name: Upload GPU acceptance results
         if: env.RUN_GPU_ACCEPTANCE == 'true'
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
-          name: acceptance-result-stock-${{ matrix.target.model }}-${{ matrix.target.nccl_ranks || 'default' }}-${{ matrix.driver_branch }}
+          name: acceptance-result-stock-${{ matrix.target.model }}-${{ matrix.target.nccl_ranks || 'default' }}-${{ matrix.driver_branch }}-${{ matrix.profile }}
           path: build/acceptance.json
           if-no-files-found: error
           overwrite: true
@@ -288,12 +271,15 @@ jobs:
   build-virtual-gpu:
     name: Build Virtual GPU for CUDA acceptance
     needs: rust-quality
-    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.rust-quality.outputs.docs-only != 'true'
+    if: needs.rust-quality.outputs.docs-only != 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     outputs:
       executable-sha256: ${{ steps.build.outputs.sha256 }}
       executable-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      coverage-artifact-id: ${{ steps.upload-coverage.outputs.artifact-id }}
+      coverage-sha256: ${{ steps.build-coverage.outputs.sha256 }}
+      coverage-rust: ${{ steps.build-coverage.outputs.rust }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -310,11 +296,147 @@ jobs:
           name: virtual-gpu-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: build/virtual-gpu
           if-no-files-found: error
+      - name: Build the instrumented QEMU acceptance executable
+        id: build-coverage
+        env:
+          VIRTUAL_GPU_ACCEPTANCE_COVERAGE: '1'
+        run: |
+          scripts/build.sh
+          sha256sum build/virtual-gpu | awk '{print "sha256=" $1}' >> "$GITHUB_OUTPUT"
+          rustc -vV | sed -n 's/^release: /rust=/p' >> "$GITHUB_OUTPUT"
+      - name: Retain the instrumented QEMU acceptance executable
+        id: upload-coverage
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: virtual-gpu-coverage-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/virtual-gpu
+          if-no-files-found: error
+
+  qemu-acceptance-coverage:
+    name: QEMU acceptance coverage (${{ matrix.target.model }}, R${{ matrix.driver_branch }})
+    needs: [rust-quality, acceptance, build-virtual-gpu]
+    if: >-
+      ${{ !cancelled() && needs.rust-quality.outputs.docs-only == 'false' &&
+        needs.build-virtual-gpu.result == 'success' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        driver_branch: ['620', '580']
+        target: [*stock_gb202, *stock_ls10, *stock_cx7_bridge]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore the instrumented Virtual GPU executable
+        uses: ./.github/actions/restore-virtual-gpu
+        with:
+          executable-artifact-id: ${{ needs.build-virtual-gpu.outputs.coverage-artifact-id }}
+          executable-sha256: ${{ needs.build-virtual-gpu.outputs.coverage-sha256 }}
+      # A single downloaded artifact can extract directly into the target path.
+      # Give each profile its own explicit directory for the coverage merge.
+      - name: Download direct-driver coverage profiles
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: qemu-profiles-${{ matrix.target.model }}-${{ matrix.driver_branch }}-driver
+          path: build/qemu-profiles/qemu-profiles-${{ matrix.target.model }}-${{ matrix.driver_branch }}-driver
+          digest-mismatch: error
+      - name: Download nested VFIO coverage profiles
+        if: matrix.target.nested_cuda && (inputs.release_tag || inputs.vfio_passthrough)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: qemu-profiles-${{ matrix.target.model }}-${{ matrix.driver_branch }}-vfio-passthrough
+          path: build/qemu-profiles/qemu-profiles-${{ matrix.target.model }}-${{ matrix.driver_branch }}-vfio-passthrough
+          digest-mismatch: error
+      - name: Install the matching LLVM coverage tools
+        env:
+          COVERAGE_RUST: ${{ needs.build-virtual-gpu.outputs.coverage-rust }}
+        run: |
+          # LLVM raw profiles and their reader must use the build's Rust release.
+          [[ "$COVERAGE_RUST" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          rustup toolchain install "$COVERAGE_RUST" --profile minimal --component llvm-tools-preview
+          host=$(rustc "+$COVERAGE_RUST" -vV | sed -n 's/^host: //p')
+          sysroot=$(rustc "+$COVERAGE_RUST" --print sysroot)
+          printf 'COVERAGE_LLVM=%s/lib/rustlib/%s/bin\n' "$sysroot" "$host" >> "$GITHUB_ENV"
+      - name: Generate QEMU acceptance coverage
+        shell: bash
+        env:
+          COVERAGE_MODEL: ${{ matrix.target.model }}
+          DRIVER_BRANCH: ${{ matrix.driver_branch }}
+          COVERAGE_NESTED_GPU: ${{ matrix.target.nested_cuda == true && (inputs.release_tag != '' || inputs.vfio_passthrough == true) }}
+          COVERAGE_NESTED_PCI: ${{ matrix.target.model == 'gb202' && matrix.driver_branch == '620' && github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough }}
+          COVERAGE_EXECUTABLE_SHA256: ${{ needs.build-virtual-gpu.outputs.coverage-sha256 }}
+        run: |
+          shopt -s nullglob
+          prefix="build/qemu-profiles/qemu-profiles-$COVERAGE_MODEL-$DRIVER_BRANCH"
+          driver=("$prefix-driver"/device-*.profraw)
+          nested=("$prefix-vfio-passthrough"/device-*.profraw)
+          pci=("$prefix-vfio-passthrough"/pci-*.profraw)
+          if (( ${#driver[@]} == 0 )) ||
+             { [[ "$COVERAGE_NESTED_GPU" == true ]] && (( ${#nested[@]} == 0 )); } ||
+             { [[ "$COVERAGE_NESTED_PCI" == true ]] && (( ${#pci[@]} == 0 )); }; then
+            printf 'Missing required QEMU coverage profiles for %s R%s\n' "$COVERAGE_MODEL" "$DRIVER_BRANCH" >&2
+            exit 1
+          fi
+          # A partial rerun may reuse a profile artifact from an earlier attempt.
+          # Merge only profiles produced by this exact instrumented executable.
+          if [[ $(cat "$prefix-driver/executable.sha256") != "$COVERAGE_EXECUTABLE_SHA256" ]] ||
+             { [[ "$COVERAGE_NESTED_GPU" == true ]] &&
+               [[ $(cat "$prefix-vfio-passthrough/executable.sha256") != "$COVERAGE_EXECUTABLE_SHA256" ]]; }; then
+            printf 'QEMU coverage profiles for %s R%s use a different executable\n' "$COVERAGE_MODEL" "$DRIVER_BRANCH" >&2
+            exit 1
+          fi
+          profiles=("${driver[@]}")
+          if [[ "$COVERAGE_NESTED_GPU" == true ]]; then profiles+=("${nested[@]}"); fi
+          if [[ "$COVERAGE_NESTED_PCI" == true ]]; then profiles+=("${pci[@]}"); fi
+          profile=build/qemu-profiles/device.profdata
+          "$COVERAGE_LLVM/llvm-profdata" merge -sparse "${profiles[@]}" -o "$profile"
+
+          object=(build/virtual-gpu "-instr-profile=$profile")
+          scenarios="$COVERAGE_MODEL stock driver R$DRIVER_BRANCH"
+          if [[ "$COVERAGE_NESTED_GPU" == true ]]; then
+            scenarios+=", $COVERAGE_MODEL nested VFIO and CUDA"
+          fi
+          if [[ "$COVERAGE_NESTED_PCI" == true ]]; then
+            scenarios+=", configurable PCI nested VFIO"
+          fi
+          "$COVERAGE_LLVM/llvm-cov" show "${object[@]}" -format=html -output-dir=build/qemu-coverage \
+            "-project-title=$scenarios ($GITHUB_SHA)"
+          "$COVERAGE_LLVM/llvm-cov" export "${object[@]}" -summary-only > build/qemu-coverage/summary.json
+          {
+            printf '### QEMU acceptance coverage\n\n%s at `%s`\n\n```text\n' "$scenarios" "$GITHUB_SHA"
+            "$COVERAGE_LLVM/llvm-cov" report "${object[@]}"
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Enforce QEMU acceptance line coverage
+        env:
+          COVERAGE_SOURCE: ${{ matrix.target.coverage_source }}
+          COVERAGE_LINE_MINIMUM: ${{ matrix.target.coverage_line_minimum }}
+        run: |
+          jq -er --arg source "$COVERAGE_SOURCE" --argjson minimum "$COVERAGE_LINE_MINIMUM" '
+            [.data[].files[]
+              | select(.filename == $source or (.filename | endswith("/" + $source)))
+              | .summary.lines]
+            | if length != 1 then error("Expected one coverage entry for \($source), found \(length)")
+              else .[0] end
+            | if .count <= 0 then error("No measurable lines in \($source)") else . end
+            | "\($source) covered \(.covered)/\(.count) lines (minimum \($minimum)%)" as $measurement
+            | if .covered * 100 >= .count * $minimum then $measurement
+              else error("QEMU coverage below minimum. \($measurement)") end
+          ' build/qemu-coverage/summary.json
+      - name: Upload QEMU acceptance coverage
+        if: ${{ !cancelled() && hashFiles('build/qemu-coverage/index.html') != '' }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: qemu-coverage-${{ matrix.target.model }}${{ matrix.driver_branch == '580' && '-r580' || '' }}
+          path: build/qemu-coverage/
+          if-no-files-found: error
 
   build-upstream-cuda-tests:
     name: Build upstream CUDA tests
     needs: rust-quality
-    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.rust-quality.outputs.docs-only != 'true'
+    if: (github.event_name != 'workflow_dispatch' || inputs.release_tag != '') && needs.rust-quality.outputs.docs-only != 'true'
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -336,8 +458,7 @@ jobs:
     name: Upstream CUDA (${{ matrix.target.model }}${{ matrix.target.nccl_ranks && format(', {0} ranks', matrix.target.nccl_ranks) || '' }}${{ matrix.driver_branch == '580' && ', R580' || '' }}${{ matrix.target.nccl_shard && format(', {0}', matrix.target.nccl_shard) || '' }})
     needs: [build-upstream-cuda-tests, build-virtual-gpu]
     runs-on: ubuntu-26.04
-    # Allow 50 minutes for the direct guest, or 35 for the nested host, plus
-    # 10 minutes for runner setup and the build.
+    # Allow 50 minutes for the guest plus 10 minutes for runner setup and the build.
     # Four- and eight-rank HGX guests have the same additional window as stock acceptance (#56).
     timeout-minutes: ${{ matrix.target.nccl_ranks > 2 && 70 || 60 }}
     strategy:
@@ -384,29 +505,15 @@ jobs:
         with:
           name: upstream-cuda-tests
           path: build/upstream-cuda
-      - name: Install QEMU dependencies
-        uses: CheapGPU/github-actions/actions/setup-libvirt@a4c6bbe4691b7ec895bbd488b6538ec7ca470a9c
-        with:
-          mode: qemu
-          packages: build-essential curl python3
-      - name: Enable KVM on the GitHub-hosted runner
-        run: sh .github/configure-kvm-access.sh
-      - name: Restore the verified Virtual GPU executable
-        uses: ./.github/actions/restore-virtual-gpu
+      - name: Prepare GPU acceptance
+        id: preparation
+        uses: ./.github/actions/prepare-gpu-acceptance
         with:
           executable-artifact-id: ${{ needs.build-virtual-gpu.outputs.executable-artifact-id }}
           executable-sha256: ${{ needs.build-virtual-gpu.outputs.executable-sha256 }}
-      - name: Set up VM console redaction
-        id: console-redaction
-        uses: CheapGPU/github-actions/actions/setup-diagnostic-redaction@1c7bec7c4f421e613974674addf868661caf665f
-      - name: Capture the nested VM console
-        if: ${{ !matrix.target.nccl_ranks }}
-        uses: CheapGPU/github-actions/actions/capture-vm-console@7cf6897839dc640c250532566ab73e593ed7aaeb
-        with:
-          redactor: ${{ steps.console-redaction.outputs.script }}
       - name: Run NVIDIA's upstream CUDA tests
         env:
-          VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.console-redaction.outputs.script }}
+          VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.preparation.outputs.redactor }}
           VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
           GPU_MODEL: ${{ matrix.target.model }}
           DRIVER_BRANCH: ${{ matrix.driver_branch }}
@@ -421,10 +528,10 @@ jobs:
           case "$GPU_MODEL" in
             gr100)
               chmod +x "$bin/gr100/deviceQuery" "$bin/gr100/vectorAdd"
-              set -- --profile driver-and-vfio --upstream-cuda-test "$bin/gr100/deviceQuery" --upstream-cuda-test "$bin/gr100/vectorAdd"
+              set -- --upstream-cuda-test "$bin/gr100/deviceQuery" --upstream-cuda-test "$bin/gr100/vectorAdd"
               ;;
             gh100|h100-pcie|h200-sxm|gb100|gb102|gb202|rtx-pro-6000-server|rtx-pro-6000-workstation)
-              set -- --profile driver-and-vfio --upstream-cuda-test "$bin/deviceQuery" --upstream-cuda-test "$bin/vectorAdd"
+              set -- --upstream-cuda-test "$bin/deviceQuery" --upstream-cuda-test "$bin/vectorAdd"
               ;;
             hgx-h100|hgx-h200|hgx-b200|hgx-b300|gr100-nvlink)
               set -- --nccl-ranks "$NCCL_RANKS"
@@ -463,7 +570,7 @@ jobs:
       - name: Upload upstream CUDA acceptance results
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
-          name: acceptance-result-upstream-${{ matrix.target.model }}-${{ matrix.target.nccl_ranks || 'default' }}-${{ matrix.driver_branch }}${{ matrix.target.nccl_shard && format('-{0}', matrix.target.nccl_shard) || '' }}
+          name: acceptance-result-upstream-${{ matrix.target.model }}-${{ matrix.target.nccl_ranks || 'default' }}-${{ matrix.driver_branch }}${{ matrix.target.nccl_shard && format('-{0}', matrix.target.nccl_shard) || '' }}-driver
           path: build/acceptance.json
           if-no-files-found: error
           overwrite: true
@@ -471,7 +578,7 @@ jobs:
   build-ptx-tests:
     name: Build shared ptx_tests
     needs: rust-quality
-    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.rust-quality.outputs.docs-only != 'true'
+    if: (github.event_name != 'workflow_dispatch' || inputs.release_tag != '') && needs.rust-quality.outputs.docs-only != 'true'
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -498,7 +605,7 @@ jobs:
   build-cuda-components:
     name: Build CUDA compatibility components (${{ matrix.target }})
     needs: rust-quality
-    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.rust-quality.outputs.docs-only != 'true'
+    if: (github.event_name != 'workflow_dispatch' || inputs.release_tag != '') && needs.rust-quality.outputs.docs-only != 'true'
     runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
@@ -620,35 +727,20 @@ jobs:
         with:
           name: cuda-compatibility-suite-${{ (matrix.target.model == 'gr100' || matrix.target.model == 'gr100-nvlink') && 'gr100' || 'standard' }}
           path: build
-      - name: Install QEMU dependencies
-        uses: CheapGPU/github-actions/actions/setup-libvirt@a4c6bbe4691b7ec895bbd488b6538ec7ca470a9c
-        with:
-          mode: qemu
-          packages: build-essential curl python3
-      - name: Enable KVM on the GitHub-hosted runner
-        run: sh .github/configure-kvm-access.sh
-      - name: Restore the verified Virtual GPU executable
-        uses: ./.github/actions/restore-virtual-gpu
+      - name: Prepare GPU acceptance
+        id: preparation
+        uses: ./.github/actions/prepare-gpu-acceptance
         with:
           executable-artifact-id: ${{ needs.build-virtual-gpu.outputs.executable-artifact-id }}
           executable-sha256: ${{ needs.build-virtual-gpu.outputs.executable-sha256 }}
-      - name: Set up VM console redaction
-        id: console-redaction
-        uses: CheapGPU/github-actions/actions/setup-diagnostic-redaction@1c7bec7c4f421e613974674addf868661caf665f
-      - name: Capture the nested VM console
-        uses: CheapGPU/github-actions/actions/capture-vm-console@7cf6897839dc640c250532566ab73e593ed7aaeb
-        with:
-          redactor: ${{ steps.console-redaction.outputs.script }}
       - name: Run CUDA compatibility probes
-        id: cuda-probes
         env:
-          VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.console-redaction.outputs.script }}
+          VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.preparation.outputs.redactor }}
           VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
           GPU_MODEL: ${{ matrix.target.model }}
-          GPU_PROFILE: ${{ matrix.target.fabric && 'driver' || 'driver-and-vfio' }}
           CUDA_COMPATIBILITY_SHARD: ${{ matrix.target.shard }}
           DRIVER_BRANCH: ${{ matrix.driver_branch }}
-          CHECK_MIG: ${{ matrix.target.mig }}
+          CHECK_MIG: ${{ matrix.target.mig == true }}
         shell: bash
         run: |
           options=()
@@ -657,30 +749,11 @@ jobs:
             options+=(--cuda-compatibility-shard "$CUDA_COMPATIBILITY_SHARD")
           fi
           scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" --driver-branch "$DRIVER_BRANCH" \
-            --profile "$GPU_PROFILE" --cuda-compatibility-suite build/cuda-compatibility.tar.gz "${options[@]}"
-      - name: Log the failed nested VM console from boot
-        if: failure() && steps.cuda-probes.outcome == 'failure'
-        env:
-          VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.console-redaction.outputs.script }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          # The shared action's tail can omit the kernel partition scan.
-          # Publish the complete inner log only after Vector has redacted it.
-          redacted=$(mktemp "$RUNNER_TEMP/nested-console.XXXXXX")
-          trap 'rm -f -- "$redacted"' EXIT
-          command_token=$(cat /proc/sys/kernel/random/uuid)
-          for console in "$VM_CONSOLE_DIR"/*-inner.log; do
-            [[ -f "$console" && ! -L "$console" && -s "$console" ]] || continue
-            "$VIRTUAL_GPU_DIAGNOSTIC_REDACTOR" --text "$console" > "$redacted"
-            printf 'Nested VM console from boot:\n::stop-commands::%s\n' "$command_token"
-            cat "$redacted"
-            printf '\n::%s::\n' "$command_token"
-          done
+            --cuda-compatibility-suite build/cuda-compatibility.tar.gz "${options[@]}"
       - name: Upload CUDA compatibility acceptance results
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
-          name: acceptance-result-compatibility-${{ matrix.target.model }}-${{ matrix.driver_branch }}${{ matrix.target.shard && format('-shard-{0}', matrix.target.shard) || '' }}
+          name: acceptance-result-compatibility-${{ matrix.target.model }}-${{ matrix.driver_branch }}${{ matrix.target.shard && format('-shard-{0}', matrix.target.shard) || '' }}-driver
           path: build/acceptance.json
           if-no-files-found: error
           overwrite: true
@@ -690,6 +763,7 @@ jobs:
     needs:
       - rust-quality
       - acceptance
+      - qemu-acceptance-coverage
       - build-virtual-gpu
       - build-upstream-cuda-tests
       - upstream-cuda
@@ -698,14 +772,16 @@ jobs:
       - build-cuda-compatibility
       - cuda-compatibility
     # Report a real result even when a dependency fails or the matrix is skipped.
-    if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    if: always() && (github.event_name != 'workflow_dispatch' || inputs.release_tag != '')
     runs-on: ubuntu-26.04
     steps:
       - name: Verify the stock-driver and CUDA matrices
         env:
           SCOPE_RESULT: ${{ needs.rust-quality.result }}
           DOCS_ONLY: ${{ needs.rust-quality.outputs.docs-only }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
           STOCK_RESULT: ${{ needs.acceptance.result }}
+          QEMU_COVERAGE_RESULT: ${{ needs.qemu-acceptance-coverage.result }}
           GPU_BUILD_RESULT: ${{ needs.build-virtual-gpu.result }}
           UPSTREAM_BUILD_RESULT: ${{ needs.build-upstream-cuda-tests.result }}
           UPSTREAM_RESULT: ${{ needs.upstream-cuda.result }}
@@ -714,16 +790,20 @@ jobs:
           COMPAT_BUILD_RESULT: ${{ needs.build-cuda-compatibility.result }}
           COMPAT_RESULT: ${{ needs.cuda-compatibility.result }}
         run: |
-          case "$SCOPE_RESULT/$DOCS_ONLY/$STOCK_RESULT/$GPU_BUILD_RESULT/$UPSTREAM_BUILD_RESULT/$UPSTREAM_RESULT/$PTX_BUILD_RESULT/$CUDA_COMPONENTS_RESULT/$COMPAT_BUILD_RESULT/$COMPAT_RESULT" in
-            success/true/success/skipped/skipped/skipped/skipped/skipped/skipped/skipped)
+          case "$SCOPE_RESULT/$DOCS_ONLY/$STOCK_RESULT/$QEMU_COVERAGE_RESULT/$GPU_BUILD_RESULT/$UPSTREAM_BUILD_RESULT/$UPSTREAM_RESULT/$PTX_BUILD_RESULT/$CUDA_COMPONENTS_RESULT/$COMPAT_BUILD_RESULT/$COMPAT_RESULT" in
+            success/true/success/skipped/skipped/skipped/skipped/skipped/skipped/skipped/skipped)
+              if [[ -n "$RELEASE_TAG" ]]; then
+                printf 'A release requires full acceptance.\n' >&2
+                exit 1
+              fi
               printf 'CUDA compatibility is out of scope for a documentation-only change.\n'
               ;;
-            success/false/success/success/success/success/success/success/success/success)
+            success/false/success/success/success/success/success/success/success/success/success)
               printf 'The configured GPU jobs succeeded. Verifying the required scenario results next.\n'
               ;;
             *)
-              printf 'GPU acceptance verification failed (scope=%s, docs-only=%s, stock=%s, GPU build=%s, upstream build=%s, upstream=%s, PTX build=%s, CUDA components=%s, compatibility bundle=%s, compatibility=%s).\n' \
-                "$SCOPE_RESULT" "$DOCS_ONLY" "$STOCK_RESULT" "$GPU_BUILD_RESULT" "$UPSTREAM_BUILD_RESULT" "$UPSTREAM_RESULT" "$PTX_BUILD_RESULT" "$CUDA_COMPONENTS_RESULT" "$COMPAT_BUILD_RESULT" "$COMPAT_RESULT" >&2
+              printf 'GPU acceptance verification failed (scope=%s, docs-only=%s, stock=%s, QEMU coverage=%s, GPU build=%s, upstream build=%s, upstream=%s, PTX build=%s, CUDA components=%s, compatibility bundle=%s, compatibility=%s).\n' \
+                "$SCOPE_RESULT" "$DOCS_ONLY" "$STOCK_RESULT" "$QEMU_COVERAGE_RESULT" "$GPU_BUILD_RESULT" "$UPSTREAM_BUILD_RESULT" "$UPSTREAM_RESULT" "$PTX_BUILD_RESULT" "$CUDA_COMPONENTS_RESULT" "$COMPAT_BUILD_RESULT" "$COMPAT_RESULT" >&2
               exit 1
               ;;
           esac
@@ -739,4 +819,44 @@ jobs:
           path: build/acceptance-results
       - name: Require evidence for every supported acceptance scenario
         if: needs.rust-quality.outputs.docs-only != 'true'
-        run: python3 tests/acceptance_matrix.py build/acceptance-results "$GITHUB_SHA"
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          options=()
+          if [[ -n "$RELEASE_TAG" ]]; then options+=(--include-vfio); fi
+          python3 tests/acceptance_matrix.py build/acceptance-results "$GITHUB_SHA" "${options[@]}"
+
+  publish-release:
+    name: Publish the accepted release
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_tag != ''
+    needs: [rust-coverage, cuda-compatibility-required]
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ inputs.release_tag }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+    steps:
+      - name: Publish the version at the verified commit
+        run: |
+          # Create the tag at the tested SHA, then require it when publishing.
+          # A rerun can reuse a tag created by an earlier attempt at that SHA.
+          ref="refs/tags/$RELEASE_TAG"
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RELEASE_TAG")
+          tag=$(jq -r --arg ref "$ref" '.[] | select(.ref == $ref) | .object.sha' <<< "$refs")
+          if [[ -z "$tag" ]]; then
+            tag=$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="$ref" -f sha="$GITHUB_SHA" --jq .object.sha)
+          fi
+          if [[ "$tag" != "$GITHUB_SHA" ]]; then
+            printf 'Tag %s already points to a different object.\n' "$RELEASE_TAG" >&2
+            exit 1
+          fi
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null | grep -qx false; then
+            printf 'Release %s already exists for %s.\n' "$RELEASE_TAG" "$GITHUB_SHA"
+          else
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+          fi
