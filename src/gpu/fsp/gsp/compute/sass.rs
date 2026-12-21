@@ -2004,11 +2004,15 @@ impl Lane {
                 left,
                 right,
                 addend,
+                carry_out,
             } => {
                 let value = u64::from(registers[usize::from(left)])
                     * u64::from(uniform[usize::from(right)]);
-                let value = value.wrapping_add(pair(registers, addend)?);
+                let (value, carry) = value.overflowing_add(pair(registers, addend)?);
                 set_pair(registers, dst, value)?;
+                if let Some(target) = carry_out {
+                    predicates[target] = carry;
+                }
             }
             Instruction::UniformNegate { dst, src, extended } => {
                 let value = uniform[usize::from(src)];
@@ -3959,7 +3963,7 @@ mod tests {
     }
 
     #[test]
-    fn wide_uniform_multiply_uses_zero_register_as_addend() {
+    fn wide_uniform_multiply_covers_zero_addend_and_carry_output() {
         let model = Model::H100_SXM;
         let framebuffer =
             File::from(memfd_create("gpu-uniform-multiply", MemfdFlags::CLOEXEC).unwrap());
@@ -3979,6 +3983,33 @@ mod tests {
 
             assert_eq!(&lane.uniform[4..6], &[0x10, 1]);
         }
+
+        // Released CCCL PSTL: IMAD.WIDE.U32 R24, P4, R18, UR5, R16.
+        let instruction =
+            Instruction::decode(0x0000_0005_1218_7c25, 0x000f_c800_0f88_0010).unwrap();
+        let mut lane = Lane::default();
+        lane.registers[18] = 2;
+        lane.uniform[5] = 3;
+        set_pair(&mut lane.registers, 16, 5).unwrap();
+        lane.predicates[4] = true;
+        lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 24).unwrap(), 11);
+        assert!(!lane.predicates[4]);
+
+        lane.registers[18] = u32::MAX;
+        lane.uniform[5] = u32::MAX;
+        set_pair(&mut lane.registers, 16, u64::MAX).unwrap();
+        lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 24).unwrap(), 0xffff_fffe_0000_0000);
+        assert!(lane.predicates[4]);
+
+        let no_carry_output =
+            Instruction::decode(0x0000_0005_1218_7c25, 0x000f_c800_0f8e_0010).unwrap();
+        lane.execute_for_test(&no_carry_output, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert!(lane.predicates[4]);
     }
 
     #[test]
