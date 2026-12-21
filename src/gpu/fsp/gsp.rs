@@ -1607,9 +1607,9 @@ mod tests {
         assert_eq!(double_word(info, 360), crate::gpu::bar2::DIRECTORY_BASE - 1);
         assert_eq!(info[381], 1);
         assert_eq!(double_word(info, 408), crate::gpu::bar2::DIRECTORY_BASE);
-        assert_eq!(double_word(info, 416), 256 * 1024 * 1024 - 1);
+        assert_eq!(double_word(info, 416), 4 * 1024 * 1024 * 1024 - 1);
         assert_eq!(double_word(info, 424), crate::gpu::bar2::RESERVED_SIZE);
-        assert_eq!(double_word(info, 1352), 256 * 1024 * 1024);
+        assert_eq!(double_word(info, 1352), 4 * 1024 * 1024 * 1024);
         assert_eq!(double_word(info, 1672), crate::gpu::bar2::DIRECTORY_BASE);
         assert_eq!(&info[1388..1412], b"NVIDIA GeForce RTX 5090\0");
         assert_eq!(word(info, 32), 16);
@@ -1657,7 +1657,7 @@ mod tests {
         assert_eq!(word(params, 0), 3);
         assert_eq!(word(params, 4), 0);
         let rows = params[8..80].chunks_exact(24);
-        for (row, (mib, offset)) in rows.zip([16u32, 256, 32].into_iter().zip(GUEST_BAR_OFFSETS)) {
+        for (row, (mib, offset)) in rows.zip([16u32, 4096, 32].into_iter().zip(GUEST_BAR_OFFSETS)) {
             assert_eq!(word(row, 0), 0);
             assert_eq!(word(row, 4), mib);
             assert_eq!(double_word(row, 8), u64::from(mib) << 20);

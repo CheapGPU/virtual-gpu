@@ -578,7 +578,7 @@ class TestCombinedAcceptance(unittest.TestCase):
             args = Namespace(profile="driver-and-vfio", model="gh100", driver_branch="620",
                              nccl_ranks=None, upstream_cuda_test=list(map(pathlib.Path, selected)),
                              cuda_compatibility_suite=suite, cccl_suite=None, cccl_minutes=None,
-                             cccl_fabric_all_gpus=False, mig=True)
+                             cccl_fabric_all_gpus=False, cccl_guest_memory_mib=None, mig=True)
             with (self.subTest(samples=selected, suite=suite),
                   tempfile.TemporaryDirectory() as tmp,
                   patch.object(runner, "run") as run,
@@ -609,7 +609,8 @@ class TestCombinedAcceptance(unittest.TestCase):
 
         args = Namespace(profile="driver-and-vfio", model="gb202", driver_branch="580",
                          nccl_ranks=None, upstream_cuda_test=[], cuda_compatibility_suite=None,
-                         cccl_suite=None, cccl_minutes=None, cccl_fabric_all_gpus=False, mig=False)
+                         cccl_suite=None, cccl_minutes=None, cccl_fabric_all_gpus=False,
+                         cccl_guest_memory_mib=None, mig=False)
         with (tempfile.TemporaryDirectory() as tmp,
               patch.object(runner, "run", run),
               patch.object(runner, "publish_summary") as summary,

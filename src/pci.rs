@@ -31,6 +31,9 @@ const PCIE_CONFIG_SIZE: usize = 4096;
 const MEMORY_64: u32 = 0x04;
 const PREFETCHABLE_MEMORY_64: u32 = 0x0c;
 pub(crate) const NVIDIA_BAR0_SIZE: u64 = 16 * 1024 * 1024;
+// Small framebuffer backing used by isolated unit fixtures. Device capacity
+// comes from Model::framebuffer_bytes and is reflected in its PCI BARs.
+#[cfg(test)]
 pub(crate) const NVIDIA_FRAMEBUFFER_SIZE: u64 = 256 * 1024 * 1024;
 // NVIDIA's GB202 XAL window register and GM107 PRAMIN aperture.
 const BAR0_WINDOW_BASE_REGISTER: u64 = 0x10fd40;
@@ -238,7 +241,7 @@ const fn nvidia_bars(framebuffer_bytes: u64) -> [Bar; 3] {
     ]
 }
 
-const NVIDIA_BARS: [Bar; 3] = nvidia_bars(NVIDIA_FRAMEBUFFER_SIZE);
+const NVIDIA_GB202_BARS: [Bar; 3] = nvidia_bars(Model::RTX_5090.framebuffer_bytes());
 const NVIDIA_B200_B300_BARS: [Bar; 3] = nvidia_bars(Model::Gb100.framebuffer_bytes());
 const NVIDIA_GH100_BARS: [Bar; 3] = nvidia_bars(Model::H100_SXM.framebuffer_bytes());
 
@@ -257,7 +260,7 @@ impl Profile {
             }],
             Self::Nvidia(Model::Gb100 | Model::Gb110) => &NVIDIA_B200_B300_BARS,
             Self::Nvidia(Model::Gh100(_) | Model::Gr100) => &NVIDIA_GH100_BARS,
-            Self::Nvidia(_) => &NVIDIA_BARS,
+            Self::Nvidia(Model::Gb202(_)) => &NVIDIA_GB202_BARS,
             Self::Cx7 => &[Bar {
                 index: 0,
                 len: Cx7::BAR0_SIZE,
@@ -1209,7 +1212,8 @@ mod tests {
         assert!(device
             .region_read(0, PRAMIN_START + PRAMIN_1_MIB_SIZE - 3, &mut directory)
             .is_err());
-        let beyond_framebuffer = (NVIDIA_FRAMEBUFFER_SIZE / PRAMIN_BASE_GRANULARITY) as u32;
+        let beyond_framebuffer =
+            (Model::RTX_5090.framebuffer_bytes() / PRAMIN_BASE_GRANULARITY) as u32;
         device
             .region_write(
                 0,
@@ -1237,7 +1241,8 @@ mod tests {
         let mut initial = [0; 4];
         device.region_read(0, register, &mut initial).unwrap();
 
-        let last_window = (NVIDIA_FRAMEBUFFER_SIZE / PRAMIN_BASE_GRANULARITY - 1) as u32;
+        let last_window =
+            (Model::RTX_5090.framebuffer_bytes() / PRAMIN_BASE_GRANULARITY - 1) as u32;
         device
             .region_write(0, BAR0_WINDOW_BASE_REGISTER, &last_window.to_le_bytes())
             .unwrap();
