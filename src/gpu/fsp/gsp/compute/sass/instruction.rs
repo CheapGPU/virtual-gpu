@@ -112,7 +112,7 @@ pub(super) enum Instruction {
         immediate: u32,
         addend: u8,
         signed: bool,
-        carry_in: bool,
+        carry_in: Option<u8>,
         carry_out: bool,
     },
     Add3 {
@@ -986,7 +986,7 @@ impl Instruction {
                 immediate: operand,
                 addend: mode as u8,
                 signed: mode & 0x200 != 0,
-                carry_in: false,
+                carry_in: None,
                 carry_out: false,
             },
             0x7825 if mode & !0xff == 0x0780_0000 => Self::MultiplyAddWide {
@@ -995,16 +995,16 @@ impl Instruction {
                 immediate: operand,
                 addend: mode as u8,
                 signed: false,
-                carry_in: false,
+                carry_in: None,
                 carry_out: true,
             },
-            0x7825 if mode & !0xff == 0x000e_0400 => Self::MultiplyAddWide {
+            0x7825 if mode & !0x0380_00ff == 0x000e_0400 => Self::MultiplyAddWide {
                 dst,
                 multiplicand: src,
                 immediate: operand,
                 addend: mode as u8,
                 signed: false,
-                carry_in: true,
+                carry_in: Some(((mode >> 23) & 7) as u8),
                 carry_out: false,
             },
             // IADD and IADD.X have two operands and one carry destination.

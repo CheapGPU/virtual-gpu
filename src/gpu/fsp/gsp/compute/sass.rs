@@ -1802,8 +1802,9 @@ impl Lane {
                     u64::from(left) * u64::from(immediate)
                 };
                 let (value, carry) = product.overflowing_add(pair(registers, addend)?);
-                let (value, extra_carry) =
-                    value.overflowing_add(u64::from(carry_in && predicates[0]));
+                let (value, extra_carry) = value.overflowing_add(u64::from(
+                    carry_in.is_some_and(|encoded| predicate_value(predicates, encoded)),
+                ));
                 set_pair(registers, dst, value)?;
                 if carry_out {
                     predicates[0] = carry || extra_carry;
@@ -5219,6 +5220,25 @@ mod tests {
         lane.execute_for_test(&subtract_from_one, &memory, &mut StagedWrites::default())
             .unwrap();
         assert_eq!(pair(&lane.registers, 2).unwrap(), (-2.0f64).to_bits());
+
+        let wide_multiply_with_carry =
+            Instruction::decode(0xd2e7_470e_190a_7825, 0x000f_e200_008e_040a).unwrap();
+        for (carry, expected) in [(false, 4u64), (true, 5)] {
+            let mut lane = Lane::default();
+            lane.registers[25] = 2;
+            set_pair(&mut lane.registers, 10, 4).unwrap();
+            lane.predicates[1] = carry;
+            lane.execute_for_test(
+                &wide_multiply_with_carry,
+                &memory,
+                &mut StagedWrites::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                pair(&lane.registers, 10).unwrap(),
+                2 * 0xd2e7_470e + expected
+            );
+        }
 
         let wide_multiply =
             Instruction::decode(0xd2e7_470e_0414_78a5, 0x000f_e200_0f82_000e).unwrap();
