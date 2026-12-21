@@ -37,9 +37,10 @@ const MAX_CTA_THREADS: u32 = 1024;
 // Keep the per-grid bound below to cap total work across threads.
 const MAX_INSTRUCTIONS_PER_THREAD: usize = 1 << 21;
 // Released CCCL v3.6.1 nvmath transpose's 12,504 x 256 grid exhausted
-// 2^33 instructions after 9,200 blocks. Keep a finite grid budget and the
-// independent per-thread instruction limit.
-const MAX_INSTRUCTIONS_PER_GRID: usize = 1 << 34;
+// 2^33 instructions after 9,200 blocks, and its 97,969 x 256 grid
+// exhausted 2^34. Both complete with 2^36. Keep a finite grid budget and
+// the independent per-thread instruction limit.
+const MAX_INSTRUCTIONS_PER_GRID: usize = 1 << 36;
 // Most instructions are near the entry point. Cache called code by GPU
 // virtual address and bound it independently of the execution budget.
 const ENTRY_CACHE_INSTRUCTIONS: usize = 4096;
@@ -3788,7 +3789,7 @@ mod tests {
             ([1; 3], [1, 2, 0]),
             ([1; 3], [32, 16, 3]),
             ([u32::MAX, 2, 1], [1; 3]),
-            ([1 << 30, 1, 1], [4, 4, 2]),
+            ([1 << 30, 1, 1], [128, 1, 1]),
         ] {
             assert!(Grid::new(0, Default::default(), grid, block, 0, [1; 3]).is_err());
         }
