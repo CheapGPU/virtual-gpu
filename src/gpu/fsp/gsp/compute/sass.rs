@@ -36,10 +36,11 @@ const MAX_CTA_THREADS: u32 = 1024;
 // instructions in one thread but passes 14,156 assertions at this bound (#454).
 // Keep the per-grid bound below to cap total work across threads.
 const MAX_INSTRUCTIONS_PER_THREAD: usize = 1 << 21;
-// Released CCCL v3.6.1 initializes 1,441,398,784 bytes in a 703,808 x 256
-// grid. It exhausted the old bound after 466,033 blocks. Keep a finite grid
-// budget and the independent per-thread instruction limit.
-const MAX_INSTRUCTIONS_PER_GRID: usize = 1 << 33;
+// Released CCCL v3.6.1 nvmath transpose's 12,504 x 256 grid exhausted
+// 2^33 instructions after 9,200 blocks, and its 97,969 x 256 grid
+// exhausted 2^34. Both complete with 2^36. Keep a finite grid budget and
+// the independent per-thread instruction limit.
+const MAX_INSTRUCTIONS_PER_GRID: usize = 1 << 36;
 // Most instructions are near the entry point. Cache called code by GPU
 // virtual address and bound it independently of the execution budget.
 const ENTRY_CACHE_INSTRUCTIONS: usize = 4096;
@@ -49,9 +50,11 @@ const WORDS_PER_PAGE: usize = STAGING_PAGE_BYTES / size_of::<u32>();
 const DIRTY_MASK_BITS: usize = u64::BITS as usize;
 // Released CCCL v3.6.1 mdspan copy fills 1,441,398,784 bytes in one grid.
 // Permit that validated uniform fill while bounding staged pages to 2 GiB.
-// Mixed pages retain their separate 64 MiB bound.
+// Nvmath transpose staged 80.7 MiB of mixed pages before its 12,504-block
+// grid finished; its largest declared allocation is 300,060,003 bytes.
+// Keep a separate finite mixed-page bound that admits that allocation.
 const MAX_STAGED_PAGES: usize = (2 * 1024 * 1024 * 1024) / STAGING_PAGE_BYTES;
-const MAX_MIXED_PAGES: usize = (64 * 1024 * 1024) / STAGING_PAGE_BYTES;
+const MAX_MIXED_PAGES: usize = (512 * 1024 * 1024) / STAGING_PAGE_BYTES;
 const MAX_GLOBAL_LOAD_BYTES: usize = 32;
 // CUDA compute capabilities supported by the emulator allow 512 KiB per thread.
 const MAX_THREAD_LOCAL_BYTES: usize = 512 * 1024;
@@ -3786,20 +3789,22 @@ mod tests {
             ([1; 3], [1, 2, 0]),
             ([1; 3], [32, 16, 3]),
             ([u32::MAX, 2, 1], [1; 3]),
-            ([1 << 29, 1, 1], [4, 4, 2]),
+            ([1 << 30, 1, 1], [128, 1, 1]),
         ] {
             assert!(Grid::new(0, Default::default(), grid, block, 0, [1; 3]).is_err());
         }
         assert!(Grid::new(0, Default::default(), [2, 2, 2], [16, 8, 8], 0, [1; 3]).is_ok());
-        assert!(Grid::new(
-            0,
-            Default::default(),
-            [703_808, 1, 1],
-            [256, 1, 1],
-            0,
-            [1; 3]
-        )
-        .is_ok());
+        for blocks in [12_504, 703_808] {
+            assert!(Grid::new(
+                0,
+                Default::default(),
+                [blocks, 1, 1],
+                [256, 1, 1],
+                0,
+                [1; 3]
+            )
+            .is_ok());
+        }
     }
 
     #[test]
@@ -3931,20 +3936,23 @@ mod tests {
         lane.execute_for_test(&shift, &memory, &mut writes).unwrap();
         assert_eq!(lane.uniform[9], u32::MAX);
 
-        // CCCL mdspan emits a predicated register-count USHF.R.U32.HI.
+        // CCCL mdspan divides CTAID by two with USHF.R.U32.HI UR36, URZ, UR36, UR37.
+        // UR36 is the shift count and UR37 is the CTAID value.
         let shift = Instruction::decode(0x0000_0024_ff24_8299, 0x004f_e200_0801_1625).unwrap();
         assert_eq!(shift.predicate, 0);
         assert!(shift.inverted);
         assert!(shift.uniform_predicate);
-        for (count, expected) in [
-            (0, 0x8000_0001),
-            (1, 0x4000_0000),
-            (31, 1),
-            (32, 0),
-            (33, 0),
+        for (value, count, expected) in [
+            (0, 1, 0),
+            (3, 1, 1),
+            (0x8000_0001, 0, 0x8000_0001),
+            (0x8000_0001, 1, 0x4000_0000),
+            (0x8000_0001, 31, 1),
+            (0x8000_0001, 32, 0),
+            (0x8000_0001, 33, 0),
         ] {
-            lane.uniform[36] = 0x8000_0001;
-            lane.uniform[37] = count;
+            lane.uniform[36] = count;
+            lane.uniform[37] = value;
             lane.execute_for_test(&shift, &memory, &mut writes).unwrap();
             assert_eq!(lane.uniform[36], expected);
         }
@@ -4428,21 +4436,37 @@ mod tests {
         assert!(!byte_grid.step(&memory, &mut 1).unwrap());
         assert_eq!(byte_grid.ctas[0].lanes[0].registers[21], 2);
 
-        let mut half_grid = pending_load(&[0x3004], 2);
-        set_pair(&mut half_grid.ctas[0].lanes[0].registers, 4, 0x3004).unwrap();
-        half_grid.dispatch.as_mut().unwrap().1 =
-            Instruction::decode(0x0000_000a_0404_7981, 0x000e_a200_0c1e_1500).unwrap();
-        assert!(!half_grid.step(&memory, &mut 1).unwrap());
-        assert_eq!(half_grid.ctas[0].lanes[0].registers[4], 2);
+        // Nvmath's int16 copy also uses the U16 constant-cache policy.
+        for (low, high, register) in [
+            (0x0000_000a_0404_7981, 0x000e_a200_0c1e_1500, 4),
+            (0x0000_0004_0606_7981, 0x000e_e200_0c1e_9500, 6),
+        ] {
+            let mut half_grid = pending_load(&[0x3004], 2);
+            set_pair(&mut half_grid.ctas[0].lanes[0].registers, register, 0x3004).unwrap();
+            half_grid.dispatch.as_mut().unwrap().1 = Instruction::decode(low, high).unwrap();
+            assert!(!half_grid.step(&memory, &mut 1).unwrap());
+            assert_eq!(
+                half_grid.ctas[0].lanes[0].registers[usize::from(register)],
+                2
+            );
+        }
 
-        // CCCL PSTL fills use a predicated 64-bit strong GPU descriptor load.
-        let mut wide_grid = pending_load(&[0x3000], 8);
-        let wide_lane = &mut wide_grid.ctas[0].lanes[0];
-        set_pair(&mut wide_lane.registers, 2, 0x3000).unwrap();
-        wide_grid.dispatch.as_mut().unwrap().1 =
-            Instruction::decode(0x0000_000c_0202_9981, 0x004e_a200_0c1e_fb00).unwrap();
-        assert!(!wide_grid.step(&memory, &mut 1).unwrap());
-        assert_eq!(&wide_grid.ctas[0].lanes[0].registers[2..4], &[1, 2]);
+        // CCCL PSTL and nvmath use 64-bit descriptor loads with distinct cache policies.
+        for (low, high, address_register, destination_register) in [
+            (0x0000_000c_0202_9981, 0x004e_a200_0c1e_fb00, 2, 2),
+            (0x0000_0004_0604_7981, 0x000e_e200_0c1e_9b00, 6, 4),
+        ] {
+            let mut wide_grid = pending_load(&[0x3000], 8);
+            let wide_lane = &mut wide_grid.ctas[0].lanes[0];
+            set_pair(&mut wide_lane.registers, address_register, 0x3000).unwrap();
+            wide_grid.dispatch.as_mut().unwrap().1 = Instruction::decode(low, high).unwrap();
+            assert!(!wide_grid.step(&memory, &mut 1).unwrap());
+            assert_eq!(
+                &wide_grid.ctas[0].lanes[0].registers
+                    [destination_register..destination_register + 2],
+                &[1, 2]
+            );
+        }
 
         let mut grid = pending_load(&[0x3000, u64::MAX, 0x3004, 0x20_0000, 0x20_0004], 4);
         grid.ctas[0].lanes[1].predicates[0] = false;

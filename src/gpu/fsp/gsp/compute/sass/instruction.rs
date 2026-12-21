@@ -1341,10 +1341,13 @@ impl Instruction {
                 let width = match (opcode, mode) {
                     (0x7980, 0x0c10_1100) | (0x7981, 0x0c1e_1300 | 0x0c1e_1100 | 0x0c1e_9100) => 1,
                     (0x7980, 0x0c10_1500) => 2,
-                    (0x7981, 0x0c1e_1500 | 0x0c1f_5500) => 2,
+                    (0x7981, 0x0c1e_1500 | 0x0c1e_9500 | 0x0c1f_5500) => 2,
                     (0x7981, 0x0c1e_1900 | 0x0c1e_9900 | 0x0c1e_f900 | 0x0c1f_5900)
                     | (0x7980, 0x0c10_1900 | 0x0c10_b900 | 0x0c11_5900) => 4,
-                    (0x7981, 0x0c1e_1b00 | 0x0c1e_fb00 | 0x0c1f_5100 | 0x0c1f_5b00)
+                    (
+                        0x7981,
+                        0x0c1e_1b00 | 0x0c1e_9b00 | 0x0c1e_fb00 | 0x0c1f_5100 | 0x0c1f_5b00,
+                    )
                     | (0x7980, 0x0c10_1b00 | 0x0c11_5b00) => 8,
                     (0x7981, 0x0c1e_1d00 | 0x0c1f_5d00)
                     | (0x7980, 0x0c10_1d00 | 0x0c10_bd00 | 0x0c10_fd00 | 0x0c11_5d00) => 16,
@@ -1629,9 +1632,9 @@ impl Instruction {
                     && operand < 64
                     && mode & !0x3f == 0x0801_1600 =>
             {
-                // USHF.R.U32.HI with URZ as the low word is a checked
-                // uniform right shift of the high word by the register count.
-                Self::UniformShiftRightRegister(dst, operand as u8, (mode & 0x3f) as u8)
+                // USHF.R.U32.HI dst, URZ, shift, high: the third operand
+                // supplies the count, while the fourth supplies the value.
+                Self::UniformShiftRightRegister(dst, (mode & 0x3f) as u8, operand as u8)
             }
             0x7899
                 if dst < 64
