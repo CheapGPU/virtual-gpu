@@ -4112,6 +4112,17 @@ mod tests {
         lane.execute_for_test(&word_load, &memory, &mut writes)
             .unwrap();
         assert_eq!(lane.registers[6], 0xabcd_5e11);
+
+        // Released CCCL PSTL: LD.E.64.STRONG.GPU R30, desc[UR12][R42.64+0x100].
+        let strong_load =
+            Instruction::decode(0x0001_000c_2a1e_7980, 0x000e_e200_0c10_fb00).unwrap();
+        memory
+            .write(address + 0x100, &0x1234_5678_9abc_def0u64.to_le_bytes())
+            .unwrap();
+        set_pair(&mut lane.registers, 42, address).unwrap();
+        lane.execute_for_test(&strong_load, &memory, &mut writes)
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 30).unwrap(), 0x1234_5678_9abc_def0);
         let mut bytes = [0; 4];
         memory.read(address, &mut bytes).unwrap();
         assert_eq!(bytes, [0x11, 0x22, 0x33, 0x44]);
