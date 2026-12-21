@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::Arc;
 
@@ -23,6 +23,13 @@ const MAX_DEPENDENT_GRIDS: usize = 32;
 // QMDs on one channel. This queue has a separate bound from chain depth.
 // The driver can retain dependency descriptors across many sequential launches.
 const MAX_PENDING_GRIDS: usize = 4096;
+// A completed latch may be consumed by a later QMD submission on the same channel.
+// Eviction rejects an old wait rather than treating an untracked latch as complete.
+const MAX_COMPLETED_LATCHES: usize = 4096;
+// QMD 5.0 latch fields in NVIDIA clcdc0qmd.h.
+const QMD5_ARRIVE_LATCH_ID: usize = 640;
+const QMD5_WAIT_LATCH_ID: usize = 672;
+const QMD5_ARRIVE_LATCH_VALID: usize = 730;
 type ConstantBanks = [Vec<u8>; 8];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -327,7 +334,22 @@ struct WaitingGrid {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct ComputeQueue {
     waiting: HashMap<u64, WaitingGrid>,
+    completed_latches: HashSet<u32>,
+    latch_order: VecDeque<u32>,
     pub(super) local_memory_window: Option<u64>,
+}
+
+impl ComputeQueue {
+    fn arrive_latch(&mut self, id: u32) {
+        if !self.completed_latches.insert(id) {
+            self.latch_order.retain(|&existing| existing != id);
+        }
+        self.latch_order.push_back(id);
+        if self.latch_order.len() > MAX_COMPLETED_LATCHES {
+            let oldest = self.latch_order.pop_front().unwrap();
+            self.completed_latches.remove(&oldest);
+        }
+    }
 }
 
 enum Task {
@@ -342,6 +364,7 @@ struct Completion {
     releases: [Option<(u64, u64, usize)>; 3],
     dependents: [Option<(u64, u64)>; 2],
     self_copy: Option<(u64, WaitingGrid)>,
+    arrive_latch: Option<u32>,
 }
 
 pub(super) struct Execution {
@@ -433,6 +456,25 @@ impl Execution {
                 }
                 Task::Submit(address, qmd) => self.schedule(&memory, queue, address, *qmd)?,
                 Task::Decrement(address) => {
+                    if !queue.waiting.contains_key(&address) {
+                        // A dependent can decrement a resident NULL QMD before
+                        // the driver explicitly schedules it on this channel.
+                        let target = Qmd::read(&memory, address)?;
+                        let pending = target.bits(target.layout.grid_control, 16) as u16;
+                        if target.grid_type() != GRID_NULL || pending == 0 {
+                            return Err(invalid("QMD dependency was not scheduled"));
+                        }
+                        if queue.waiting.len() >= MAX_PENDING_GRIDS {
+                            return Err(invalid("Too many pending grids"));
+                        }
+                        queue.waiting.insert(
+                            address,
+                            WaitingGrid {
+                                remaining: pending,
+                                qmd: Arc::new(target),
+                            },
+                        );
+                    }
                     let waiting = queue
                         .waiting
                         .get_mut(&address)
@@ -488,7 +530,12 @@ impl Execution {
 
     fn begin(&mut self, memory: &Memory, queue: &ComputeQueue, qmd: &Qmd) -> io::Result<()> {
         // Bound the total work, including cycles in dependent QMDs.
-        if self.remaining == 0 || qmd.bits(qmd.layout.wait_on_latch, 1) != 0 {
+        let wait_on_latch = qmd.bits(qmd.layout.wait_on_latch, 1);
+        let latch_ready = qmd.layout.version == QMD_5_0.version
+            && queue
+                .completed_latches
+                .contains(&(qmd.bits(QMD5_WAIT_LATCH_ID, 32) as u32));
+        if self.remaining == 0 || (wait_on_latch != 0 && !latch_ready) {
             return Err(invalid("Unsupported QMD dependency chain"));
         }
         self.remaining -= 1;
@@ -506,9 +553,6 @@ impl Execution {
             let address = qmd.bits(qmd.layout.dependent_address + index * 32, 32) << 8;
             if !matches!(action, 1 | 4) || address == 0 {
                 return Err(invalid("Unsupported QMD dependent action"));
-            }
-            if action == 4 && !queue.waiting.contains_key(&address) {
-                return Err(invalid("QMD dependency was not scheduled"));
             }
             *slot = Some((action, address));
         }
@@ -529,6 +573,10 @@ impl Execution {
             releases,
             dependents,
             self_copy: None,
+            // The next dependent may wait for this QMD's completed work.
+            arrive_latch: (qmd.layout.version == QMD_5_0.version
+                && qmd.bits(QMD5_ARRIVE_LATCH_VALID, 1) != 0)
+                .then(|| qmd.bits(QMD5_ARRIVE_LATCH_ID, 32) as u32),
         });
         Ok(())
     }
@@ -537,6 +585,9 @@ impl Execution {
         let active = self.active.take().unwrap();
         for (address, value, width) in active.releases.into_iter().flatten() {
             memory.write(address, &value.to_le_bytes()[..width])?;
+        }
+        if let Some(latch) = active.arrive_latch {
+            queue.arrive_latch(latch);
         }
         // A self-copy puts the NULL QMD back into its initial dependency state.
         if let Some((address, waiting)) = active.self_copy {
@@ -705,6 +756,109 @@ mod tests {
             let mut bytes = [0; 4];
             memory.read(0x7000, &mut bytes).unwrap();
             assert_eq!(u32::from_le_bytes(bytes), payload);
+        }
+    }
+
+    #[test]
+    fn qmd5_dependent_wait_requires_a_completed_matching_latch() {
+        let model = Model::RTX_5090;
+        let framebuffer = File::from(memfd_create("gpu-qmd-latch", MemfdFlags::CLOEXEC).unwrap());
+        framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let directory = VirtualDirectory::new(0x1000, false, 21);
+        bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+            .unwrap();
+        let memory = Memory::new(&bar, directory, &dma, model).unwrap();
+
+        let null_qmd = || {
+            let mut data = [0; QMD_BYTES];
+            put_word(&mut data, 16, (GRID_NULL as u32) << 23);
+            data[58] = QMD_5_0.version;
+            data
+        };
+        let mut child = null_qmd();
+        put_word(&mut child, 84, 0x3b); // WAIT_ON_LATCH_ID.
+        put_word(&mut child, 88, 1 << 27); // WAIT_ON_LATCH_VALID.
+        memory.write(0x3200, &child).unwrap();
+
+        let mut parent = null_qmd();
+        parent[42] = 3; // Enable dependent SCHEDULE.
+        put_word(&mut parent, 48, 0x3200 >> 8);
+        put_word(&mut parent, 80, 0x3b); // ARRIVE_AT_LATCH_ID.
+        put_word(&mut parent, 88, 1 << 26); // ARRIVE_AT_LATCH_VALID.
+        memory.write(0x3000, &parent).unwrap();
+
+        let mut queue = ComputeQueue::default();
+        assert_eq!(
+            Execution::scheduled(0x3200)
+                .step(&bar, directory, &dma, model, &mut queue, &mut 32)
+                .unwrap_err()
+                .to_string(),
+            "Unsupported QMD dependency chain"
+        );
+        let mut independent = parent;
+        independent[42] = 0;
+        memory.write(0x3000, &independent).unwrap();
+        assert!(Execution::scheduled(0x3000)
+            .step(&bar, directory, &dma, model, &mut queue, &mut 32)
+            .unwrap());
+        assert!(Execution::scheduled(0x3200)
+            .step(&bar, directory, &dma, model, &mut queue, &mut 32)
+            .unwrap());
+
+        memory.write(0x3000, &parent).unwrap();
+        assert!(Execution::scheduled(0x3000)
+            .step(&bar, directory, &dma, model, &mut queue, &mut 32)
+            .unwrap());
+
+        put_word(&mut child, 84, 0x3c);
+        memory.write(0x3200, &child).unwrap();
+        assert_eq!(
+            Execution::scheduled(0x3000)
+                .step(&bar, directory, &dma, model, &mut queue, &mut 32)
+                .unwrap_err()
+                .to_string(),
+            "Unsupported QMD dependency chain"
+        );
+    }
+
+    #[test]
+    fn qmd5_decrements_a_resident_null_dependency_before_explicit_schedule() {
+        let model = Model::RTX_5090;
+        let framebuffer =
+            File::from(memfd_create("gpu-qmd-dependency", MemfdFlags::CLOEXEC).unwrap());
+        framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let directory = VirtualDirectory::new(0x1000, false, 21);
+        bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+            .unwrap();
+        let memory = Memory::new(&bar, directory, &dma, model).unwrap();
+
+        let mut target = [0; QMD_BYTES];
+        put_word(&mut target, 16, (GRID_NULL as u32) << 23 | 2);
+        target[58] = QMD_5_0.version;
+        put_word(&mut target, 36, 3); // Release one word on completion.
+        put_word(&mut target, 60, 0x7000);
+        put_word(&mut target, 68, 42);
+        memory.write(0x3200, &target).unwrap();
+
+        let mut parent = [0; QMD_BYTES];
+        put_word(&mut parent, 16, (GRID_NULL as u32) << 23);
+        parent[58] = QMD_5_0.version;
+        parent[42] = 9; // Dependent DECREMENT_DEPENDENCE.
+        put_word(&mut parent, 48, 0x3200 >> 8);
+        memory.write(0x3000, &parent).unwrap();
+
+        let mut queue = ComputeQueue::default();
+        let mut released = [0; 4];
+        for expected in [0, 42] {
+            assert!(Execution::scheduled(0x3000)
+                .step(&bar, directory, &dma, model, &mut queue, &mut 32)
+                .unwrap());
+            memory.read(0x7000, &mut released).unwrap();
+            assert_eq!(u32::from_le_bytes(released), expected);
         }
     }
 

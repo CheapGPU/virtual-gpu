@@ -88,6 +88,219 @@ fn cccl_reference_uniform_register_shift_and_barrier_gt_compare() {
 }
 
 #[test]
+fn cccl_mdspan_uniform_equality_ands_an_inverted_predicate() {
+    // UISETP.EQ.U32.AND UP1, UPT, UR4, 0x1, !UP0 from the released SM120 case.
+    let code = [(0x0000_0001_0400_788c, 0x002f_c800_0c72_2070), EXIT];
+    for (value, input, expected) in [
+        (0, false, false),
+        (1, false, true),
+        (1, true, false),
+        (2, false, false),
+    ] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[4] = value;
+            lane.uniform_predicates[0] = input;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].uniform_predicates[1], expected);
+    }
+}
+
+#[test]
+fn cccl_mdspan_uniform_mask_sets_a_predicate_without_writing_urz() {
+    // ULOP3.LUT UP0, URZ, UR6, 0xf, URZ, 0xc0, !UPT from the released SM120 case.
+    let code = [
+        (0x0000_000f_06ff_7892, 0x010f_e200_0f80_c0ff),
+        (0x0000_0000_0000_782e, 0x000f_e200_0000_0000), // ACQBULK.
+        EXIT,
+    ];
+    for (value, expected) in [(0, false), (0x10, false), (1, true), (0x1f, true)] {
+        let grid = execute(&code, 1, |grid| {
+            grid.ctas[0].lanes[0].uniform[6] = value;
+        });
+        let lane = &grid.ctas[0].lanes[0];
+        assert_eq!(lane.uniform_predicates[0], expected);
+        assert_eq!(lane.uniform[63], 0);
+    }
+}
+
+#[test]
+fn cccl_mdspan_uniform_unsigned_maximum_clamps_to_one() {
+    // UVIMNMX.U32 UR4, UR6, 0x1, !UPT from the released SM120 case.
+    let code = [(0x0000_0001_0604_784a, 0x001f_e400_0ffe_0000), EXIT];
+    for (value, expected) in [(0, 1), (1, 1), (2, 2), (u32::MAX, u32::MAX)] {
+        let grid = execute(&code, 1, |grid| {
+            grid.ctas[0].lanes[0].uniform[6] = value;
+        });
+        let lane = &grid.ctas[0].lanes[0];
+        assert_eq!(lane.uniform[4], expected);
+        assert_eq!(lane.uniform[6], value);
+    }
+}
+
+#[test]
+fn cccl_mdspan_multiply_high_reads_the_uniform_factor() {
+    // IMAD.HI.U32 R0, R0, UR5, RZ from the released SM120 case.
+    let code = [(0x0000_0005_0000_7c27, 0x000f_c800_0f8e_00ff), EXIT];
+    for (left, factor, expected) in [
+        (0x8000_0000, 2, 1),
+        (u32::MAX, u32::MAX, 0xffff_fffe),
+        (0x1234_5678, 0, 0),
+    ] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.registers[0] = left;
+            lane.uniform[5] = factor;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].registers[0], expected);
+    }
+}
+
+#[test]
+fn cccl_mdspan_uniform_address_add_uses_an_immediate_base() {
+    for (mode, shift) in [
+        (0x020f_e200_0f8e_40ff, 8),
+        (0x020f_e200_0f8e_48ff, 9),
+        (0x020f_e200_0f8e_50ff, 10),
+    ] {
+        // ULEA UR7, UR10, 0x10, shift from the released SM120 case.
+        let code = [(0x0000_0010_0a07_7891, mode), EXIT];
+        let grid = execute(&code, 1, |grid| {
+            grid.ctas[0].lanes[0].uniform[10] = 3;
+        });
+        let lane = &grid.ctas[0].lanes[0];
+        assert_eq!(lane.uniform[7], (3 << shift) + 0x10);
+    }
+}
+
+#[test]
+fn cccl_mdspan_address_high_adds_the_immediate_after_shifting() {
+    // LEA.HI R4, R5, 0x1, RZ, 0x19 from the released SM120 case.
+    let code = [(0x0000_0001_0504_7811, 0x040f_e200_078f_c8ff), EXIT];
+    for (input, expected) in [(0, 1), (0x80, 2), (0x100, 3), (u32::MAX, 0x0200_0000)] {
+        let grid = execute(&code, 1, |grid| {
+            grid.ctas[0].lanes[0].registers[5] = input;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].registers[4], expected);
+    }
+}
+
+#[test]
+fn cccl_mdspan_unsigned_minimum_reads_a_uniform_register() {
+    // VIMNMX.U32 R10, R10, UR4, PT from the released SM120 case.
+    let code = [(0x0000_0004_0a0a_7c48, 0x000f_ca00_0bfe_0000), EXIT];
+    for (left, right, expected) in [(2, 4, 2), (7, 4, 4), (u32::MAX, 1, 1)] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.registers[10] = left;
+            lane.uniform[4] = right;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].registers[10], expected);
+    }
+}
+
+#[test]
+fn cccl_mdspan_uniform_permute_accepts_the_zero_source_encoding() {
+    // UPRMT UR6, UR6, 0x5410, URZ from the released SM120 case.
+    let code = [(0x0000_5410_0606_7896, 0x000f_e200_0800_00ff), EXIT];
+    let grid = execute(&code, 1, |grid| {
+        grid.ctas[0].lanes[0].uniform[6] = 0x1122_3344;
+    });
+    assert_eq!(grid.ctas[0].lanes[0].uniform[6], 0x0000_3344);
+}
+
+#[test]
+fn cccl_mdspan_bulk_copy_moves_global_bytes_into_cta_shared_memory() {
+    // UBLKCP.S.G [UR8], [UR4], UR6 from the released SM120 case.
+    let instruction = (0x0000_0008_0400_73ba, 0x0085_ea00_0800_0206);
+    let code = [instruction, EXIT];
+    let mut expected = [0; 32];
+    expected[..8].copy_from_slice(&instruction.0.to_le_bytes());
+    expected[8..16].copy_from_slice(&instruction.1.to_le_bytes());
+    expected[16..24].copy_from_slice(&EXIT.0.to_le_bytes());
+    expected[24..].copy_from_slice(&EXIT.1.to_le_bytes());
+    for (units, destination, size) in [(1, 16, 16), (2, 0, 32)] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[4] = 0x3000;
+            lane.uniform[6] = units;
+            lane.uniform[8] = destination;
+        });
+        assert_eq!(
+            &grid.ctas[0].shared[destination as usize..destination as usize + size],
+            &expected[..size]
+        );
+    }
+}
+
+#[test]
+fn cccl_mdspan_256_bit_global_transfer_round_trips_eight_words() {
+    // STG.E.ENL2.256 desc[UR36][R2.64], R4, R8.
+    // LDG.E.ENL2.256 R12, R8, desc[UR4][R2.64].
+    let code = [
+        (0xf800_0004_0208_797f, 0x0041_e200_0f12_1824),
+        (0xfe00_0004_0208_797e, 0x004e_a200_0812_190c),
+        EXIT,
+    ];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.registers[2] = 0x4000;
+        for (index, value) in lane.registers[4..12].iter_mut().enumerate() {
+            *value = 0x1234_0000 + index as u32;
+        }
+    });
+    assert_eq!(
+        grid.ctas[0].lanes[0].registers[8..16],
+        [
+            0x1234_0000,
+            0x1234_0001,
+            0x1234_0002,
+            0x1234_0003,
+            0x1234_0004,
+            0x1234_0005,
+            0x1234_0006,
+            0x1234_0007,
+        ]
+    );
+}
+
+#[test]
+fn cccl_mdspan_bulk_copy_arrival_completes_the_uniform_barrier() {
+    // The released kernel uses SYNCS.EXCH.64, UBLKCP.S.G, then
+    // SYNCS.ARRIVE.TRANS64 RZ, [UR4], R17 and either TRYWAIT address form.
+    for (wait, vector_address) in [
+        ((0x0000_0000_ff00_75a7, 0x000e_e400_0802_1104), false),
+        ((0x0000_0003_0000_75a7, 0x000e_e400_0802_11ff), true),
+    ] {
+        let mut code = vec![
+            (0x0000_0004_06ff_75b2, 0x0044_e200_0800_0100),
+            (0x0000_3000_0004_7882, 0x000f_e200_0000_0000),
+            (0x0000_0000_0005_7882, 0x000f_e200_0000_0000),
+            (0x0000_0001_0006_7882, 0x000f_e200_0000_0000),
+            (0x0000_0008_0400_73ba, 0x0085_ea00_0800_0206),
+            (0x0000_0010_0004_7882, 0x000f_e200_0000_0000),
+            (0x0000_0011_ffff_79a7, 0x0005_e600_0800_0004),
+        ];
+        if vector_address {
+            code.push((0x0000_0010_0000_7802, 0x000f_e200_0000_0f00));
+        }
+        code.extend([wait, EXIT]);
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            let initial = (1u64 << 20) - 1;
+            let state = (initial << 43) | (initial << 1);
+            lane.uniform[4] = state as u32;
+            lane.uniform[5] = (state >> 32) as u32;
+            lane.uniform[6] = 16;
+            lane.uniform[8] = 0;
+            lane.registers[17] = 16;
+        });
+        assert!(grid.ctas[0].lanes[0].predicates[1]);
+        assert_ne!(&grid.ctas[0].shared[..16], &[0; 16]);
+    }
+}
+
+#[test]
 fn cccl_reference_uniform_high_shift_and_barrier_signed_wide_compare() {
     let code = [
         // SHF.R.U32.HI R18, RZ, UR38, R5 from reference_cuda.

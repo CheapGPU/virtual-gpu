@@ -49,7 +49,7 @@ const DIRTY_MASK_BITS: usize = u64::BITS as usize;
 // dirty words share a value per page, while mixed pages use at most 64 MiB.
 const MAX_STAGED_PAGES: usize = (256 * 1024 * 1024) / STAGING_PAGE_BYTES;
 const MAX_MIXED_PAGES: usize = (64 * 1024 * 1024) / STAGING_PAGE_BYTES;
-const MAX_GLOBAL_LOAD_BYTES: usize = 16;
+const MAX_GLOBAL_LOAD_BYTES: usize = 32;
 // CUDA compute capabilities supported by the emulator allow 512 KiB per thread.
 const MAX_THREAD_LOCAL_BYTES: usize = 512 * 1024;
 const THREAD_LOCAL_WINDOW_END: usize = 1 << 24;
@@ -1351,6 +1351,9 @@ impl Decoded {
         else {
             return self;
         };
+        if width < size_of::<u32>() {
+            return self;
+        }
         let count = width / size_of::<u32>();
         let start = usize::from(dst);
         let registers = if uniform { 64 } else { 256 };
@@ -1428,7 +1431,7 @@ fn global_address(
 fn valid_load_destination(dst: u8, width: usize) -> bool {
     let words = width.div_ceil(size_of::<u32>());
     let start = usize::from(dst);
-    start.is_multiple_of(words) && start + words <= 256
+    start.is_multiple_of(words.min(4)) && start + words <= 256
 }
 
 fn shared_range(address: u32, width: usize) -> io::Result<Range<usize>> {
@@ -1960,9 +1963,17 @@ impl Lane {
                 src,
                 operand,
                 or,
+                predicate,
             } => {
                 let value = uniform[usize::from(src)];
-                uniform[usize::from(dst)] = if or { value | operand } else { value & operand };
+                let result = if or { value | operand } else { value & operand };
+                if usize::from(dst) != UNIFORM_ZERO_REGISTER {
+                    uniform[usize::from(dst)] = result;
+                }
+                if let Some((target, input)) = predicate {
+                    uniform_predicates[target] =
+                        result != 0 || predicate_value(uniform_predicates, input);
+                }
             }
             Instruction::UniformSelect {
                 dst,
@@ -2082,7 +2093,33 @@ impl Lane {
             }
             Instruction::UniformAddressAdd(dst, src, base, shift) => {
                 uniform[usize::from(dst)] =
-                    (uniform[usize::from(src)] << shift).wrapping_add(uniform[usize::from(base)]);
+                    (uniform[usize::from(src)] << shift).wrapping_add(base.value(uniform));
+            }
+            Instruction::BulkCopyGlobalToShared {
+                shared: destination,
+                global: source,
+                size,
+            } => {
+                // UBLKCP takes a 16-byte unit count. The released mdspan
+                // kernel shifts its byte count by four before issuing it.
+                let size = (uniform[usize::from(size)] as usize)
+                    .checked_mul(16)
+                    .ok_or_else(|| invalid("Bulk copy size wraps"))?;
+                let start = local_shared_range(
+                    uniform[usize::from(destination)],
+                    0,
+                    0,
+                    1,
+                    inputs.cluster_rank,
+                )?
+                .start;
+                let end = start
+                    .checked_add(size)
+                    .ok_or_else(|| invalid("Bulk copy shared range wraps"))?;
+                let bytes = shared
+                    .get_mut(start..end)
+                    .ok_or_else(|| invalid("Bulk copy exceeds CTA shared allocation"))?;
+                inputs.memory.read(pair(uniform, source)?, bytes)?;
             }
             Instruction::UniformXor(dst, left, right) => {
                 uniform[usize::from(dst)] =
@@ -2407,13 +2444,25 @@ impl Lane {
                 right,
                 selector,
                 uniform_right,
+                uniform_destination,
                 signed,
                 packed_u16,
             } => {
-                let left = registers[usize::from(left)];
+                let left = if uniform_destination {
+                    uniform[usize::from(left)]
+                } else {
+                    registers[usize::from(left)]
+                };
                 let right = right.value(if uniform_right { uniform } else { registers });
-                if packed_u16 {
-                    let select_minimum = predicate_value(predicates, selector);
+                let select_minimum = predicate_value(
+                    if uniform_destination {
+                        uniform_predicates
+                    } else {
+                        predicates
+                    },
+                    selector,
+                );
+                let result = if packed_u16 {
                     let mut result = 0u32;
                     for shift in [0, 16] {
                         let a = ((left >> shift) & 0xffff) as u16;
@@ -2425,19 +2474,23 @@ impl Lane {
                         };
                         result |= u32::from(if less == select_minimum { a } else { b }) << shift;
                     }
-                    registers[usize::from(dst)] = result;
+                    result
                 } else {
                     let left_is_less = if signed {
                         (left as i32) < (right as i32)
                     } else {
                         left < right
                     };
-                    let select_minimum = predicate_value(predicates, selector);
-                    registers[usize::from(dst)] = if left_is_less == select_minimum {
+                    if left_is_less == select_minimum {
                         left
                     } else {
                         right
-                    };
+                    }
+                };
+                if uniform_destination {
+                    uniform[usize::from(dst)] = result;
+                } else {
+                    registers[usize::from(dst)] = result;
                 }
             }
             Instruction::PredicatesToRegister(dst, src, mask) => {
@@ -2742,9 +2795,16 @@ impl Lane {
                     .recip()
                     .to_bits();
             }
-            Instruction::MultiplyHigh(dst, left, right, addend, signed) => {
+            Instruction::MultiplyHigh {
+                dst,
+                left,
+                right,
+                addend,
+                signed,
+                uniform_right,
+            } => {
                 let left = registers[usize::from(left)];
-                let right = right.value(registers);
+                let right = right.value(if uniform_right { uniform } else { registers });
                 let product = if signed {
                     (i64::from(left as i32) * i64::from(right as i32)) as u64
                 } else {
@@ -3005,11 +3065,12 @@ impl Lane {
                 } else {
                     let words = width / 4;
                     let mut bytes = [0; MAX_GLOBAL_LOAD_BYTES];
-                    let staged = std::array::from_fn::<_, 4, _>(|index| {
-                        (index < words)
-                            .then(|| writes.read(address + (index * 4) as u64))
-                            .flatten()
-                    });
+                    let staged =
+                        std::array::from_fn::<_, { MAX_GLOBAL_LOAD_BYTES / 4 }, _>(|index| {
+                            (index < words)
+                                .then(|| writes.read(address + (index * 4) as u64))
+                                .flatten()
+                        });
                     if staged[..words]
                         .iter()
                         .any(|word| !matches!(word, Some((_, 0xf))))
@@ -3071,12 +3132,24 @@ impl Lane {
                     writes.stage_subword(address, &registers[start].to_le_bytes()[..width])?;
                 } else {
                     let words = width / 4;
-                    if src == ZERO_REGISTER {
-                        writes.stage(address, &[0; MAX_GLOBAL_LOAD_BYTES / 4][..words])?;
-                    } else if !start.is_multiple_of(words) || start + words > registers.len() {
+                    if src != ZERO_REGISTER
+                        && (!start.is_multiple_of(words.min(4)) || start + words > registers.len())
+                    {
                         return Err(invalid("Invalid global store source registers"));
+                    }
+                    // Staging slots hold at most four words; a 256-bit store
+                    // spans two adjacent slots before publication.
+                    let zero = [0; MAX_GLOBAL_LOAD_BYTES / 4];
+                    let source = if src == ZERO_REGISTER {
+                        &zero[..words]
                     } else {
-                        writes.stage(address, &registers[start..start + words])?;
+                        &registers[start..start + words]
+                    };
+                    for (index, chunk) in source.chunks(4).enumerate() {
+                        let part = address
+                            .checked_add((index * 16) as u64)
+                            .ok_or_else(|| invalid("Global store address wraps"))?;
+                        writes.stage(part, chunk)?;
                     }
                 }
             }
@@ -3764,6 +3837,7 @@ mod tests {
             (0x0100_0400_ff02_0b82u64, 0x0000_0a00u64), // @P0 LDC.64 R2, c[4][0x10]
             (0x0100_0200_ff04_77ac, 0x0800_0c00),       // LDCU.128 UR4, c[4][0x10]
             (0x013f_ff00_0608_7b82, 0x0000_0800),       // LDC R8, c[4][R6-0x4]
+            (0x0000_0000_ff0a_7b82, 0x0000_0400),       // LDC.U16 R10, c[0][0x0]
             (0x0000_0000_0000_794d, 0x0380_0000),       // EXIT
         ]
         .into_iter()
@@ -3784,7 +3858,7 @@ mod tests {
         grid.ctas[0].lanes[0].registers[6] = 20;
         grid.ctas[0].lanes[1].registers[6] = 24;
         assert!(!grid.step(&memory, &mut 1).unwrap());
-        assert!(grid.step(&memory, &mut 7).unwrap());
+        assert!(grid.step(&memory, &mut 16).unwrap());
         let [enabled, disabled] = grid.ctas[0].lanes.as_slice() else {
             unreachable!();
         };
@@ -3794,6 +3868,8 @@ mod tests {
         assert_eq!(&disabled.uniform[4..8], &[11, 22, 33, 44]);
         assert_eq!(enabled.registers[8], 11);
         assert_eq!(disabled.registers[8], 22);
+        assert_eq!(enabled.registers[10], 0xffff);
+        assert_eq!(disabled.registers[10], 0xffff);
 
         for length in [20, 0] {
             constants[4].truncate(length);
