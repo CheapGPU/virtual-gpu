@@ -1968,11 +1968,19 @@ impl Lane {
                 right,
                 addend,
                 wide,
+                carry_out,
+                carry_in,
             } => {
                 let value = u64::from(uniform[usize::from(left)]) * u64::from(right.value(uniform));
                 if wide {
-                    let value = value.wrapping_add(pair(uniform, addend)?);
+                    let (value, carry) = value.overflowing_add(pair(uniform, addend)?);
+                    let (value, extra_carry) = value.overflowing_add(u64::from(
+                        carry_in.is_some_and(|index| uniform_predicates[index]),
+                    ));
                     set_pair(uniform, dst, value)?;
+                    if carry_out < TRUE_PREDICATE {
+                        uniform_predicates[carry_out] = carry || extra_carry;
+                    }
                 } else {
                     uniform[usize::from(dst)] =
                         (value as u32).wrapping_add(uniform[usize::from(addend)]);
@@ -2276,6 +2284,11 @@ impl Lane {
             Instruction::UniformXor(dst, left, right) => {
                 uniform[usize::from(dst)] =
                     uniform[usize::from(left)] ^ uniform[usize::from(right)];
+            }
+            Instruction::UniformXor3(dst, left, right, third) => {
+                uniform[usize::from(dst)] = uniform[usize::from(left)]
+                    ^ uniform[usize::from(right)]
+                    ^ uniform[usize::from(third)];
             }
             Instruction::UniformOr(dst, left, right) => {
                 uniform[usize::from(dst)] =
@@ -2792,6 +2805,31 @@ impl Lane {
                 registers[usize::from(dst)] =
                     left.mul_add_r(right, addend, rounding).value.to_bits() as u32;
             }
+            Instruction::DoubleMultiplyAdd {
+                dst,
+                left,
+                right,
+                addend,
+                negate_left,
+            } => {
+                let left = pair(registers, left)? ^ (u64::from(negate_left) << 63);
+                let right = match right {
+                    ScalarOperand::Register(index) => pair(registers, index)?,
+                    ScalarOperand::Immediate(high) => u64::from(high) << 32,
+                };
+                let addend = match addend {
+                    ScalarOperand::Register(index) => pair(registers, index)?,
+                    ScalarOperand::Immediate(high) => u64::from(high) << 32,
+                };
+                let result = Double::from_bits(u128::from(left))
+                    .mul_add_r(
+                        Double::from_bits(u128::from(right)),
+                        Double::from_bits(u128::from(addend)),
+                        Round::NearestTiesToEven,
+                    )
+                    .value;
+                set_pair(registers, dst, result.to_bits() as u64)?;
+            }
             Instruction::FloatCompare {
                 target,
                 left,
@@ -2844,11 +2882,54 @@ impl Lane {
                 predicates[target] =
                     f64::from_bits(pair(registers, left)?) != f64::from_bits(pair(uniform, right)?);
             }
+            Instruction::DoubleNotEqualZero { left, target } => {
+                let value = f64::from_bits(pair(registers, left)?);
+                predicates[target] = !value.is_nan() && value != 0.0;
+            }
             Instruction::DoubleAddImmediate(dst, left, right) => {
                 let left = Double::from_bits(u128::from(pair(registers, left)?));
                 let right = Double::from_bits(u128::from(right));
                 let result = left.add_r(right, Round::NearestTiesToEven).value;
                 set_pair(registers, dst, result.to_bits() as u64)?;
+            }
+            Instruction::DoubleAddRegister {
+                dst,
+                left,
+                right,
+                negate_left,
+                absolute_right,
+                negate_right,
+            } => {
+                let left = pair(registers, left)? ^ (u64::from(negate_left) << 63);
+                let right = pair(registers, right)?;
+                let right = if absolute_right {
+                    right & !(1u64 << 63)
+                } else {
+                    right
+                } ^ (u64::from(negate_right) << 63);
+                let result = Double::from_bits(u128::from(left))
+                    .add_r(
+                        Double::from_bits(u128::from(right)),
+                        Round::NearestTiesToEven,
+                    )
+                    .value;
+                set_pair(registers, dst, result.to_bits() as u64)?;
+            }
+            Instruction::DoubleMultiplyImmediate(dst, left, right) => {
+                let left = Double::from_bits(u128::from(pair(registers, left)?));
+                let right = Double::from_bits(u128::from(right));
+                let result = left.mul_r(right, Round::NearestTiesToEven).value;
+                set_pair(registers, dst, result.to_bits() as u64)?;
+            }
+            Instruction::DoubleMultiplyRegister(dst, left, right) => {
+                let left = Double::from_bits(u128::from(pair(registers, left)?));
+                let right = Double::from_bits(u128::from(pair(registers, right)?));
+                let result = left.mul_r(right, Round::NearestTiesToEven).value;
+                set_pair(registers, dst, result.to_bits() as u64)?;
+            }
+            Instruction::DoubleRoundTruncate(dst, src) => {
+                let value = f64::from_bits(pair(registers, src)?).trunc();
+                set_pair(registers, dst, value.to_bits())?;
             }
             Instruction::FloatExtremumImmediate {
                 dst,
@@ -2975,6 +3056,16 @@ impl Lane {
                 let result = Double::from_i128_r(value, Round::NearestTiesToEven).value;
                 set_pair(registers, dst, result.to_bits() as u64)?;
             }
+            Instruction::UnsignedWideToDouble(dst, src) => {
+                let value = pair(registers, src)?;
+                let result = Double::from_u128_r(u128::from(value), Round::NearestTiesToEven).value;
+                set_pair(registers, dst, result.to_bits() as u64)?;
+            }
+            Instruction::UnsignedWideToDoubleUniform(dst, src) => {
+                let value = pair(uniform, src)?;
+                let result = Double::from_u128_r(u128::from(value), Round::NearestTiesToEven).value;
+                set_pair(registers, dst, result.to_bits() as u64)?;
+            }
             Instruction::IntToNarrowFloat {
                 dst,
                 src,
@@ -3027,6 +3118,11 @@ impl Lane {
                 };
                 registers[usize::from(dst)] =
                     f32::from_bits(source[usize::from(src)]).recip().to_bits();
+            }
+            Instruction::ReciprocalDoubleHigh(dst, src) => {
+                let high = src.value(registers);
+                let input = f64::from_bits(u64::from(high) << 32);
+                registers[usize::from(dst)] = (input.recip().to_bits() >> 32) as u32;
             }
             Instruction::SquareRoot(dst, src) => {
                 registers[usize::from(dst)] =
@@ -4736,6 +4832,246 @@ mod tests {
         for (left, expected) in [(u64::MAX - 3, false), (low_word_max - 3, true)] {
             set_pair(&mut lane.uniform, 38, left).unwrap();
             lane.execute_for_test(&not_equal, &memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.uniform_predicates[0], expected);
+        }
+    }
+
+    #[test]
+    fn cuda_sample_instruction_forms_execute_with_expected_values() {
+        let model = Model::RTX_5090;
+        let framebuffer =
+            File::from(memfd_create("gpu-sample-uniform-compare", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let compare = (0x0000_00ff_0600_728c, 0x001f_d600_0bf0_6270);
+        let minimum = (0x0000_0004_0808_0285, 0x002f_cc00_0bff_e400);
+        for (value, enabled) in [(-1i32, false), (0, true), (1, true)] {
+            let mut grid = Grid::new(0, Default::default(), [1; 3], [1; 3], 0, [1; 3]).unwrap();
+            grid.entry_instructions[0] = Some(CachedInstruction::Encoded {
+                low: compare.0,
+                high: compare.1,
+            });
+            grid.entry_instructions[1] = Some(CachedInstruction::Encoded {
+                low: minimum.0,
+                high: minimum.1,
+            });
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[6] = value as u32;
+            set_pair(&mut lane.uniform, 8, 10).unwrap();
+            set_pair(&mut lane.uniform, 4, 5).unwrap();
+            lane.predicates[0] = !enabled;
+            lane.uniform_predicates[0] = !enabled;
+            grid.step(&memory, &mut 1).unwrap();
+            assert_eq!(grid.ctas[0].lanes[0].uniform_predicates[0], enabled);
+            grid.step(&memory, &mut 1).unwrap();
+            assert_eq!(
+                pair(&grid.ctas[0].lanes[0].uniform, 8).unwrap(),
+                if enabled { 5 } else { 10 }
+            );
+        }
+
+        let signed_shift =
+            Instruction::decode(0x0000_0003_4a04_7819, 0x100f_e400_0000_104b).unwrap();
+        for value in [i64::MIN, -1, 0, 0x1234_5678_9abc_def0] {
+            let mut lane = Lane::default();
+            set_pair(&mut lane.registers, 74, value as u64).unwrap();
+            lane.execute_for_test(&signed_shift, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[4], (value >> 3) as u32);
+        }
+
+        let convert = Instruction::decode(0x0000_0020_0002_7312, 0x000e_2400_0030_1800).unwrap();
+        let convert_uniform =
+            Instruction::decode(0x0000_0004_0012_7d12, 0x010f_2200_0830_1800).unwrap();
+        for (value, expected) in [
+            (0u64, 0.0f64),
+            ((1u64 << 53) + 1, (1u64 << 53) as f64),
+            (u64::MAX, 18_446_744_073_709_551_616.0),
+        ] {
+            let mut lane = Lane::default();
+            set_pair(&mut lane.registers, 32, value).unwrap();
+            lane.execute_for_test(&convert, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(pair(&lane.registers, 2).unwrap(), expected.to_bits());
+            set_pair(&mut lane.uniform, 4, value).unwrap();
+            lane.execute_for_test(&convert_uniform, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(pair(&lane.registers, 18).unwrap(), expected.to_bits());
+        }
+
+        let reciprocal = Instruction::decode(0x0000_0003_0005_7308, 0x000e_2400_0000_1800).unwrap();
+        for (input, expected) in [(2.0f64, 0.5f64), (-4.0, -0.25)] {
+            let mut lane = Lane::default();
+            lane.registers[3] = (input.to_bits() >> 32) as u32;
+            lane.execute_for_test(&reciprocal, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[5], (expected.to_bits() >> 32) as u32);
+        }
+
+        let immediate_fma =
+            Instruction::decode(0x3ff0_0000_0206_742b, 0x001e_2400_0000_0104).unwrap();
+        let register_fma =
+            Instruction::decode(0x0000_0006_0606_722b, 0x001e_2400_0000_0006).unwrap();
+        let mut lane = Lane::default();
+        set_pair(&mut lane.registers, 2, 1.5f64.to_bits()).unwrap();
+        set_pair(&mut lane.registers, 4, 0.5f64.to_bits()).unwrap();
+        lane.execute_for_test(&immediate_fma, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 6).unwrap(), 0.25f64.to_bits());
+        lane.execute_for_test(&register_fma, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 6).unwrap(), 0.3125f64.to_bits());
+        let wide_register_fma =
+            Instruction::decode(0x0000_0044_0644_722b, 0x0010_6400_0000_0006).unwrap();
+        set_pair(&mut lane.registers, 68, 2.0f64.to_bits()).unwrap();
+        lane.execute_for_test(&wide_register_fma, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 68).unwrap(), 0.9375f64.to_bits());
+
+        let truncate = Instruction::decode(0x0000_0044_0038_7313, 0x0023_2200_0030_d800).unwrap();
+        for (input, expected) in [(1.75f64, 1.0f64), (-1.75, -1.0), (-0.5, -0.0)] {
+            let mut lane = Lane::default();
+            set_pair(&mut lane.registers, 68, input.to_bits()).unwrap();
+            lane.execute_for_test(&truncate, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(pair(&lane.registers, 56).unwrap(), expected.to_bits());
+        }
+
+        let scale = Instruction::decode(0x3bf0_0000_0202_7828, 0x001e_2400_0000_0000).unwrap();
+        let mut lane = Lane::default();
+        set_pair(&mut lane.registers, 2, 4.0f64.to_bits()).unwrap();
+        lane.execute_for_test(&scale, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(
+            pair(&lane.registers, 2).unwrap(),
+            (2.0f64).powi(-62).to_bits()
+        );
+        let multiply = Instruction::decode(0x0000_000e_0806_7228, 0x001e_2400_0000_0000).unwrap();
+        let mut lane = Lane::default();
+        set_pair(&mut lane.registers, 8, 1.5f64.to_bits()).unwrap();
+        set_pair(&mut lane.registers, 14, 2.0f64.to_bits()).unwrap();
+        lane.execute_for_test(&multiply, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 6).unwrap(), 3.0f64.to_bits());
+
+        let nonzero = Instruction::decode(0x0000_00ff_0200_722a, 0x001e_2400_03f2_5000).unwrap();
+        for (value, expected) in [
+            (0.0f64, false),
+            (-0.0, false),
+            (1.0, true),
+            (f64::NAN, false),
+        ] {
+            let mut lane = Lane::default();
+            set_pair(&mut lane.registers, 2, value.to_bits()).unwrap();
+            lane.execute_for_test(&nonzero, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.predicates[1], expected);
+        }
+
+        let absolute = Instruction::decode(0x0000_0000_ff04_7229, 0x000e_2200_0000_0502).unwrap();
+        for value in [-2.5f64, 2.5f64] {
+            let mut lane = Lane::default();
+            set_pair(&mut lane.registers, 2, value.to_bits()).unwrap();
+            lane.execute_for_test(&absolute, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(pair(&lane.registers, 4).unwrap(), 2.5f64.to_bits());
+        }
+
+        let wide_multiply =
+            Instruction::decode(0xd2e7_470e_0414_78a5, 0x000f_e200_0f82_000e).unwrap();
+        let propagate_carry =
+            Instruction::decode(0x0000_00ff_ff17_7290, 0x000f_e200_08ff_e4ff).unwrap();
+        for (left, addend, expected_carry) in [(2u32, 4u64, false), (u32::MAX, u64::MAX, true)] {
+            let mut lane = Lane::default();
+            lane.uniform[4] = left;
+            set_pair(&mut lane.uniform, 14, addend).unwrap();
+            lane.execute_for_test(&wide_multiply, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(
+                pair(&lane.uniform, 20).unwrap(),
+                u64::from(left)
+                    .wrapping_mul(0xd2e7_470e)
+                    .wrapping_add(addend)
+            );
+            assert_eq!(lane.uniform_predicates[1], expected_carry);
+            lane.execute_for_test(&propagate_carry, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.uniform[23], u32::from(expected_carry));
+        }
+
+        let uniform_add =
+            Instruction::decode(0x0000_0014_0d20_7290, 0x000f_e200_0ff3_e0ff).unwrap();
+        for (left, right, expected, carry) in [(2u32, 3u32, 5u32, false), (u32::MAX, 1, 0, true)] {
+            let mut lane = Lane::default();
+            lane.uniform[13] = left;
+            lane.uniform[20] = right;
+            lane.execute_for_test(&uniform_add, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.uniform[32], expected);
+            assert_eq!(lane.uniform_predicates[1], carry);
+        }
+
+        let extended_multiply =
+            Instruction::decode(0xd2e7_470e_0514_78a5, 0x000f_e200_088e_0416).unwrap();
+        for carry in [false, true] {
+            let mut lane = Lane::default();
+            lane.uniform[5] = 3;
+            set_pair(&mut lane.uniform, 22, 4).unwrap();
+            lane.uniform_predicates[1] = carry;
+            lane.execute_for_test(&extended_multiply, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(
+                pair(&lane.uniform, 20).unwrap(),
+                3 * 0xd2e7_470e + 4 + u64::from(carry)
+            );
+        }
+
+        let parity = Instruction::decode(0x0000_0015_0b1c_7292, 0x004f_e200_0f8e_961b).unwrap();
+        let mut lane = Lane::default();
+        lane.uniform[11] = 0xaaaa_0000;
+        lane.uniform[21] = 0x0f0f_f0f0;
+        lane.uniform[27] = 0x5555_ffff;
+        lane.execute_for_test(&parity, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.uniform[28], 0xf0f0_0f0f);
+
+        assert!(matches!(
+            Instruction::decode(0xf801_000c_0210_797f, 0x000f_e200_0f12_1806)
+                .unwrap()
+                .instruction,
+            Instruction::StoreGlobal {
+                src: 12,
+                offset: 0x2000,
+                width: 32,
+                ..
+            }
+        ));
+
+        let wide_compare =
+            Instruction::decode(0x0000_0004_0c00_728c, 0x000f_d200_0bf1_6070).unwrap();
+        let threshold = 0x0020_0000_0000_0001u64;
+        for (value, expected) in [
+            (threshold - 1, false),
+            (threshold, true),
+            (threshold + 1, true),
+        ] {
+            let mut lane = Lane::default();
+            set_pair(&mut lane.uniform, 4, threshold).unwrap();
+            set_pair(&mut lane.uniform, 12, value).unwrap();
+            lane.execute_for_test(&wide_compare, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.uniform_predicates[0], expected);
+        }
+        let signed_wide_compare =
+            Instruction::decode(0x0000_000a_0c00_728c, 0x020f_e200_0bf1_6270).unwrap();
+        for (left, right, expected) in [(-1i64, 0i64, false), (0, 0, true), (2, 1, true)] {
+            let mut lane = Lane::default();
+            set_pair(&mut lane.uniform, 12, left as u64).unwrap();
+            set_pair(&mut lane.uniform, 10, right as u64).unwrap();
+            lane.execute_for_test(&signed_wide_compare, &memory, &mut StagedWrites::default())
                 .unwrap();
             assert_eq!(lane.uniform_predicates[0], expected);
         }

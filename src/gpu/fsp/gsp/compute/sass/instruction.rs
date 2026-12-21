@@ -214,6 +214,8 @@ pub(super) enum Instruction {
         right: ScalarOperand,
         addend: u8,
         wide: bool,
+        carry_out: usize,
+        carry_in: Option<usize>,
     },
     MultiplyWideByUniform {
         dst: u8,
@@ -241,6 +243,7 @@ pub(super) enum Instruction {
         predicate: Option<(usize, u8)>,
     },
     UniformXor(u8, u8, u8),
+    UniformXor3(u8, u8, u8, u8),
     UniformOr(u8, u8, u8),
     ReduceWarpAnd(u8, u8),
     ReduceWarpMin(u8, u8),
@@ -555,6 +558,13 @@ pub(super) enum Instruction {
         negate_left: bool,
         rounding: Round,
     },
+    DoubleMultiplyAdd {
+        dst: u8,
+        left: u8,
+        right: ScalarOperand,
+        addend: ScalarOperand,
+        negate_left: bool,
+    },
     FloatCompare {
         target: usize,
         left: u8,
@@ -575,7 +585,22 @@ pub(super) enum Instruction {
         right: u8,
         target: usize,
     },
+    DoubleNotEqualZero {
+        left: u8,
+        target: usize,
+    },
     DoubleAddImmediate(u8, u8, u64),
+    DoubleAddRegister {
+        dst: u8,
+        left: u8,
+        right: u8,
+        negate_left: bool,
+        absolute_right: bool,
+        negate_right: bool,
+    },
+    DoubleMultiplyImmediate(u8, u8, u64),
+    DoubleMultiplyRegister(u8, u8, u8),
+    DoubleRoundTruncate(u8, u8),
     FloatExtremumImmediate {
         dst: u8,
         src: u8,
@@ -612,6 +637,8 @@ pub(super) enum Instruction {
         rounding: Round,
     },
     IntToDoubleUniform(u8, u8),
+    UnsignedWideToDouble(u8, u8),
+    UnsignedWideToDoubleUniform(u8, u8),
     IntToNarrowFloat {
         dst: u8,
         src: u8,
@@ -623,6 +650,7 @@ pub(super) enum Instruction {
     UniformUnsignedToFloatUpward(u8, u8),
     FloatToUnsigned(u8, u8),
     Reciprocal(u8, u8, bool),
+    ReciprocalDoubleHigh(u8, ScalarOperand),
     SquareRoot(u8, u8),
     ReciprocalSquareRoot(u8, ScalarOperand),
     MultiplyHigh {
@@ -716,6 +744,7 @@ impl Instruction {
             0x7297 | 0x7897            // UIADD3.64
                 | 0x73ba              // UBLKCP uses a uniform guard
                 | 0x728c | 0x788c     // UISETP
+                | 0x7285              // UIMNMX
                 | 0x7287 | 0x7487 | 0x7c87 // USEL
                 | 0x7892              // ULOP3
                 | 0x7299              // USHF with register count
@@ -1022,9 +1051,12 @@ impl Instruction {
                     && (src < 64 || src == ZERO_REGISTER)
                     && (opcode == 0x7890
                         || operand < 64
-                        || (operand == u32::from(ZERO_REGISTER) && mode == 0x0fff_e1ff))
+                        || (operand == u32::from(ZERO_REGISTER)
+                            && (mode == 0x0fff_e1ff || mode & !0x0380_0000 == 0x087f_e4ff)))
                     && (matches!(mode, 0x0ff1_e03f | 0x0fff_e03f | 0x087f_e43f)
                         || matches!(mode, 0x0ff1_e0ff | 0x087f_e4ff)
+                        || mode & !0x000e_0000 == 0x0ff1_e0ff
+                        || mode & !0x0380_0000 == 0x087f_e4ff
                         || mode == 0x0fff_e1ff
                         || (opcode == 0x7290 && matches!(mode, 0x0ff1_e1ff | 0x087f_e5ff))) =>
             {
@@ -1239,7 +1271,7 @@ impl Instruction {
                 }
             }
             0x797f
-                if operand & !0x3f == 0xf800_0000
+                if matches!(operand & !0x3f, 0xf800_0000 | 0xf801_0000)
                     && (operand as u8) < 252
                     && (operand as u8).is_multiple_of(4)
                     && src.is_multiple_of(2)
@@ -1250,7 +1282,9 @@ impl Instruction {
                     src: operand as u8,
                     address: src,
                     descriptor: mode as u8,
-                    offset: 0,
+                    // The released sample's second ENL2.256 store encodes
+                    // a 0x2000-byte displacement with operand bit 16.
+                    offset: if operand & 0x1_0000 != 0 { 0x2000 } else { 0 },
                     width: 32,
                     system: false,
                     generic: false,
@@ -1488,10 +1522,11 @@ impl Instruction {
                 if dst < 64
                     && src < 64
                     && (matches!(opcode, 0x78a4 | 0x78a5) || operand < 64)
-                    && (matches!(
-                        (opcode, mode & !0x3f),
-                        (0x72a4 | 0x78a4, 0x0f8e_0200) | (0x72a5 | 0x78a5, 0x0f8e_0000)
-                    ) || (matches!(opcode, 0x72a5 | 0x78a5) && mode == 0x0f8e_00ff)) =>
+                    && (matches!(opcode, 0x72a4 | 0x78a4) && mode & !0x3f == 0x0f8e_0200
+                        || matches!(opcode, 0x72a5 | 0x78a5)
+                            && (mode & !0x000e_003f == 0x0f80_0000
+                                || mode & !0x0380_003f == 0x080e_0400
+                                || mode == 0x0f8e_00ff)) =>
             {
                 // The wide forms can encode URZ as 0x3f or 0xff.
                 // Both encodings use uniform register slot 63.
@@ -1505,6 +1540,8 @@ impl Instruction {
                     },
                     addend: (mode & 0x3f) as u8,
                     wide: matches!(opcode, 0x72a5 | 0x78a5),
+                    carry_out: ((mode >> 17) & 7) as usize,
+                    carry_in: (mode & 0x400 != 0).then_some(((mode >> 23) & 7) as usize),
                 }
             }
             0x7c25 if operand < 64 && mode & !0xff == 0x0f8e_0000 => Self::MultiplyWideByUniform {
@@ -1592,6 +1629,10 @@ impl Instruction {
                     && matches!(mode, 0x0f8e_3c3f | 0x0f8e_3cff) =>
             {
                 Self::UniformXor(dst, src, operand as u8)
+            }
+            // LUT 0x96 is the parity of its three register inputs.
+            0x7292 if dst < 64 && src < 64 && operand < 64 && mode & !0x3f == 0x0f8e_9600 => {
+                Self::UniformXor3(dst, src, operand as u8, mode as u8)
             }
             // ULOP3.LUT with URZ as the third input and truth table 0xfc is OR.
             0x7292 if dst < 64 && src < 64 && operand < 64 && mode == 0x0f8e_fcff => {
@@ -2005,6 +2046,11 @@ impl Instruction {
                     || matches!(mode & !0x000e_0000, 0x0bf1_2070 | 0x0bf1_4070 | 0x0bf1_5070)
                     || (opcode == 0x728c
                         && matches!(mode & !0x078e_0000, 0x0871_2470 | 0x0871_3470))
+                    || (opcode == 0x728c
+                        && matches!(
+                            mode & !0x000e_0000,
+                            0x0bf0_6270 | 0x0bf1_6070 | 0x0bf1_6270
+                        ))
                     || (opcode == 0x788c
                         && matches!(
                             mode & !0x000e_0000,
@@ -2139,6 +2185,12 @@ impl Instruction {
             }
             0x7219 if mode & !0xff == 0x0001_1600 && src == ZERO_REGISTER && operand < 256 => {
                 Self::ShiftRightHighRegister(dst, mode as u8, operand as u8)
+            }
+            // The low word of SHF.R.S64 matches the unsigned funnel shift
+            // when the immediate count is below 32. The adjacent S32.HI
+            // instruction produces the sign-extended high word.
+            0x7819 if mode & !0xff == 0x1000 && operand < 32 => {
+                Self::ShiftRightLowImmediate(dst, src, mode as u8, operand)
             }
             0x7819 if mode & !0xff == 0x1200 && operand < 64 => {
                 Self::ShiftRightLowImmediate(dst, src, mode as u8, operand)
@@ -2558,6 +2610,31 @@ impl Instruction {
                     },
                 }
             }
+            0x722b | 0x742b
+                if mode & !0x1ff == 0
+                    && dst & 1 == 0
+                    && (src & 1 == 0 || src == ZERO_REGISTER)
+                    && (opcode == 0x742b
+                        || operand < 256
+                            && ((operand as u8) & 1 == 0 || operand as u8 == ZERO_REGISTER))
+                    && ((mode as u8) & 1 == 0 || mode as u8 == ZERO_REGISTER) =>
+            {
+                Self::DoubleMultiplyAdd {
+                    dst,
+                    left: src,
+                    right: if opcode == 0x742b {
+                        ScalarOperand::Register(mode as u8)
+                    } else {
+                        ScalarOperand::Register(operand as u8)
+                    },
+                    addend: if opcode == 0x742b {
+                        ScalarOperand::Immediate(operand)
+                    } else {
+                        ScalarOperand::Register(mode as u8)
+                    },
+                    negate_left: mode & 0x100 != 0,
+                }
+            }
             0x720b | 0x780b | 0x7c0b
                 if dst == 0
                     && (opcode == 0x780b || operand < if opcode == 0x7c0b { 64 } else { 256 })
@@ -2632,6 +2709,54 @@ impl Instruction {
                 }
             }
             0x7429 if mode == 0 => Self::DoubleAddImmediate(dst, src, u64::from(operand) << 32),
+            0x7229
+                if operand == 0
+                    && dst & 1 == 0
+                    && (src & 1 == 0 || src == ZERO_REGISTER)
+                    && (mode as u8) & 1 == 0
+                    && matches!(mode & !0xff, 0 | 0x100 | 0x400 | 0x500 | 0x800 | 0x900) =>
+            {
+                Self::DoubleAddRegister {
+                    dst,
+                    left: src,
+                    right: mode as u8,
+                    negate_left: mode & 0x100 != 0,
+                    absolute_right: mode & 0x400 != 0,
+                    negate_right: mode & 0x800 != 0,
+                }
+            }
+            0x722a
+                if dst == 0
+                    && src & 1 == 0
+                    && operand == u32::from(ZERO_REGISTER)
+                    && mode & !0x000e_0000 == 0x03f0_5000 =>
+            {
+                Self::DoubleNotEqualZero {
+                    left: src,
+                    target: ((mode >> 17) & 7) as usize,
+                }
+            }
+            0x7828 if mode == 0 && dst & 1 == 0 && src & 1 == 0 => {
+                Self::DoubleMultiplyImmediate(dst, src, u64::from(operand) << 32)
+            }
+            0x7228
+                if mode == 0
+                    && dst & 1 == 0
+                    && src & 1 == 0
+                    && operand < 255
+                    && operand & 1 == 0 =>
+            {
+                Self::DoubleMultiplyRegister(dst, src, operand as u8)
+            }
+            0x7313
+                if src == 0
+                    && mode == 0x0030_d800
+                    && dst & 1 == 0
+                    && operand < 256
+                    && operand & 1 == 0 =>
+            {
+                Self::DoubleRoundTruncate(dst, operand as u8)
+            }
             0x7e2a if dst == 0 && operand < 64 && mode & !0x000e_0000 == 0x0bf0_d000 => {
                 Self::DoubleNotEqualUniform {
                     left: src,
@@ -2710,6 +2835,25 @@ impl Instruction {
             0x7d12 if mode == 0x0820_1c00 && src == 0 && operand < 64 && dst & 1 == 0 => {
                 Self::IntToDoubleUniform(dst, operand as u8)
             }
+            0x7d12
+                if mode == 0x0830_1800
+                    && src == 0
+                    && operand < 63
+                    && operand & 1 == 0
+                    && dst & 1 == 0 =>
+            {
+                Self::UnsignedWideToDoubleUniform(dst, operand as u8)
+            }
+            0x7312
+                if mode == 0x0030_1800
+                    && src == 0
+                    && operand < 255
+                    && operand.is_multiple_of(2)
+                    && dst < 255
+                    && dst.is_multiple_of(2) =>
+            {
+                Self::UnsignedWideToDouble(dst, operand as u8)
+            }
             0x7306 | 0x7d06 | 0x725a
                 if src == 0
                     && operand < if opcode == 0x7306 { 256 } else { 64 }
@@ -2733,6 +2877,14 @@ impl Instruction {
             }
             0x7308 if mode == 0x1000 && src == 0 && operand < 256 => {
                 Self::Reciprocal(dst, operand as u8, false)
+            }
+            // MUFU.RCP64H reads the high word of a double and produces the
+            // high word of a reciprocal seed for the subsequent DFMA steps.
+            0x7308 if mode == 0x1800 && src == 0 && operand < 256 => {
+                Self::ReciprocalDoubleHigh(dst, ScalarOperand::Register(operand as u8))
+            }
+            0x7908 if mode == 0x1800 && src == 0 => {
+                Self::ReciprocalDoubleHigh(dst, ScalarOperand::Immediate(operand))
             }
             0x7d08 if mode == 0x0800_1000 && src == 0 && operand < 64 => {
                 Self::Reciprocal(dst, operand as u8, true)

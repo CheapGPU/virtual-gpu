@@ -681,6 +681,7 @@ impl CopyState {
                 commands.push(self.host_semaphore.release(false)?)
             }
             _ if Some(u32::from(self.subchannels[subchannel])) == copy_class => match method {
+                0x100 => (), // NVC7B5_NOP, retained by Blackwell copy classes.
                 0x240 if value < (1 << 25) => {
                     self.copy_semaphore.address = set_high(self.copy_semaphore.address, value)
                 }
@@ -758,6 +759,7 @@ impl CopyState {
         const SEMAPHORE_TYPE: u32 = 3 << 3;
         const RELEASE_WORD: u32 = 1 << 3;
         const RELEASE_TIMESTAMP: u32 = 2 << 3;
+        const NON_BLOCKING_INTERRUPT: u32 = 2 << 5;
         const FLUSH: u32 = (1 << 2) | (1 << 25);
         const DISABLE_PLC: u32 = 1 << 26;
         const REMAP: u32 = 1 << 10;
@@ -775,6 +777,7 @@ impl CopyState {
                 | LINEAR
                 | MULTI_LINE
                 | SEMAPHORE_TYPE
+                | NON_BLOCKING_INTERRUPT
                 | FLUSH
                 | DISABLE_PLC
                 | REMAP
@@ -1661,6 +1664,36 @@ mod tests {
     use vfio_user::DmaMapFlags;
 
     use super::*;
+
+    #[test]
+    fn bound_copy_engine_nop_preserves_the_command_stream() {
+        let mut state = CopyState::default();
+        let mut commands = Vec::new();
+        let copy_class = Model::RTX_5090.copy_object_class();
+        state
+            .method(4, 0, copy_class, Some(copy_class), None, &mut commands)
+            .unwrap();
+        state
+            .method(4, 0x100, 0, Some(copy_class), None, &mut commands)
+            .unwrap();
+        assert!(commands.is_empty());
+    }
+
+    #[test]
+    fn copy_release_with_nonblocking_interrupt_retains_timestamp_release() {
+        let mut state = CopyState::default();
+        state.copy_semaphore.address = 0x1000;
+        state.copy_semaphore.payload = 0x1234;
+        let mut commands = Vec::new();
+        state.launch(0x50, &mut commands).unwrap();
+        assert!(matches!(
+            commands.as_slice(),
+            [CopyCommand::Release {
+                timestamp: true,
+                ..
+            }]
+        ));
+    }
 
     #[test]
     fn uvm_replay_is_ordered_after_prior_push_commands() {
