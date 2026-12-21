@@ -1546,7 +1546,9 @@ impl Instruction {
                 if dst < 64
                     && src < 64
                     && (matches!(opcode, 0x78a4 | 0x78a5) || operand < 64)
-                    && (matches!(opcode, 0x72a4 | 0x78a4) && mode & !0x3f == 0x0f8e_0200
+                    && (matches!(opcode, 0x72a4 | 0x78a4)
+                        && (mode & !0x3f == 0x0f8e_0200
+                            || opcode == 0x78a4 && mode == 0x0f8e_02ff)
                         || matches!(opcode, 0x72a5 | 0x78a5)
                             && (mode & !0x000e_003f == 0x0f80_0000
                                 || mode & !0x0380_003f == 0x080e_0400

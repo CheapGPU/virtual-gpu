@@ -5334,6 +5334,18 @@ mod tests {
             );
         }
 
+        let uniform_multiply_with_zero_addend =
+            Instruction::decode(0x0000_000d_0b08_78a4, 0x000f_e200_0f8e_02ff).unwrap();
+        let mut lane = Lane::default();
+        lane.uniform[11] = 7;
+        lane.execute_for_test(
+            &uniform_multiply_with_zero_addend,
+            &memory,
+            &mut StagedWrites::default(),
+        )
+        .unwrap();
+        assert_eq!(lane.uniform[8], 91);
+
         let wide_multiply_carry_p1 =
             Instruction::decode(0xd2e7_470e_180a_7825, 0x040f_e200_0782_0006).unwrap();
         for (left, addend, expected_carry) in [(2u32, 4u64, false), (u32::MAX, u64::MAX, true)] {
