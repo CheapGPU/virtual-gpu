@@ -37,6 +37,95 @@ fn with_memory(test: impl FnOnce(&Memory<'_>)) {
 }
 
 #[test]
+fn cccl_fabric_widens_both_halves_of_a_packed_half_pair() {
+    with_memory(|memory| {
+        let low = Instruction::decode(0x2000_001a_ff00_7230, 0x002f_ca00_0000_4100).unwrap();
+        let high = Instruction::decode(0x3000_001a_ff1a_7230, 0x000f_ca00_0000_4100).unwrap();
+        let mut lane = Lane::default();
+        lane.registers[26] = 0x4000_3c00; // 2.0 in H1, 1.0 in H0.
+        let mut writes = StagedWrites::default();
+        lane.execute_for_test(&low, memory, &mut writes).unwrap();
+        lane.execute_for_test(&high, memory, &mut writes).unwrap();
+        assert_eq!(lane.registers[0], 1.0f32.to_bits());
+        assert_eq!(lane.registers[26], 2.0f32.to_bits());
+    });
+}
+
+#[test]
+fn cccl_fabric_packs_float_and_immediate_as_bfloat_pair() {
+    with_memory(|memory| {
+        let pack = Instruction::decode(0x4080_0000_1616_783e, 0x000f_ce00_0000_10ff).unwrap();
+        for (input, expected_high) in [
+            (1.5f32.to_bits(), 0x3fc0u32),
+            (0x3f80_8000, 0x3f80), // Halfway rounds to the even BF16 value.
+            (0x3f81_8000, 0x3f82),
+        ] {
+            let mut lane = Lane::default();
+            lane.registers[22] = input;
+            lane.execute_for_test(&pack, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[22], (expected_high << 16) | 0x4080);
+        }
+    });
+}
+
+#[test]
+fn cccl_cub_adds_uniform_and_lane_floats() {
+    with_memory(|memory| {
+        let add = Instruction::decode(0x0000_0006_0304_7e21, 0x000f_d800_0800_0000).unwrap();
+        let mut lane = Lane::default();
+        lane.registers[3] = 1.5f32.to_bits();
+        lane.uniform[6] = 2.25f32.to_bits();
+        lane.execute_for_test(&add, memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[4], 3.75f32.to_bits());
+
+        let alias = Instruction::decode(0x0000_0006_0303_7e21, 0x000f_d800_0800_0000).unwrap();
+        lane.execute_for_test(&alias, memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[3], 3.75f32.to_bits());
+    });
+}
+
+#[test]
+fn cccl_pstl_compares_broadcast_bfloat_halves_unordered() {
+    with_memory(|memory| {
+        let compare = Instruction::decode(0x2000_0008_0400_7e34, 0x001f_da00_0bf0_d802).unwrap();
+        for (left, right, expected) in [
+            (0x1234_3f80, 0x5678_3f80, false),
+            (0x1234_3fc0, 0x5678_3f80, true),
+            (0x1234_7fc0, 0x5678_7fc0, true),
+        ] {
+            let mut lane = Lane::default();
+            lane.registers[4] = left;
+            lane.uniform[8] = right;
+            lane.execute_for_test(&compare, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.predicates[0], expected);
+        }
+    });
+}
+
+#[test]
+fn cccl_pstl_compares_double_with_uniform_pair_unordered() {
+    with_memory(|memory| {
+        let compare = Instruction::decode(0x0000_0008_0200_7e2a, 0x001e_2400_0bf0_d000).unwrap();
+        for (left, right, expected) in [
+            (1.0f64.to_bits(), 1.0f64.to_bits(), false),
+            (2.0f64.to_bits(), 1.0f64.to_bits(), true),
+            (f64::NAN.to_bits(), f64::NAN.to_bits(), true),
+        ] {
+            let mut lane = Lane::default();
+            set_pair(&mut lane.registers, 2, left).unwrap();
+            set_pair(&mut lane.uniform, 8, right).unwrap();
+            lane.execute_for_test(&compare, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.predicates[0], expected);
+        }
+    });
+}
+
+#[test]
 fn blackwell_fsetp_gt_compares_absolute_input_in_order() {
     with_memory(|memory| {
         let mut writes = StagedWrites::default();
@@ -189,7 +278,7 @@ fn packed_half_comparisons_distinguish_ordered_and_unordered_conditions() {
 }
 
 #[test]
-fn blackwell_i2fp_rounds_unsigned_registers_toward_zero() {
+fn blackwell_i2fp_uses_encoded_rounding_for_unsigned_registers() {
     with_memory(|memory| {
         let mut writes = StagedWrites::default();
         // The first two words come from the unchanged CCCL 4D and 5D kernels.
@@ -214,6 +303,22 @@ fn blackwell_i2fp_rounds_unsigned_registers_toward_zero() {
                 assert_eq!(lane.registers[dst], expected, "R{dst}, R{src}: {input:08x}");
             }
         }
+        let nearest = Instruction::decode(0x0000_0002_0003_7245, 0x000f_c800_0020_1000).unwrap();
+        for (input, expected) in [
+            (0x0100_0003, 0x4b80_0002), // Tie rounds to the even FP32 value.
+            (u32::MAX, 0x4f80_0000),    // Nearest rounds up to 2^32.
+        ] {
+            let mut lane = Lane::default();
+            lane.registers[2] = input;
+            lane.execute_for_test(&nearest, memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.registers[3], expected);
+        }
+        let alias = Instruction::decode(0x0000_0002_0002_7245, 0x000f_c800_0020_1000).unwrap();
+        let mut lane = Lane::default();
+        lane.registers[2] = 0x0100_0003;
+        lane.execute_for_test(&alias, memory, &mut writes).unwrap();
+        assert_eq!(lane.registers[2], 0x4b80_0002);
     });
 }
 

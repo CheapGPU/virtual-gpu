@@ -72,6 +72,7 @@ struct Barrier {
     count: Option<u32>,
     arrived: u32,
     waiting: [u32; WARP_THREADS],
+    red_or: Option<bool>,
 }
 
 pub(super) struct Cta {
@@ -525,17 +526,43 @@ impl Cta {
         id: usize,
         count: Option<u32>,
     ) -> io::Result<()> {
+        self.synchronize_block_inner(warp, bit, id, count, None)
+    }
+
+    pub fn reduce_block_or(
+        &mut self,
+        warp: usize,
+        bit: u32,
+        id: usize,
+        value: bool,
+    ) -> io::Result<()> {
+        self.synchronize_block_inner(warp, bit, id, None, Some(value))
+    }
+
+    fn synchronize_block_inner(
+        &mut self,
+        warp: usize,
+        bit: u32,
+        id: usize,
+        count: Option<u32>,
+        red_or: Option<bool>,
+    ) -> io::Result<()> {
         let barrier = &mut self.barriers[id];
         if let Some(count) = count {
             if count == 0 || !count.is_multiple_of(WARP_THREADS as u32) || count > self.live {
                 return Err(invalid("invalid thread block barrier count"));
             }
         }
-        if barrier.arrived != 0 && barrier.count != count {
-            return Err(invalid("thread block barrier has inconsistent counts"));
+        if barrier.arrived != 0
+            && (barrier.count != count || barrier.red_or.is_some() != red_or.is_some())
+        {
+            return Err(invalid("thread block barrier has inconsistent arrivals"));
         }
         self.active_barriers |= 1 << id;
         barrier.count = count;
+        if let Some(value) = red_or {
+            barrier.red_or = Some(barrier.red_or.unwrap_or(false) || value);
+        }
         barrier.arrived += 1;
         barrier.waiting[warp] |= bit;
         self.warps[warp].ready &= !bit;
@@ -594,10 +621,18 @@ impl Cta {
     fn release_barrier(&mut self, id: usize) {
         let barrier = &mut self.barriers[id];
         if barrier.arrived != 0 && barrier.arrived == barrier.count.unwrap_or(self.live) {
-            for (warp, waiting) in self.warps.iter_mut().zip(barrier.waiting) {
+            for (index, (warp, waiting)) in self.warps.iter_mut().zip(barrier.waiting).enumerate() {
                 if waiting != 0 {
                     warp.ready |= waiting;
                     warp.shared_pc = false;
+                    if let Some(result) = barrier.red_or {
+                        let mut lanes = waiting;
+                        while lanes != 0 {
+                            let lane = lanes.trailing_zeros() as usize;
+                            lanes &= lanes - 1;
+                            self.lanes[index * WARP_THREADS + lane].barrier_result = Some(result);
+                        }
+                    }
                 }
             }
             *barrier = Barrier::default();

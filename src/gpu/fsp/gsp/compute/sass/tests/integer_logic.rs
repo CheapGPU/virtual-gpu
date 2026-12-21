@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 
+use super::super::{pair, set_pair};
 use super::control_flow::{execute, EXIT};
 
 #[test]
@@ -7,6 +8,8 @@ fn cccl_barrier_uniform_or_and_unsigned_warp_reduction() {
     let code = [
         (0x0000_0006_0406_7292, 0x000f_e200_0f8e_fcff), // ULOP3.LUT OR UR6, UR4, UR6.
         (0x0000_0000_0005_73c4, 0x000e_2400_0000_0000), // REDUX.AND UR5, R0.
+        (0x0000_0000_0708_73c4, 0x000f_f000_0000_c200), // REDUX.SUM.S32 UR8, R7.
+        (0x0000_0000_0709_73c4, 0x000e_2400_0000_c000), // REDUX.SUM UR9, R7.
         EXIT,
     ];
     let grid = execute(&code, 4, |grid| {
@@ -14,11 +17,148 @@ fn cccl_barrier_uniform_or_and_unsigned_warp_reduction() {
             lane.uniform[4] = 0x01;
             lane.uniform[6] = 0x20;
             lane.registers[0] = [0xffff, 0xff0f, 0x0fff, 0xffff][index];
+            lane.registers[7] = [1, u32::MAX - 1, 3, 4][index];
         }
     });
     for lane in &grid.ctas[0].lanes {
         assert_eq!(lane.uniform[6], 0x21);
         assert_eq!(lane.uniform[5], 0x0f0f);
+        assert_eq!(lane.uniform[8], 6);
+        assert_eq!(lane.uniform[9], 6);
+    }
+}
+
+#[test]
+fn cccl_pstl_redux_sum_uses_predicated_lanes() {
+    let code = [
+        (0x0000_0000_0708_03c4, 0x000f_f000_0000_c200), // @P0 REDUX.SUM.S32 UR8, R7.
+        EXIT,
+    ];
+    let grid = execute(&code, 4, |grid| {
+        for (index, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.predicates[0] = index != 1;
+            lane.registers[7] = [1, 10, 3, 4][index];
+        }
+    });
+    for (index, lane) in grid.ctas[0].lanes.iter().enumerate() {
+        assert_eq!(lane.uniform[8], if index == 1 { 0 } else { 8 });
+    }
+}
+
+#[test]
+fn cccl_cub_redux_min_uses_unsigned_active_lanes() {
+    let code = [
+        (0x0000_0000_0005_73c4, 0x000e_a600_0001_0000), // REDUX.MIN UR5, R0.
+        EXIT,
+    ];
+    let grid = execute(&code, 4, |grid| {
+        for (index, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.registers[0] = [u32::MAX, 9, 3, 7][index];
+        }
+    });
+    for lane in &grid.ctas[0].lanes {
+        assert_eq!(lane.uniform[5], 3);
+    }
+}
+
+#[test]
+fn cccl_pstl_barrier_or_reduces_predicates_across_warps() {
+    let code = [
+        (0x0000_0000_0000_7b1d, 0x000f_ec00_0001_4800), // BAR.RED.OR 0, P0.
+        (0x0000_0000_00ff_731c, 0x000e_2200_0000_4000), // B2R.RESULT RZ, P0.
+        EXIT,
+    ];
+    for contributing in [None, Some(35usize)] {
+        let grid = execute(&code, 64, |grid| {
+            if let Some(index) = contributing {
+                grid.ctas[0].lanes[index].predicates[0] = true;
+            }
+        });
+        for lane in &grid.ctas[0].lanes {
+            assert_eq!(lane.predicates[0], contributing.is_some());
+        }
+    }
+}
+
+#[test]
+fn cccl_pstl_barrier_or_reuse_clears_previous_result() {
+    let code = [
+        (0x0000_0000_0000_7b1d, 0x000f_ec00_0001_4800), // BAR.RED.OR 0, P0.
+        (0x0000_0000_00ff_731c, 0x000e_2200_0000_4000), // B2R.RESULT RZ, P0.
+        (0xffff_fffb_0400_780c, 0x000f_e400_03f1_5070), // ISETP.NE.U64 P0, R4, -5, PT.
+        (0x0000_0000_0000_7b1d, 0x000f_ec00_0001_4800),
+        (0x0000_0000_00ff_731c, 0x000e_2200_0000_4000),
+        EXIT,
+    ];
+    let grid = execute(&code, 64, |grid| {
+        for lane in &mut grid.ctas[0].lanes {
+            set_pair(&mut lane.registers, 4, (-5i64) as u64).unwrap();
+        }
+        grid.ctas[0].lanes[35].predicates[0] = true;
+    });
+    for lane in &grid.ctas[0].lanes {
+        assert!(!lane.predicates[0]);
+    }
+}
+
+#[test]
+fn cccl_cub_wide_multiply_add_reports_carry() {
+    let code = [
+        (0x0410_4104_0304_7825, 0x000f_c800_0780_0004), // IMAD.WIDE.U32 R4, P0, R3, immediate, R4.
+        EXIT,
+    ];
+    for (addend, expected_carry) in [(0u64, false), (u64::MAX, true)] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.registers[3] = 3;
+            set_pair(&mut lane.registers, 4, addend).unwrap();
+        });
+        let lane = &grid.ctas[0].lanes[0];
+        assert_eq!(
+            pair(&lane.registers, 4).unwrap(),
+            (3u64 * 0x0410_4104).wrapping_add(addend)
+        );
+        assert_eq!(lane.predicates[0], expected_carry);
+    }
+}
+
+#[test]
+fn cccl_cub_wide_multiply_add_consumes_carry() {
+    let code = [
+        (0x0410_4104_0906_7825, 0x000f_e200_000e_0406), // IMAD.WIDE.U32.X R6, R9, immediate, R6, P0.
+        EXIT,
+    ];
+    for carry in [false, true] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.registers[9] = 3;
+            set_pair(&mut lane.registers, 6, 5).unwrap();
+            lane.predicates[0] = carry;
+        });
+        let lane = &grid.ctas[0].lanes[0];
+        assert_eq!(
+            pair(&lane.registers, 6).unwrap(),
+            3u64 * 0x0410_4104 + 5 + u64::from(carry)
+        );
+    }
+}
+
+#[test]
+fn cccl_mdspan_selects_uniform_or_all_ones() {
+    let code = [
+        (0xffff_ffff_0404_7887, 0x000f_e200_0800_0000), // USEL UR4, UR4, -1, UP0.
+        EXIT,
+    ];
+    for (condition, expected) in [(true, 17), (false, u32::MAX)] {
+        let grid = execute(&code, 2, |grid| {
+            for lane in &mut grid.ctas[0].lanes {
+                lane.uniform[4] = 17;
+                lane.uniform_predicates[0] = condition;
+            }
+        });
+        for lane in &grid.ctas[0].lanes {
+            assert_eq!(lane.uniform[4], expected);
+        }
     }
 }
 

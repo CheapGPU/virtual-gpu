@@ -6,7 +6,7 @@ use std::ops::Bound::{Excluded, Unbounded};
 use std::ops::Range;
 
 use rustc_apfloat::{
-    ieee::{Double, Half, Single},
+    ieee::{BFloat, Double, Half, Single},
     Float, FloatConvert, Round,
 };
 
@@ -298,7 +298,13 @@ impl Grid {
                         };
                         decoded.instruction = Instruction::MoveUniformImmediate(dst, value);
                     }
-                    if let Instruction::ReduceWarpAnd(dst, src) = decoded.instruction {
+                    let reduction = match decoded.instruction {
+                        Instruction::ReduceWarpAnd(dst, src) => Some((dst, src, 0)),
+                        Instruction::ReduceWarpMin(dst, src) => Some((dst, src, 1)),
+                        Instruction::ReduceWarpSum(dst, src) => Some((dst, src, 2)),
+                        _ => None,
+                    };
+                    if let Some((dst, src, operation)) = reduction {
                         let cta = &self.ctas[self.rank];
                         let mut participants = cta.predicated_lanes(
                             dispatch,
@@ -306,11 +312,16 @@ impl Grid {
                             decoded.inverted,
                             decoded.uniform_predicate,
                         );
-                        let mut value = u32::MAX;
+                        let mut value = if operation == 2 { 0u32 } else { u32::MAX };
                         while participants != 0 {
                             let lane = participants.trailing_zeros() as usize;
-                            value &= cta.lanes[dispatch.warp * WARP_THREADS + lane].registers
+                            let operand = cta.lanes[dispatch.warp * WARP_THREADS + lane].registers
                                 [usize::from(src)];
+                            value = match operation {
+                                0 => value & operand,
+                                1 => value.min(operand),
+                                _ => value.wrapping_add(operand),
+                            };
                             participants &= participants - 1;
                         }
                         decoded.instruction = Instruction::MoveUniformImmediate(dst, value);
@@ -449,6 +460,7 @@ impl Grid {
                     | Instruction::Yield
                     | Instruction::Exit(_)
                     | Instruction::BlockBarrier { .. }
+                    | Instruction::BlockBarrierRedOr(..)
                     | Instruction::ClusterArrive
                     | Instruction::ClusterWait
                     | Instruction::MemoryFence
@@ -609,6 +621,10 @@ impl Grid {
                     Instruction::BlockBarrier { id, count } => {
                         let count = count.map(|register| lane.registers[usize::from(register)]);
                         self.ctas[self.rank].synchronize_block(dispatch.warp, bit, id, count)?;
+                    }
+                    Instruction::BlockBarrierRedOr(id) => {
+                        let value = lane.predicates[0];
+                        self.ctas[self.rank].reduce_block_or(dispatch.warp, bit, id, value)?;
                     }
                     Instruction::Reconverge(id) => {
                         self.ctas[self.rank].synchronize_warp(
@@ -1292,6 +1308,7 @@ struct Lane {
     uniform: [u32; 64],
     predicates: [bool; 8],
     uniform_predicates: [bool; 8],
+    barrier_result: Option<bool>,
 }
 
 impl Default for Lane {
@@ -1309,6 +1326,7 @@ impl Default for Lane {
             uniform: [0; 64],
             predicates: [false, false, false, false, false, false, false, true],
             uniform_predicates: [false, false, false, false, false, false, false, true],
+            barrier_result: None,
         }
     }
 }
@@ -1644,6 +1662,13 @@ impl Lane {
                 let offset =
                     uniform[usize::from(index) & UNIFORM_ZERO_REGISTER].wrapping_add_signed(offset);
                 let start = usize::from(dst);
+                if width == 2 {
+                    let register = uniform
+                        .get_mut(start)
+                        .ok_or_else(|| invalid("Invalid uniform destination register"))?;
+                    *register = constant_value(inputs.constants, bank, offset, width)? as u32;
+                    return Ok(());
+                }
                 let words = width / 4;
                 if start % words != 0 || start + words > uniform.len() {
                     return Err(invalid("Invalid uniform destination register"));
@@ -1738,6 +1763,8 @@ impl Lane {
                 immediate,
                 addend,
                 signed,
+                carry_in,
+                carry_out,
             } => {
                 let left = registers[usize::from(multiplicand)];
                 let product = if signed {
@@ -1745,8 +1772,13 @@ impl Lane {
                 } else {
                     u64::from(left) * u64::from(immediate)
                 };
-                let value = product.wrapping_add(pair(registers, addend)?);
+                let (value, carry) = product.overflowing_add(pair(registers, addend)?);
+                let (value, extra_carry) =
+                    value.overflowing_add(u64::from(carry_in && predicates[0]));
                 set_pair(registers, dst, value)?;
+                if carry_out {
+                    predicates[0] = carry || extra_carry;
+                }
             }
             Instruction::Add3 {
                 dst,
@@ -1988,6 +2020,13 @@ impl Lane {
                 };
                 uniform[usize::from(dst)] = uniform[usize::from(src)];
             }
+            Instruction::UniformSelectAllOnes(dst, src) => {
+                uniform[usize::from(dst)] = if uniform_predicates[0] {
+                    uniform[usize::from(src)]
+                } else {
+                    u32::MAX
+                };
+            }
             Instruction::AddressAdd {
                 dst,
                 src,
@@ -2042,6 +2081,9 @@ impl Lane {
             }
             Instruction::ReadSharedWindow(dst) => {
                 registers[usize::from(dst)] = SHARED_WINDOW_HIGH;
+            }
+            Instruction::ReadUniformSharedSize(dst) => {
+                uniform[usize::from(dst)] = shared.len() as u32;
             }
             Instruction::ReadClusterSizeMode(dst) => {
                 // The modeled GPC clusters use the standard constant bank,
@@ -2285,6 +2327,11 @@ impl Lane {
             Instruction::UniformShiftLeftRegister(dst, src, shift) => {
                 uniform[usize::from(dst)] = uniform[usize::from(src)]
                     .checked_shl(uniform[usize::from(shift)])
+                    .unwrap_or(0);
+            }
+            Instruction::UniformShiftRightRegister(dst, src, shift) => {
+                uniform[usize::from(dst)] = uniform[usize::from(src)]
+                    .checked_shr(uniform[usize::from(shift)])
                     .unwrap_or(0);
             }
             Instruction::ShiftRightLow {
@@ -2588,6 +2635,11 @@ impl Lane {
                     + flush_subnormal(f32::from_bits(right), ftz);
                 registers[usize::from(dst)] = flush_subnormal(sum, ftz).to_bits();
             }
+            Instruction::FloatAddUniform(dst, left, right) => {
+                let sum = f32::from_bits(registers[usize::from(left)])
+                    + f32::from_bits(uniform[usize::from(right)]);
+                registers[usize::from(dst)] = sum.to_bits();
+            }
             Instruction::FloatMultiply {
                 dst,
                 left,
@@ -2659,6 +2711,10 @@ impl Lane {
                     FloatComparison::NotEqualUnordered => left != right,
                 };
             }
+            Instruction::DoubleNotEqualUniform(left, right) => {
+                predicates[0] =
+                    f64::from_bits(pair(registers, left)?) != f64::from_bits(pair(uniform, right)?);
+            }
             Instruction::DoubleAddImmediate(dst, left, right) => {
                 let left = Double::from_bits(u128::from(pair(registers, left)?));
                 let right = Double::from_bits(u128::from(right));
@@ -2705,6 +2761,11 @@ impl Lane {
                     left > right
                 };
             }
+            Instruction::BfloatNotEqualUniform(left, right) => {
+                let left = f32::from_bits((registers[usize::from(left)] & 0xffff) << 16);
+                let right = f32::from_bits((uniform[usize::from(right)] & 0xffff) << 16);
+                predicates[0] = left != right;
+            }
             Instruction::FloatDivideRangeCheck(left, right, target) => {
                 let numerator = f32::from_bits(registers[usize::from(left)]);
                 let denominator = f32::from_bits(registers[usize::from(right)]);
@@ -2726,8 +2787,18 @@ impl Lane {
                 registers[usize::from(dst)] =
                     ((high.to_bits() as u32) << 16) | low.to_bits() as u32;
             }
-            Instruction::HalfToFloat(dst, src) => {
-                let half = Half::from_bits(u128::from(registers[usize::from(src)] as u16));
+            Instruction::PackBfloatFromFloatImmediate(dst, high, low) => {
+                let high = Single::from_bits(u128::from(registers[usize::from(high)]));
+                let low = Single::from_bits(u128::from(low));
+                let high: BFloat = high.convert(&mut false).value;
+                let low: BFloat = low.convert(&mut false).value;
+                registers[usize::from(dst)] =
+                    ((high.to_bits() as u32) << 16) | low.to_bits() as u32;
+            }
+            Instruction::HalfToFloat { dst, src, high } => {
+                let word = registers[usize::from(src)];
+                let bits = if high { word >> 16 } else { word & 0xffff };
+                let half = Half::from_bits(u128::from(bits));
                 let single: Single = half.convert(&mut false).value;
                 registers[usize::from(dst)] = single.to_bits() as u32;
             }
@@ -2759,10 +2830,9 @@ impl Lane {
                     rounded.to_bits()
                 };
             }
-            Instruction::UnsignedToFloatTowardZero(dst, src) => {
+            Instruction::UnsignedToFloat(dst, src, rounding) => {
                 let word = registers[usize::from(src)];
-                // I2FP.F32.U32.RZ discards low bits that do not fit in FP32.
-                let value = Single::from_u128_r(u128::from(word), Round::TowardZero).value;
+                let value = Single::from_u128_r(u128::from(word), rounding).value;
                 registers[usize::from(dst)] = value.to_bits() as u32;
             }
             Instruction::UniformUnsignedToFloatUpward(dst, src) => {
@@ -2943,12 +3013,19 @@ impl Lane {
                     self.pc = branch_target(self.pc, delta)?;
                 }
             }
+            Instruction::BarrierResultPredicate => {
+                predicates[0] = self
+                    .barrier_result
+                    .take()
+                    .ok_or_else(|| invalid("barrier reduction result is not ready"))?;
+            }
             Instruction::BeginReconvergence { .. } | Instruction::Nop => {}
             Instruction::Tensor(_)
             | Instruction::BranchWarpAny(_)
             | Instruction::Yield
             | Instruction::Exit(_)
             | Instruction::BlockBarrier { .. }
+            | Instruction::BlockBarrierRedOr(..)
             | Instruction::ClusterArrive
             | Instruction::ClusterWait
             | Instruction::MemoryFence
@@ -2963,6 +3040,8 @@ impl Lane {
             | Instruction::BranchIfDivergent { .. }
             | Instruction::MoveToUniform(..)
             | Instruction::ReduceWarpAnd(..)
+            | Instruction::ReduceWarpMin(..)
+            | Instruction::ReduceWarpSum(..)
             | Instruction::SaveReconvergence { .. }
             | Instruction::RestoreReconvergence { .. }
             | Instruction::VoteUniformMask(..)
@@ -3460,6 +3539,24 @@ mod tests {
         lane.uniform[11] = i32::MIN as u32;
         lane.execute_for_test(&shift, &memory, &mut writes).unwrap();
         assert_eq!(lane.uniform[9], u32::MAX);
+
+        // CCCL mdspan emits a predicated register-count USHF.R.U32.HI.
+        let shift = Instruction::decode(0x0000_0024_ff24_8299, 0x004f_e200_0801_1625).unwrap();
+        assert_eq!(shift.predicate, 0);
+        assert!(shift.inverted);
+        assert!(shift.uniform_predicate);
+        for (count, expected) in [
+            (0, 0x8000_0001),
+            (1, 0x4000_0000),
+            (31, 1),
+            (32, 0),
+            (33, 0),
+        ] {
+            lane.uniform[36] = 0x8000_0001;
+            lane.uniform[37] = count;
+            lane.execute_for_test(&shift, &memory, &mut writes).unwrap();
+            assert_eq!(lane.uniform[36], expected);
+        }
     }
 
     #[test]
@@ -3838,6 +3935,8 @@ mod tests {
             (0x0100_0200_ff04_77ac, 0x0800_0c00),       // LDCU.128 UR4, c[4][0x10]
             (0x013f_ff00_0608_7b82, 0x0000_0800),       // LDC R8, c[4][R6-0x4]
             (0x0000_0000_ff0a_7b82, 0x0000_0400),       // LDC.U16 R10, c[0][0x0]
+            (0x0000_e300_ff00_7b82, 0x0000_0000),       // LDC.U8 R0, c[0][0x38c]
+            (0x0000_7040_ff0c_77ac, 0x0800_0400),       // LDCU.U16 UR12, c[0][0x382]
             (0x0000_0000_0000_794d, 0x0380_0000),       // EXIT
         ]
         .into_iter()
@@ -3848,7 +3947,8 @@ mod tests {
             memory.write(address + 8, &high.to_le_bytes()).unwrap();
         }
         let mut constants = ConstantBanks::default();
-        constants[0] = vec![0xff; 32];
+        constants[0] = vec![0xff; 0x400];
+        constants[0][0x382..0x384].copy_from_slice(&0x1234u16.to_le_bytes());
         constants[4] = [0u32, 0, 0, 0, 11, 22, 33, 44]
             .into_iter()
             .flat_map(u32::to_le_bytes)
@@ -3870,6 +3970,22 @@ mod tests {
         assert_eq!(disabled.registers[8], 22);
         assert_eq!(enabled.registers[10], 0xffff);
         assert_eq!(disabled.registers[10], 0xffff);
+        assert_eq!(enabled.registers[0], 0xff);
+        assert_eq!(disabled.registers[0], 0xff);
+        assert_eq!(enabled.uniform[12], 0x1234);
+        assert_eq!(disabled.uniform[12], 0x1234);
+
+        let mut short_constants = constants.clone();
+        short_constants[0].truncate(0x38c);
+        let mut short_grid =
+            Grid::new(program, short_constants, [1; 3], [2, 1, 1], 0, [1; 3]).unwrap();
+        short_grid.ctas[0].lanes[0].registers[6] = 20;
+        short_grid.ctas[0].lanes[1].registers[6] = 24;
+        assert!(!short_grid.step(&memory, &mut 1).unwrap());
+        assert_eq!(
+            short_grid.step(&memory, &mut 16).unwrap_err().to_string(),
+            "constant load exceeds its buffer"
+        );
 
         for length in [20, 0] {
             constants[4].truncate(length);
@@ -3910,6 +4026,32 @@ mod tests {
             constant_grid.ctas[0].lanes[0].registers[29..31],
             [2, u32::MAX]
         );
+
+        // CCCL mdspan uses the U8 constant-cache policy with a descriptor.
+        let mut byte_grid = pending_load(&[0x3004], 1);
+        let byte_lane = &mut byte_grid.ctas[0].lanes[0];
+        set_pair(&mut byte_lane.registers, 12, 0x3004).unwrap();
+        byte_lane.registers[21] = u32::MAX;
+        byte_grid.dispatch.as_mut().unwrap().1 =
+            Instruction::decode(0x0000_0004_0c15_7981, 0x0000_a200_0c1e_9100).unwrap();
+        assert!(!byte_grid.step(&memory, &mut 1).unwrap());
+        assert_eq!(byte_grid.ctas[0].lanes[0].registers[21], 2);
+
+        let mut half_grid = pending_load(&[0x3004], 2);
+        set_pair(&mut half_grid.ctas[0].lanes[0].registers, 4, 0x3004).unwrap();
+        half_grid.dispatch.as_mut().unwrap().1 =
+            Instruction::decode(0x0000_000a_0404_7981, 0x000e_a200_0c1e_1500).unwrap();
+        assert!(!half_grid.step(&memory, &mut 1).unwrap());
+        assert_eq!(half_grid.ctas[0].lanes[0].registers[4], 2);
+
+        // CCCL PSTL fills use a predicated 64-bit strong GPU descriptor load.
+        let mut wide_grid = pending_load(&[0x3000], 8);
+        let wide_lane = &mut wide_grid.ctas[0].lanes[0];
+        set_pair(&mut wide_lane.registers, 2, 0x3000).unwrap();
+        wide_grid.dispatch.as_mut().unwrap().1 =
+            Instruction::decode(0x0000_000c_0202_9981, 0x004e_a200_0c1e_fb00).unwrap();
+        assert!(!wide_grid.step(&memory, &mut 1).unwrap());
+        assert_eq!(&wide_grid.ctas[0].lanes[0].registers[2..4], &[1, 2]);
 
         let mut grid = pending_load(&[0x3000, u64::MAX, 0x3004, 0x20_0000, 0x20_0004], 4);
         grid.ctas[0].lanes[1].predicates[0] = false;
@@ -4034,7 +4176,7 @@ mod tests {
     }
 
     #[test]
-    fn uniform_iadd3_can_negate_the_lane_source() {
+    fn mixed_uniform_adds_can_negate_the_lane_source() {
         let model = Model::H100_SXM;
         let framebuffer = File::from(memfd_create("gpu-uniform-add", MemfdFlags::CLOEXEC).unwrap());
         let bar = Bar2::new(framebuffer, model);
@@ -4051,6 +4193,16 @@ mod tests {
         assert_eq!(lane.registers[34], 0xffff_fffc);
         assert_eq!(lane.registers[19], 7);
         assert_eq!(lane.uniform[5], 3);
+
+        // IADD R3, -R2, UR4 from the released SM120 CUB run-length decoder.
+        let add = Instruction::decode(0x0000_0004_0203_7c35, 0x042f_e200_0f8e_0100).unwrap();
+        lane.registers[2] = 7;
+        lane.uniform[4] = 3;
+        lane.execute_for_test(&add, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[3], 0xffff_fffc);
+        assert_eq!(lane.registers[2], 7);
+        assert_eq!(lane.uniform[4], 3);
     }
 
     #[test]
