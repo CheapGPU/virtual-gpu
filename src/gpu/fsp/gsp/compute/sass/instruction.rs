@@ -1116,7 +1116,14 @@ impl Instruction {
                         [15; 2]
                     },
                     carry_out: [((mode >> 17) & 7) as usize, TRUE_PREDICATE],
-                    negated: (((mode >> 8) & 1) | ((operand >> 30) & 2)) as u8,
+                    // The high bit negates a register source. For immediate
+                    // UIADD3 it is part of the signed immediate itself.
+                    negated: (((mode >> 8) & 1)
+                        | if opcode == 0x7290 {
+                            (operand >> 30) & 2
+                        } else {
+                            0
+                        }) as u8,
                     extended,
                     uniform: true,
                 }

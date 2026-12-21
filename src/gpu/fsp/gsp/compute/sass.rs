@@ -5816,6 +5816,14 @@ mod tests {
         lane.execute_for_test(&subtract, &memory, &mut StagedWrites::default())
             .unwrap();
         assert_eq!(lane.uniform[5], 14);
+        // Cluster kernels encode -1 as a signed UIADD3 immediate, while the
+        // register form above uses the high bit to negate its source.
+        let signed_immediate =
+            Instruction::decode(0xffff_ffff_0404_7890, 0x000f_e200_0fff_e03f).unwrap();
+        lane.uniform[4] = 1;
+        lane.execute_for_test(&signed_immediate, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.uniform[4], 0);
         let carry_only = Instruction::decode(0x0000_0006_0dff_7290, 0x000f_e400_0ff1_e0ff).unwrap();
         lane.uniform[13] = u32::MAX;
         lane.uniform[6] = 1;
