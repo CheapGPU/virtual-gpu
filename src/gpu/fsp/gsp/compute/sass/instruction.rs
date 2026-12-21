@@ -691,6 +691,7 @@ impl Instruction {
         let instruction = match opcode {
             0x7b82 if operand & 0xf800_003f == 0 => {
                 let width = match mode {
+                    0 => 1,
                     0x400 => 2,
                     0x800 => 4,
                     0xa00 => 8,

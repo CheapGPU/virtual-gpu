@@ -3841,6 +3841,7 @@ mod tests {
             (0x0100_0200_ff04_77ac, 0x0800_0c00),       // LDCU.128 UR4, c[4][0x10]
             (0x013f_ff00_0608_7b82, 0x0000_0800),       // LDC R8, c[4][R6-0x4]
             (0x0000_0000_ff0a_7b82, 0x0000_0400),       // LDC.U16 R10, c[0][0x0]
+            (0x0000_e300_ff00_7b82, 0x0000_0000),       // LDC.U8 R0, c[0][0x38c]
             (0x0000_0000_0000_794d, 0x0380_0000),       // EXIT
         ]
         .into_iter()
@@ -3851,7 +3852,7 @@ mod tests {
             memory.write(address + 8, &high.to_le_bytes()).unwrap();
         }
         let mut constants = ConstantBanks::default();
-        constants[0] = vec![0xff; 32];
+        constants[0] = vec![0xff; 0x400];
         constants[4] = [0u32, 0, 0, 0, 11, 22, 33, 44]
             .into_iter()
             .flat_map(u32::to_le_bytes)
@@ -3873,6 +3874,20 @@ mod tests {
         assert_eq!(disabled.registers[8], 22);
         assert_eq!(enabled.registers[10], 0xffff);
         assert_eq!(disabled.registers[10], 0xffff);
+        assert_eq!(enabled.registers[0], 0xff);
+        assert_eq!(disabled.registers[0], 0xff);
+
+        let mut short_constants = constants.clone();
+        short_constants[0].truncate(0x38c);
+        let mut short_grid =
+            Grid::new(program, short_constants, [1; 3], [2, 1, 1], 0, [1; 3]).unwrap();
+        short_grid.ctas[0].lanes[0].registers[6] = 20;
+        short_grid.ctas[0].lanes[1].registers[6] = 24;
+        assert!(!short_grid.step(&memory, &mut 1).unwrap());
+        assert_eq!(
+            short_grid.step(&memory, &mut 16).unwrap_err().to_string(),
+            "constant load exceeds its buffer"
+        );
 
         for length in [20, 0] {
             constants[4].truncate(length);
