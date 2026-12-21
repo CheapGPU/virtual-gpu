@@ -11,7 +11,7 @@ import threading
 import time
 import unittest
 from argparse import Namespace
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import acceptance_matrix
 import wait_for_domain
@@ -136,6 +136,42 @@ class TestQemuTimeout(unittest.TestCase):
                 ),
                 20 * 60,
             )
+
+
+class TestOuterVmWait(unittest.TestCase):
+    def test_only_complete_outer_markers_change_the_phase(self):
+        serial = Mock()
+        serial.read.side_effect = [
+            b"VM_TEST_STARTED\r\nGPU_NESTED_CUDA_RESULT=0\nGPU_VFIO_TEST_RESULT=0",
+            b"\r\ncloud-init[123]: VM_POWEROFF_REQUESTED\nVM_POWER",
+            b"OFF_REQUESTED\r\n",
+        ]
+        timer = Mock(deadline=1000)
+        process = Mock()
+        process.poll.return_value = None
+        wait = runner.GuestWait(process, serial, timer, io.StringIO())
+        with patch.object(runner.time, "monotonic", side_effect=[1, 10, 13]):
+            for _ in range(3):
+                self.assertFalse(wait.poll())
+        self.assertEqual(timer.advance.call_args_list, [
+            call("test", 1), call("finalize", 10), call("shutdown", 13),
+        ])
+
+    def test_passing_script_still_requires_clean_exit_before_deadline(self):
+        for status, expected in ((None, runner.GuestPhaseTimeout), (1, subprocess.CalledProcessError)):
+            with self.subTest(status=status):
+                process = Mock(args=["qemu"])
+                process.poll.return_value = status
+                timer = Mock(phase="shutdown", starts={"shutdown": 10}, deadline=100)
+                timer.durations.return_value = {"shutdown": 90}
+                serial = io.BytesIO(b"GPU_VFIO_TEST_RESULT=0\n")
+                serial.name = "guest.log"
+                wait = runner.GuestWait(process, serial, timer, io.StringIO())
+                with (patch.object(runner.time, "monotonic", return_value=100 if status is None else 20),
+                      self.assertRaises(expected) as caught):
+                    wait.poll()
+                if status is None:
+                    self.assertEqual((caught.exception.phase, caught.exception.timeout), ("shutdown", 90))
 
 
 class TestNestedVmWait(unittest.TestCase):
@@ -381,6 +417,8 @@ class TestFailureSummary(unittest.TestCase):
         error = error or RuntimeError("guest test failed")
 
         def fail(work, *_args, **_kwargs):
+            if isinstance(error, runner.GuestPhaseTimeout):
+                error.console = work / "guest.log"
             if transcript is not None:
                 (work / "guest.log").write_bytes(transcript.encode())
             if inner is not None:
@@ -430,6 +468,14 @@ class TestFailureSummary(unittest.TestCase):
         self.assertIn("Guest exit code `137`", report)
         self.assertIn("NCCL ranks 8", report)
         self.assertNotIn("synthetic-secret", report)
+
+    def test_finalization_timeout_preserves_the_guest_result(self):
+        error = runner.GuestPhaseTimeout(
+            Mock(args=["qemu"]), Mock(phase="finalize", starts={"finalize": 100}, deadline=190), None,
+        )
+        report = self.report("GPU_VFIO_TEST_RESULT=0\n", error=error)
+        self.assertIn("Guest exit code `0`", report)
+        self.assertIn("VM phase `finalize` timed out after 90 seconds", report)
 
     def test_single_gpu_reports_the_last_cuda_milestone(self):
         report = self.report(

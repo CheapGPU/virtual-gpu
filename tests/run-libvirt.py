@@ -38,14 +38,14 @@ UBUNTU_ARCHIVE = "https://azure.archive.ubuntu.com/ubuntu"
 VM_TOOLS_URL = "https://raw.githubusercontent.com/CheapGPU/github-actions"
 VM_CPU_PROFILES_REF = "52665b61510172965c1273e76ba4554c03514771"
 VM_CPU_PROFILES_SHA256 = "f43b5c66e0bc1b3c640871b76438abfe815b482ac1403a4039e8c8678083a11f"
-VM_CONSOLE_REF = "fb54340ca4f964e3d7c196a658e195272ccb97d6"
-QEMU_SHUTDOWN_SHA256 = "3d3480f435f47a4e03aa1ac287c773d688f04ba30cf01158ebfeb486f1673196"
+VM_CONSOLE_REF = "2818b7536638791dd389f45cb94ed344cfd9bdc4"
+QEMU_SHUTDOWN_SHA256 = "34291256d292338754d6de7ef1511383bf1cab22273808ef06bef9dac5b9c98e"
 BOOT_FAILURE_DETECTOR_SHA256 = "44678a6b9643accae74c677bcaa0863e9afdd91bf9209a2564d3b5cc1662fe3a"
 # Both PCI cycles share the existing standalone PCI scenario budget. Counting
 # 90 polls cut off the first kernel boot after 109–254 seconds in #380.
 PCI_TIMEOUT_MINUTES = 12
-# The outer VM installs libvirt and checks the PCI fixtures before booting CUDA.
-NESTED_CUDA_SETUP_SECONDS = 300
+# The outer VM also reserves this setup time before starting nested CUDA.
+OUTER_SETUP_SECONDS = 300
 FABRIC_COMPATIBILITY_SHARD_SIZE = 2
 FABRIC_COMPATIBILITY_SHARDS = 4
 GUEST_HOSTNAME = "virtual-gpu-test"
@@ -113,7 +113,7 @@ def prepare_seed(work, script, arguments, extra_files=(), seed_files=(), *,
             for file in (script, *extra_files)
         ],
         "runcmd": [
-            f'{command}; rc=$?; echo "{result_marker}=$rc" > /dev/ttyS0',
+            f'{command}; rc=$?; printf "\\n{result_marker}=%s\\n" "$rc" > /dev/ttyS0',
         ],
         # Let cloud-init deliver its final-stage socket reply before shutting down (#5).
         "power_state": {"mode": "poweroff"},
@@ -122,11 +122,15 @@ def prepare_seed(work, script, arguments, extra_files=(), seed_files=(), *,
         "output": {"all": "| tee -a /var/log/cloud-init-output.log"},
     }
     if result_marker == "GPU_NESTED_CUDA_RESULT":
-        # Mark cloud-init's poweroff request after the test and final modules.
-        # Even a broken console must let the guest proceed with shutdown.
-        config["power_state"]["condition"] = [
-            "sh", "-c", "echo VFIO_NESTED_CUDA_POWEROFF_REQUESTED >/dev/ttyS0 || true",
-        ]
+        poweroff = "VFIO_NESTED_CUDA_POWEROFF_REQUESTED"
+    else:
+        config["runcmd"].insert(0, r"printf '\nVM_TEST_STARTED\n' >/dev/ttyS0 || true")
+        poweroff = "VM_POWEROFF_REQUESTED"
+    # Mark cloud-init's poweroff request after the test and final modules.
+    # Even a broken console must let the guest proceed with shutdown.
+    config["power_state"]["condition"] = [
+        "sh", "-c", f"printf '\\n{poweroff}\\n' >/dev/ttyS0 || true",
+    ]
     (work / "user-data").write_text("#cloud-config\n" + json.dumps(config))
     (work / "meta-data").write_text(
         f"instance-id: virtual-gpu-test\nlocal-hostname: {GUEST_HOSTNAME}\n"
@@ -214,9 +218,63 @@ def load_vm_cpu_profiles(work):
     return runpy.run_path(str(script))
 
 
-def run_cx7_pair(work, image, gpu_binary, driver_branch, output, timeout):
-    deadline = time.monotonic() + timeout
-    profiles = load_vm_cpu_profiles(work)
+class GuestPhaseTimeout(subprocess.TimeoutExpired):
+    def __init__(self, process, timer, console):
+        self.phase = timer.phase
+        self.console = console
+        super().__init__(process.args, timer.deadline - timer.starts[self.phase])
+
+
+class GuestWait:
+    """Observe the outer guest's own serial lines while QEMU is still running."""
+
+    def __init__(self, process, serial, timer, output):
+        self.process = process
+        self.serial = serial
+        self.timer = timer
+        self.output = output
+        self.pending = b""
+
+    def poll(self):
+        status = self.process.poll()
+        now = time.monotonic()
+        lines = (self.pending + self.serial.read()).split(b"\n")
+        # Preserve split writes, but never turn the tail of a long line into a marker.
+        self.pending = lines.pop()[:128]
+        for line in lines:
+            line = line.rstrip(b"\r")
+            if line == b"VM_TEST_STARTED":
+                self.timer.advance("test", now)
+            elif re.fullmatch(rb"GPU_VFIO_TEST_RESULT=[0-9]{1,3}", line):
+                self.timer.advance("finalize", now)
+            elif line == b"VM_POWEROFF_REQUESTED":
+                self.timer.advance("shutdown", now)
+        if status is None and now < self.timer.deadline:
+            return False
+        print("VM_PHASE_SECONDS", json.dumps(self.timer.durations(now)), file=self.output, flush=True)
+        if now >= self.timer.deadline:
+            raise GuestPhaseTimeout(self.process, self.timer, pathlib.Path(self.serial.name))
+        if status:
+            raise subprocess.CalledProcessError(status, self.process.args)
+        return True
+
+
+def launch_guest(stack, work, qemu, stdout, stderr, output, phases, deadline):
+    now = time.monotonic()
+    if now >= deadline:
+        raise subprocess.TimeoutExpired(qemu, 0)
+    # The stock image must reach runcmd within the same five minutes allowed
+    # for outer VM setup. Package installs and CUDA probes run inside runcmd.
+    timer = phases(now, deadline, boot_seconds=OUTER_SETUP_SECONDS)
+    console = work / "guest.log"
+    console.touch()
+    serial = stack.enter_context(console.open("rb"))
+    process = subprocess.Popen(qemu, cwd=work, stdout=stdout, stderr=stderr)
+    stack.callback(stop, process)
+    return GuestWait(process, serial, timer, output)
+
+
+def run_cx7_pair(work, image, gpu_binary, driver_branch, output, deadline, phases, profiles):
     profile = profiles["select_profile"]("direct")
     profiles["report_cpu"]("runner", "direct", profile.vcpus)
     machine = profiles["QEMU_KVM_MACHINE"] + ",memory-backend=ram"
@@ -230,7 +288,7 @@ def run_cx7_pair(work, image, gpu_binary, driver_branch, output, timeout):
         with contextlib.ExitStack() as stack:
             start_device(stack, work, gpu_binary, ["card1.sock", "card2.sock"],
                          ["--cx7-pair", "."], stderr=output, stdout=output)
-            processes = []
+            waits = {}
             for endpoint, guest in zip(endpoints, guests):
                 qemu = guest_qemu(machine, "2048M", profile.qemu_cpu, str(profile.vcpus))
                 server = "on" if endpoint == 1 else "off"
@@ -242,33 +300,25 @@ def run_cx7_pair(work, image, gpu_binary, driver_branch, output, timeout):
                 ]
                 console = guest / "guest.log"
                 log = stack.enter_context(console.open("w"))
-                process = subprocess.Popen(qemu, cwd=guest, stdout=log, stderr=log)
-                stack.callback(stop, process)
-                processes.append(process)
+                waits[endpoint] = launch_guest(stack, guest, qemu, log, log, output, phases, deadline)
                 if endpoint == 1:
                     # Start the client only after the server's one-shot address exchange is listening.
                     with console.open(errors="replace") as serial:
                         while not any(guest_log_message(line.rstrip()) == "CX7_RDMA_LISTENING"
                                       for line in serial):
-                            if process.poll() is not None:
+                            if waits[endpoint].poll():
                                 raise RuntimeError("CX7 RC server VM exited before it began listening")
-                            if time.monotonic() >= deadline:
-                                raise subprocess.TimeoutExpired(qemu, timeout)
                             time.sleep(0.25)
             pending = set(endpoints)
             while pending:
                 for endpoint in sorted(pending):
-                    guest, process = guests[endpoint - 1], processes[endpoint - 1]
-                    if process.poll() is None:
+                    guest = guests[endpoint - 1]
+                    if not waits[endpoint].poll():
                         continue
-                    if process.returncode:
-                        raise subprocess.CalledProcessError(process.returncode, process.args)
                     transcript = (guest / "guest.log").read_text(errors="replace")
                     check_cx7_transfer_result(transcript, endpoint)
                     pending.remove(endpoint)
                 if pending:
-                    if time.monotonic() >= deadline:
-                        raise subprocess.TimeoutExpired("CX7 RC pair", timeout)
                     time.sleep(0.25)
     finally:
         for endpoint, guest in zip(endpoints, guests):
@@ -283,6 +333,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         cuda_compatibility_suite=None, *, driver_branch="620", check_mig=False, output=None,
         inner_console=None, compatibility_modules=(), cccl_suite=None, cccl_minutes=0,
         cccl_fabric_all_gpus=False):
+    started = time.monotonic()
     fabric = FABRIC_MODELS.get(model)
     nested_cuda = not driver and model in NESTED_CUDA_PCI_IDS
     nvidia_packages = ("nvidia-packages-guest.sh",)
@@ -339,8 +390,9 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
     profile_name = "direct" if driver else "nested"
     profile = profiles["select_profile"](profile_name, vcpus=4 if fabric else None)
     profiles["report_cpu"]("runner", profile_name, profile.vcpus)
+    shutdown = load_vm_tool(work, VM_CONSOLE_REF, "capture-vm-console/qemu_shutdown.py", QEMU_SHUTDOWN_SHA256)
+    phases = runpy.run_path(str(shutdown))["VmPhases"]
     if not driver:
-        shutdown = load_vm_tool(work, VM_CONSOLE_REF, "capture-vm-console/qemu_shutdown.py", QEMU_SHUTDOWN_SHA256)
         vm_scripts = (pathlib.Path(profiles["__file__"]), shutdown, "wait_for_domain.py")
         kvm_env = (
             f"VIRTUAL_GPU_INNER_VCPUS={profile.inner_vcpus}",
@@ -381,7 +433,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         prepare_seed(work, "nvidia-driver-guest.sh", [model, *test_arguments],
                      driver_and_cuda, seed_files, name="inner-seed.iso",
                      result_marker="GPU_NESTED_CUDA_RESULT", driver_branch=driver_branch)
-        inner_timeout = timeout_seconds - NESTED_CUDA_SETUP_SECONDS
+        inner_timeout = timeout_seconds - OUTER_SETUP_SECONDS
         prepare_disks(work, image, "libvirt-guest.sh", [*identity, model, str(inner_timeout)],
                       (*vm_scripts, detector), seed_files=("inner-seed.iso",), guest_env=kvm_env)
     else:
@@ -460,13 +512,12 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         print(f"QEMU timeout: {timeout_seconds // 60} minutes", file=output, flush=True)
         try:
             with subprocess.Popen(["tee", console], stdin=subprocess.PIPE, stdout=output) as serial:
-                try:
-                    subprocess.run(
-                        qemu, cwd=work, stdout=serial.stdin, stderr=output,
-                        timeout=timeout_seconds, check=True,
-                    )
-                finally:
+                with contextlib.ExitStack() as vm:
+                    wait = launch_guest(vm, work, qemu, serial.stdin, output, output, phases,
+                                        time.monotonic() + timeout_seconds)
                     serial.stdin.close()
+                    while not wait.poll():
+                        time.sleep(0.25)
                 if serial.wait():
                     raise subprocess.CalledProcessError(serial.returncode, serial.args)
         finally:
@@ -514,7 +565,15 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
                 raise RuntimeError(f"NCCL AllReduce recorded only {total_bytes} NVLink write bytes")
             board = model.replace("-", " ").upper()
             print(f"{board} {nccl_ranks}-rank NCCL AllReduce recorded {total_bytes} NVLink write bytes")
-        return sample_gpus
+    if model == "cx7-bridge":
+        # Management and both RC endpoints share the original acceptance budget.
+        deadline = started + timeout_seconds
+        if time.monotonic() >= deadline:
+            raise RuntimeError("CX7 management used the acceptance budget before the RC phase")
+        pair = work / "cx7-pair"
+        pair.mkdir()
+        run_cx7_pair(pair, image, gpu_binary, driver_branch, output, deadline, phases, profiles)
+    return sample_gpus
 
 
 def check_fabric_local_cuda_results(transcript, model, gpu_count):
@@ -811,7 +870,9 @@ def report_failure(console, args, error, *, inner_console=None):
     if nested_cuda and not pci_failure:
         details.append(f"- Nested CUDA domain state `{nested_state}`")
         details.append(f"- Nested CUDA guest exit code `{exit_codes.get('GPU_NESTED_CUDA_RESULT', 'unavailable')}`")
-    if isinstance(error, subprocess.TimeoutExpired):
+    if isinstance(error, GuestPhaseTimeout):
+        details.append(f"- VM phase `{error.phase}` timed out after {error.timeout:g} seconds")
+    elif isinstance(error, subprocess.TimeoutExpired):
         details.append(f"- Host process timed out after {error.timeout:g} seconds")
     elif isinstance(error, subprocess.CalledProcessError):
         details.append(f"- Host process exit code `{error.returncode}`")
@@ -1012,6 +1073,8 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
                 cccl_fabric_all_gpus=args.cccl_fabric_all_gpus,
             )
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            if isinstance(error, GuestPhaseTimeout):
+                console = error.console
             report_failure(console, args, error, inner_console=inner_console)
             if args.cuda_compatibility_suite:
                 report_cuda_compatibility(cuda_console, args.model, args.profile, modules)
@@ -1027,17 +1090,6 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
             if args.model == "gb202" and not (args.upstream_cuda_test or args.cuda_compatibility_suite
                                               or args.cccl_suite):
                 report_gb202_timing(console, args.profile, time.monotonic() - start)
-        if args.model == "cx7-bridge":
-            pair = work / "cx7-pair"
-            pair.mkdir()
-            # Both phases belong to the same required CX7 acceptance job.
-            timeout = qemu_timeout_seconds(
-                driver=True, nested_cuda=False, extended_nccl=False, compatibility_suites=0,
-            )
-            remaining = timeout - (time.monotonic() - start)
-            if remaining <= 0:
-                raise RuntimeError("CX7 management used the acceptance budget before the RC phase")
-            run_cx7_pair(pair, image, gpu_binary, args.driver_branch, output, remaining)
         compatibility = None
         if args.cuda_compatibility_suite:
             compatibility = report_cuda_compatibility(cuda_console, args.model, args.profile, modules)
