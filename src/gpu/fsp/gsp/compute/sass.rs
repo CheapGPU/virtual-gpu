@@ -298,7 +298,12 @@ impl Grid {
                         };
                         decoded.instruction = Instruction::MoveUniformImmediate(dst, value);
                     }
-                    if let Instruction::ReduceWarpAnd(dst, src) = decoded.instruction {
+                    let reduction = match decoded.instruction {
+                        Instruction::ReduceWarpAnd(dst, src) => Some((dst, src, false)),
+                        Instruction::ReduceWarpSum(dst, src) => Some((dst, src, true)),
+                        _ => None,
+                    };
+                    if let Some((dst, src, sum)) = reduction {
                         let cta = &self.ctas[self.rank];
                         let mut participants = cta.predicated_lanes(
                             dispatch,
@@ -306,11 +311,16 @@ impl Grid {
                             decoded.inverted,
                             decoded.uniform_predicate,
                         );
-                        let mut value = u32::MAX;
+                        let mut value = if sum { 0u32 } else { u32::MAX };
                         while participants != 0 {
                             let lane = participants.trailing_zeros() as usize;
-                            value &= cta.lanes[dispatch.warp * WARP_THREADS + lane].registers
+                            let operand = cta.lanes[dispatch.warp * WARP_THREADS + lane].registers
                                 [usize::from(src)];
+                            value = if sum {
+                                value.wrapping_add(operand)
+                            } else {
+                                value & operand
+                            };
                             participants &= participants - 1;
                         }
                         decoded.instruction = Instruction::MoveUniformImmediate(dst, value);
@@ -2971,6 +2981,7 @@ impl Lane {
             | Instruction::BranchIfDivergent { .. }
             | Instruction::MoveToUniform(..)
             | Instruction::ReduceWarpAnd(..)
+            | Instruction::ReduceWarpSum(..)
             | Instruction::SaveReconvergence { .. }
             | Instruction::RestoreReconvergence { .. }
             | Instruction::VoteUniformMask(..)

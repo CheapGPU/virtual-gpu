@@ -7,6 +7,7 @@ fn cccl_barrier_uniform_or_and_unsigned_warp_reduction() {
     let code = [
         (0x0000_0006_0406_7292, 0x000f_e200_0f8e_fcff), // ULOP3.LUT OR UR6, UR4, UR6.
         (0x0000_0000_0005_73c4, 0x000e_2400_0000_0000), // REDUX.AND UR5, R0.
+        (0x0000_0000_0708_73c4, 0x000f_f000_0000_c200), // REDUX.SUM.S32 UR8, R7.
         EXIT,
     ];
     let grid = execute(&code, 4, |grid| {
@@ -14,11 +15,30 @@ fn cccl_barrier_uniform_or_and_unsigned_warp_reduction() {
             lane.uniform[4] = 0x01;
             lane.uniform[6] = 0x20;
             lane.registers[0] = [0xffff, 0xff0f, 0x0fff, 0xffff][index];
+            lane.registers[7] = [1, u32::MAX - 1, 3, 4][index];
         }
     });
     for lane in &grid.ctas[0].lanes {
         assert_eq!(lane.uniform[6], 0x21);
         assert_eq!(lane.uniform[5], 0x0f0f);
+        assert_eq!(lane.uniform[8], 6);
+    }
+}
+
+#[test]
+fn cccl_pstl_redux_sum_uses_predicated_lanes() {
+    let code = [
+        (0x0000_0000_0708_03c4, 0x000f_f000_0000_c200), // @P0 REDUX.SUM.S32 UR8, R7.
+        EXIT,
+    ];
+    let grid = execute(&code, 4, |grid| {
+        for (index, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.predicates[0] = index != 1;
+            lane.registers[7] = [1, 10, 3, 4][index];
+        }
+    });
+    for (index, lane) in grid.ctas[0].lanes.iter().enumerate() {
+        assert_eq!(lane.uniform[8], if index == 1 { 0 } else { 8 });
     }
 }
 

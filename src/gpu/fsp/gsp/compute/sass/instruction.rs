@@ -239,6 +239,7 @@ pub(super) enum Instruction {
     UniformXor(u8, u8, u8),
     UniformOr(u8, u8, u8),
     ReduceWarpAnd(u8, u8),
+    ReduceWarpSum(u8, u8),
     UniformSelect {
         dst: u8,
         when_true: u8,
@@ -1502,6 +1503,7 @@ impl Instruction {
                 Self::UniformOr(dst, src, operand as u8)
             }
             0x73c4 if dst < 64 && operand == 0 && mode == 0 => Self::ReduceWarpAnd(dst, src),
+            0x73c4 if dst < 64 && operand == 0 && mode == 0xc200 => Self::ReduceWarpSum(dst, src),
             0x7892
                 if dst < 64
                     && src < 64
