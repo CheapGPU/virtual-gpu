@@ -1817,6 +1817,7 @@ impl Lane {
                 dst,
                 left,
                 right,
+                third,
                 negate_left,
                 negate_right,
                 carry_in,
@@ -1825,6 +1826,7 @@ impl Lane {
                 let extended = carry_in.is_some();
                 let value = integer_addend(registers[usize::from(left)], negate_left, extended)
                     + integer_addend(uniform[usize::from(right)], negate_right, extended)
+                    + third.map_or(0, |index| u64::from(registers[usize::from(index)]))
                     + u64::from(carry_in.is_some_and(|index| predicates[index]));
                 registers[usize::from(dst)] = value as u32;
                 predicates[carry_out] = value >> 32 != 0;
@@ -4260,6 +4262,17 @@ mod tests {
         assert_eq!(lane.registers[3], 0xffff_fffc);
         assert_eq!(lane.registers[2], 7);
         assert_eq!(lane.uniform[4], 3);
+
+        // IADD3 R18, PT, PT, R15, UR4, R8 from the released SM120 CCCL mdspan case.
+        let add = Instruction::decode(0x0000_0004_0f12_7c10, 0x000f_e200_0fff_e008).unwrap();
+        lane.registers[15] = u32::MAX;
+        lane.uniform[4] = 2;
+        lane.registers[8] = 3;
+        lane.execute_for_test(&add, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[18], 4);
+        assert_eq!(lane.registers[8], 3);
+        assert_eq!(lane.uniform[4], 2);
     }
 
     #[test]
