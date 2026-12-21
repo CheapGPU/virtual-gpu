@@ -1703,7 +1703,7 @@ impl Lane {
                 let offset =
                     uniform[usize::from(index) & UNIFORM_ZERO_REGISTER].wrapping_add_signed(offset);
                 let start = usize::from(dst);
-                if width == 2 {
+                if width <= 2 {
                     let register = uniform
                         .get_mut(start)
                         .ok_or_else(|| invalid("Invalid uniform destination register"))?;
@@ -4336,6 +4336,7 @@ mod tests {
             (0x0000_0000_ff0a_7b82, 0x0000_0400),       // LDC.U16 R10, c[0][0x0]
             (0x0000_e300_ff00_7b82, 0x0000_0000),       // LDC.U8 R0, c[0][0x38c]
             (0x0000_7040_ff0c_77ac, 0x0800_0400),       // LDCU.U16 UR12, c[0][0x382]
+            (0x0000_7700_ff07_77ac, 0x000e_6200_0800_0000), // LDCU.U8 UR7, c[0][0x3b8]
             (0x0000_0000_0000_794d, 0x0380_0000),       // EXIT
         ]
         .into_iter()
@@ -4348,6 +4349,7 @@ mod tests {
         let mut constants = ConstantBanks::default();
         constants[0] = vec![0xff; 0x400];
         constants[0][0x382..0x384].copy_from_slice(&0x1234u16.to_le_bytes());
+        constants[0][0x3b8] = 0x80;
         constants[4] = [0u32, 0, 0, 0, 11, 22, 33, 44]
             .into_iter()
             .flat_map(u32::to_le_bytes)
@@ -4363,8 +4365,8 @@ mod tests {
         };
         assert_eq!(&enabled.registers[2..4], &[11, 22]);
         assert_eq!(&disabled.registers[2..4], &[0, 0]);
-        assert_eq!(&enabled.uniform[4..8], &[11, 22, 33, 44]);
-        assert_eq!(&disabled.uniform[4..8], &[11, 22, 33, 44]);
+        assert_eq!(&enabled.uniform[4..8], &[11, 22, 33, 0x80]);
+        assert_eq!(&disabled.uniform[4..8], &[11, 22, 33, 0x80]);
         assert_eq!(enabled.registers[8], 11);
         assert_eq!(disabled.registers[8], 22);
         assert_eq!(enabled.registers[10], 0xffff);
@@ -4373,6 +4375,19 @@ mod tests {
         assert_eq!(disabled.registers[0], 0xff);
         assert_eq!(enabled.uniform[12], 0x1234);
         assert_eq!(disabled.uniform[12], 0x1234);
+
+        let mut short_byte_constants = constants.clone();
+        short_byte_constants[0].truncate(0x3b8);
+        let mut short_byte_grid =
+            Grid::new(program, short_byte_constants, [1; 3], [2, 1, 1], 0, [1; 3]).unwrap();
+        assert!(!short_byte_grid.step(&memory, &mut 1).unwrap());
+        assert_eq!(
+            short_byte_grid
+                .step(&memory, &mut 16)
+                .unwrap_err()
+                .to_string(),
+            "constant load exceeds its buffer"
+        );
 
         let mut short_constants = constants.clone();
         short_constants[0].truncate(0x38c);

@@ -841,6 +841,7 @@ impl Instruction {
             }
             0x77ac if (src < 64 || src == ZERO_REGISTER) && operand & 0xf800_001f == 0 => {
                 let width = match mode {
+                    0x0800_0000 => 1,
                     0x0800_0400 => 2,
                     0x0800_0800 => 4,
                     0x0800_0a00 => 8,
