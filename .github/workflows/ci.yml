@@ -523,14 +523,8 @@ jobs:
         id: preparation
         uses: ./.github/actions/prepare-gpu-acceptance
         with:
-          # Reuse the same instrumented executable as the stock GB202 coverage job.
-          executable-artifact-id: ${{ needs.build-virtual-gpu.outputs[matrix.target.model == 'gb202' && 'coverage-artifact-id' || 'executable-artifact-id'] }}
-          executable-sha256: ${{ needs.build-virtual-gpu.outputs[matrix.target.model == 'gb202' && 'coverage-sha256' || 'executable-sha256'] }}
-      - name: Enable CUDA compatibility QEMU coverage
-        if: matrix.target.model == 'gb202'
-        run: |
-          mkdir -p build/qemu-profiles
-          printf 'LLVM_PROFILE_FILE=%s/build/qemu-profiles/device-%%p%%c.profraw\n' "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          executable-artifact-id: ${{ needs.build-virtual-gpu.outputs.executable-artifact-id }}
+          executable-sha256: ${{ needs.build-virtual-gpu.outputs.executable-sha256 }}
       - name: Run NVIDIA's upstream CUDA tests
         env:
           VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.preparation.outputs.redactor }}
@@ -751,8 +745,14 @@ jobs:
         id: preparation
         uses: ./.github/actions/prepare-gpu-acceptance
         with:
-          executable-artifact-id: ${{ needs.build-virtual-gpu.outputs.executable-artifact-id }}
-          executable-sha256: ${{ needs.build-virtual-gpu.outputs.executable-sha256 }}
+          # Reuse the same instrumented executable as the stock GB202 coverage job.
+          executable-artifact-id: ${{ needs.build-virtual-gpu.outputs[matrix.target.model == 'gb202' && 'coverage-artifact-id' || 'executable-artifact-id'] }}
+          executable-sha256: ${{ needs.build-virtual-gpu.outputs[matrix.target.model == 'gb202' && 'coverage-sha256' || 'executable-sha256'] }}
+      - name: Enable CUDA compatibility QEMU coverage
+        if: matrix.target.model == 'gb202'
+        run: |
+          mkdir -p build/qemu-profiles
+          printf 'LLVM_PROFILE_FILE=%s/build/qemu-profiles/device-%%p%%c.profraw\n' "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
       - name: Run CUDA compatibility probes
         env:
           VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.preparation.outputs.redactor }}
