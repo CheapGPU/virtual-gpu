@@ -234,6 +234,7 @@ pub(super) enum Instruction {
         src: u8,
         operand: u32,
         or: bool,
+        predicate: Option<(usize, u8)>,
     },
     UniformXor(u8, u8, u8),
     UniformOr(u8, u8, u8),
@@ -303,6 +304,11 @@ pub(super) enum Instruction {
     ClusterArrive,
     ClusterWait,
     MemoryFence,
+    BulkCopyGlobalToShared {
+        shared: u8,
+        global: u8,
+        size: u8,
+    },
     LoadClusterShared {
         dst: u8,
         address: u8,
@@ -353,7 +359,7 @@ pub(super) enum Instruction {
     MoveUniformImmediate(u8, u32),
     MoveUniformPredicates(u8, u8),
     ShiftLeft(u8, u8, u8),
-    UniformAddressAdd(u8, u8, u8, u32),
+    UniformAddressAdd(u8, u8, ScalarOperand, u32),
     Logic {
         dst: u8,
         left: u8,
@@ -496,6 +502,7 @@ pub(super) enum Instruction {
         right: ScalarOperand,
         selector: u8,
         uniform_right: bool,
+        uniform_destination: bool,
         signed: bool,
         packed_u16: bool,
     },
@@ -565,7 +572,14 @@ pub(super) enum Instruction {
     Reciprocal(u8, u8, bool),
     SquareRoot(u8, u8),
     ReciprocalSquareRoot(u8, ScalarOperand),
-    MultiplyHigh(u8, u8, ScalarOperand, u8, bool),
+    MultiplyHigh {
+        dst: u8,
+        left: u8,
+        right: ScalarOperand,
+        addend: u8,
+        signed: bool,
+        uniform_right: bool,
+    },
     AddressInteger {
         dst: u8,
         low: u8,
@@ -676,6 +690,7 @@ impl Instruction {
         let instruction = match opcode {
             0x7b82 if operand & 0xf800_003f == 0 => {
                 let width = match mode {
+                    0x400 => 2,
                     0x800 => 4,
                     0xa00 => 8,
                     _ => return Err(invalid("Unsupported constant load mode")),
@@ -1105,6 +1120,43 @@ impl Instruction {
                     address: src,
                 }
             }
+            // ENL2 names two four-register halves of a 256-bit transfer.
+            0x797e
+                if operand & !0x3f == 0xfe00_0000
+                    && dst < 252
+                    && dst.is_multiple_of(4)
+                    && src.is_multiple_of(2)
+                    && (mode & !0xff) == 0x0812_1900
+                    && (mode as u8) == dst + 4 =>
+            {
+                Self::LoadGlobal {
+                    dst,
+                    address: src,
+                    descriptor: operand as u8,
+                    offset: 0,
+                    width: 32,
+                    generic: false,
+                    signed: false,
+                }
+            }
+            0x797f
+                if operand & !0x3f == 0xf800_0000
+                    && (operand as u8) < 252
+                    && (operand as u8).is_multiple_of(4)
+                    && src.is_multiple_of(2)
+                    && (mode & !0x3f) == 0x0f12_1800
+                    && dst == (operand as u8) + 4 =>
+            {
+                Self::StoreGlobal {
+                    src: operand as u8,
+                    address: src,
+                    descriptor: mode as u8,
+                    offset: 0,
+                    width: 32,
+                    system: false,
+                    generic: false,
+                }
+            }
             0x7981 | 0x7980 if (operand as u8) < 64 => {
                 let width = match (opcode, mode) {
                     (0x7980, 0x0c10_1100) | (0x7981, 0x0c1e_1300 | 0x0c1e_1100) => 1,
@@ -1446,6 +1498,18 @@ impl Instruction {
                     src,
                     operand,
                     or: mode == 0x0f8e_fcff,
+                    predicate: None,
+                }
+            }
+            // CCCL mdspan emits ULOP3.LUT UP0, URZ, UR6, 0xf, URZ, 0xc0, !UPT.
+            // The c0 table ANDs the register with the immediate and tests its result.
+            0x7892 if dst == 0xff && src < 64 && mode == 0x0f80_c0ff => {
+                Self::UniformBitwiseImmediate {
+                    dst: UNIFORM_ZERO_REGISTER as u8,
+                    src,
+                    operand,
+                    or: false,
+                    predicate: Some((((mode >> 17) & 7) as usize, ((mode >> 23) & 15) as u8)),
                 }
             }
             0x7287
@@ -1636,6 +1700,18 @@ impl Instruction {
             0x7992 if low >> 16 == 0 && matches!(mode, 0x2000 | 0x3000 | 0xa000 | 0xb000) => {
                 Self::MemoryFence
             }
+            // ACQBULK orders completed bulk transfers before subsequent reads.
+            // The interpreter executes the transfer synchronously and publishes staged writes here.
+            0x782e if low >> 16 == 0 && mode == 0 => Self::MemoryFence,
+            // UBLKCP.S.G [UR8], [UR4], UR6 copies a byte count from global
+            // into CTA shared memory. Keep this form separate from .G.S.
+            0x73ba if dst == 0 && src < 63 && operand < 64 && mode & !0x3f == 0x0800_0200 => {
+                Self::BulkCopyGlobalToShared {
+                    shared: operand as u8,
+                    global: src,
+                    size: (mode & 0x3f) as u8,
+                }
+            }
             // The interpreter completes memory operations in order and has no
             // per-SM caches or deferred hardware errors to drain.
             0x79ab | 0x75ab if mode == 0 && low >> 16 == 0 => Self::Nop,
@@ -1665,7 +1741,24 @@ impl Instruction {
                     && operand < 64 =>
             {
                 // Hopper and Blackwell emit different encodings for the same ULEA form.
-                Self::UniformAddressAdd(dst, src, operand as u8, (mode >> 11) & 31)
+                Self::UniformAddressAdd(
+                    dst,
+                    src,
+                    ScalarOperand::Register(operand as u8),
+                    (mode >> 11) & 31,
+                )
+            }
+            0x7891
+                if matches!(mode & !(31 << 11), 0x0f8e_003f | 0x0f8e_00ff)
+                    && dst < 64
+                    && src < 64 =>
+            {
+                Self::UniformAddressAdd(
+                    dst,
+                    src,
+                    ScalarOperand::Immediate(operand),
+                    (mode >> 11) & 31,
+                )
             }
             0x7812 | 0x7212 | 0x7c12
                 if (opcode != 0x7212 || operand < 256)
@@ -1739,6 +1832,7 @@ impl Instruction {
                         && matches!(
                             mode & !0x000e_0000,
                             0x0870_2070
+                                | 0x0c70_2070
                                 | 0x08f0_5470
                                 | 0x0bf0_2070
                                 | 0x0bf0_4070
@@ -1952,14 +2046,14 @@ impl Instruction {
                     carry_out: ((mode >> 17) & 7) as usize,
                 }
             }
-            0x7811 if mode & !0xf800 == 0x078e_00ff => Self::AddressInteger {
+            0x7811 if matches!(mode & !0xf800, 0x078e_00ff | 0x078f_00ff) => Self::AddressInteger {
                 dst,
                 low: src,
                 high: ZERO_REGISTER,
                 base: ScalarOperand::Immediate(operand),
                 uniform_base: false,
                 shift: (mode >> 11) & 31,
-                output_high: false,
+                output_high: mode & 0x10000 != 0,
                 signed: false,
                 carry_in: 15,
                 carry_out: TRUE_PREDICATE,
@@ -1983,7 +2077,13 @@ impl Instruction {
                     uniform: false,
                 }
             }
-            0x7896 if src < 64 && dst < 64 && operand <= 0xffff && mode & !0x3f == 0x0800_0000 => {
+            0x7896
+                if src < 64
+                    && dst < 64
+                    && operand <= 0xffff
+                    && (mode & !0x3f == 0x0800_0000 || mode == 0x0800_00ff) =>
+            {
+                // Blackwell UPRMT encodes the uniform zero source as 0xff.
                 Self::Permute {
                     dst,
                     low: src,
@@ -2017,6 +2117,22 @@ impl Instruction {
                     dst,
                     address: src,
                     bytes: Some(operand as u8),
+                    uniform_address: false,
+                    completed_bulk: false,
+                })
+            }
+            0x79a7
+                if dst == ZERO_REGISTER
+                    && src == ZERO_REGISTER
+                    && operand < 256
+                    && mode & !0x3f == 0x0800_0000 =>
+            {
+                Self::Tensor(TensorInstruction::Arrive {
+                    dst,
+                    address: (mode & 0x3f) as u8,
+                    bytes: Some(operand as u8),
+                    uniform_address: true,
+                    completed_bulk: true,
                 })
             }
             0x79a7 if mode & !0x3f == 0x0810_0000 && src == ZERO_REGISTER && operand == 0xff => {
@@ -2024,13 +2140,29 @@ impl Instruction {
                     dst,
                     address: mode as u8 & 63,
                     bytes: None,
+                    uniform_address: true,
+                    completed_bulk: false,
                 })
             }
-            0x75a7 if mode == 0x0800_11ff && dst < 7 && operand < 256 => {
+            0x75a7 if matches!(mode, 0x0800_11ff | 0x0802_11ff) && dst < 7 && operand < 256 => {
                 Self::Tensor(TensorInstruction::TryWait {
-                    dst: usize::from(dst),
+                    dst: ((mode >> 12) & 7) as usize,
                     address: src,
                     token: operand as u8,
+                    uniform_address: false,
+                })
+            }
+            0x75a7
+                if mode & !0x3f == 0x0802_1100
+                    && src == ZERO_REGISTER
+                    && dst < 7
+                    && operand < 256 =>
+            {
+                Self::Tensor(TensorInstruction::TryWait {
+                    dst: ((mode >> 12) & 7) as usize,
+                    address: (mode & 0x3f) as u8,
+                    token: operand as u8,
+                    uniform_address: true,
                 })
             }
             // Shared accesses and tensor transfers retire synchronously. These
@@ -2138,7 +2270,7 @@ impl Instruction {
                         mode & !0x0780_0000,
                         0x007e_0000 | 0x007e_0100 | 0x007e_0200 | 0x007e_0300
                     ),
-                    _ => mode & !0x0780_0000 == 0x087e_0100 && operand < 64,
+                    _ => matches!(mode & !0x0780_0000, 0x087e_0000 | 0x087e_0100) && operand < 64,
                 } =>
             {
                 Self::IntegerMinMax {
@@ -2151,8 +2283,22 @@ impl Instruction {
                     },
                     selector: ((mode >> 23) & 15) as u8,
                     uniform_right: opcode == 0x7c48,
+                    uniform_destination: false,
                     signed: mode & 0x100 != 0,
                     packed_u16: mode & 0x200 != 0,
+                }
+            }
+            0x784a if dst < 64 && src < 64 && mode == 0x0ffe_0000 => {
+                // UVIMNMX.U32 UR4, UR6, 0x1, !UPT selects the unsigned maximum.
+                Self::IntegerMinMax {
+                    dst,
+                    left: src,
+                    right: ScalarOperand::Immediate(operand),
+                    selector: ((mode >> 23) & 15) as u8,
+                    uniform_right: false,
+                    uniform_destination: true,
+                    signed: false,
+                    packed_u16: false,
                 }
             }
             0x7803 if mode == 0 && operand < 256 => {
@@ -2338,15 +2484,29 @@ impl Instruction {
             0x725a if mode == 0x0820_9000 && dst < 64 && src == 0 && operand < 64 => {
                 Self::UniformUnsignedToFloatUpward(dst, operand as u8)
             }
-            0x7227 | 0x7827
-                if mode & !0x2ff == 0x078e_0000 && (opcode == 0x7827 || operand < 256) =>
+            0x7227 | 0x7827 | 0x7c27
+                if mode & !0x2ff
+                    == if opcode == 0x7c27 {
+                        0x0f8e_0000
+                    } else {
+                        0x078e_0000
+                    }
+                    && (opcode != 0x7227 || operand < 256)
+                    && (opcode != 0x7c27 || operand < 64) =>
             {
                 let right = if opcode == 0x7827 {
                     ScalarOperand::Immediate(operand)
                 } else {
                     ScalarOperand::Register(operand as u8)
                 };
-                Self::MultiplyHigh(dst, src, right, mode as u8, mode & 0x200 != 0)
+                Self::MultiplyHigh {
+                    dst,
+                    left: src,
+                    right,
+                    addend: mode as u8,
+                    signed: mode & 0x200 != 0,
+                    uniform_right: opcode == 0x7c27,
+                }
             }
             0x7886 if low >> 16 == 0xff && mode & !0x078e_0000 == 0 => Self::VoteUniformAll {
                 dst: ((mode >> 17) & 7) as usize,

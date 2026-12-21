@@ -2,7 +2,10 @@
 
 use std::io;
 
-use super::{cluster::local_shared_range, cta::Cta, invalid, pair, set_pair, Memory, StagedWrites};
+use super::{
+    cluster::local_shared_range, cta::Cta, invalid, pair, set_pair, Memory, StagedWrites,
+    ZERO_REGISTER,
+};
 
 const AXES: usize = 5;
 const WORD_BYTES: usize = size_of::<u32>();
@@ -92,11 +95,14 @@ pub(super) enum TensorInstruction {
         dst: u8,
         address: u8,
         bytes: Option<u8>,
+        uniform_address: bool,
+        completed_bulk: bool,
     },
     TryWait {
         dst: usize,
         address: u8,
         token: u8,
+        uniform_address: bool,
     },
     Copy {
         rank: usize,
@@ -183,29 +189,41 @@ impl Cta {
                 dst,
                 address,
                 bytes,
+                uniform_address,
+                completed_bulk,
             } => {
-                let (address, bytes) = if let Some(bytes) = bytes {
-                    (
-                        lane.registers[usize::from(address)],
-                        lane.registers[usize::from(bytes)],
-                    )
+                let address = if uniform_address {
+                    lane.uniform[usize::from(address)]
                 } else {
-                    (lane.uniform[usize::from(address)], 0)
+                    lane.registers[usize::from(address)]
                 };
+                let bytes = bytes.map_or(0, |register| lane.registers[usize::from(register)]);
                 let offset = local_shared_range(address, 0, 0, 8, rank)?.start;
                 let barrier = self
                     .tensor_barriers
                     .get_mut(&offset)
                     .ok_or_else(|| invalid("Blackwell tensor barrier was not initialized"))?;
                 let token = u64::from(barrier.arrive(bytes)?) << 32;
-                set_pair(&mut lane.registers, dst, token)?;
+                if completed_bulk {
+                    // The bulk copy executes synchronously in the interpreter,
+                    // so its transaction bytes have retired before this arrival.
+                    barrier.update_transactions(-i64::from(bytes))?;
+                }
+                if dst != ZERO_REGISTER {
+                    set_pair(&mut lane.registers, dst, token)?;
+                }
             }
             TensorInstruction::TryWait {
                 dst,
                 address,
                 token,
+                uniform_address,
             } => {
-                let address = lane.registers[usize::from(address)];
+                let address = if uniform_address {
+                    lane.uniform[usize::from(address)]
+                } else {
+                    lane.registers[usize::from(address)]
+                };
                 let offset = local_shared_range(address, 0, 0, 8, rank)?.start;
                 let barrier = self
                     .tensor_barriers
@@ -424,11 +442,14 @@ mod tests {
                 dst: 2,
                 address: 27,
                 bytes: Some(2),
+                uniform_address: false,
+                completed_bulk: false,
             };
             let wait = TensorInstruction::TryWait {
                 dst: 0,
                 address: 27,
                 token: 3,
+                uniform_address: false,
             };
             for instruction in [init, load, wait] {
                 cta.execute_tensor(instruction, 0, true, 0, &memory, &mut writes)
