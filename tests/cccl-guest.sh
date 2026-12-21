@@ -44,17 +44,28 @@ fi
 export PATH="/usr/local/cuda-13.5/bin:/usr/lib/llvm-21/bin:$PATH"
 export LIBCUDACXX_SITE_CONFIG="$build/libcudacxx/test/libcudacxx/lit.site.cfg"
 
+# Released nvmath transpose takes about 900 seconds on a valid GB202 virtual
+# grid. Give that CTest a longer bound. The released CUB block run-length
+# test passed in 294.5 seconds on both stock GB202 virtual drivers, too close
+# to the ordinary five-minute bound. Keep other tests at five minutes.
+if grep -Fxq 'libcudacxx.test.cuda.containers.views.mdspan.copy.copy_nvmath_transpose' \
+    "$root/ctest-tests.txt"; then
+    printf '%s\n' 'set_tests_properties([=[libcudacxx.test.cuda.containers.views.mdspan.copy.copy_nvmath_transpose]=] PROPERTIES TIMEOUT 1800)' \
+        >> "$build/libcudacxx/test/libcudacxx/CTestTestfile.cmake"
+fi
+if grep -Fxq 'cub.test.block.run_length_decode' "$root/ctest-tests.txt"; then
+    printf '%s\n' 'set_tests_properties([=[cub.test.block.run_length_decode]=] PROPERTIES TIMEOUT 600)' \
+        >> "$build/cub/test/CTestTestfile.cmake"
+fi
+
 run_suite() {
     printf 'CCCL_SUITE_START %s sm=%s cxx=%s\n' "$1" "$architecture" "$dialect"
     ctest_status=0
     lit_status=0
     verification_status=0
     report=$(mktemp -d)
-    # Released nvmath transpose spent 238 seconds on two valid R580 virtual
-    # grids before reaching later cases. Give that official CTest a finite
-    # bound that covers its remaining work and still catches stalled launches.
     ctest --test-dir "$build" --no-tests=error \
-        --tests-from-file "$root/ctest-tests.txt" --timeout 1800 -j 1 \
+        --tests-from-file "$root/ctest-tests.txt" --timeout 300 -j 1 \
         --output-on-failure --output-junit "$report/ctest.xml" || ctest_status=$?
     # The physical libcu++ replay did not need the longer CTest bound.
     lit --verbose -Dtest_executable_mode=replay --filter "$(cat "$root/lit-filter")" \
