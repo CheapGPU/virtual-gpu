@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 
-use crate::pci::{PciIdentity, NVIDIA_FRAMEBUFFER_SIZE};
+use crate::pci::PciIdentity;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Model {
@@ -55,10 +55,13 @@ impl Model {
 
     pub(crate) const fn framebuffer_bytes(self) -> u64 {
         match self {
+            // The released CCCL LLM copy case keeps two 1,441,398,784-byte
+            // decode-logit buffers live at once. The former 256 MiB fixture
+            // cannot satisfy that allocation; 4 GiB also leaves driver space.
+            Self::Gb202(_) => 4 * 1024 * 1024 * 1024,
             // Four-rank stock NCCL on Hopper and Blackwell exhausted the
             // 1 GiB BAR while allocating a 256 MiB transport buffer.
             Self::Gb100 | Self::Gb110 | Self::Gh100(_) | Self::Gr100 => 2 * 1024 * 1024 * 1024,
-            _ => NVIDIA_FRAMEBUFFER_SIZE,
         }
     }
 

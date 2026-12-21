@@ -332,7 +332,7 @@ def run_cx7_pair(work, image, gpu_binary, driver_branch, output, deadline, phase
 def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_cuda_tests=(),
         cuda_compatibility_suite=None, *, driver_branch="620", check_mig=False, output=None,
         inner_console=None, compatibility_modules=(), cccl_suite=None, cccl_minutes=0,
-        cccl_fabric_all_gpus=False):
+        cccl_fabric_all_gpus=False, cccl_guest_memory_mib=None):
     started = time.monotonic()
     fabric = FABRIC_MODELS.get(model)
     nested_cuda = not driver and model in NESTED_CUDA_PCI_IDS
@@ -400,6 +400,8 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
             f"VIRTUAL_GPU_PCI_TIMEOUT={PCI_TIMEOUT_MINUTES * 60}",
             f"VIRTUAL_GPU_OUTER_TIMEOUT={timeout_seconds}",
         )
+        if cccl_guest_memory_mib is not None:
+            kvm_env += (f"VIRTUAL_GPU_CCCL_GUEST_MEMORY_MIB={cccl_guest_memory_mib}",)
     if fabric is not None:
         extra_files = (*driver_and_cuda, "nccl-packages.sh", "nvidia-nccl-guest.py", "install-nvlsm-guest.sh")
         nccl_seconds = 1200 if extended_nccl else 600
@@ -446,6 +448,12 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         # A 3-GiB outer guest OOM-killed the 2-GiB inner QEMU before driver load (#274).
         # Reserve 4 GiB for the pinned inner RAM plus the supplier kernel and libvirt.
         memory = "4096M"
+    if cccl_guest_memory_mib is not None:
+        # The released copy_llm test was OOM-killed in the default 2 GiB VM
+        # after allocating its host-side decode logits (#458). Preserve the
+        # normal smoke size and enlarge only explicit CCCL replay guests.
+        required = cccl_guest_memory_mib + (2048 if nested_cuda else 0)
+        memory = f"{max(int(memory[:-1]), required)}M"
     system_disk = None
     if nested_cuda:
         # SeaBIOS can pick the read-only inner image instead of the supplier disk.
@@ -1071,6 +1079,7 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
                 inner_console=inner_console, compatibility_modules=modules or (),
                 cccl_suite=args.cccl_suite, cccl_minutes=args.cccl_minutes or 0,
                 cccl_fabric_all_gpus=args.cccl_fabric_all_gpus,
+                cccl_guest_memory_mib=args.cccl_guest_memory_mib,
             )
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             if isinstance(error, GuestPhaseTimeout):
@@ -1197,6 +1206,8 @@ def main():
                         help="path to a built upstream CCCL replay archive")
     parser.add_argument("--cccl-minutes", type=int,
                         help="additional VM time in minutes per CCCL replay")
+    parser.add_argument("--cccl-guest-memory-mib", type=int,
+                        help="system RAM in MiB for a CCCL replay guest")
     parser.add_argument("--cccl-fabric-all-gpus", action="store_true",
                         help="run the CCCL archive once with all fabric GPUs visible")
     parser.add_argument("--cuda-compatibility-shard", type=int, choices=range(1, FABRIC_COMPATIBILITY_SHARDS + 1),
@@ -1249,8 +1260,12 @@ def main():
             parser.error("--cccl-suite runs in its own acceptance VM")
         if args.cccl_minutes is None or args.cccl_minutes <= 0:
             parser.error("--cccl-suite requires a positive --cccl-minutes")
+        if args.cccl_guest_memory_mib is not None and args.cccl_guest_memory_mib <= 0:
+            parser.error("--cccl-guest-memory-mib must be positive")
     elif args.cccl_minutes is not None:
         parser.error("--cccl-minutes requires --cccl-suite")
+    elif args.cccl_guest_memory_mib is not None:
+        parser.error("--cccl-guest-memory-mib requires --cccl-suite")
     if args.cccl_fabric_all_gpus and (not args.cccl_suite or args.model not in FABRIC_MODELS):
         parser.error("--cccl-fabric-all-gpus requires --cccl-suite on a fabric model")
     if args.cuda_compatibility_shard is not None and (

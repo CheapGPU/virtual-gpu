@@ -128,6 +128,10 @@ write_domain() {
     if [ "$scenario" = cuda ]; then
         # The 1-GiB KHO guest intermittently refused a contiguous GSP allocation (#274).
         memory=2048
+        if [ -n "${VIRTUAL_GPU_CCCL_GUEST_MEMORY_MIB:-}" ]; then
+            # The CCCL decode-logit case OOM-killed the normal 2 GiB guest (#458).
+            memory=$VIRTUAL_GPU_CCCL_GUEST_MEMORY_MIB
+        fi
         boot="<boot dev='hd'/>"
         storage="
     <disk type='file' device='disk'>

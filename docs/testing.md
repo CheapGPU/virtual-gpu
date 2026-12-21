@@ -293,13 +293,18 @@ and upstream-unsupported cases, so it cannot establish complete GPU execution
 coverage. If the full artifact exceeds the guest disk, partition the requested
 CTest and lit names into disjoint batches, then reconcile the union against the
 inventory. Set the additional VM time to match each workload and device count.
+The released `copy_llm` case OOM-killed the default 2 GiB guest after allocating
+its decode logits. Give CCCL replays 8 GiB of guest system RAM; this setting is
+separate from the emulated GPU framebuffer capacity.
 
 ```sh
 scripts/package-cccl-tests.sh "$cccl" sm120 ctest-tests.txt "$lit_filter" build/cccl-sm120.tar.gz
 scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gb202 \
-  --driver-branch 580 --cccl-suite build/cccl-sm120.tar.gz --cccl-minutes 20
+  --driver-branch 580 --cccl-suite build/cccl-sm120.tar.gz --cccl-minutes 20 \
+  --cccl-guest-memory-mib 8192
 scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gb202 \
-  --driver-branch 620 --cccl-suite build/cccl-sm120.tar.gz --cccl-minutes 20
+  --driver-branch 620 --cccl-suite build/cccl-sm120.tar.gz --cccl-minutes 20 \
+  --cccl-guest-memory-mib 8192
 ```
 
 The same input works with the nested VFIO profile, with `--mig` on eligible
