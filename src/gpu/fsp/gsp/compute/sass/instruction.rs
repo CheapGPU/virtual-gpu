@@ -564,6 +564,10 @@ pub(super) enum Instruction {
         right: ScalarOperand,
         addend: ScalarOperand,
         negate_left: bool,
+        negate_right: bool,
+        negate_addend: bool,
+        right_uniform: bool,
+        addend_uniform: bool,
     },
     FloatCompare {
         target: usize,
@@ -579,6 +583,7 @@ pub(super) enum Instruction {
         left: u8,
         right: u64,
         comparison: FloatComparison,
+        absolute_left: bool,
     },
     DoubleNotEqualUniform {
         left: u8,
@@ -589,6 +594,11 @@ pub(super) enum Instruction {
         left: u8,
         target: usize,
     },
+    DoubleNotEqualRegister {
+        left: u8,
+        right: u8,
+        target: usize,
+    },
     DoubleAddImmediate(u8, u8, u64),
     DoubleAddRegister {
         dst: u8,
@@ -596,6 +606,13 @@ pub(super) enum Instruction {
         right: u8,
         negate_left: bool,
         absolute_right: bool,
+        negate_right: bool,
+    },
+    DoubleAddUniform {
+        dst: u8,
+        left: u8,
+        right: u8,
+        negate_left: bool,
         negate_right: bool,
     },
     DoubleMultiplyImmediate(u8, u8, u64),
@@ -637,6 +654,7 @@ pub(super) enum Instruction {
         rounding: Round,
     },
     IntToDoubleUniform(u8, u8),
+    SignedWideToDouble(u8, u8),
     UnsignedWideToDouble(u8, u8),
     UnsignedWideToDoubleUniform(u8, u8),
     IntToNarrowFloat {
@@ -649,6 +667,7 @@ pub(super) enum Instruction {
     UnsignedToFloat(u8, u8, Round),
     UniformUnsignedToFloatUpward(u8, u8),
     FloatToUnsigned(u8, u8),
+    SignedDoubleToWideTruncate(u8, u8),
     Reciprocal(u8, u8, bool),
     ReciprocalDoubleHigh(u8, ScalarOperand),
     SquareRoot(u8, u8),
@@ -2611,11 +2630,11 @@ impl Instruction {
                 }
             }
             0x722b | 0x742b
-                if mode & !0x1ff == 0
+                if mode & !0x9ff == 0
                     && dst & 1 == 0
                     && (src & 1 == 0 || src == ZERO_REGISTER)
                     && (opcode == 0x742b
-                        || operand < 256
+                        || operand & !0x8000_00ff == 0
                             && ((operand as u8) & 1 == 0 || operand as u8 == ZERO_REGISTER))
                     && ((mode as u8) & 1 == 0 || mode as u8 == ZERO_REGISTER) =>
             {
@@ -2633,6 +2652,43 @@ impl Instruction {
                         ScalarOperand::Register(mode as u8)
                     },
                     negate_left: mode & 0x100 != 0,
+                    negate_right: if opcode == 0x742b {
+                        mode & 0x800 != 0
+                    } else {
+                        operand & 0x8000_0000 != 0
+                    },
+                    negate_addend: opcode == 0x722b && mode & 0x800 != 0,
+                    right_uniform: false,
+                    addend_uniform: false,
+                }
+            }
+            0x7c2b | 0x7e2b
+                if mode & !0xff == 0x0800_0000
+                    && dst & 1 == 0
+                    && src & 1 == 0
+                    && operand & !0x8000_003f == 0
+                    && operand & 1 == 0
+                    && (operand as u8) < 63
+                    && mode as u8 & 1 == 0 =>
+            {
+                Self::DoubleMultiplyAdd {
+                    dst,
+                    left: src,
+                    right: ScalarOperand::Register(if opcode == 0x7c2b {
+                        operand as u8
+                    } else {
+                        mode as u8
+                    }),
+                    addend: ScalarOperand::Register(if opcode == 0x7c2b {
+                        mode as u8
+                    } else {
+                        operand as u8
+                    }),
+                    negate_left: false,
+                    negate_right: opcode == 0x7c2b && operand & 0x8000_0000 != 0,
+                    negate_addend: opcode == 0x7e2b && operand & 0x8000_0000 != 0,
+                    right_uniform: opcode == 0x7c2b,
+                    addend_uniform: opcode == 0x7e2b,
                 }
             }
             0x720b | 0x780b | 0x7c0b
@@ -2695,7 +2751,10 @@ impl Instruction {
             }
             0x742a
                 if dst == 0
-                    && matches!(mode & !0x000e_0000, 0x03f0_4000 | 0x03f0_d000 | 0x03f0_e000) =>
+                    && matches!(
+                        mode & !0x000e_0000,
+                        0x03f0_4000 | 0x03f0_d000 | 0x03f0_d200 | 0x03f0_e000
+                    ) =>
             {
                 Self::DoubleCompareImmediate {
                     target: ((mode >> 17) & 7) as usize,
@@ -2706,6 +2765,7 @@ impl Instruction {
                         0xe000 => FloatComparison::GreaterOrEqualUnordered,
                         _ => FloatComparison::NotEqualUnordered,
                     },
+                    absolute_left: mode & 0x200 != 0,
                 }
             }
             0x7429 if mode == 0 => Self::DoubleAddImmediate(dst, src, u64::from(operand) << 32),
@@ -2725,6 +2785,22 @@ impl Instruction {
                     negate_right: mode & 0x800 != 0,
                 }
             }
+            0x7e29
+                if mode & !0x100 == 0x0800_0000
+                    && dst & 1 == 0
+                    && src & 1 == 0
+                    && operand & !0x8000_003f == 0
+                    && operand as u8 & 1 == 0
+                    && (operand as u8) < 63 =>
+            {
+                Self::DoubleAddUniform {
+                    dst,
+                    left: src,
+                    right: operand as u8,
+                    negate_left: mode & 0x100 != 0,
+                    negate_right: operand & 0x8000_0000 != 0,
+                }
+            }
             0x722a
                 if dst == 0
                     && src & 1 == 0
@@ -2733,6 +2809,19 @@ impl Instruction {
             {
                 Self::DoubleNotEqualZero {
                     left: src,
+                    target: ((mode >> 17) & 7) as usize,
+                }
+            }
+            0x722a
+                if dst == 0
+                    && src & 1 == 0
+                    && (operand == u32::from(ZERO_REGISTER)
+                        || operand < 255 && operand & 1 == 0)
+                    && mode & !0x000e_0000 == 0x03f0_d000 =>
+            {
+                Self::DoubleNotEqualRegister {
+                    left: src,
+                    right: operand as u8,
                     target: ((mode >> 17) & 7) as usize,
                 }
             }
@@ -2854,6 +2943,16 @@ impl Instruction {
             {
                 Self::UnsignedWideToDouble(dst, operand as u8)
             }
+            0x7312
+                if mode == 0x0030_1c00
+                    && src == 0
+                    && operand < 255
+                    && operand.is_multiple_of(2)
+                    && dst < 255
+                    && dst.is_multiple_of(2) =>
+            {
+                Self::SignedWideToDouble(dst, operand as u8)
+            }
             0x7306 | 0x7d06 | 0x725a
                 if src == 0
                     && operand < if opcode == 0x7306 { 256 } else { 64 }
@@ -2874,6 +2973,16 @@ impl Instruction {
             }
             0x7305 if matches!(mode, 0x0020_f000 | 0x0021_f000) && src == 0 && operand < 256 => {
                 Self::FloatToUnsigned(dst, operand as u8)
+            }
+            0x7311
+                if mode == 0x0030_d900
+                    && src == 0
+                    && operand < 255
+                    && operand.is_multiple_of(2)
+                    && dst < 255
+                    && dst.is_multiple_of(2) =>
+            {
+                Self::SignedDoubleToWideTruncate(dst, operand as u8)
             }
             0x7308 if mode == 0x1000 && src == 0 && operand < 256 => {
                 Self::Reciprocal(dst, operand as u8, false)
