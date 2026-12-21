@@ -98,6 +98,25 @@ LAUNCH_COORDINATES = b"""
 }
 """
 
+WARP_AND = b"""
+.version 8.8
+.target sm_120
+.address_size 64
+.visible .entry warp_and(.param .u64 dst) {
+    .reg .b32 %lane, %bit, %value, %result;
+    .reg .b64 %out, %offset;
+    mov.u32 %lane, %tid.x;
+    shl.b32 %bit, 1, %lane;
+    not.b32 %value, %bit;
+    redux.sync.and.b32 %result, %value, 0xffffffff;
+    ld.param.u64 %out, [dst];
+    mul.wide.u32 %offset, %lane, 4;
+    add.u64 %out, %out, %offset;
+    st.global.u32 [%out], %result;
+    ret;
+}
+"""
+
 
 def target_ptx(ptx, arch):
     ptx = ptx.replace(b"sm_MODEL", f"sm_{arch}".encode())
@@ -245,6 +264,27 @@ def check_launch_coordinates(call, arch, board, report):
                     )
             report(f"CUDA_{board}_LAUNCH_{name}_READY (verified {len(expected)} threads)")
 
+def check_warp_and(call, report):
+    words = c.c_uint32 * 32
+    size = c.c_size_t(c.sizeof(words))
+    with ExitStack() as resources:
+        module = c.c_void_p()
+        call("cuModuleLoadData", c.byref(module), c.c_char_p(WARP_AND))
+        resources.callback(call, "cuModuleUnload", module)
+        kernel = c.c_void_p()
+        call("cuModuleGetFunction", c.byref(kernel), module, b"warp_and")
+        output_ptr = allocate(call, resources, size)
+        initial = words(*([0xA5A5A5A5] * 32))
+        call("cuMemcpyHtoD_v2", output_ptr, initial, size)
+        arguments = (c.c_void_p * 1)(c.addressof(output_ptr))
+        call("cuLaunchKernel", kernel, 1, 1, 1, 32, 1, 1, 0, None, arguments, None)
+        call("cuCtxSynchronize")
+        output = words()
+        call("cuMemcpyDtoH_v2", output, output_ptr, size)
+        if any(output):
+            raise RuntimeError(f"CUDA warp AND returned {list(output)} instead of zeros")
+        report("CUDA_RTX5090_WARP_AND_READY")
+
 
 def copy_device_memory(call, report):
     count = max(LOCAL_COPY_LENGTHS) // c.sizeof(c.c_uint32)
@@ -318,6 +358,8 @@ def check_local_cuda(call, device, board, capability, report=print):
     vector_add(call, vector_add_ptx(arch, shared=True), shared=True)
     report(f"CUDA_{board}_SHARED_MEMORY_READY")
     check_launch_coordinates(call, arch, board, report)
+    if board == "RTX5090":
+        check_warp_and(call, report)
     copy_device_memory(call, report)
 
 

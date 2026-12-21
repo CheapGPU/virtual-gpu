@@ -1059,10 +1059,14 @@ impl ComputeState {
             }
             0x0794 => self.local_memory = set_low(self.local_memory, value),
             0x07ac if value <= 0xff => self.texture_header_version = value as u8,
-            // SASS uses the per-launch constant-bank base for generic local
-            // addresses; these channel window methods need no retained state.
-            0x07b0 if value < (1 << 17) => {}
-            0x07b4 => {}
+            0x07b0 if value < (1 << 17) => {
+                let window = self.queue.local_memory_window.get_or_insert(0);
+                *window = set_high(*window, value);
+            }
+            0x07b4 => {
+                let window = self.queue.local_memory_window.get_or_insert(0);
+                *window = set_low(*window, value);
+            }
             // INVALIDATE_TEXTURE_DATA_CACHE selects all lines or one tag.
             // Texture data has no cache separate from coherent GPU memory.
             0x1338 if value & !0x03ff_fff1 == 0 => {}

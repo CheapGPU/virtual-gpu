@@ -131,6 +131,16 @@ fn tensor_copy_subtracts_a_uniform_register_from_an_immediate() {
 }
 
 #[test]
+fn upstream_nccl_negates_a_uniform_register_with_two_zero_sources() {
+    // UIADD3 UR6, UPT, UPT, -UR6, URZ, URZ from all_reduce_perf.
+    let code = [(0x0000_00ff_0606_7290, 0x008f_d800_0fff_e1ff), EXIT];
+    let grid = execute(&code, 1, |grid| {
+        grid.ctas[0].lanes[0].uniform[6] = 123;
+    });
+    assert_eq!(grid.ctas[0].lanes[0].uniform[6], 0u32.wrapping_sub(123));
+}
+
+#[test]
 fn cccl_signed_atomic_subtracts_uniform_registers() {
     // UIADD3 UR4, UPT, UPT, UR9, -UR4, URZ from the SM120 signed atomic cubin.
     let code = [(0x8000_0004_0904_7290, 0x000f_e400_0fff_e0ff), EXIT];

@@ -909,10 +909,12 @@ impl Instruction {
             0x7290 | 0x7890
                 if dst < 64
                     && (src < 64 || src == ZERO_REGISTER)
-                    && (opcode == 0x7890 || operand < 64)
+                    && (opcode == 0x7890
+                        || operand < 64
+                        || (operand == u32::from(ZERO_REGISTER) && mode == 0x0fff_e1ff))
                     && (matches!(mode, 0x0ff1_e03f | 0x0fff_e03f | 0x087f_e43f)
                         || matches!(mode, 0x0ff1_e0ff | 0x087f_e4ff)
-                        || (opcode == 0x7890 && mode == 0x0fff_e1ff)
+                        || mode == 0x0fff_e1ff
                         || (opcode == 0x7290 && matches!(mode, 0x0ff1_e1ff | 0x087f_e5ff))) =>
             {
                 let extended = mode & 0x400 != 0;
@@ -922,7 +924,7 @@ impl Instruction {
                     right: if opcode == 0x7890 {
                         ScalarOperand::Immediate(operand)
                     } else {
-                        ScalarOperand::Register(operand as u8)
+                        ScalarOperand::Register((operand as u8) & UNIFORM_ZERO_REGISTER as u8)
                     },
                     third: 63,
                     carry_in: if extended {

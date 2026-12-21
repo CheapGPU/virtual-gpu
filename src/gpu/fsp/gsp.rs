@@ -673,6 +673,7 @@ impl Gsp {
                     .get_ref()
                     .and_then(|inner| inner.downcast_ref::<PageFault>())
                     .is_some()
+                    && self.model.is_gb202()
                     && self.controls.replayable_fault_page().is_some() =>
             {
                 let fault = *error
