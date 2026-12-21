@@ -1806,8 +1806,8 @@ impl Lane {
                     carry_in.is_some_and(|encoded| predicate_value(predicates, encoded)),
                 ));
                 set_pair(registers, dst, value)?;
-                if carry_out {
-                    predicates[0] = carry || extra_carry;
+                if let Some(target) = carry_out {
+                    predicates[target] = carry || extra_carry;
                 }
             }
             Instruction::Add3 {
@@ -2931,6 +2931,7 @@ impl Lane {
                 negate_left,
                 absolute_right,
                 negate_right,
+                round_toward_zero,
             } => {
                 let left = pair(registers, left)? ^ (u64::from(negate_left) << 63);
                 let right = pair(registers, right)?;
@@ -2942,7 +2943,11 @@ impl Lane {
                 let result = Double::from_bits(u128::from(left))
                     .add_r(
                         Double::from_bits(u128::from(right)),
-                        Round::NearestTiesToEven,
+                        if round_toward_zero {
+                            Round::TowardZero
+                        } else {
+                            Round::NearestTiesToEven
+                        },
                     )
                     .value;
                 set_pair(registers, dst, result.to_bits() as u64)?;
@@ -5018,6 +5023,21 @@ mod tests {
         .unwrap();
         assert_eq!(pair(&lane.registers, 8).unwrap(), 4.0f64.to_bits());
 
+        let immediate_multiply_negative_addend =
+            Instruction::decode(0x4000_0000_0808_882b, 0x000e_2400_0000_0868).unwrap();
+        assert_eq!(immediate_multiply_negative_addend.predicate, 0);
+        assert!(immediate_multiply_negative_addend.inverted);
+        let mut lane = Lane::default();
+        set_pair(&mut lane.registers, 8, 3.0f64.to_bits()).unwrap();
+        set_pair(&mut lane.registers, 104, 5.0f64.to_bits()).unwrap();
+        lane.execute_for_test(
+            &immediate_multiply_negative_addend,
+            &memory,
+            &mut StagedWrites::default(),
+        )
+        .unwrap();
+        assert_eq!(pair(&lane.registers, 8).unwrap(), 1.0f64.to_bits());
+
         let negative_immediate_fma =
             Instruction::decode(0x3ff0_0000_0608_742b, 0x008e_a400_0000_0816).unwrap();
         let mut lane = Lane::default();
@@ -5206,6 +5226,28 @@ mod tests {
             assert_eq!(pair(&lane.registers, 4).unwrap(), 2.5f64.to_bits());
         }
 
+        // The released sample kernel uses directed rounding for a double add.
+        let round_zero = Instruction::decode(0x0000_0000_0210_7229, 0x0008_2a00_0000_c010).unwrap();
+        for (left, right, expected) in [
+            (
+                1.0f64,
+                3.0 * f64::EPSILON / 2.0,
+                f64::from_bits(1.0f64.to_bits() + 1),
+            ),
+            (
+                -1.0,
+                -3.0 * f64::EPSILON / 2.0,
+                f64::from_bits((-1.0f64).to_bits() + 1),
+            ),
+        ] {
+            let mut lane = Lane::default();
+            set_pair(&mut lane.registers, 2, left.to_bits()).unwrap();
+            set_pair(&mut lane.registers, 16, right.to_bits()).unwrap();
+            lane.execute_for_test(&round_zero, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(pair(&lane.registers, 16).unwrap(), expected.to_bits());
+        }
+
         let truncate = Instruction::decode(0x0000_0002_0002_7311, 0x010f_2400_0030_d900).unwrap();
         for (input, expected) in [
             (2.75f64, 2i64),
@@ -5255,6 +5297,29 @@ mod tests {
                 pair(&lane.registers, 10).unwrap(),
                 2 * 0xd2e7_470e + expected
             );
+        }
+
+        let wide_multiply_carry_p1 =
+            Instruction::decode(0xd2e7_470e_180a_7825, 0x040f_e200_0782_0006).unwrap();
+        for (left, addend, expected_carry) in [(2u32, 4u64, false), (u32::MAX, u64::MAX, true)] {
+            let mut lane = Lane::default();
+            lane.registers[24] = left;
+            lane.predicates[0] = true;
+            set_pair(&mut lane.registers, 6, addend).unwrap();
+            lane.execute_for_test(
+                &wide_multiply_carry_p1,
+                &memory,
+                &mut StagedWrites::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                pair(&lane.registers, 10).unwrap(),
+                u64::from(left)
+                    .wrapping_mul(0xd2e7_470e)
+                    .wrapping_add(addend)
+            );
+            assert_eq!(lane.predicates[1], expected_carry);
+            assert!(lane.predicates[0]);
         }
 
         let wide_multiply =

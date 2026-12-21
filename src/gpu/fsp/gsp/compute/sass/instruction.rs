@@ -113,7 +113,7 @@ pub(super) enum Instruction {
         addend: u8,
         signed: bool,
         carry_in: Option<u8>,
-        carry_out: bool,
+        carry_out: Option<usize>,
     },
     Add3 {
         dst: u8,
@@ -609,6 +609,7 @@ pub(super) enum Instruction {
         negate_left: bool,
         absolute_right: bool,
         negate_right: bool,
+        round_toward_zero: bool,
     },
     DoubleAddUniform {
         dst: u8,
@@ -987,16 +988,16 @@ impl Instruction {
                 addend: mode as u8,
                 signed: mode & 0x200 != 0,
                 carry_in: None,
-                carry_out: false,
+                carry_out: None,
             },
-            0x7825 if mode & !0xff == 0x0780_0000 => Self::MultiplyAddWide {
+            0x7825 if matches!(mode & !0xff, 0x0780_0000 | 0x0782_0000) => Self::MultiplyAddWide {
                 dst,
                 multiplicand: src,
                 immediate: operand,
                 addend: mode as u8,
                 signed: false,
                 carry_in: None,
-                carry_out: true,
+                carry_out: Some(((mode >> 17) & 7) as usize),
             },
             0x7825 if mode & !0x0380_00ff == 0x000e_0400 => Self::MultiplyAddWide {
                 dst,
@@ -1005,7 +1006,7 @@ impl Instruction {
                 addend: mode as u8,
                 signed: false,
                 carry_in: Some(((mode >> 23) & 7) as u8),
-                carry_out: false,
+                carry_out: None,
             },
             // IADD and IADD.X have two operands and one carry destination.
             0x7235 | 0x7835
@@ -2664,6 +2665,24 @@ impl Instruction {
                     addend_uniform: false,
                 }
             }
+            0x782b
+                if mode & !0x8ff == 0
+                    && dst & 1 == 0
+                    && (src & 1 == 0 || src == ZERO_REGISTER)
+                    && ((mode as u8) & 1 == 0 || mode as u8 == ZERO_REGISTER) =>
+            {
+                Self::DoubleMultiplyAdd {
+                    dst,
+                    left: src,
+                    right: ScalarOperand::Immediate(operand),
+                    addend: ScalarOperand::Register(mode as u8),
+                    negate_left: false,
+                    negate_right: false,
+                    negate_addend: mode & 0x800 != 0,
+                    right_uniform: false,
+                    addend_uniform: false,
+                }
+            }
             0x7c2b | 0x7e2b
                 if mode & !0xff == 0x0800_0000
                     && dst & 1 == 0
@@ -2780,7 +2799,10 @@ impl Instruction {
                     && dst & 1 == 0
                     && (src & 1 == 0 || src == ZERO_REGISTER)
                     && (mode as u8) & 1 == 0
-                    && matches!(mode & !0xff, 0 | 0x100 | 0x400 | 0x500 | 0x800 | 0x900) =>
+                    && matches!(
+                        mode & !0xff,
+                        0 | 0x100 | 0x400 | 0x500 | 0x800 | 0x900 | 0xc000
+                    ) =>
             {
                 Self::DoubleAddRegister {
                     dst,
@@ -2789,6 +2811,7 @@ impl Instruction {
                     negate_left: mode & 0x100 != 0,
                     absolute_right: mode & 0x400 != 0,
                     negate_right: mode & 0x800 != 0,
+                    round_toward_zero: mode & 0xc000 == 0xc000,
                 }
             }
             0x7e29
