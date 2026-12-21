@@ -355,6 +355,9 @@ fn cccl_pstl_i2fp_converts_signed_uniform_with_nearest_rounding() {
         let nearest = Instruction::decode(0x0000_0004_0004_7c45, 0x002f_d200_0820_1400).unwrap();
         let to_uniform = Instruction::decode(0x0000_0004_0004_725e, 0x010f_e200_0820_1400).unwrap();
         let upward = Instruction::decode(0x0000_0004_0004_7306, 0x002e_6200_0020_9400).unwrap();
+        // I2FP.F32.S32 R5, R11 from the released pstl_remove_copy_if executable.
+        let lane_signed =
+            Instruction::decode(0x0000_000b_0005_7245, 0x004f_e200_0020_1400).unwrap();
         let mut writes = StagedWrites::default();
         for (input, expected) in [
             (0i32, 0.0f32),
@@ -368,9 +371,13 @@ fn cccl_pstl_i2fp_converts_signed_uniform_with_nearest_rounding() {
             let mut lane = Lane::default();
             lane.uniform[4] = input as u32;
             lane.registers[4] = 0x7fc0_0000;
+            lane.registers[11] = input as u32;
             lane.execute_for_test(&nearest, memory, &mut writes)
                 .unwrap();
             assert_eq!(lane.registers[4], expected.to_bits(), "input {input}");
+            lane.execute_for_test(&lane_signed, memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.registers[5], expected.to_bits(), "lane input {input}");
             lane.execute_for_test(&to_uniform, memory, &mut writes)
                 .unwrap();
             assert_eq!(lane.uniform[4], expected.to_bits(), "uniform input {input}");
@@ -387,6 +394,9 @@ fn cccl_pstl_i2f_f64_writes_an_exact_register_pair() {
     with_memory(|memory| {
         let instruction =
             Instruction::decode(0x0000_0004_0004_7d12, 0x002e_7400_0820_1c00).unwrap();
+        // @!P0 I2F.F64 R22, R24 from the released pstl_shift_right executable.
+        let lane_instruction =
+            Instruction::decode(0x0000_0018_0016_8312, 0x0002_a200_0020_1c00).unwrap();
         for input in [0i32, -1, 16_777_217, i32::MAX, i32::MIN] {
             let mut lane = Lane::default();
             lane.uniform[4] = input as u32;
@@ -395,6 +405,13 @@ fn cccl_pstl_i2f_f64_writes_an_exact_register_pair() {
                 .unwrap();
             assert_eq!(
                 pair(&lane.registers, 4).unwrap(),
+                f64::from(input).to_bits()
+            );
+            lane.registers[24] = input as u32;
+            lane.execute_for_test(&lane_instruction, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(
+                pair(&lane.registers, 22).unwrap(),
                 f64::from(input).to_bits()
             );
         }

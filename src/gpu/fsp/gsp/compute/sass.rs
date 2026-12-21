@@ -3203,8 +3203,17 @@ impl Lane {
                     registers[usize::from(dst)] = result.value.to_bits() as u32;
                 }
             }
-            Instruction::IntToDoubleUniform(dst, src) => {
-                let value = i128::from(uniform[usize::from(src)] as i32);
+            Instruction::IntToDouble {
+                dst,
+                src,
+                uniform: source_is_uniform,
+            } => {
+                let word = if source_is_uniform {
+                    uniform[usize::from(src)]
+                } else {
+                    registers[usize::from(src)]
+                };
+                let value = i128::from(word as i32);
                 let result = Double::from_i128_r(value, Round::NearestTiesToEven).value;
                 set_pair(registers, dst, result.to_bits() as u64)?;
             }

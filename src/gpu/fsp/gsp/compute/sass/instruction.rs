@@ -686,7 +686,11 @@ pub(super) enum Instruction {
         destination_uniform: bool,
         rounding: Round,
     },
-    IntToDoubleUniform(u8, u8),
+    IntToDouble {
+        dst: u8,
+        src: u8,
+        uniform: bool,
+    },
     SignedWideToDouble(u8, u8),
     UnsignedWideToDouble(u8, u8),
     UnsignedWideToDoubleUniform(u8, u8),
@@ -3116,7 +3120,18 @@ impl Instruction {
                 }
             }
             0x7d12 if mode == 0x0820_1c00 && src == 0 && operand < 64 && dst & 1 == 0 => {
-                Self::IntToDoubleUniform(dst, operand as u8)
+                Self::IntToDouble {
+                    dst,
+                    src: operand as u8,
+                    uniform: true,
+                }
+            }
+            0x7312 if mode == 0x0020_1c00 && src == 0 && operand < 256 && dst & 1 == 0 => {
+                Self::IntToDouble {
+                    dst,
+                    src: operand as u8,
+                    uniform: false,
+                }
             }
             0x7d12
                 if mode == 0x0830_1800
@@ -3232,6 +3247,14 @@ impl Instruction {
                     },
                 )
             }
+            0x7245 if mode == 0x0020_1400 && src == 0 && operand < 256 => Self::IntToFloat {
+                dst,
+                src: operand as u8,
+                format: IntToFloatFormat::S32,
+                uniform: false,
+                destination_uniform: false,
+                rounding: Round::NearestTiesToEven,
+            },
             0x725a if mode == 0x0820_9000 && dst < 64 && src == 0 && operand < 64 => {
                 Self::UniformUnsignedToFloatUpward(dst, operand as u8)
             }
