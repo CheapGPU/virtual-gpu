@@ -541,3 +541,43 @@ fn blackwell_hfma2_adds_packed_half_immediates_to_negated_zero() {
         }
     });
 }
+
+#[test]
+fn released_pstl_unsigned_wide_to_float_uses_both_words_and_nearest_rounding() {
+    with_memory(|memory| {
+        // I2F.U64 R27, R4 from the released SM120 pstl_remove_copy_if executable.
+        let convert = Instruction::decode(0x0000_0004_001b_7312, 0x0003_e200_0030_1000).unwrap();
+        for (low, expected) in [(0, 0x4f80_0000), (384, 0x4f80_0001), (768, 0x4f80_0002)] {
+            let mut lane = Lane::default();
+            lane.registers[4] = low;
+            lane.registers[5] = 1;
+            lane.execute_for_test(&convert, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[27], expected, "low word {low}");
+        }
+    });
+}
+
+#[test]
+fn released_pstl_packed_half_comparison_reads_lane_right_operand() {
+    with_memory(|memory| {
+        // HSETP2.NEU.AND P0, PT, R5.H0_H0, R6.H0_H0, PT.
+        let low = 0x2000_0006_0500_7234;
+        for (mode, left, right, expected) in [
+            (0x03f0_d800, 0x3c00, 0x3c00, false),
+            (0x03f0_d800, 0x3c00, 0x4000, true),
+            // 0x7c01 is NaN as FP16 but finite as BF16.
+            (0x03f0_d800, 0x7c01, 0x7c01, true),
+            (0x03f0_d802, 0x7c01, 0x7c01, false),
+        ] {
+            let compare = Instruction::decode(low, 0x004f_da00_0000_0000 | mode).unwrap();
+            let mut lane = Lane::default();
+            lane.registers[5] = left;
+            lane.registers[6] = right;
+            lane.uniform[6] = left;
+            lane.execute_for_test(&compare, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.predicates[0], expected, "mode {mode:08x}");
+        }
+    });
+}

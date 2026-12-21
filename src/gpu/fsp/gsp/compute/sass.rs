@@ -3114,11 +3114,12 @@ impl Lane {
                     left > right
                 };
             }
-            Instruction::PackedHalfNotEqualUniform {
+            Instruction::PackedHalfNotEqual {
                 left,
                 right,
                 bfloat,
                 target,
+                right_uniform,
             } => {
                 let decode = |word: u32| {
                     let bits = word & 0xffff;
@@ -3131,7 +3132,11 @@ impl Lane {
                     }
                 };
                 let left = decode(registers[usize::from(left)]);
-                let right = decode(uniform[usize::from(right)]);
+                let right = decode(if right_uniform {
+                    uniform[usize::from(right)]
+                } else {
+                    registers[usize::from(right)]
+                });
                 predicates[target] = left != right;
             }
             Instruction::FloatDivideRangeCheck(left, right, target) => {
@@ -3178,14 +3183,18 @@ impl Lane {
                 destination_uniform,
                 rounding,
             } => {
-                let word = if source_is_uniform {
-                    uniform[usize::from(src)]
+                let source = if source_is_uniform {
+                    &uniform[..]
                 } else {
-                    registers[usize::from(src)]
+                    &registers[..]
                 };
+                let word = source[usize::from(src)];
                 let result = match format {
                     IntToFloatFormat::U16 => Single::from_u128_r(u128::from(word as u16), rounding),
                     IntToFloatFormat::U32 => Single::from_u128_r(u128::from(word), rounding),
+                    IntToFloatFormat::U64 => {
+                        Single::from_u128_r(u128::from(pair(source, src)?), rounding)
+                    }
                     IntToFloatFormat::S32 => Single::from_i128_r(i128::from(word as i32), rounding),
                 };
                 if destination_uniform {

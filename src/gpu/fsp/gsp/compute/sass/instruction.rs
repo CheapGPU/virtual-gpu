@@ -47,6 +47,7 @@ impl ConvergenceRegister {
 pub(super) enum IntToFloatFormat {
     U16,
     U32,
+    U64,
     S32,
 }
 
@@ -662,11 +663,12 @@ pub(super) enum Instruction {
         bfloat: bool,
         greater_or_equal_unordered: bool,
     },
-    PackedHalfNotEqualUniform {
+    PackedHalfNotEqual {
         left: u8,
         right: u8,
         bfloat: bool,
         target: usize,
+        right_uniform: bool,
     },
     FloatDivideRangeCheck(u8, u8, usize),
     PackFloatToHalf(u8, u8, u8),
@@ -2882,16 +2884,20 @@ impl Instruction {
             }
             // Both operands broadcast their low half; the second predicate
             // destination and the input predicate are PT.
-            0x7e34
+            0x7e34 | 0x7234
                 if dst == 0
                     && operand & !0x3f == 0x2000_0000
-                    && matches!(mode & !0x000e_0000, 0x0bf0_d800 | 0x0bf0_d802) =>
+                    && ((opcode == 0x7e34
+                        && matches!(mode & !0x000e_0000, 0x0bf0_d800 | 0x0bf0_d802))
+                        || (opcode == 0x7234
+                            && matches!(mode & !0x000e_0000, 0x03f0_d800 | 0x03f0_d802))) =>
             {
-                Self::PackedHalfNotEqualUniform {
+                Self::PackedHalfNotEqual {
                     left: src,
                     right: operand as u8,
                     bfloat: mode & 2 != 0,
                     target: ((mode >> 17) & 7) as usize,
+                    right_uniform: opcode == 0x7e34,
                 }
             }
             0x742a
@@ -3120,6 +3126,22 @@ impl Instruction {
                     && dst & 1 == 0 =>
             {
                 Self::UnsignedWideToDoubleUniform(dst, operand as u8)
+            }
+            0x7312
+                if mode == 0x0030_1000
+                    && src == 0
+                    && operand < 255
+                    && operand.is_multiple_of(2)
+                    && dst < 255 =>
+            {
+                Self::IntToFloat {
+                    dst,
+                    src: operand as u8,
+                    format: IntToFloatFormat::U64,
+                    uniform: false,
+                    destination_uniform: false,
+                    rounding: Round::NearestTiesToEven,
+                }
             }
             0x7312
                 if mode == 0x0030_1800
