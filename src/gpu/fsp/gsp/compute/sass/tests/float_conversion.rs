@@ -313,6 +313,31 @@ fn blackwell_tensor_division_selection_and_conversions() {
 }
 
 #[test]
+fn released_cub_f2i_truncates_into_wide_signed_and_unsigned() {
+    with_memory(|memory| {
+        // CUB adjacent_difference uses both signed and unsigned forms.
+        let low = 0x0000_000f_000e_7311;
+        for (high, input, expected) in [
+            (0x000e_a400_0020_d900, -5.75f32, (-5i64) as u64),
+            (0x000e_a400_0020_d900, f32::NAN, i64::MIN as u64),
+            (0x000e_a400_0020_d800, (1u64 << 40) as f32, 1u64 << 40),
+            (0x000e_a400_0020_d800, -5.75f32, 0),
+        ] {
+            let instruction = Instruction::decode(low, high).unwrap();
+            let mut lane = Lane::default();
+            lane.registers[15] = input.to_bits();
+            lane.execute_for_test(&instruction, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(
+                pair(&lane.registers, 14).unwrap(),
+                expected,
+                "{input} {high:016x}"
+            );
+        }
+    });
+}
+
+#[test]
 fn packed_half_conversion_preserves_rounding_and_signed_zero() {
     with_memory(|memory| {
         let pack = Instruction::decode(0x0000_0005_0408_723e, 0xff).unwrap();

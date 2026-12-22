@@ -741,6 +741,11 @@ pub(super) enum Instruction {
         src: u8,
         uniform_source: bool,
     },
+    FloatToWideTruncate {
+        dst: u8,
+        src: u8,
+        signed: bool,
+    },
     SignedDoubleToWideTruncate(u8, u8),
     Reciprocal(u8, u8, bool),
     ReciprocalDoubleHigh(u8, ScalarOperand),
@@ -2768,6 +2773,9 @@ impl Instruction {
                     uniform_destination: matches!(opcode, 0x7487 | 0x7c87),
                 }
             }
+            // Released CCCL CUB emits UIMNMX.S64 with both predicate results
+            // targeting UPT. No register destination or predicate result is retained.
+            0x7885 if low == 0x0000_0800_0404_7885 && mode == 0x0bff_e600 => Self::Nop,
             // IMNMX.64 and UIMNMX.64 with discarded predicate outputs and no second result.
             0x7217 | 0x7817 | 0x7c17 | 0x7285
                 if match opcode {
@@ -3415,6 +3423,19 @@ impl Instruction {
                     dst,
                     src: operand as u8,
                     uniform_source: true,
+                }
+            }
+            0x7311
+                if matches!(mode, 0x0020_d800 | 0x0020_d900)
+                    && src == 0
+                    && operand < 256
+                    && dst < 255
+                    && dst.is_multiple_of(2) =>
+            {
+                Self::FloatToWideTruncate {
+                    dst,
+                    src: operand as u8,
+                    signed: mode & 0x100 != 0,
                 }
             }
             0x7311
