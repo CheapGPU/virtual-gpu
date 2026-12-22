@@ -363,8 +363,13 @@ progress messages. The CUDA guest keeps its stock console settings.
 For manual and release runs, the
 [shared VFIO workflow](https://github.com/CheapGPU/github-actions/blob/fd0a29b6899392833b4ba7093e2b07a07457d61e/.github/workflows/nested-vm.yml)
 allows 60 seconds from the start of the first GPU PCI wait through guest
-shutdown. If that limit expires, the controller must confirm device
-reattachment and the outer VM must exit cleanly. GitHub then runs the same
+shutdown. A final libvirt query started just before the cutoff can use one
+poll interval (one second) to confirm the guest is still running. A late
+shutdown cannot pass, and a failed query cannot trigger a retry. The
+scenario and poweroff deadlines still bound the query.
+
+For a retry, the controller must also confirm device reattachment and
+the outer VM must exit cleanly. GitHub then runs the same
 case and build on a fresh runner, up to three attempts in total. GitHub
 chooses the CPU. A third timeout or any other error fails the case.
 Only a passing attempt uploads acceptance results and coverage profiles.

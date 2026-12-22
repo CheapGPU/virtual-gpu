@@ -208,6 +208,35 @@ class TestNestedVmWait(unittest.TestCase):
         self.assertIn("cycle=1 outcome=timed_out last_phase=kernel_boot elapsed_seconds=60.00",
                       self.output.getvalue())
 
+    def test_final_pci_poll_across_the_checkpoint_requires_a_running_domain(self):
+        self.console.write_bytes(b"Linux version 6.17\n")
+
+        def wait(state, duration=0.05, deadline=720):
+            def query(command, *, timeout, **kwargs):
+                if self.now == 0:
+                    # Leave 10 ms before the checkpoint after the next sleep.
+                    self.advance(58.99)
+                    return subprocess.CompletedProcess(command, 0, "running")
+                self.advance(min(duration, timeout))
+                if duration > timeout:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                return subprocess.CompletedProcess(command, 0, state)
+
+            self.now = 0
+            self.query.side_effect = query
+            return wait_for_domain.wait_for_domain(
+                "vm", self.console, deadline, 90, cycle=1, first_pci_seconds=60,
+            )
+
+        with self.assertRaises(wait_for_domain.FirstPciTimeout):
+            wait("running (booted)")
+        self.assertIn("outcome=timed_out last_phase=kernel_boot elapsed_seconds=60.04", self.output.getvalue())
+        self.assertFalse(wait("shut off (shutdown)"))
+        self.assertFalse(wait("running", duration=2))
+        self.assertLessEqual(self.now, 61)
+        self.assertFalse(wait("running", deadline=60.01))
+        self.assertLessEqual(self.now, 60.01)
+
     def test_other_deadlines_and_libvirt_failures_do_not_request_a_retry(self):
         self.query.return_value.stdout = "running"
         for cycle, deadline in ((1, 50), (1, 60), (2, 720), (None, 1800)):

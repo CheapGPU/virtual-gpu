@@ -7,6 +7,9 @@ import subprocess
 import time
 
 
+POLL_SECONDS = 1
+
+
 class FirstPciTimeout(RuntimeError):
     """The shorter CI budget for the first GPU PCI cycle expired."""
 
@@ -43,22 +46,28 @@ def wait_for_domain(domain, console, deadline, exit_timeout, *, cycle=None, dete
     started = uptime()
     # Only the shared VFIO workflow supplies this checkpoint. The original
     # scenario budget can expire first, in which case retrying is inappropriate.
-    first_deadline = None
-    if cycle == 1 and first_pci_seconds is not None and started + first_pci_seconds < deadline:
-        first_deadline = deadline = started + first_pci_seconds
+    wait_until = deadline
+    if cycle == 1 and first_pci_seconds is not None:
+        wait_until = min(deadline, started + first_pci_seconds)
     phase = "console_unavailable"
     poweroff = None
     running = False
     state = "timed out"
     try:
-        while (remaining := deadline - uptime()) > 0:
+        while (now := uptime()) < wait_until:
+            timeout = wait_until - now
+            if wait_until < deadline:
+                # A final virsh started just before the PCI checkpoint needs a
+                # full poll interval to confirm state. Never accept a late
+                # shutdown or run past the scenario or poweroff deadline.
+                timeout = min(deadline - now, max(POLL_SECONDS, timeout))
             result = subprocess.run(
                 ["virsh", "domstate", domain, "--reason"], check=True, text=True,
-                stdout=subprocess.PIPE, timeout=remaining, env={**os.environ, "LC_ALL": "C"},
+                stdout=subprocess.PIPE, timeout=timeout, env={**os.environ, "LC_ALL": "C"},
             )
             observed = uptime()
             running = result.stdout.startswith("running")
-            if observed >= deadline:
+            if observed >= wait_until:
                 break
             if poweroff is None:
                 phase = guest_phase(console, detect_boot_failure)
@@ -68,12 +77,14 @@ def wait_for_domain(domain, console, deadline, exit_timeout, *, cycle=None, dete
                 if phase == "poweroff_requested":
                     poweroff = observed
                     deadline = min(deadline, poweroff + exit_timeout)
+                    wait_until = min(wait_until, deadline)
             if result.stdout.startswith("shut off"):
                 state = result.stdout.strip()
                 break
-            time.sleep(max(0, min(1, deadline - uptime())))
+            time.sleep(max(0, min(POLL_SECONDS, wait_until - uptime())))
     except subprocess.TimeoutExpired:
         # A stalled libvirt query does not establish a slow guest.
+        print("Timed out querying the libvirt domain state")
         running = False
         state = "timed out"
     except subprocess.CalledProcessError:
@@ -98,7 +109,7 @@ def wait_for_domain(domain, console, deadline, exit_timeout, *, cycle=None, dete
     else:
         print(f"VFIO_NESTED_CUDA_WAIT outcome={outcome} {timing}")
         print(f"VFIO_NESTED_CUDA_STATE={state}")
-    if running and outcome == "timed_out" and deadline == first_deadline:
+    if running and outcome == "timed_out" and wait_until <= finished < deadline:
         raise FirstPciTimeout()
     return outcome == "shutdown"
 
