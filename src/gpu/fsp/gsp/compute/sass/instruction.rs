@@ -847,7 +847,8 @@ impl Instruction {
         // Read the guard before decoding so a disabled lane can skip the instruction.
         matches!(
             0x7000 | (low as u16 & 0x0fff),
-            0x7297 | 0x7897            // UIADD3.64
+            0x7290 | 0x7890            // UIADD3
+                | 0x7297 | 0x7897     // UIADD3.64
                 | 0x73ba              // UBLKCP uses a uniform guard
                 | 0x728c | 0x788c     // UISETP
                 | 0x7285              // UIMNMX
@@ -1183,6 +1184,7 @@ impl Instruction {
                     && (src < 64 || src == ZERO_REGISTER)
                     && (opcode == 0x7890
                         || operand & !0x8000_003f == 0
+                        || (operand == u32::from(ZERO_REGISTER) && mode == 0x0fff_e0ff)
                         || (operand == u32::from(ZERO_REGISTER)
                             && (mode == 0x0fff_e1ff || mode & !0x0380_0000 == 0x087f_e4ff)))
                     && (matches!(mode, 0x0ff1_e03f | 0x0fff_e03f | 0x087f_e43f | 0x0ff1_e0ff)
@@ -1248,17 +1250,19 @@ impl Instruction {
                 }
             }
             // CCCL mdspan and PSTL use PT carry destinations and lane third sources.
-            0x7c10 if mode & !0x9ff == 0x0fff_e000 && operand < 64 => Self::AddUniform {
-                dst,
-                left: src,
-                right: operand as u8,
-                third: Some(mode as u8),
-                negate_left: mode & 0x100 != 0,
-                negate_right: false,
-                negate_third: mode & 0x800 != 0,
-                carry_in: None,
-                carry_out: TRUE_PREDICATE,
-            },
+            0x7c10 if mode & !0x9ff == 0x0fff_e000 && operand & !0x8000_003f == 0 => {
+                Self::AddUniform {
+                    dst,
+                    left: src,
+                    right: (operand & 0x3f) as u8,
+                    third: Some(mode as u8),
+                    negate_left: mode & 0x100 != 0,
+                    negate_right: operand & 0x8000_0000 != 0,
+                    negate_third: mode & 0x800 != 0,
+                    carry_in: None,
+                    carry_out: TRUE_PREDICATE,
+                }
+            }
             0x7c35 if mode & !0x100 == 0x0f8e_0000 && operand & !0x8000_003f == 0 => {
                 Self::AddUniform {
                     dst,
