@@ -2651,9 +2651,15 @@ impl Instruction {
                     load,
                 })
             }
-            0x75b2 if mode == 0x0800_0100 && dst == ZERO_REGISTER && src < 64 && operand < 64 => {
+            0x75b2
+                if mode == 0x0800_0100
+                    && dst == ZERO_REGISTER
+                    && src < 64
+                    && (operand as u8) < 64 =>
+            {
                 Self::Tensor(TensorInstruction::InitializeBarrier {
                     address: src,
+                    offset: (operand as i32) >> 8,
                     state: operand as u8,
                 })
             }

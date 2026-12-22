@@ -89,6 +89,7 @@ impl TensorMap {
 pub(super) enum TensorInstruction {
     InitializeBarrier {
         address: u8,
+        offset: i32,
         state: u8,
     },
     Arrive {
@@ -219,9 +220,13 @@ impl Cta {
     ) -> io::Result<()> {
         let lane = &mut self.lanes[thread];
         match instruction {
-            TensorInstruction::InitializeBarrier { address, state } if first_lane => {
+            TensorInstruction::InitializeBarrier {
+                address,
+                offset,
+                state,
+            } if first_lane => {
                 let address = lane.uniform[usize::from(address)];
-                let offset = local_shared_range(address, 0, 0, 8, rank)?;
+                let offset = local_shared_range(address, 0, offset, 8, rank)?;
                 if offset.end > self.shared.len() {
                     return Err(invalid("Blackwell tensor barrier exceeds shared memory"));
                 }
@@ -388,6 +393,38 @@ mod tests {
     }
 
     #[test]
+    fn released_merge_by_key_initializes_the_offset_uniform_barrier() {
+        // @UP0 SYNCS.EXCH.64 URZ, [UR6+0x1e40], UR4.
+        let decoded = Instruction::decode(0x001e_4004_06ff_05b2, 0x0022_a400_0800_0100).unwrap();
+        let Instruction::Tensor(instruction) = decoded.instruction else {
+            panic!("SYNCS.EXCH.64 did not decode as a tensor instruction");
+        };
+        let model = Model::RTX_5090;
+        let framebuffer =
+            File::from(memfd_create("gpu-offset-barrier", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let mut cta = Cta::new(1, 0x2000, 0);
+        let initial = (1u64 << 20) - 1;
+        let state = (initial << 43) | (initial << 1);
+        set_pair(&mut cta.lanes[0].uniform, 4, state).unwrap();
+        cta.lanes[0].uniform[6] = 0x10;
+        cta.execute_tensor(
+            instruction,
+            0,
+            true,
+            0,
+            &memory,
+            &mut StagedWrites::default(),
+        )
+        .unwrap();
+        assert!(cta.tensor_barriers.contains_key(&0x1e50));
+        assert!(!cta.tensor_barriers.contains_key(&0x10));
+    }
+
+    #[test]
     fn synchronous_bulk_copy_retires_expected_barrier_bytes() {
         let model = Model::H100_SXM;
         let framebuffer =
@@ -529,6 +566,7 @@ mod tests {
 
             let init = TensorInstruction::InitializeBarrier {
                 address: 6,
+                offset: 0,
                 state: 4,
             };
             let mode = 0x0800_0000 | ((rank - 1) as u64) << 15;
