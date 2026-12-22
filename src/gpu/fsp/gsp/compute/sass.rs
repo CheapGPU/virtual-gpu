@@ -3936,6 +3936,31 @@ impl Lane {
                 .execute_shared(bytes);
                 predicates[predicate] = previous == expected;
             }
+            Instruction::AtomicSharedMin {
+                address_uniform,
+                offset,
+                value,
+            } => {
+                let range = local_shared_range(
+                    uniform[usize::from(address_uniform)],
+                    0,
+                    offset,
+                    4,
+                    inputs.cluster_rank,
+                )?;
+                if !range.start.is_multiple_of(4) {
+                    return Err(invalid("Unaligned shared atomic minimum"));
+                }
+                let bytes = shared
+                    .get_mut(range)
+                    .ok_or_else(|| invalid("CTA atomic exceeds shared allocation"))?;
+                AtomicOperation::Extremum32 {
+                    value: registers[usize::from(value)],
+                    signed: false,
+                    minimum: true,
+                }
+                .execute_shared(bytes);
+            }
         }
         registers[usize::from(ZERO_REGISTER)] = 0;
         uniform[UNIFORM_ZERO_REGISTER] = 0;
