@@ -587,7 +587,12 @@ impl Execution {
                 queue.local_memory_window,
             )?),
             GRID_NULL => None,
-            _ => return Err(invalid("Unsupported QMD grid type")),
+            grid_type => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Unsupported QMD grid type {grid_type}"),
+                ));
+            }
         };
         self.active = Some(Completion {
             grid,
