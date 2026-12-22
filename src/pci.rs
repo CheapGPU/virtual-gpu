@@ -35,13 +35,13 @@ pub(crate) const NVIDIA_BAR0_SIZE: u64 = 16 * 1024 * 1024;
 // comes from Model::framebuffer_bytes and is reflected in its PCI BARs.
 #[cfg(test)]
 pub(crate) const NVIDIA_FRAMEBUFFER_SIZE: u64 = 256 * 1024 * 1024;
-// NVIDIA's GB202 XAL window register and GM107 PRAMIN aperture.
+// NVIDIA's GB202 XAL window register.
 const BAR0_WINDOW_BASE_REGISTER: u64 = 0x10fd40;
 const BAR0_WINDOW_BASE_MASK: u32 = (1 << 23) - 1;
+// The driver's kbusSetupDefaultBar0Window uses NV_PRAMIN from GM107 dev_ram.h.
+// BAR0 registers starting at 0x800000 must never alias the selected framebuffer.
 const PRAMIN_START: u64 = 0x700000;
-const PRAMIN_SIZE: u64 = 2 * 1024 * 1024;
-// NVIDIA 580.196.07's GB202 and GH100 dev_ram.h end NV_PRAMIN at 0x007fffff.
-const PRAMIN_1_MIB_SIZE: u64 = 1024 * 1024;
+const PRAMIN_SIZE: u64 = 1024 * 1024;
 const PRAMIN_BASE_GRANULARITY: u64 = 1 << 16;
 pub(crate) const PCI_REVISION_ID: u8 = 0;
 // GB202 uses the Turing software interrupt HAL and the physical function
@@ -664,15 +664,11 @@ impl Device {
     }
 
     fn pramin_framebuffer_offset(&self, offset: u64, len: usize) -> io::Result<Option<u64>> {
-        let size = match self.profile {
-            Profile::Nvidia(Model::Gb202(_) | Model::Gh100(_)) => PRAMIN_1_MIB_SIZE,
-            _ => PRAMIN_SIZE,
-        };
-        if !(PRAMIN_START..PRAMIN_START + size).contains(&offset) {
+        if !(PRAMIN_START..PRAMIN_START + PRAMIN_SIZE).contains(&offset) {
             return Ok(None);
         }
         let relative = offset - PRAMIN_START;
-        checked_offset(size, relative, len)?;
+        checked_offset(PRAMIN_SIZE, relative, len)?;
         let framebuffer_offset =
             u64::from(self.bar0_window_base) * PRAMIN_BASE_GRANULARITY + relative;
         self.check_bar(1, framebuffer_offset, len)?;
@@ -738,7 +734,6 @@ impl ServerBackend for Device {
                     log::debug!("BAR2 read of {} bytes failed: {error}", data.len());
                 });
         }
-        // Dedicated BAR0 registers take precedence over the wide PRAMIN window.
         if region == 0 && data.len() == 4 && self.fsp.is_some() {
             let pcie_register = offset.wrapping_sub(GH100_PCIE_CONFIG_MIRROR);
             if matches!(
@@ -1210,7 +1205,7 @@ mod tests {
             .unwrap();
         assert_eq!(directory, [0; 4]);
         assert!(device
-            .region_read(0, PRAMIN_START + PRAMIN_1_MIB_SIZE - 3, &mut directory)
+            .region_read(0, PRAMIN_START + PRAMIN_SIZE - 3, &mut directory)
             .is_err());
         let beyond_framebuffer =
             (Model::RTX_5090.framebuffer_bytes() / PRAMIN_BASE_GRANULARITY) as u32;
@@ -1279,40 +1274,50 @@ mod tests {
     }
 
     #[test]
-    fn gh100_pramin_stops_before_adjacent_bar0_registers() {
-        let mut device =
-            Device::new(Profile::Nvidia(Model::H100_SXM), Model::H100_SXM.identity()).unwrap();
-        let framebuffer = device.bars[1].as_ref().unwrap().try_clone().unwrap();
-        device.region_write(0, 0x7ffffc, b"LAST").unwrap();
-        let mut data = [0; 4];
-        framebuffer.read_exact_at(&mut data, 0x0ffffc).unwrap();
-        assert_eq!(&data, b"LAST");
+    fn pramin_stops_before_adjacent_bar0_registers() {
+        for model in [
+            Model::H100_SXM,
+            Model::RTX_5090,
+            Model::Gb100,
+            Model::Gb110,
+            Model::Gr100,
+        ] {
+            let mut device = Device::new(Profile::Nvidia(model), model.identity()).unwrap();
+            let framebuffer = device.bars[1].as_ref().unwrap().try_clone().unwrap();
+            device.region_write(0, 0x7ffffc, b"LAST").unwrap();
+            let mut data = [0; 4];
+            framebuffer.read_exact_at(&mut data, 0x0ffffc).unwrap();
+            assert_eq!(&data, b"LAST");
 
-        framebuffer.write_all_at(b"VRAM", 0x100000).unwrap();
-        device.region_read(0, 0x800000, &mut data).unwrap();
-        assert_ne!(&data, b"VRAM");
-        device.region_write(0, 0x800000, b"BAR0").unwrap();
-        framebuffer.read_exact_at(&mut data, 0x100000).unwrap();
-        assert_eq!(&data, b"VRAM");
+            framebuffer.write_all_at(b"VRAM", 0x100000).unwrap();
+            device.region_read(0, 0x800000, &mut data).unwrap();
+            assert_ne!(&data, b"VRAM");
+            device.region_write(0, 0x800000, b"BAR0").unwrap();
+            framebuffer.read_exact_at(&mut data, 0x100000).unwrap();
+            assert_eq!(&data, b"VRAM");
+        }
     }
 
     #[test]
-    fn gb100_fsp_fuse_status_is_independent_of_the_pramin_selector() {
-        let mut device =
-            Device::new(Profile::Nvidia(Model::Gb100), Model::Gb100.identity()).unwrap();
-        let outside_framebuffer = (NVIDIA_FRAMEBUFFER_SIZE / PRAMIN_BASE_GRANULARITY) as u32;
-        device
-            .region_write(
-                0,
-                BAR0_WINDOW_BASE_REGISTER,
-                &outside_framebuffer.to_le_bytes(),
-            )
-            .unwrap();
+    fn blackwell_bar0_registers_are_independent_of_the_pramin_selector() {
+        for model in [Model::Gb100, Model::Gb110] {
+            let mut device = Device::new(Profile::Nvidia(model), model.identity()).unwrap();
+            // The stock driver selects the final MiB of the framebuffer.
+            let window = ((model.framebuffer_bytes() - 0x100000) / PRAMIN_BASE_GRANULARITY) as u32;
+            device
+                .region_write(0, BAR0_WINDOW_BASE_REGISTER, &window.to_le_bytes())
+                .unwrap();
 
-        for fuse_register in [0x82074c, 0x8f033c] {
-            let mut data = [0xff; 4];
-            device.region_read(0, fuse_register, &mut data).unwrap();
-            assert_eq!(data, [0; 4]);
+            // NV_POOBHUB_RCV_INDIRECT_CMS2_MEM_RD_ADDR and _DATA (issue #412).
+            device
+                .region_write(0, 0x8aa374, &0x50u32.to_le_bytes())
+                .unwrap();
+            device.region_read(0, 0x8aa378, &mut [0; 4]).unwrap();
+            for fuse_register in [0x82074c, 0x8f033c] {
+                let mut data = [0xff; 4];
+                device.region_read(0, fuse_register, &mut data).unwrap();
+                assert_eq!(data, [0; 4]);
+            }
         }
     }
 }
