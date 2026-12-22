@@ -2367,6 +2367,7 @@ impl Instruction {
                     || (opcode == 0x728c
                         && matches!(mode & !0x078e_0000, 0x0871_2470 | 0x0871_3470))
                     || (opcode == 0x728c && mode & !0x000e_0000 == 0x0c71_5470)
+                    || (opcode == 0x728c && mode & !0x000e_0000 == 0x0bf1_4270)
                     || (opcode == 0x728c
                         && matches!(
                             mode & !0x000e_0000,
