@@ -226,6 +226,8 @@ fn blackwell_tensor_division_selection_and_conversions() {
         let truncate = Instruction::decode(0x0000_0005_0205_7220, 0x000f_e200_0040_c000).unwrap();
         let to_unsigned =
             Instruction::decode(0x0000_0005_0005_7305, 0x000e_6400_0020_f000).unwrap();
+        // Released uninitialized_async_buffer: F2I.TRUNC.NTZ R2, R4.
+        let to_signed = Instruction::decode(0x0000_0004_0002_7305, 0x0040_ac00_0020_f100).unwrap();
         let mut lane = Lane::default();
 
         for (predicate, expected) in [(false, 0x7f80_0001), (true, 0x3e80_0000)] {
@@ -261,6 +263,16 @@ fn blackwell_tensor_division_selection_and_conversions() {
             lane.execute_for_test(&to_unsigned, memory, &mut writes)
                 .unwrap();
             assert_eq!(lane.registers[5], expected, "F2I {input:08x}");
+        }
+        for (input, expected) in [
+            (3.75f32.to_bits(), 3),
+            ((-3.75f32).to_bits(), (-3i32) as u32),
+            (f32::NAN.to_bits(), i32::MIN as u32),
+        ] {
+            lane.registers[4] = input;
+            lane.execute_for_test(&to_signed, memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.registers[2], expected, "F2I.TRUNC.NTZ {input:08x}");
         }
     });
 }
@@ -662,6 +674,25 @@ fn released_pstl_packed_half_comparison_reads_lane_right_operand() {
             lane.execute_for_test(&compare, memory, &mut StagedWrites::default())
                 .unwrap();
             assert_eq!(lane.predicates[0], expected, "mode {mode:08x}");
+        }
+        // Released PSTL sort: HSETP2.BF16_V2.GEU.AND P0, PT,
+        // R5.H0_H0, R8.H0_H0, PT.
+        let geu = Instruction::decode(0x2000_0008_0500_7234, 0x004f_da00_03f0_e802).unwrap();
+        for (left, right, expected) in [
+            (0x3f80, 0x3f80, true),
+            (0x3f80, 0x4000, false),
+            (0x4000, 0x3f80, true),
+            (0x7fc1, 0x3f80, true),
+        ] {
+            let mut lane = Lane::default();
+            lane.registers[5] = left;
+            lane.registers[8] = right;
+            lane.execute_for_test(&geu, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(
+                lane.predicates[0], expected,
+                "BF16 GEU {left:04x} {right:04x}"
+            );
         }
     });
 }

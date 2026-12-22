@@ -245,6 +245,7 @@ pub(super) enum Instruction {
         addend_uniform: bool,
         carry_out: Option<usize>,
         carry_in: Option<u8>,
+        signed: bool,
     },
     UniformNegate {
         dst: u8,
@@ -680,7 +681,7 @@ pub(super) enum Instruction {
         bfloat: bool,
         greater_or_equal_unordered: bool,
     },
-    PackedHalfNotEqual {
+    PackedHalfCompare {
         left: u8,
         right: u8,
         bfloat: bool,
@@ -689,6 +690,7 @@ pub(super) enum Instruction {
         left_broadcast: bool,
         left_high: bool,
         right_uniform: bool,
+        greater_or_equal_unordered: bool,
     },
     PackedHalfAddUniform {
         dst: u8,
@@ -731,6 +733,7 @@ pub(super) enum Instruction {
     UnsignedToFloat(u8, u8, Round),
     UniformUnsignedToFloatUpward(u8, u8),
     FloatToUnsigned(u8, u8),
+    FloatToSigned(u8, u8),
     SignedDoubleToWideTruncate(u8, u8),
     Reciprocal(u8, u8, bool),
     ReciprocalDoubleHigh(u8, ScalarOperand),
@@ -1753,6 +1756,7 @@ impl Instruction {
             0x7c25
                 if operand < 64
                     && (mode & !0x000e_00ff == 0x0f80_0000
+                        || mode == 0x0f8e_02ff
                         || mode & !0x0380_00ff == 0x080e_0400) =>
             {
                 Self::MultiplyWideMixed {
@@ -1764,6 +1768,7 @@ impl Instruction {
                     addend_uniform: false,
                     carry_out: (((mode >> 17) & 7) < 7).then_some(((mode >> 17) & 7) as usize),
                     carry_in: (mode & 0x400 != 0).then_some(((mode >> 23) & 7) as u8),
+                    signed: mode == 0x0f8e_02ff,
                 }
             }
             0x7e25 if operand < 64 && mode & !0xff == 0x0f8e_0000 => Self::MultiplyWideMixed {
@@ -1775,6 +1780,7 @@ impl Instruction {
                 addend_uniform: true,
                 carry_out: None,
                 carry_in: None,
+                signed: false,
             },
             0x7290
                 if dst < 64
@@ -2533,19 +2539,21 @@ impl Instruction {
                     carry_out: ((mode >> 17) & 7) as usize,
                 }
             }
-            0x7811 if matches!(mode & !0xf800, 0x078e_00ff | 0x078f_00ff) => Self::AddressInteger {
-                dst,
-                low: src,
-                high: ZERO_REGISTER,
-                base: ScalarOperand::Immediate(operand),
-                negate_base: false,
-                uniform_base: false,
-                shift: (mode >> 11) & 31,
-                output_high: mode & 0x10000 != 0,
-                signed: false,
-                carry_in: 15,
-                carry_out: TRUE_PREDICATE,
-            },
+            0x7811 if matches!(mode & !0xf800, 0x078e_00ff | 0x078f_00ff | 0x078f_02ff) => {
+                Self::AddressInteger {
+                    dst,
+                    low: src,
+                    high: ZERO_REGISTER,
+                    base: ScalarOperand::Immediate(operand),
+                    negate_base: false,
+                    uniform_base: false,
+                    shift: (mode >> 11) & 31,
+                    output_high: mode & 0x10000 != 0,
+                    signed: mode & 0x200 != 0,
+                    carry_in: 15,
+                    carry_out: TRUE_PREDICATE,
+                }
+            }
             0x7224 if mode & !0xff == 0x078e_0a00 && src == ZERO_REGISTER && operand == 255 => {
                 Self::Negate(dst, mode as u8)
             }
@@ -3016,10 +3024,15 @@ impl Instruction {
                         || (opcode == 0x7234
                             && matches!(
                                 mode & !0x000e_0000,
-                                0x03f0_d800 | 0x03f0_d802 | 0x03f0_dc00 | 0x03f0_dc02
+                                0x03f0_d800
+                                    | 0x03f0_d802
+                                    | 0x03f0_dc00
+                                    | 0x03f0_dc02
+                                    | 0x03f0_e800
+                                    | 0x03f0_e802
                             ))) =>
             {
-                Self::PackedHalfNotEqual {
+                Self::PackedHalfCompare {
                     left: src,
                     right: operand as u8,
                     bfloat: mode & 2 != 0,
@@ -3028,6 +3041,7 @@ impl Instruction {
                     left_broadcast: mode & 0x800 != 0,
                     left_high: mode & 0x400 != 0,
                     right_uniform: opcode == 0x7e34,
+                    greater_or_equal_unordered: mode & 0x3000 == 0x2000,
                 }
             }
             0x742a
@@ -3358,6 +3372,9 @@ impl Instruction {
             }
             0x7305 if matches!(mode, 0x0020_f000 | 0x0021_f000) && src == 0 && operand < 256 => {
                 Self::FloatToUnsigned(dst, operand as u8)
+            }
+            0x7305 if mode == 0x0020_f100 && src == 0 && operand < 256 => {
+                Self::FloatToSigned(dst, operand as u8)
             }
             0x7311
                 if mode == 0x0030_d900

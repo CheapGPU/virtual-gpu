@@ -59,6 +59,18 @@ fn cccl_pstl_wide_multiply_adds_uniform_register_pair() {
         pair(&grid.ctas[0].lanes[0].registers, 8).unwrap(),
         0x1_0000_0011
     );
+
+    // Released transform_reduce_binary: IMAD.WIDE R2, R4, UR4, RZ.
+    let signed = [(0x0000_0004_0402_7c25, 0x002f_ce00_0f8e_02ff), EXIT];
+    let grid = execute(&signed, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.registers[4] = (-3i32) as u32;
+        lane.uniform[4] = 5;
+    });
+    assert_eq!(
+        pair(&grid.ctas[0].lanes[0].registers, 2).unwrap(),
+        (-15i64) as u64
+    );
 }
 
 #[test]

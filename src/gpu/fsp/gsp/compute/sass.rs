@@ -2052,13 +2052,19 @@ impl Lane {
                 addend_uniform,
                 carry_out,
                 carry_in,
+                signed,
             } => {
                 let right = if right_uniform {
                     uniform[usize::from(right)]
                 } else {
                     registers[usize::from(right)]
                 };
-                let value = u64::from(registers[usize::from(left)]) * u64::from(right);
+                let value = if signed {
+                    (i64::from(registers[usize::from(left)] as i32) * i64::from(right as i32))
+                        as u64
+                } else {
+                    u64::from(registers[usize::from(left)]) * u64::from(right)
+                };
                 let addend = if addend_uniform {
                     pair(uniform, addend)?
                 } else {
@@ -3149,7 +3155,7 @@ impl Lane {
                     left > right
                 };
             }
-            Instruction::PackedHalfNotEqual {
+            Instruction::PackedHalfCompare {
                 left,
                 right,
                 bfloat,
@@ -3158,6 +3164,7 @@ impl Lane {
                 left_broadcast,
                 left_high,
                 right_uniform,
+                greater_or_equal_unordered,
             } => {
                 let decode = |bits: u32| {
                     if bfloat {
@@ -3176,14 +3183,21 @@ impl Lane {
                 };
                 let right = decode(right & 0xffff);
                 let first_left = if left_high { left >> 16 } else { left };
-                predicates[target] = decode(first_left & 0xffff) != right;
+                let compare = |value: f32| {
+                    if greater_or_equal_unordered {
+                        value.is_nan() || right.is_nan() || value >= right
+                    } else {
+                        value != right
+                    }
+                };
+                predicates[target] = compare(decode(first_left & 0xffff));
                 if second_target != 7 {
                     let second_left = if left_broadcast {
                         first_left
                     } else {
                         left >> 16
                     };
-                    predicates[second_target] = decode(second_left & 0xffff) != right;
+                    predicates[second_target] = compare(decode(second_left & 0xffff));
                 }
             }
             Instruction::PackedHalfAddUniform {
@@ -3362,6 +3376,15 @@ impl Lane {
             }
             Instruction::FloatToUnsigned(dst, src) => {
                 registers[usize::from(dst)] = f32::from_bits(registers[usize::from(src)]) as u32;
+            }
+            Instruction::FloatToSigned(dst, src) => {
+                let input = f32::from_bits(registers[usize::from(src)]);
+                // PTX cvt.rzi.s32.f32 maps NaN to MININT.
+                registers[usize::from(dst)] = if input.is_nan() {
+                    i32::MIN as u32
+                } else {
+                    (input as i32) as u32
+                };
             }
             Instruction::SignedDoubleToWideTruncate(dst, src) => {
                 let input = f64::from_bits(pair(registers, src)?);
