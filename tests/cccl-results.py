@@ -42,6 +42,12 @@ for test in ElementTree.parse(ctest).getroot().iter("testcase"):
         elif outcome == "run":
             outcome = "passed"
         print(f"CCCL_CTEST_CASE\t{name}\t{outcome}")
+        if outcome in ("failed", "error", "timeout", "no-cases", "no-device") and output:
+            # Keep the first error and final summary without replaying a large
+            # CTest failure body over the VM's serial console (#499).
+            excerpt = (output[:4096] + "\n...[truncated]...\n" + output[-4096:]
+                       if len(output) > 8192 else output)
+            print(f"CCCL_CTEST_DIAGNOSTIC\t{name}\t{json.dumps(excerpt)}")
 missing = expected - actual
 if not expected or missing:
     sys.exit(f"Missing expected CCCL CTest results: {dict(missing)}")
