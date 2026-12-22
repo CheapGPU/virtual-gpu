@@ -48,10 +48,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify shared VM tools and action versions
-        uses: CheapGPU/github-actions/actions/check-tool-versions@c8f0885364fdba6ebb6b5a79ed609b36c59f7502
+        uses: CheapGPU/github-actions/actions/check-tool-versions@35cc3b6f633d04083e32c9c79b80785c2101a7b2
       - name: Determine GPU acceptance scope
         id: scope
-        uses: CheapGPU/github-actions/actions/ci-scope@c8f0885364fdba6ebb6b5a79ed609b36c59f7502
+        uses: CheapGPU/github-actions/actions/ci-scope@35cc3b6f633d04083e32c9c79b80785c2101a7b2
       - name: Install Rust quality tools
         run: rustup component add rustfmt clippy
       - name: Check Rust formatting
@@ -69,7 +69,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust coverage tools
-        uses: CheapGPU/github-actions/actions/setup-rust-coverage@c8f0885364fdba6ebb6b5a79ed609b36c59f7502
+        uses: CheapGPU/github-actions/actions/setup-rust-coverage@35cc3b6f633d04083e32c9c79b80785c2101a7b2
       - name: Run Rust tests and generate coverage
         run: scripts/coverage.sh ci
       - name: Add coverage summary
@@ -211,7 +211,7 @@ jobs:
           - *stock_gr100
         exclude:
           - *skip_gr100_580
-    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@c8f0885364fdba6ebb6b5a79ed609b36c59f7502
+    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@35cc3b6f633d04083e32c9c79b80785c2101a7b2
     with:
       runner: ubuntu-26.04
       checkpoint: first-pci

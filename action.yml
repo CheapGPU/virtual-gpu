@@ -39,9 +39,9 @@ runs:
         "$GITHUB_ACTION_PATH/scripts/build.sh"
     - name: Set up VM console redaction
       id: console-redaction
-      uses: CheapGPU/github-actions/actions/setup-diagnostic-redaction@c8f0885364fdba6ebb6b5a79ed609b36c59f7502
+      uses: CheapGPU/github-actions/actions/setup-diagnostic-redaction@35cc3b6f633d04083e32c9c79b80785c2101a7b2
     - name: Set up VM timing and console capture
-      uses: CheapGPU/github-actions/actions/capture-vm-console@c8f0885364fdba6ebb6b5a79ed609b36c59f7502
+      uses: CheapGPU/github-actions/actions/capture-vm-console@35cc3b6f633d04083e32c9c79b80785c2101a7b2
       with:
         redactor: ${{ steps.console-redaction.outputs.script }}
     - name: Run QEMU acceptance test

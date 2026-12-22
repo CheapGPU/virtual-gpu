@@ -1,5 +1,5 @@
 {
-  "revision": "c8f0885364fdba6ebb6b5a79ed609b36c59f7502",
+  "revision": "35cc3b6f633d04083e32c9c79b80785c2101a7b2",
   "sha256": {
     "vm-cpu-profiles/vm_cpu_profiles.py": "70a7042695194100db2544a0cc41b09a28109ec9ead9f5f5a7dc14e347a71988",
     "capture-vm-console/qemu_shutdown.py": "34291256d292338754d6de7ef1511383bf1cab22273808ef06bef9dac5b9c98e",
