@@ -3333,6 +3333,11 @@ impl Lane {
                 let result = Double::from_i128_r(value, Round::NearestTiesToEven).value;
                 set_pair(registers, dst, result.to_bits() as u64)?;
             }
+            Instruction::FloatToDouble(dst, src) => {
+                let input = Single::from_bits(u128::from(registers[usize::from(src)]));
+                let result: Double = input.convert(&mut false).value;
+                set_pair(registers, dst, result.to_bits() as u64)?;
+            }
             Instruction::SignedWideToDouble(dst, src) => {
                 let value = i128::from(pair(registers, src)? as i64);
                 let result = Double::from_i128_r(value, Round::NearestTiesToEven).value;

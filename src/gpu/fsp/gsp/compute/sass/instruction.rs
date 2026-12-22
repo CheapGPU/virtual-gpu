@@ -725,6 +725,7 @@ pub(super) enum Instruction {
         src: u8,
         uniform: bool,
     },
+    FloatToDouble(u8, u8),
     SignedWideToDouble(u8, u8),
     UnsignedWideToDouble(u8, u8),
     UnsignedWideToDoubleUniform(u8, u8),
@@ -3334,6 +3335,16 @@ impl Instruction {
                     src: operand as u8,
                     uniform: false,
                 }
+            }
+            // CCCL SM120 mdspan copy uses F2F.F64.F32 to widen a lane float.
+            0x7310
+                if mode == 0x0020_1800
+                    && src == 0
+                    && operand < 256
+                    && dst < 255
+                    && dst.is_multiple_of(2) =>
+            {
+                Self::FloatToDouble(dst, operand as u8)
             }
             0x7d12
                 if mode == 0x0830_1800
