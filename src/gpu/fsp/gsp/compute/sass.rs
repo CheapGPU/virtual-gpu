@@ -5237,6 +5237,15 @@ mod tests {
         assert!(!byte_grid.step(&memory, &mut 1).unwrap());
         assert_eq!(byte_grid.ctas[0].lanes[0].registers[21], 2);
 
+        // CCCL buffer conversion uses a byte load with the strong GPU cache policy.
+        let mut strong_byte_grid = pending_load(&[0x3004], 1);
+        let strong_byte_lane = &mut strong_byte_grid.ctas[0].lanes[0];
+        set_pair(&mut strong_byte_lane.registers, 4, 0x3004).unwrap();
+        strong_byte_grid.dispatch.as_mut().unwrap().1 =
+            Instruction::decode(0x0000_0004_0405_7981, 0x002e_a200_0c1e_f100).unwrap();
+        assert!(!strong_byte_grid.step(&memory, &mut 1).unwrap());
+        assert_eq!(strong_byte_grid.ctas[0].lanes[0].registers[5], 2);
+
         // Nvmath's int16 copy also uses the U16 constant-cache policy.
         for (low, high, register) in [
             (0x0000_000a_0404_7981, 0x000e_a200_0c1e_1500, 4),
