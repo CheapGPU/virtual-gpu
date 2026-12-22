@@ -598,6 +598,25 @@ fn cccl_mdspan_256_bit_global_transfer_round_trips_eight_words() {
         );
     }
 
+    // The same 256-bit load can name separate four-register destinations.
+    // The gap between R12..R15 and R20..R23 must retain its prior values.
+    let code = [
+        (0xf800_0004_0208_797f, 0x0041_e200_0f12_1824),
+        (0xfe00_0024_2a0c_797e, 0x000f_2800_0812_1914),
+        EXIT,
+    ];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.registers[2] = 0x4000;
+        lane.registers[42] = 0x4000;
+        lane.registers[4..12].copy_from_slice(&expected);
+        lane.registers[16..20].fill(0xaabb_ccdd);
+    });
+    let registers = &grid.ctas[0].lanes[0].registers;
+    assert_eq!(registers[12..16], expected[..4]);
+    assert_eq!(registers[16..20], [0xaabb_ccdd; 4]);
+    assert_eq!(registers[20..24], expected[4..]);
+
     // The same official mdspan executable emits ENL2 stores at signed
     // displacements, including -0x2020. Read back from the effective address.
     let code = [

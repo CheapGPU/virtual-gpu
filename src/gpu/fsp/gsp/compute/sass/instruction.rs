@@ -183,6 +183,7 @@ pub(super) enum Instruction {
     },
     LoadGlobal {
         dst: u8,
+        second_destination: Option<u8>,
         address: u8,
         descriptor: u8,
         offset: i32,
@@ -1441,10 +1442,13 @@ impl Instruction {
                     && dst.is_multiple_of(4)
                     && src.is_multiple_of(2)
                     && (mode & !0xff) == 0x0812_1900
-                    && (mode as u8) == dst + 4 =>
+                    && (mode as u8) < 252
+                    && (mode as u8).is_multiple_of(4)
+                    && (mode as u8) != dst =>
             {
                 Self::LoadGlobal {
                     dst,
+                    second_destination: Some(mode as u8),
                     address: src,
                     descriptor: operand as u8,
                     // The released mdspan copy uses 0, +0x20, +0x40 and
@@ -1497,6 +1501,7 @@ impl Instruction {
                 };
                 Self::LoadGlobal {
                     dst,
+                    second_destination: None,
                     address: src,
                     descriptor: operand as u8,
                     offset: (operand as i32) >> 8,

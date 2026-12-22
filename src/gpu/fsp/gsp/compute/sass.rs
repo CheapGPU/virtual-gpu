@@ -891,6 +891,7 @@ impl Grid {
     fn local_load(&self, dispatch: Dispatch, decoded: Decoded, count: usize) -> Option<LocalLoad> {
         let Instruction::LoadGlobal {
             dst,
+            second_destination,
             address,
             descriptor,
             offset,
@@ -901,7 +902,8 @@ impl Grid {
         else {
             return None;
         };
-        if count < 2 || !valid_load_destination(dst, width) {
+        // Split ENL2 destinations use the scalar lane path below.
+        if count < 2 || second_destination.is_some() || !valid_load_destination(dst, width) {
             return None;
         }
 
@@ -3711,6 +3713,7 @@ impl Lane {
             }
             Instruction::LoadGlobal {
                 dst,
+                second_destination,
                 address,
                 descriptor,
                 offset,
@@ -3720,7 +3723,15 @@ impl Lane {
             } => {
                 let address =
                     global_address(registers, uniform, address, descriptor, offset, width)?;
-                if !valid_load_destination(dst, width) {
+                if let Some(second) = second_destination {
+                    if width != 32
+                        || !valid_load_destination(dst, 16)
+                        || !valid_load_destination(second, 16)
+                        || usize::from(dst).abs_diff(usize::from(second)) < 4
+                    {
+                        return Err(invalid("Invalid split global load destinations"));
+                    }
+                } else if !valid_load_destination(dst, width) {
                     return Err(invalid("Invalid global load destination registers"));
                 }
                 let start = usize::from(dst);
@@ -3768,9 +3779,8 @@ impl Lane {
                     {
                         inputs.memory.read(address, &mut bytes[..width])?;
                     }
-                    for (index, destination) in
-                        registers[start..start + words].iter_mut().enumerate()
-                    {
+                    let mut loaded = [0; MAX_GLOBAL_LOAD_BYTES / 4];
+                    for (index, destination) in loaded[..words].iter_mut().enumerate() {
                         let input: [u8; 4] = bytes[index * 4..index * 4 + 4].try_into().unwrap();
                         *destination = match staged[index] {
                             Some((word, 0xf)) => word,
@@ -3787,6 +3797,13 @@ impl Lane {
                             }
                             None => u32::from_le_bytes(input),
                         };
+                    }
+                    if let Some(second) = second_destination {
+                        registers[start..start + 4].copy_from_slice(&loaded[..4]);
+                        let second = usize::from(second);
+                        registers[second..second + 4].copy_from_slice(&loaded[4..8]);
+                    } else {
+                        registers[start..start + words].copy_from_slice(&loaded[..words]);
                     }
                 }
             }
@@ -4720,6 +4737,7 @@ mod tests {
         let load = Decoded {
             instruction: Instruction::LoadGlobal {
                 dst: 4,
+                second_destination: None,
                 address: 6,
                 descriptor: 0,
                 offset: 0,
@@ -4983,6 +5001,7 @@ mod tests {
             constant.instruction,
             Instruction::LoadGlobal {
                 dst: 28,
+                second_destination: None,
                 address: 4,
                 descriptor: 38,
                 offset: 16,
