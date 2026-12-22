@@ -43,6 +43,12 @@ class CcclResultsTests(unittest.TestCase):
             self.assertIn("CCCL_LIT_CASE\tlibcu++ :: control.pass.cpp\tPASS", lines)
             self.assertGreaterEqual(len(diagnostics), 1)
             self.assertIn("first failure token", diagnostics[0])
+            self.assertLess(lines.index(diagnostics[0]), lines.index(cases[-1]))
+            self.assertLess(lines.index(cases[-1]), lines.index(diagnostics[1]))
+            self.assertLess(
+                lines.index("CCCL_LIT_CASE\tlibcu++ :: control.pass.cpp\tPASS"),
+                lines.index(diagnostics[1]),
+            )
             self.assertLessEqual(sum(len((line + "\n").encode()) for line in diagnostics), 32 * 1024)
             self.assertIn(
                 f"CCCL_CTEST_DIAGNOSTICS_OMITTED\t{len(names) - len(diagnostics)}", lines

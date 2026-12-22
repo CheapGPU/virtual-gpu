@@ -19,6 +19,7 @@ actual = Counter()
 unexercised = []
 diagnostic_bytes = 0
 omitted_diagnostics = 0
+deferred_diagnostics = []
 for test in ElementTree.parse(ctest).getroot().iter("testcase"):
     name = test.attrib["name"]
     actual[name] += 1
@@ -54,15 +55,17 @@ for test in ElementTree.parse(ctest).getroot().iter("testcase"):
             diagnostic = f"CCCL_CTEST_DIAGNOSTIC\t{name}\t{json.dumps(excerpt)}"
             size = len((diagnostic + "\n").encode("utf-8"))
             # Hundreds of failures otherwise fill the serial stream before
-            # the case roster and suite result reach the host (#518). Always
-            # retain the first failure, then bound the total diagnostic bytes.
-            if diagnostic_bytes == 0 or diagnostic_bytes + size <= MAX_CTEST_DIAGNOSTIC_BYTES:
+            # the case roster and suite result reach the host (#518). Emit
+            # the first failure now; defer later diagnostics until after the
+            # CTest and lit markers, and bound their aggregate bytes.
+            if diagnostic_bytes == 0:
                 print(diagnostic)
+                diagnostic_bytes += size
+            elif diagnostic_bytes + size <= MAX_CTEST_DIAGNOSTIC_BYTES:
+                deferred_diagnostics.append(diagnostic)
                 diagnostic_bytes += size
             else:
                 omitted_diagnostics += 1
-if omitted_diagnostics:
-    print(f"CCCL_CTEST_DIAGNOSTICS_OMITTED\t{omitted_diagnostics}")
 missing = expected - actual
 if not expected or missing:
     sys.exit(f"Missing expected CCCL CTest results: {dict(missing)}")
@@ -82,5 +85,9 @@ for test in results:
     elif outcome in ("UNSUPPORTED", "UNRESOLVED"):
         unexercised.append(test["name"])
     print(f"CCCL_LIT_CASE\t{test['name']}\t{outcome}")
+for diagnostic in deferred_diagnostics:
+    print(diagnostic)
+if omitted_diagnostics:
+    print(f"CCCL_CTEST_DIAGNOSTICS_OMITTED\t{omitted_diagnostics}")
 if unexercised:
     sys.exit(f"Unexercised CCCL cases: {len(unexercised)}")
