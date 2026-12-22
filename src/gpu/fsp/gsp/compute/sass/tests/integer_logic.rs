@@ -2,6 +2,79 @@
 
 use super::super::{pair, set_pair};
 use super::control_flow::{execute, EXIT};
+use super::*;
+
+#[test]
+fn released_cub_ef_stores_write_mapped_global_bytes() {
+    // The released warp-store CTests use ST.E.EF and ST.E.EF.U8.
+    let model = Model::RTX_5090;
+    let framebuffer = File::from(memfd_create("cub-ef-store", MemfdFlags::CLOEXEC).unwrap());
+    framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+    let bar = Bar2::new(framebuffer, model);
+    bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+        .unwrap();
+    let dma = DmaMappings::default();
+    let memory = Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+    let mut lane = Lane::default();
+    let mut writes = StagedWrites::default();
+    let mut budget = 16;
+
+    lane.registers[4] = 0x4000;
+    lane.registers[7] = 0x1234_5678;
+    let word = Instruction::decode(0x0000_0007_0400_7985, 0x001f_e200_0c00_1904).unwrap();
+    lane.execute_for_test(&word, &memory, &mut writes).unwrap();
+    assert!(writes.publish(&memory, &mut budget).unwrap());
+    let mut bytes = [0; 4];
+    memory.read(0x4000, &mut bytes).unwrap();
+    assert_eq!(bytes, 0x1234_5678u32.to_le_bytes());
+
+    lane.registers[4] = 0x4004;
+    lane.registers[3] = 0xab;
+    let byte = Instruction::decode(0x0000_0003_0400_8985, 0x0011_e200_0c00_1104).unwrap();
+    lane.execute_for_test(&byte, &memory, &mut writes).unwrap();
+    budget = 16;
+    assert!(writes.publish(&memory, &mut budget).unwrap());
+    let mut stored = [0; 1];
+    memory.read(0x4004, &mut stored).unwrap();
+    assert_eq!(stored, [0xab]);
+
+    lane.registers[2] = 0x4008;
+    lane.registers[3] = 0;
+    lane.registers[5] = 0xcdef;
+    let half = Instruction::decode(0x0000_0005_0200_7985, 0x001f_e800_0c00_1504).unwrap();
+    lane.execute_for_test(&half, &memory, &mut writes).unwrap();
+    budget = 16;
+    assert!(writes.publish(&memory, &mut budget).unwrap());
+    let mut stored = [0; 2];
+    memory.read(0x4008, &mut stored).unwrap();
+    assert_eq!(stored, 0xcdefu16.to_le_bytes());
+
+    lane.registers[16] = 0x4010;
+    lane.registers[17] = 0;
+    lane.registers[2] = 0x89ab_cdef;
+    lane.registers[3] = 0x0123_4567;
+    let wide = Instruction::decode(0x0000_0002_1000_7985, 0x001f_e800_0c00_1b04).unwrap();
+    lane.execute_for_test(&wide, &memory, &mut writes).unwrap();
+    budget = 16;
+    assert!(writes.publish(&memory, &mut budget).unwrap());
+    let mut stored = [0; 8];
+    memory.read(0x4010, &mut stored).unwrap();
+    assert_eq!(stored, 0x0123_4567_89ab_cdefu64.to_le_bytes());
+
+    // The same released executable uses a byte-wide SYS store. Treating it
+    // as a word store rejects valid byte addresses as unaligned.
+    lane.registers[2] = 0x4019;
+    lane.registers[3] = 0;
+    lane.registers[9] = 0x5a;
+    let system_byte = Instruction::decode(0x0000_0009_0200_7985, 0x001f_e200_0c11_5104).unwrap();
+    lane.execute_for_test(&system_byte, &memory, &mut writes)
+        .unwrap();
+    budget = 16;
+    assert!(writes.publish(&memory, &mut budget).unwrap());
+    let mut stored = [0; 1];
+    memory.read(0x4019, &mut stored).unwrap();
+    assert_eq!(stored, [0x5a]);
+}
 
 #[test]
 fn released_cub_discarded_uniform_minmax_preserves_inputs() {

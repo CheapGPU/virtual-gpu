@@ -1505,14 +1505,16 @@ impl Instruction {
             0x7986 | 0x7985 if dst == 0 && (mode as u8) < 64 => {
                 let encoding = mode & !0xff;
                 let (width, system) = match encoding {
-                    0x0c10_1100 => (1, false),
-                    0x0c10_1500 => (2, false),
+                    // The released CUB warp stores use EF eviction priority.
+                    // Cache policy does not change the checked memory write.
+                    0x0c00_1100 | 0x0c10_1100 | 0x0c10_b100 | 0x0c10_f100 => (1, false),
+                    0x0c00_1500 | 0x0c10_1500 | 0x0c10_b500 | 0x0c10_f500 => (2, false),
+                    0x0c00_1900 | 0x0c10_1900 | 0x0c10_b900 | 0x0c10_f900 => (4, false),
+                    0x0c00_1b00 | 0x0c10_1b00 | 0x0c10_bb00 | 0x0c10_fb00 => (8, false),
+                    0x0c11_5100 => (1, true),
                     0x0c11_5500 => (2, true),
-                    0x0c10_1900 | 0x0c10_b900 => (4, false),
-                    0x0c10_1b00 => (8, false),
-                    0x0c10_fb00 => (8, true),
                     0x0c10_1d00 | 0x0c10_bd00 | 0x0c10_fd00 => (16, false),
-                    0x0c11_5100 | 0x0c11_5900 => (4, true),
+                    0x0c11_5900 => (4, true),
                     0x0c11_5b00 => (8, true),
                     0x0c11_5d00 => (16, true),
                     _ => return Err(invalid("Unsupported global store encoding")),
@@ -3816,7 +3818,7 @@ mod tests {
                 address: 2,
                 descriptor: 36,
                 width: 8,
-                system: true,
+                system: false,
                 generic: false,
                 ..
             }
