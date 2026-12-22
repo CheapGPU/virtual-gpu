@@ -7,8 +7,8 @@
     "virtual_gpu_revision": "26df44228c3bfd2dfddfe9813af3335b8182d1b8",
     "upstream_matrix": "ci/matrix.yaml (CUB, Thrust, libcu++ GPU rows)"
   },
-  "status": "inventory; execution outcomes remain in issue #323 evidence",
-  "mapping": "Each CTest GPU runtime name applies to scenario rows for its configured SM and C++ dialect. Each lit runtime name additionally requires absence from unsupported_by_cpp_standard for that dialect. Expected-failure names still execute. Architecture-specific build and runtime failures are outcomes, not silent exclusions.",
+  "status": "inventory with pinned physical no-case applicability annotations; execution outcomes remain in issue #323 evidence",
+  "mapping": "Each CTest GPU runtime name applies to scenario rows for its configured SM and C++ dialect. Each lit runtime name additionally requires absence from unsupported_by_cpp_standard for that dialect. Expected-failure names still execute. Architecture-specific build and runtime failures are outcomes, not silent exclusions. The named sm120-cpp17 CTest selections in unexercised_by_configuration remain registered candidates but have no executable test body in the pinned physical baseline; exclude them from the applicable execution count while reporting them separately.",
   "scenario_rows_per_cpp_standard": [
     {
       "model": "gb202",
@@ -2893,7 +2893,39 @@
         "name": "thrust.test.cmake.check_source_files",
         "reason": "outside configured CUDA GPU test projects"
       }
-    ]
+    ],
+    "unexercised_by_configuration": {
+      "sm120-cpp17": {
+        "case_names": [
+          "cub.test.device.histogram.lid_1.large",
+          "cub.test.device.histogram.lid_2.large",
+          "cub.test.device.merge_no_unroll.lid_0",
+          "cub.test.device.merge_no_unroll.lid_1",
+          "cub.test.device.merge_no_unroll.lid_2",
+          "cub.test.device.scan_by_key_large_offsets.lid_0",
+          "cub.test.device.scan_by_key_large_offsets.lid_1",
+          "cub.test.device.scan_by_key_large_offsets.lid_2",
+          "cub.test.device.scan_large_offsets.lid_0",
+          "cub.test.device.scan_large_offsets.lid_1",
+          "cub.test.device.scan_large_offsets.lid_2",
+          "cub.test.device.segmented_radix_sort_keys.lid_0.key_bits_16.large",
+          "cub.test.device.segmented_radix_sort_keys.lid_0.key_bits_32.large",
+          "cub.test.device.segmented_radix_sort_keys.lid_0.key_bits_64.large",
+          "cub.test.device.segmented_radix_sort_keys.lid_1.key_bits_16.large",
+          "cub.test.device.segmented_radix_sort_keys.lid_1.key_bits_32.large",
+          "cub.test.device.segmented_radix_sort_keys.lid_1.key_bits_64.large",
+          "cub.test.device.segmented_radix_sort_keys.lid_2.key_bits_16.large",
+          "cub.test.device.segmented_radix_sort_keys.lid_2.key_bits_32.large",
+          "cub.test.device.segmented_radix_sort_keys.lid_2.key_bits_64.large",
+          "cub.test.device.segmented_sort_keys.lid_0.types_1.large",
+          "cub.test.device.segmented_sort_keys.lid_1.types_1.large",
+          "cub.test.device.segmented_sort_pairs.lid_0.types_1.large",
+          "cub.test.device.segmented_sort_pairs.lid_1.types_1.large"
+        ],
+        "reason": "The pinned physical GB202 CTest reports Passed, but Catch2 reports No test cases matched; --allow-running-no-tests masks the empty selection. No test body executed.",
+        "evidence": "https://github.com/CheapGPU/virtual-gpu/issues/469"
+      }
+    }
   },
   "lit": {
     "registered_total": 3891,

@@ -282,10 +282,15 @@ Pass `20` as the second argument to `scripts/configure-cccl-tests.sh` for
 the upstream C++20 GPU configuration. This creates a separate build directory
 such as `sm120-cpp20`; use `20` with the lit filter helper in that build. List
 the requested CTest GPU cases in `ctest-tests.txt`, one name per line from the
-versioned inventory and the selected build's CTest registration. The upstream
+versioned inventory and the selected build's CTest registration. Generate the
+applicable roster with `python3 scripts/cccl-ctest-roster.py sm120-cpp17`;
+`--unexercised` prints the known empty selections separately. The upstream
 NoopExecutor only compiles lit executables; its status for a runtime-expected-
 failure case is not a GPU result. Confirm the selected executables exist before
-packaging and report build failures separately.
+packaging and report build failures separately. For the pinned SM120/C++17 build,
+the inventory records 24 CUB CTest selections that match no Catch2 test case
+on physical GB202. Report these selections separately and omit them from the
+applicable execution roster; do not count their CTest exit status as a pass.
 
 Package the build with the same lit filter used to compile it and run it under
 the stock guest driver. The `.` filter includes compile-only, negative-compile,
@@ -314,7 +319,7 @@ by default. For upstream tests that use multiple devices, add
 Set `VM_CONSOLE_DIR` to an existing directory to keep the nested VM's full
 console with the native failure diagnostics. The host prints its per-case
 results in the main log.
-CTest and lit report their own outcomes. Treat absent or skipped CTest results,
+CTest and lit report their own outcomes. Treat absent, skipped, or empty CTest results,
 unsupported lit cases, and execution failures as incomplete qualification. The upstream
 CCCL run is available on demand. See [#323](https://github.com/CheapGPU/virtual-gpu/issues/323)
 for the expanded qualification.
