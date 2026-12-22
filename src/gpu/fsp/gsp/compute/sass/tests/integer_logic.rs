@@ -753,6 +753,7 @@ fn cccl_cub_predicated_r2ur_broadcast_reaches_the_whole_warp() {
     // global-store descriptor. Its flat descriptor is zero in this replay.
     let code = [
         (0x0000_0000_2e4a_72ca, 0x000f_e400_000e_0000),
+        (0x0000_0000_2f4b_72ca, 0x000f_e200_000e_0000),
         (0x0000_001f_0400_7986, 0x000f_e200_0c10_194a),
         (0x0000_0004_0206_7980, 0x0c10_1900),
         EXIT,
@@ -763,9 +764,11 @@ fn cccl_cub_predicated_r2ur_broadcast_reaches_the_whole_warp() {
         lane.registers[4] = 0x4000;
         lane.registers[31] = 0x1234_5678;
         lane.uniform[74] = 0xdead_beef;
+        lane.uniform[75] = 0xdead_beef;
     });
     let lane = &grid.ctas[0].lanes[0];
     assert_eq!(lane.uniform[74], 0);
+    assert_eq!(lane.uniform[75], 0);
     assert_eq!(lane.registers[6], 0x1234_5678);
 }
 
