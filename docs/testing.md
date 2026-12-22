@@ -82,9 +82,11 @@ without pushing.
 ### Check QEMU acceptance coverage
 
 CI requires the following QEMU acceptance line coverage on both R580 and R620.
-The GB202 report uses the direct-driver profiles for pull requests and merge
-groups. Releases and manual VFIO runs also include nested VFIO profiles from
-the same instrumented executable.
+The GB202 report combines direct-driver and CUDA compatibility profiles from
+the same instrumented executable. Manual runs without a release tag run the
+compatibility suite only for GB202 on both driver branches. Releases and manual
+VFIO runs also include nested VFIO profiles. Selecting `vfio_passthrough` adds
+the configurable PCI profiles to the R620 report.
 
 | Model | Measured source | Minimum |
 | --- | --- | ---: |

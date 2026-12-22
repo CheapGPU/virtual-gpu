@@ -266,7 +266,7 @@ jobs:
 
   qemu-acceptance-coverage:
     name: QEMU acceptance coverage (${{ matrix.target.model }}, R${{ matrix.driver_branch }})
-    needs: [rust-quality, acceptance, vfio-acceptance, build-virtual-gpu, cuda-compatibility]
+    needs: [rust-quality, acceptance, vfio-acceptance, build-virtual-gpu, cuda-compatibility-gb202]
     if: >-
       ${{ !cancelled() && needs.rust-quality.outputs.docs-only == 'false' &&
         needs.build-virtual-gpu.result == 'success' }}
@@ -275,7 +275,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        driver_branch: ['620', '580']
+        driver_branch: *stock_drivers
         target: [*stock_gb202, *stock_ls10, *stock_cx7_bridge]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -545,7 +545,7 @@ jobs:
   build-ptx-tests:
     name: Build shared ptx_tests
     needs: rust-quality
-    if: (github.event_name != 'workflow_dispatch' || inputs.release_tag != '') && needs.rust-quality.outputs.docs-only != 'true'
+    if: needs.rust-quality.outputs.docs-only != 'true'
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -572,12 +572,13 @@ jobs:
   build-cuda-components:
     name: Build CUDA compatibility components (${{ matrix.target }})
     needs: rust-quality
-    if: (github.event_name != 'workflow_dispatch' || inputs.release_tag != '') && needs.rust-quality.outputs.docs-only != 'true'
+    if: needs.rust-quality.outputs.docs-only != 'true'
     runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
       matrix:
-        target: [standard, gr100]
+        # Non-release dispatches need only the standard suite for GB202 coverage.
+        target: &compatibility_suites ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.release_tag == '' && '["standard"]' || '["standard","gr100"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -609,7 +610,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [standard, gr100]
+        target: *compatibility_suites
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -635,23 +636,23 @@ jobs:
           overwrite: true
 
   cuda-compatibility:
-    name: CUDA compatibility (${{ matrix.target.model }}${{ matrix.driver_branch == '580' && ', R580' || '' }}${{ matrix.target.shard && format(', shard {0}', matrix.target.shard) || '' }})
-    needs: [build-cuda-compatibility, build-virtual-gpu]
+    if: github.event_name != 'workflow_dispatch' || inputs.release_tag != ''
+    name: &compatibility_name CUDA compatibility (${{ matrix.target.model }}${{ matrix.driver_branch == '580' && ', R580' || '' }}${{ matrix.target.shard && format(', shard {0}', matrix.target.shard) || '' }})
+    needs: &compatibility_builds [build-cuda-compatibility, build-virtual-gpu]
     runs-on: ubuntu-26.04
     # Add the sequential probe bound to the 60-minute job budget. The
     # runner allows 17 minutes per GPU for 28 cases and fabric PCI verification.
-    timeout-minutes: ${{ matrix.target.timeout_minutes || (matrix.target.mig && 94 || 77) }}
+    timeout-minutes: ${{ matrix.target.timeout_minutes || 94 }}
     strategy:
       fail-fast: false
       matrix:
-        driver_branch: ['620', '580']
+        driver_branch: *stock_drivers
         target:
           - { model: gh100, mig: true }
           - { model: h100-pcie, mig: true }
           - { model: h200-sxm, mig: true }
           - { model: gb100, mig: true }
           - { model: gb102, mig: true }
-          - { model: gb202, mig: false }
           - { model: rtx-pro-6000-server, mig: true }
           - { model: rtx-pro-6000-workstation, mig: true }
           - { model: gr100, mig: true }
@@ -686,7 +687,7 @@ jobs:
           - { driver_branch: '580', target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 2 } }
           - { driver_branch: '580', target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 3 } }
           - { driver_branch: '580', target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 4 } }
-    steps:
+    steps: &compatibility_steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -741,6 +742,20 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  # Every GB202 coverage report needs these profiles, including manual VFIO runs.
+  cuda-compatibility-gb202:
+    name: *compatibility_name
+    needs: *compatibility_builds
+    runs-on: ubuntu-26.04
+    # GB202 needs one 17-minute probe budget on top of the 60-minute base.
+    timeout-minutes: 77
+    strategy:
+      fail-fast: false
+      matrix:
+        driver_branch: *stock_drivers
+        target: [{ model: gb202, mig: false, shard: '' }]
+    steps: *compatibility_steps
+
   cuda-compatibility-required:
     name: CUDA compatibility required
     needs:
@@ -755,6 +770,7 @@ jobs:
       - build-cuda-components
       - build-cuda-compatibility
       - cuda-compatibility
+      - cuda-compatibility-gb202
     # Report a real result even when a dependency fails or the matrix is skipped.
     if: always() && (github.event_name != 'workflow_dispatch' || inputs.release_tag != '')
     runs-on: ubuntu-26.04
@@ -774,25 +790,26 @@ jobs:
           CUDA_COMPONENTS_RESULT: ${{ needs.build-cuda-components.result }}
           COMPAT_BUILD_RESULT: ${{ needs.build-cuda-compatibility.result }}
           COMPAT_RESULT: ${{ needs.cuda-compatibility.result }}
+          GB202_RESULT: ${{ needs.cuda-compatibility-gb202.result }}
         run: |
           if [[ -n "$RELEASE_TAG" && "$VFIO_RESULT" != success ]]; then
             echo "Release requires successful nested VFIO acceptance (got $VFIO_RESULT)." >&2
             exit 1
           fi
-          case "$SCOPE_RESULT/$DOCS_ONLY/$STOCK_RESULT/$QEMU_COVERAGE_RESULT/$GPU_BUILD_RESULT/$UPSTREAM_BUILD_RESULT/$UPSTREAM_RESULT/$PTX_BUILD_RESULT/$CUDA_COMPONENTS_RESULT/$COMPAT_BUILD_RESULT/$COMPAT_RESULT" in
-            success/true/success/skipped/skipped/skipped/skipped/skipped/skipped/skipped/skipped)
+          case "$SCOPE_RESULT/$DOCS_ONLY/$STOCK_RESULT/$QEMU_COVERAGE_RESULT/$GPU_BUILD_RESULT/$UPSTREAM_BUILD_RESULT/$UPSTREAM_RESULT/$PTX_BUILD_RESULT/$CUDA_COMPONENTS_RESULT/$COMPAT_BUILD_RESULT/$COMPAT_RESULT/$GB202_RESULT" in
+            success/true/success/skipped/skipped/skipped/skipped/skipped/skipped/skipped/skipped/skipped)
               if [[ -n "$RELEASE_TAG" ]]; then
                 printf 'A release requires full acceptance.\n' >&2
                 exit 1
               fi
               printf 'CUDA compatibility is out of scope for a documentation-only change.\n'
               ;;
-            success/false/success/success/success/success/success/success/success/success/success)
+            success/false/success/success/success/success/success/success/success/success/success/success)
               printf 'The configured GPU jobs succeeded. Verifying the required scenario results next.\n'
               ;;
             *)
-              printf 'GPU acceptance verification failed (scope=%s, docs-only=%s, stock=%s, QEMU coverage=%s, GPU build=%s, upstream build=%s, upstream=%s, PTX build=%s, CUDA components=%s, compatibility bundle=%s, compatibility=%s).\n' \
-                "$SCOPE_RESULT" "$DOCS_ONLY" "$STOCK_RESULT" "$QEMU_COVERAGE_RESULT" "$GPU_BUILD_RESULT" "$UPSTREAM_BUILD_RESULT" "$UPSTREAM_RESULT" "$PTX_BUILD_RESULT" "$CUDA_COMPONENTS_RESULT" "$COMPAT_BUILD_RESULT" "$COMPAT_RESULT" >&2
+              printf 'GPU acceptance verification failed (scope=%s, docs-only=%s, stock=%s, QEMU coverage=%s, GPU build=%s, upstream build=%s, upstream=%s, PTX build=%s, CUDA components=%s, compatibility bundle=%s, compatibility=%s, GB202 compatibility=%s).\n' \
+                "$SCOPE_RESULT" "$DOCS_ONLY" "$STOCK_RESULT" "$QEMU_COVERAGE_RESULT" "$GPU_BUILD_RESULT" "$UPSTREAM_BUILD_RESULT" "$UPSTREAM_RESULT" "$PTX_BUILD_RESULT" "$CUDA_COMPONENTS_RESULT" "$COMPAT_BUILD_RESULT" "$COMPAT_RESULT" "$GB202_RESULT" >&2
               exit 1
               ;;
           esac
