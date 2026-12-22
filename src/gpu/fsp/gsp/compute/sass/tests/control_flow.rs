@@ -37,6 +37,31 @@ pub(super) fn execute(code: &[(u64, u64)], threads: u32, setup: impl FnOnce(&mut
 }
 
 #[test]
+fn cccl_launch_bra_conv_branches_only_for_converged_lanes() {
+    let mut code = vec![(0x7918, 0); 16];
+    code[0] = (0x0000_0000_0034_7947, 0); // @P0 BRA to instruction 14.
+    code[1] = (0x0000_0003_0430_7947, 0x000f_ea00_0b80_0000); // BRA.CONV UR4, +12.
+    code[2] = (0x0000_0007_0008_7802, 0xf00); // MOV R8, 7.
+    code[3] = EXIT;
+    code[14] = (0x0000_002a_0008_7802, 0xf00); // MOV R8, 42.
+    code[15] = EXIT;
+
+    let converged = execute(&code, 1, |grid| {
+        grid.ctas[0].lanes[0].uniform[4] = u32::MAX;
+    });
+    assert_eq!(converged.ctas[0].lanes[0].registers[8], 42);
+
+    let divergent = execute(&code, 2, |grid| {
+        for lane in &mut grid.ctas[0].lanes {
+            lane.uniform[4] = u32::MAX;
+        }
+        grid.ctas[0].lanes[0].predicates[0] = true;
+    });
+    assert_eq!(divergent.ctas[0].lanes[0].registers[8], 42);
+    assert_eq!(divergent.ctas[0].lanes[1].registers[8], 7);
+}
+
+#[test]
 fn cccl_pstl_prefetch_hint_allows_following_instructions() {
     // Released replace_copy_if: CCTL.E.PF2 [R6].
     let code = [

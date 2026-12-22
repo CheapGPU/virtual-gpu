@@ -314,13 +314,17 @@ impl Grid {
                         }
                         _ => {}
                     }
-                    if let Instruction::BranchIfDivergent { mask, offset } = decoded.instruction {
-                        decoded.instruction =
-                            if self.ctas[self.rank].is_divergent(dispatch, mask)? {
-                                Instruction::Branch(offset, TRUE_PREDICATE as u8)
-                            } else {
-                                Instruction::Nop
-                            };
+                    if let Instruction::BranchIfDivergent { mask, offset }
+                    | Instruction::BranchIfConverged { mask, offset } = decoded.instruction
+                    {
+                        let divergent = self.ctas[self.rank].is_divergent(dispatch, mask)?;
+                        decoded.instruction = if divergent
+                            == matches!(decoded.instruction, Instruction::BranchIfDivergent { .. })
+                        {
+                            Instruction::Branch(offset, TRUE_PREDICATE as u8)
+                        } else {
+                            Instruction::Nop
+                        };
                     }
                     if let Instruction::MoveToUniform(dst, src) = decoded.instruction {
                         let enabled = self.ctas[self.rank].predicated_lanes(
@@ -3770,6 +3774,7 @@ impl Lane {
             | Instruction::BeginCollective { .. }
             | Instruction::EndCollective
             | Instruction::BranchIfDivergent { .. }
+            | Instruction::BranchIfConverged { .. }
             | Instruction::MoveToUniform(..)
             | Instruction::ReduceWarpAnd(..)
             | Instruction::ReduceWarpMin(..)
