@@ -36,8 +36,8 @@ from cuda_peer_cases import PEER_COPY_LENGTHS, gpu_pci_address, peer_pairs
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 UBUNTU_ARCHIVE = "https://azure.archive.ubuntu.com/ubuntu"
 VM_TOOLS_URL = "https://raw.githubusercontent.com/CheapGPU/github-actions"
-VM_CPU_PROFILES_REF = "52665b61510172965c1273e76ba4554c03514771"
-VM_CPU_PROFILES_SHA256 = "f43b5c66e0bc1b3c640871b76438abfe815b482ac1403a4039e8c8678083a11f"
+VM_CPU_PROFILES_REF = "9612cf2e800efe0605167a67649039cbe4fd0201"
+VM_CPU_PROFILES_SHA256 = "70a7042695194100db2544a0cc41b09a28109ec9ead9f5f5a7dc14e347a71988"
 VM_CONSOLE_REF = "2818b7536638791dd389f45cb94ed344cfd9bdc4"
 QEMU_SHUTDOWN_SHA256 = "34291256d292338754d6de7ef1511383bf1cab22273808ef06bef9dac5b9c98e"
 BOOT_FAILURE_DETECTOR_SHA256 = "44678a6b9643accae74c677bcaa0863e9afdd91bf9209a2564d3b5cc1662fe3a"
@@ -174,7 +174,10 @@ def qemu_timeout_seconds(*, driver, nested_cuda, extended_nccl, compatibility_su
     return minutes * 60
 
 
-def guest_qemu(machine, memory, cpu, cpus, system_disk=None):
+def guest_qemu(machine, memory, cpu, cpus, system_disk=None, *, nested_sku=None):
+    identity = "type=1,serial=ds=nocloud"
+    if nested_sku is not None:
+        identity += f",sku={nested_sku}"
     return [
         "qemu-system-x86_64",
         "-machine", machine,
@@ -183,7 +186,7 @@ def guest_qemu(machine, memory, cpu, cpus, system_disk=None):
         "-nodefaults", "-display", "none", "-serial", "stdio",
         *(system_disk or ["-drive", "if=virtio,format=qcow2,file=guest.qcow2"]),
         "-drive", "if=virtio,format=raw,readonly=on,file=seed.iso",
-        "-smbios", "type=1,serial=ds=nocloud",
+        "-smbios", identity,
         # Exclude routed IPv6 traffic while investigating guest queue stalls (#40).
         "-nic", "user,model=virtio,ipv6=off", "-boot", "c",
     ]
@@ -388,7 +391,10 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
     timeout_seconds += cccl_minutes * 60 * cccl_devices
     profiles = load_vm_cpu_profiles(work)
     profile_name = "direct" if driver else "nested"
-    profile = profiles["select_profile"](profile_name, vcpus=4 if fabric else None)
+    # Only fabric guests opt into the shared policy for trapped GPU writes.
+    profile = profiles["select_profile"](
+        profile_name, vcpus=4 if fabric else None, virtual_gpu=fabric is not None,
+    )
     profiles["report_cpu"]("runner", profile_name, profile.vcpus)
     shutdown = load_vm_tool(work, VM_CONSOLE_REF, "capture-vm-console/qemu_shutdown.py", QEMU_SHUTDOWN_SHA256)
     phases = runpy.run_path(str(shutdown))["VmPhases"]
@@ -465,11 +471,8 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
     if not driver:
         # Interrupt remapping for nested VFIO requires the split irqchip.
         machine += ",kernel-irqchip=split"
-    cpu_model = profile.qemu_cpu
-    if fabric:
-        # Use wide stores for the fabric guest's writes to trapped GPU BARs.
-        cpu_model += ",fsrm=off,fsrs=off"
-    qemu = guest_qemu(machine, memory, cpu_model, str(profile.vcpus), system_disk)
+    qemu = guest_qemu(machine, memory, profile.qemu_cpu, str(profile.vcpus), system_disk,
+                      nested_sku=profiles["NESTED_VM_SKU"] if not driver else None)
     if nested_cuda:
         # AMD-IOMMU runs can fail during GB202 firmware DMA setup (#60).
         qemu += ["-device", "intel-iommu,intremap=on,caching-mode=on"]

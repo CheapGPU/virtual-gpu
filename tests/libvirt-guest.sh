@@ -34,6 +34,8 @@ if [ ! -c /dev/kvm ]; then
     exit 1
 fi
 
+# Install before apt starts libvirtd so its first hook scan covers every PCI domain.
+python3 "$profile" install-nested-memory-hook
 export DEBIAN_FRONTEND=noninteractive
 apt-get -qq update
 apt-get -qq install -y --no-install-recommends busybox-static cpio \
@@ -103,7 +105,7 @@ for pci in /sys/bus/pci/devices/*; do
             echo "VFIO_TEST_CARD_GUEST_IRQ irq=\$irq"
         fi
         if [ "$model" = gb202 ] && check_bar 0 16777216 "\$memory" &&
-            check_bar 1 268435456 "\$prefetchable_64bit" &&
+            check_bar 1 4294967296 "\$prefetchable_64bit" &&
             check_bar 3 33554432 "\$prefetchable_64bit"; then
             echo "VFIO_TEST_CARD_GUEST_GB202_BARS"
         fi
