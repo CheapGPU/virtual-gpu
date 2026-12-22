@@ -1138,6 +1138,24 @@ impl StagedWrites {
         }
     }
 
+    fn read_words(
+        &self,
+        address: u64,
+        count: usize,
+    ) -> [Option<(u32, u8)>; MAX_GLOBAL_LOAD_BYTES / size_of::<u32>()] {
+        let read = |writes: &StagedWriteBuffer| {
+            std::array::from_fn(|index| {
+                (index < count)
+                    .then(|| writes.read(address + (index * size_of::<u32>()) as u64))
+                    .flatten()
+            })
+        };
+        match self {
+            Self::Local(writes) => read(writes),
+            Self::Shared(writes) => read(&writes.read().unwrap()),
+        }
+    }
+
     fn overlaps(&self, page: u64, words: std::ops::RangeInclusive<usize>) -> bool {
         match self {
             Self::Local(writes) => writes.overlaps(page, words),
@@ -3794,12 +3812,10 @@ impl Lane {
                 } else {
                     let words = width / 4;
                     let mut bytes = [0; MAX_GLOBAL_LOAD_BYTES];
-                    let staged =
-                        std::array::from_fn::<_, { MAX_GLOBAL_LOAD_BYTES / 4 }, _>(|index| {
-                            (index < words)
-                                .then(|| writes.read(address + (index * 4) as u64))
-                                .flatten()
-                        });
+                    // A naturally aligned multiword load must see one staged
+                    // store version across all its words, including another
+                    // CTA's status and payload written together.
+                    let staged = writes.read_words(address, words);
                     if staged[..words]
                         .iter()
                         .any(|word| !matches!(word, Some((_, 0xf))))
@@ -4067,6 +4083,7 @@ mod tests {
     mod thread_local_memory;
 
     use std::fs::File;
+    use std::sync::Barrier;
 
     use rustix::fs::{fcntl_add_seals, memfd_create, MemfdFlags, SealFlags};
 
@@ -4120,6 +4137,56 @@ mod tests {
                 [1; 3]
             )
             .is_ok());
+        }
+    }
+
+    #[test]
+    fn concurrent_wide_load_observes_one_staged_store_version() {
+        let model = Model::H100_SXM;
+        let framebuffer = File::from(memfd_create("gpu-wide-status", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let address = 0x10_000;
+        for width in [8, 16] {
+            let words = width / size_of::<u32>();
+            let mut writes = StagedWrites::default();
+            writes.stage(address, &[0; 4][..words]).unwrap();
+            let mut writer = writes.share();
+            let mut reader = writes.share();
+            let start = Barrier::new(2);
+            let load = Decoded {
+                instruction: Instruction::LoadGlobal {
+                    dst: 4,
+                    address: 2,
+                    descriptor: 0,
+                    offset: 0,
+                    width,
+                    generic: false,
+                    signed: false,
+                },
+                predicate: TRUE_PREDICATE,
+                inverted: false,
+                uniform_predicate: false,
+            };
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    for version in 0..100_000u32 {
+                        writer.stage(address, &[version & 1; 4][..words]).unwrap();
+                    }
+                });
+                let mut lane = Lane::default();
+                set_pair(&mut lane.registers, 2, address).unwrap();
+                start.wait();
+                for _ in 0..100_000 {
+                    lane.execute_for_test(&load, &memory, &mut reader).unwrap();
+                    assert!(lane.registers[4..4 + words]
+                        .iter()
+                        .all(|&word| word == lane.registers[4]));
+                }
+            });
         }
     }
 
