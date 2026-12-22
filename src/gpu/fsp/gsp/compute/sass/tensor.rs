@@ -95,6 +95,7 @@ pub(super) enum TensorInstruction {
     Arrive {
         dst: u8,
         address: u8,
+        offset: i32,
         bytes: Option<u8>,
         uniform_address: bool,
         completed_bulk: bool,
@@ -237,6 +238,7 @@ impl Cta {
             TensorInstruction::Arrive {
                 dst,
                 address,
+                offset,
                 bytes,
                 uniform_address,
                 completed_bulk,
@@ -247,7 +249,7 @@ impl Cta {
                     lane.registers[usize::from(address)]
                 };
                 let bytes = bytes.map_or(0, |register| lane.registers[usize::from(register)]);
-                let offset = local_shared_range(address, 0, 0, 8, rank)?.start;
+                let offset = local_shared_range(address, 0, offset, 8, rank)?.start;
                 ensure_transaction_barrier(&mut self.tensor_barriers, &self.shared, offset)?;
                 let barrier = self
                     .tensor_barriers
@@ -425,6 +427,41 @@ mod tests {
     }
 
     #[test]
+    fn released_merge_by_key_arrives_at_the_offset_barrier() {
+        // @P0 SYNCS.ARRIVE.TRANS64 RZ, [R9+URZ+0x1e40], R42.
+        let decoded = Instruction::decode(0x001e_402a_09ff_09a7, 0x0003_e200_0800_00ff).unwrap();
+        let Instruction::Tensor(instruction) = decoded.instruction else {
+            panic!("SYNCS.ARRIVE.TRANS64 did not decode as a tensor instruction");
+        };
+        let model = Model::RTX_5090;
+        let framebuffer =
+            File::from(memfd_create("gpu-offset-arrival", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let mut cta = Cta::new(1, 0x2000, 0);
+        let initial = (1u64 << 20) - 1;
+        let state = (initial << 43) | (initial << 1);
+        cta.shared[0x1e50..0x1e58].copy_from_slice(&state.to_le_bytes());
+        cta.lanes[0].registers[9] = 0x10;
+        cta.lanes[0].registers[42] = 160;
+        cta.lanes[0].completed_bulk_copy_bytes = 160;
+        cta.execute_tensor(
+            instruction,
+            0,
+            true,
+            0,
+            &memory,
+            &mut StagedWrites::default(),
+        )
+        .unwrap();
+        assert_eq!(cta.tensor_barriers[&0x1e50].phase, 1);
+        assert_eq!(cta.tensor_barriers[&0x1e50].pending_bytes, 0);
+        assert!(!cta.tensor_barriers.contains_key(&0x10));
+    }
+
+    #[test]
     fn synchronous_bulk_copy_retires_expected_barrier_bytes() {
         let model = Model::H100_SXM;
         let framebuffer =
@@ -446,6 +483,7 @@ mod tests {
             TensorInstruction::Arrive {
                 dst: ZERO_REGISTER,
                 address: 0,
+                offset: 0,
                 bytes: Some(2),
                 uniform_address: false,
                 completed_bulk: false,
@@ -579,6 +617,7 @@ mod tests {
             let arrive = TensorInstruction::Arrive {
                 dst: 2,
                 address: 27,
+                offset: 0,
                 bytes: Some(2),
                 uniform_address: false,
                 completed_bulk: false,

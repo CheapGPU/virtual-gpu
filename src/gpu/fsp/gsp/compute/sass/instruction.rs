@@ -2668,21 +2668,21 @@ impl Instruction {
                     state: operand as u8,
                 })
             }
-            0x79a7 if mode == 0x0800_00ff && operand < 256 => {
-                Self::Tensor(TensorInstruction::Arrive {
-                    dst,
-                    address: src,
-                    bytes: Some(operand as u8),
-                    uniform_address: false,
-                    completed_bulk: false,
-                })
-            }
+            0x79a7 if mode == 0x0800_00ff => Self::Tensor(TensorInstruction::Arrive {
+                dst,
+                address: src,
+                offset: (operand as i32) >> 8,
+                bytes: Some(operand as u8),
+                uniform_address: false,
+                completed_bulk: false,
+            }),
             0x79a7
                 if mode == 0x0810_00ff && dst == ZERO_REGISTER && src < 64 && operand == 0xff =>
             {
                 Self::Tensor(TensorInstruction::Arrive {
                     dst,
                     address: src,
+                    offset: 0,
                     bytes: None,
                     uniform_address: false,
                     completed_bulk: false,
@@ -2697,6 +2697,7 @@ impl Instruction {
                 Self::Tensor(TensorInstruction::Arrive {
                     dst,
                     address: (mode & 0x3f) as u8,
+                    offset: 0,
                     bytes: Some(operand as u8),
                     uniform_address: true,
                     completed_bulk: true,
@@ -2706,6 +2707,7 @@ impl Instruction {
                 Self::Tensor(TensorInstruction::Arrive {
                     dst,
                     address: mode as u8 & 63,
+                    offset: 0,
                     bytes: None,
                     uniform_address: true,
                     completed_bulk: false,
@@ -3829,6 +3831,7 @@ mod tests {
             Instruction::Tensor(TensorInstruction::Arrive {
                 dst: ZERO_REGISTER,
                 address: 3,
+                offset: 0,
                 bytes: None,
                 uniform_address: false,
                 completed_bulk: false,
