@@ -36,6 +36,25 @@ fn cccl_cub_stores_eight_bytes_with_uniform_zero_base() {
 }
 
 #[test]
+fn cccl_merge_by_key_sign_extends_narrow_shared_loads() {
+    let code = [
+        (0x0000_0000_0404_7984, 0x000f_e800_0000_0200), // LDS.S8 R4, [R4].
+        (0x0000_0000_0506_7984, 0x000f_e800_0000_0600), // LDS.S16 R6, [R5].
+        control_flow::EXIT,
+    ];
+    let grid = control_flow::execute(&code, 1, |grid| {
+        grid.ctas[0].shared.resize(32, 0);
+        grid.ctas[0].shared[0] = 0x80;
+        grid.ctas[0].shared[2..4].copy_from_slice(&0x8001u16.to_le_bytes());
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.registers[4] = 0;
+        lane.registers[5] = 2;
+    });
+    assert_eq!(grid.ctas[0].lanes[0].registers[4], 0xffff_ff80);
+    assert_eq!(grid.ctas[0].lanes[0].registers[6], 0xffff_8001);
+}
+
+#[test]
 fn generic_memory_instructions_alias_cta_shared_memory() {
     let code = [
         (0x0000_0000_02ff_73aa, 0x0500),      // QSPC.E.S P0, RZ, [R2]

@@ -3549,6 +3549,7 @@ impl Lane {
                 uniform: base,
                 offset,
                 width,
+                signed,
             } => {
                 let range = local_shared_range(
                     registers[usize::from(address)],
@@ -3563,7 +3564,7 @@ impl Lane {
                 if !valid_load_destination(dst, width) {
                     return Err(invalid("Invalid shared load destination registers"));
                 }
-                load_register_bytes(&mut registers[usize::from(dst)..], bytes, false);
+                load_register_bytes(&mut registers[usize::from(dst)..], bytes, signed);
             }
             Instruction::StoreShared {
                 src,
