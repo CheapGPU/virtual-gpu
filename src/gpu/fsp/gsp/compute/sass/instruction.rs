@@ -2247,12 +2247,17 @@ impl Instruction {
                 }
             }
             0x7291
-                if dst < 64 && src < 64 && operand < 64 && mode & !0x0380_f8ff == 0x080f_0400 =>
+                if dst < 64
+                    && src < 64
+                    && operand < 64
+                    && ((mode as u8) < 64 || mode as u8 == 0xff)
+                    && mode & !0x0380_f8ff == 0x080f_0400 =>
             {
                 Self::UniformAddressAddHigh {
                     dst,
                     low: src,
-                    high: mode as u8,
+                    // The encoded 0xff operand reads URZ, not register 255.
+                    high: (mode as u8) & UNIFORM_ZERO_REGISTER as u8,
                     base: operand as u8,
                     shift: (mode >> 11) & 31,
                     carry: ((mode >> 23) & 7) as usize,
