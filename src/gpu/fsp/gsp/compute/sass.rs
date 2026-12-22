@@ -2345,7 +2345,11 @@ impl Lane {
                 inputs.memory.read(pair(uniform, source)?, bytes)?;
                 // UBLKCP.S.G has completed by the time its issuing lane
                 // reaches the following transaction-barrier arrival.
-                self.completed_bulk_copy_bytes = size;
+                // A zero-byte copy has no completion to publish; preserve a
+                // prior nonzero copy until its barrier arrival consumes it.
+                if size != 0 {
+                    self.completed_bulk_copy_bytes = size;
+                }
             }
             Instruction::BulkCopySharedToGlobal {
                 global,
