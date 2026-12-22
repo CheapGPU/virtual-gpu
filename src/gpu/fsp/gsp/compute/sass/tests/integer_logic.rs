@@ -765,6 +765,39 @@ fn cccl_mdspan_bulk_copy_arrival_completes_the_uniform_barrier() {
 }
 
 #[test]
+fn thrust_merge_by_key_bulk_copies_accumulate_before_barrier_arrival() {
+    // The released kernel issues two 16-byte UBLKCPs and a zero-byte copy
+    // before a SYNCS.ARRIVE that expects 32 completed bytes.
+    let code = [
+        (0x0000_0004_06ff_75b2, 0x0044_e200_0800_0100),
+        (0x0000_000a_0800_73ba, 0x0085_ea00_0800_020c),
+        (0x0000_000a_0800_73ba, 0x0085_ea00_0800_020d),
+        (0x0000_000a_0800_73ba, 0x0085_ea00_0800_020e),
+        (0x0000_0011_00ff_79a7, 0x0005_e600_0800_00ff),
+        (0x0000_0003_0000_75a7, 0x000e_e400_0802_11ff),
+        EXIT,
+    ];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        let initial = (1u64 << 20) - 1;
+        let state = (initial << 43) | (initial << 1);
+        lane.uniform[4] = state as u32;
+        lane.uniform[5] = (state >> 32) as u32;
+        lane.uniform[6] = 16;
+        lane.uniform[8] = 0x3000;
+        lane.uniform[10] = 0;
+        lane.uniform[12] = 1;
+        lane.uniform[13] = 1;
+        lane.uniform[14] = 0;
+        lane.registers[0] = 16;
+        lane.registers[3] = 0;
+        lane.registers[17] = 32;
+    });
+    assert!(grid.ctas[0].lanes[0].predicates[1]);
+    assert!(grid.ctas[0].tensor_barriers.contains_key(&16));
+}
+
+#[test]
 fn cccl_cub_shared_store_initializes_tensor_barrier_before_wait() {
     // The released CUB kernel stores this encoded 32-arrival state with STS.64,
     // then waits on the same shared-memory address with SYNCS.PHASECHK.
