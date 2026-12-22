@@ -543,6 +543,39 @@ fn thrust_merge_by_key_wide_uniform_compare_ors_inverted_predicate() {
 }
 
 #[test]
+fn thrust_merge_by_key_adds_with_negated_uniform_and_lane_sources() {
+    // IADD3 R45, PT, PT, R40, -UR46, -R45 from the released R580 CTest.
+    let code = [(0x8000_002e_282d_7c10, 0x000f_e200_0fff_e82d), EXIT];
+    for (left, uniform, third) in [(100u32, 30u32, 20u32), (0, 1, 2)] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.registers[40] = left;
+            lane.uniform[46] = uniform;
+            lane.registers[45] = third;
+        });
+        assert_eq!(
+            grid.ctas[0].lanes[0].registers[45],
+            left.wrapping_sub(uniform).wrapping_sub(third)
+        );
+    }
+}
+
+#[test]
+fn thrust_merge_by_key_uniform_add_reads_urz_under_inverted_guard() {
+    // @!UP0 UIADD3 UR5, UPT, UPT, UR4, URZ, URZ from the released R620 CTest.
+    let code = [(0x0000_00ff_0405_8290, 0x000f_c800_0fff_e0ff), EXIT];
+    for (predicate, expected) in [(false, 42u32), (true, 7)] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[4] = 42;
+            lane.uniform[5] = 7;
+            lane.uniform_predicates[0] = predicate;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].uniform[5], expected);
+    }
+}
+
+#[test]
 fn cccl_mdspan_address_high_adds_the_immediate_after_shifting() {
     // LEA.HI R4, R5, 0x1, RZ, 0x19 from the released SM120 case.
     let code = [(0x0000_0001_0504_7811, 0x040f_e200_078f_c8ff), EXIT];
