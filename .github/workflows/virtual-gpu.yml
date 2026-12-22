@@ -1,0 +1,102 @@
+name: Virtual GPU nested acceptance
+on:
+  workflow_call:
+    inputs:
+      model:
+        type: string
+        default: gb202
+      profile:
+        description: vfio-passthrough or driver-and-vfio
+        type: string
+        default: vfio-passthrough
+      driver-branch:
+        type: string
+        default: '620'
+      mig:
+        description: Also check MIG on the direct driver job
+        type: boolean
+        default: false
+      vendor-id:
+        type: string
+        default: ''
+      device-id:
+        type: string
+        default: ''
+      class-code:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    outputs:
+      revision: ${{ steps.build.outputs.revision }}
+      executable-sha256: ${{ steps.build.outputs.sha256 }}
+      executable-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      nested: ${{ steps.build.outputs.nested }}
+      direct: ${{ steps.build.outputs.direct }}
+    steps:
+      # Use this reusable workflow's commit even when called from another repo.
+      - name: Require the immutable workflow revision
+        env:
+          REVISION: ${{ job.workflow_sha }}
+        run: '[[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: CheapGPU/virtual-gpu
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - name: Validate the selected case and build the executable once
+        id: build
+        shell: bash
+        env:
+          CONFIG: ${{ toJSON(inputs) }}
+        run: |
+          export VIRTUAL_GPU_ACTION_INPUTS
+          VIRTUAL_GPU_ACTION_INPUTS=$(jq -ce '.mig |= tostring | select(.profile == "vfio-passthrough" or .profile == "driver-and-vfio")' <<< "$CONFIG")
+          python3 scripts/action-test.py --validate-only
+          scripts/build.sh
+          {
+            echo "revision=$(git rev-parse HEAD)"
+            echo "artifact=$(cat /proc/sys/kernel/random/uuid)"
+            sha256sum build/virtual-gpu | awk '{print "sha256=" $1}'
+            jq -cr '{target: ., driver_branch: .["driver-branch"]} |
+              "nested=" + (. + {profile:"vfio-passthrough"} | tojson),
+              "direct=" + (. + {profile:"driver"} | tojson)' <<< "$CONFIG"
+          } >> "$GITHUB_OUTPUT"
+      - id: upload
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: virtual-gpu-${{ steps.build.outputs.artifact }}
+          path: build/virtual-gpu
+          if-no-files-found: error
+  direct:
+    if: inputs.profile == 'driver-and-vfio'
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: CheapGPU/virtual-gpu
+          ref: ${{ needs.build.outputs.revision }}
+          persist-credentials: false
+      - uses: ./.github/actions/run-vm-acceptance
+        with:
+          scenario: ${{ needs.build.outputs.direct }}
+          build: ${{ toJSON(needs.build.outputs) }}
+  nested:
+    needs: build
+    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@fd0a29b6899392833b4ba7093e2b07a07457d61e
+    with:
+      runner: ubuntu-26.04
+      timeout-minutes: 80
+      virtual-gpu: true
+      revision: ${{ needs.build.outputs.revision }}
+      checkpoint: first-pci
+      scenario: ${{ needs.build.outputs.nested }}
+      build: ${{ toJSON(needs.build.outputs) }}

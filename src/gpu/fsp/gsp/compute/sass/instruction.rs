@@ -19,6 +19,7 @@ pub(super) struct Decoded {
 #[derive(Clone, Copy)]
 pub(super) enum ShuffleMode {
     Up,
+    Down,
     Index,
 }
 
@@ -69,6 +70,7 @@ pub(super) enum Instruction {
     },
     ReadLaneId(u8),
     ReadLowerLaneMask(u8),
+    ReadGreaterEqualLaneMask(u8),
     ReadVirtualWarpId(u8),
     ReadReturnPcLow(u8),
     WriteReturnPcLow(u8),
@@ -133,6 +135,7 @@ pub(super) enum Instruction {
         third: Option<u8>,
         negate_left: bool,
         negate_right: bool,
+        negate_third: bool,
         carry_in: Option<usize>,
         carry_out: usize,
     },
@@ -143,6 +146,8 @@ pub(super) enum Instruction {
         uniform_right: bool,
         negate_left: bool,
         negate_right: bool,
+        carry_out: Option<usize>,
+        carry_in: Option<u8>,
     },
     AddUniformPair {
         dst: u8,
@@ -222,6 +227,8 @@ pub(super) enum Instruction {
         left: u8,
         right: u8,
         addend: u8,
+        carry_out: Option<usize>,
+        carry_in: Option<u8>,
     },
     UniformNegate {
         dst: u8,
@@ -449,10 +456,16 @@ pub(super) enum Instruction {
         target: usize,
         predicate: u8,
     },
+    VoteAll {
+        dst: u8,
+        target: usize,
+        predicate: u8,
+    },
     WriteVote {
         dst: u8,
         target: usize,
         mask: u32,
+        value: bool,
     },
     FindLeadingBit(u8, u8, bool),
     UniformFindLeadingBit(u8, u8),
@@ -841,6 +854,7 @@ impl Instruction {
             }
             0x77ac if (src < 64 || src == ZERO_REGISTER) && operand & 0xf800_001f == 0 => {
                 let width = match mode {
+                    0x0800_0000 => 1,
                     0x0800_0400 => 2,
                     0x0800_0800 => 4,
                     0x0800_0a00 => 8,
@@ -870,6 +884,9 @@ impl Instruction {
             }
             0x7919 if mode == 0 && src == 0 && operand == 0 => Self::ReadLaneId(dst),
             0x7919 if mode == 0x3900 && src == 0 && operand == 0 => Self::ReadLowerLaneMask(dst),
+            0x7919 if mode == 0x3c00 && src == 0 && operand == 0 => {
+                Self::ReadGreaterEqualLaneMask(dst)
+            }
             0x7919 if mode == 0x0300 && src == 0 && operand == 0 => Self::ReadVirtualWarpId(dst),
             // The interpreter schedules this GPU's work on one virtual SM.
             0x7919 if mode == 0x4300 && src == 0 && operand == 0 => Self::MoveImmediate(dst, 0),
@@ -916,6 +933,24 @@ impl Instruction {
                     mode: ShuffleMode::Up,
                 }
             }
+            0x7989 if mode & !0x000e_00ff == 0 && operand & !(31 << 21) == 0x0800_0000 => {
+                Self::Shuffle {
+                    dst,
+                    src,
+                    lane: ScalarOperand::Immediate((operand >> 21) & 31),
+                    clamp: ScalarOperand::Register(mode as u8),
+                    predicate: ((mode >> 17) & 7) as usize,
+                    mode: ShuffleMode::Down,
+                }
+            }
+            0x7389 if mode & !0x000e_00ff == 0 && operand & !0xff == 0x0800_0000 => Self::Shuffle {
+                dst,
+                src,
+                lane: ScalarOperand::Register(operand as u8),
+                clamp: ScalarOperand::Register(mode as u8),
+                predicate: ((mode >> 17) & 7) as usize,
+                mode: ShuffleMode::Down,
+            },
             0x7f89 if mode & !0x000e_0000 == 0 && operand & !0x03ff_ff00 == 0 => Self::Shuffle {
                 dst,
                 src,
@@ -1136,6 +1171,7 @@ impl Instruction {
                     third: None,
                     negate_left: mode & 0x100 != 0,
                     negate_right: operand & 0x8000_0000 != 0,
+                    negate_third: false,
                     carry_in: None,
                     carry_out: ((mode >> 17) & 7) as usize,
                 }
@@ -1148,18 +1184,20 @@ impl Instruction {
                     third: None,
                     negate_left: false,
                     negate_right: operand & 0x8000_0000 != 0,
+                    negate_third: false,
                     carry_in: Some(((mode >> 23) & 7) as usize),
                     carry_out: TRUE_PREDICATE,
                 }
             }
-            // CCCL mdspan uses both PT carry destinations and a lane third source.
-            0x7c10 if mode & !0xff == 0x0fff_e000 && operand < 64 => Self::AddUniform {
+            // CCCL mdspan and PSTL use PT carry destinations and lane third sources.
+            0x7c10 if mode & !0x9ff == 0x0fff_e000 && operand < 64 => Self::AddUniform {
                 dst,
                 left: src,
                 right: operand as u8,
                 third: Some(mode as u8),
-                negate_left: false,
+                negate_left: mode & 0x100 != 0,
                 negate_right: false,
+                negate_third: mode & 0x800 != 0,
                 carry_in: None,
                 carry_out: TRUE_PREDICATE,
             },
@@ -1171,6 +1209,7 @@ impl Instruction {
                     third: None,
                     negate_left: mode & 0x100 != 0,
                     negate_right: operand & 0x8000_0000 != 0,
+                    negate_third: false,
                     carry_in: None,
                     carry_out: TRUE_PREDICATE,
                 }
@@ -1190,9 +1229,11 @@ impl Instruction {
                     uniform_right: false,
                     negate_left: mode & 0x100 != 0,
                     negate_right: opcode == 0x7235 && operand & 0x8000_0000 != 0,
+                    carry_out: None,
+                    carry_in: None,
                 }
             }
-            0x7c35 if mode & !0x100 == 0x0f8e_0200 && operand & !0x8000_003f == 0 => {
+            0x7c35 if mode & !0x000e_0100 == 0x0f80_0200 && operand & !0x8000_003f == 0 => {
                 Self::AddWide {
                     dst,
                     left: src,
@@ -1200,6 +1241,20 @@ impl Instruction {
                     uniform_right: true,
                     negate_left: mode & 0x100 != 0,
                     negate_right: operand & 0x8000_0000 != 0,
+                    carry_out: (((mode >> 17) & 7) < 7).then_some(((mode >> 17) & 7) as usize),
+                    carry_in: None,
+                }
+            }
+            0x7c35 if mode & !0x0380_0100 == 0x080e_0600 && operand & !0x8000_003f == 0 => {
+                Self::AddWide {
+                    dst,
+                    left: src,
+                    right: ScalarOperand::Register(operand as u8),
+                    uniform_right: true,
+                    negate_left: mode & 0x100 != 0,
+                    negate_right: operand & 0x8000_0000 != 0,
+                    carry_out: None,
+                    carry_in: Some(((mode >> 23) & 7) as u8),
                 }
             }
             0x7297 | 0x7897
@@ -1341,11 +1396,14 @@ impl Instruction {
                 let width = match (opcode, mode) {
                     (0x7980, 0x0c10_1100) | (0x7981, 0x0c1e_1300 | 0x0c1e_1100 | 0x0c1e_9100) => 1,
                     (0x7980, 0x0c10_1500) => 2,
-                    (0x7981, 0x0c1e_1500 | 0x0c1f_5500) => 2,
+                    (0x7981, 0x0c1e_1500 | 0x0c1e_9500 | 0x0c1f_5500) => 2,
                     (0x7981, 0x0c1e_1900 | 0x0c1e_9900 | 0x0c1e_f900 | 0x0c1f_5900)
                     | (0x7980, 0x0c10_1900 | 0x0c10_b900 | 0x0c11_5900) => 4,
-                    (0x7981, 0x0c1e_1b00 | 0x0c1e_fb00 | 0x0c1f_5100 | 0x0c1f_5b00)
-                    | (0x7980, 0x0c10_1b00 | 0x0c11_5b00) => 8,
+                    (
+                        0x7981,
+                        0x0c1e_1b00 | 0x0c1e_9b00 | 0x0c1e_fb00 | 0x0c1f_5100 | 0x0c1f_5b00,
+                    )
+                    | (0x7980, 0x0c10_1b00 | 0x0c10_fb00 | 0x0c11_5b00) => 8,
                     (0x7981, 0x0c1e_1d00 | 0x0c1f_5d00)
                     | (0x7980, 0x0c10_1d00 | 0x0c10_bd00 | 0x0c10_fd00 | 0x0c11_5d00) => 16,
                     _ => return Err(invalid("Unsupported global load encoding")),
@@ -1593,12 +1651,20 @@ impl Instruction {
                     carry_in: (mode & 0x400 != 0).then_some(((mode >> 23) & 7) as usize),
                 }
             }
-            0x7c25 if operand < 64 && mode & !0xff == 0x0f8e_0000 => Self::MultiplyWideByUniform {
-                dst,
-                left: src,
-                right: operand as u8,
-                addend: mode as u8,
-            },
+            0x7c25
+                if operand < 64
+                    && (mode & !0x000e_00ff == 0x0f80_0000
+                        || mode & !0x0380_00ff == 0x080e_0400) =>
+            {
+                Self::MultiplyWideByUniform {
+                    dst,
+                    left: src,
+                    right: operand as u8,
+                    addend: mode as u8,
+                    carry_out: (((mode >> 17) & 7) < 7).then_some(((mode >> 17) & 7) as usize),
+                    carry_in: (mode & 0x400 != 0).then_some(((mode >> 23) & 7) as u8),
+                }
+            }
             0x7290
                 if dst < 64
                     && src == ZERO_REGISTER
@@ -1629,9 +1695,9 @@ impl Instruction {
                     && operand < 64
                     && mode & !0x3f == 0x0801_1600 =>
             {
-                // USHF.R.U32.HI with URZ as the low word is a checked
-                // uniform right shift of the high word by the register count.
-                Self::UniformShiftRightRegister(dst, operand as u8, (mode & 0x3f) as u8)
+                // USHF.R.U32.HI dst, URZ, shift, high: the third operand
+                // supplies the count, while the fourth supplies the value.
+                Self::UniformShiftRightRegister(dst, (mode & 0x3f) as u8, operand as u8)
             }
             0x7899
                 if dst < 64
@@ -1767,6 +1833,7 @@ impl Instruction {
                 third: None,
                 negate_left: false,
                 negate_right: operand & 0x8000_0000 != 0,
+                negate_third: false,
                 carry_in: None,
                 carry_out: TRUE_PREDICATE,
             },
@@ -3199,6 +3266,11 @@ impl Instruction {
                     predicate: ((mode >> 23) & 0xf) as u8,
                 }
             }
+            0x7806 if src == 0 && operand == 0 && mode & !0x078e_0000 == 0 => Self::VoteAll {
+                dst,
+                target: ((mode >> 17) & 7) as usize,
+                predicate: ((mode >> 23) & 0xf) as u8,
+            },
             0x72bf if dst < 64 && src == 0 && operand < 64 && mode == 0x0800_0000 => {
                 Self::UniformPopulationCount(dst, operand as u8)
             }

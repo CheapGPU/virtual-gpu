@@ -91,7 +91,7 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.rust-quality.result == 'success' &&
         (needs.rust-quality.outputs.docs-only == 'true' || needs.build-virtual-gpu.result == 'success') }}
-    name: acceptance (${{ matrix.target.model }}${{ matrix.target.nccl_ranks && format(', {0} ranks', matrix.target.nccl_ranks) || '' }}${{ matrix.driver_branch == '580' && ', R580' || '' }}${{ matrix.profile == 'vfio-passthrough' && ', VFIO' || '' }})
+    name: acceptance (${{ matrix.target.model }}${{ matrix.target.nccl_ranks && format(', {0} ranks', matrix.target.nccl_ranks) || '' }}${{ matrix.driver_branch == '580' && ', R580' || '' }})
     runs-on: ubuntu-26.04
     env:
       RUN_GPU_ACCEPTANCE: ${{ needs.rust-quality.outputs.docs-only != 'true' }}
@@ -99,32 +99,39 @@ jobs:
       # Collect the driver result for every model.
       fail-fast: false
       matrix:
-        driver_branch: ['620', '580']
-        profile: ${{ fromJSON((inputs.release_tag || inputs.vfio_passthrough) && '["driver", "vfio-passthrough"]' || '["driver"]') }}
+        driver_branch: &stock_drivers ['620', '580']
+        profile: [driver]
         target:
           - &stock_gb202
             model: gb202
             nested_cuda: true
             coverage_source: src/gpu/fsp/gsp/compute/sass.rs
             coverage_line_minimum: 45 # R580 and R620 each measured 46.53%.
-          - model: gb100
+          - &stock_gb100
+            model: gb100
             mig: true
-          - model: gb102
+          - &stock_gb102
+            model: gb102
             mig: true
-          - model: gh100
+          - &stock_gh100
+            model: gh100
             mig: true
-          - model: h100-pcie
+          - &stock_h100_pcie
+            model: h100-pcie
             mig: true
-          - model: h200-sxm
+          - &stock_h200_sxm
+            model: h200-sxm
             mig: true
-          - model: rtx-pro-6000-server
+          - &stock_rtx_pro_6000_server
+            model: rtx-pro-6000-server
             mig: true
-          - model: rtx-pro-6000-workstation
+          - &stock_rtx_pro_6000_workstation
+            model: rtx-pro-6000-workstation
             mig: true
-          - model: gr100
+          - &stock_gr100
+            model: gr100
             mig: true
-          - &stock_gr100_nvlink
-            model: gr100-nvlink
+          - model: gr100-nvlink
           - &stock_ls10
             model: ls10
             coverage_source: src/nvswitch.rs
@@ -133,63 +140,34 @@ jobs:
             model: cx7-bridge
             coverage_source: src/cx7/command.rs
             coverage_line_minimum: 80 # R580 and R620 each measured 85.43%.
-          - &stock_hgx_h100
-            model: hgx-h100
-          - &stock_hgx_h100_4
-            model: hgx-h100
+          - model: hgx-h100
+          - model: hgx-h100
             nccl_ranks: '4'
-          - &stock_hgx_h100_8
-            model: hgx-h100
+          - model: hgx-h100
             nccl_ranks: '8'
-          - &stock_hgx_h200
-            model: hgx-h200
-          - &stock_hgx_h200_4
-            model: hgx-h200
+          - model: hgx-h200
+          - model: hgx-h200
             nccl_ranks: '4'
-          - &stock_hgx_h200_8
-            model: hgx-h200
+          - model: hgx-h200
             nccl_ranks: '8'
-          - &stock_hgx_b200
-            model: hgx-b200
-          - &stock_hgx_b200_4
-            model: hgx-b200
+          - model: hgx-b200
+          - model: hgx-b200
             nccl_ranks: '4'
-          - &stock_hgx_b200_8
-            model: hgx-b200
+          - model: hgx-b200
             nccl_ranks: '8'
-          - &stock_hgx_b300
-            model: hgx-b300
-          - &stock_hgx_b300_4
-            model: hgx-b300
+          - model: hgx-b300
+          - model: hgx-b300
             nccl_ranks: '4'
-          - &stock_hgx_b300_8
-            model: hgx-b300
+          - model: hgx-b300
             nccl_ranks: '8'
         exclude:
-          - { profile: vfio-passthrough, target: *stock_gr100_nvlink }
-          - { profile: vfio-passthrough, target: *stock_ls10 }
-          - { profile: vfio-passthrough, target: *stock_cx7_bridge }
-          - { profile: vfio-passthrough, target: *stock_hgx_h100 }
-          - { profile: vfio-passthrough, target: *stock_hgx_h100_4 }
-          - { profile: vfio-passthrough, target: *stock_hgx_h100_8 }
-          - { profile: vfio-passthrough, target: *stock_hgx_h200 }
-          - { profile: vfio-passthrough, target: *stock_hgx_h200_4 }
-          - { profile: vfio-passthrough, target: *stock_hgx_h200_8 }
-          - { profile: vfio-passthrough, target: *stock_hgx_b200 }
-          - { profile: vfio-passthrough, target: *stock_hgx_b200_4 }
-          - { profile: vfio-passthrough, target: *stock_hgx_b200_8 }
-          - { profile: vfio-passthrough, target: *stock_hgx_b300 }
-          - { profile: vfio-passthrough, target: *stock_hgx_b300_4 }
-          - { profile: vfio-passthrough, target: *stock_hgx_b300_8 }
           # The Rubin GR100 fixtures use R620.
-          - driver_branch: '580'
-            target: { model: gr100, mig: true }
+          - &skip_gr100_580
+            driver_branch: '580'
+            target: *stock_gr100
           - driver_branch: '580'
             target: { model: gr100-nvlink }
-    # Allow 50 minutes for the direct guest, or 35 for the nested host, plus
-    # 10 minutes for runner setup and reports.
-    # Keep the existing GB202 budget, including 12 minutes for the opt-in PCI
-    # guest. Four- and eight-rank jobs add the 10 minutes from #56.
+    # Preserve the existing GB202 and larger NCCL job budgets.
     timeout-minutes: >-
       ${{ matrix.target.model == 'gb202' && (
         github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough && 92 || 80
@@ -203,69 +181,42 @@ jobs:
         if: env.RUN_GPU_ACCEPTANCE == 'true'
         with:
           persist-credentials: false
-      - name: Prepare GPU acceptance
-        id: preparation
+      - name: Run direct GPU acceptance
         if: env.RUN_GPU_ACCEPTANCE == 'true'
-        uses: ./.github/actions/prepare-gpu-acceptance
+        uses: ./.github/actions/run-vm-acceptance
         with:
-          executable-artifact-id: ${{ needs.build-virtual-gpu.outputs[matrix.target.coverage_source && 'coverage-artifact-id' || 'executable-artifact-id'] }}
-          executable-sha256: ${{ needs.build-virtual-gpu.outputs[matrix.target.coverage_source && 'coverage-sha256' || 'executable-sha256'] }}
-      - name: Enable QEMU acceptance coverage
-        if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.coverage_source
-        run: |
-          profiles=$(mktemp -d "$RUNNER_TEMP/qemu-profiles.XXXXXX")
-          {
-            printf 'QEMU_COVERAGE_PROFILES=%s\n' "$profiles"
-            printf 'LLVM_PROFILE_FILE=%s/device-%%p%%c.profraw\n' "$profiles"
-          } >> "$GITHUB_ENV"
-      - name: Test PCI passthrough and group rejection
-        if: >-
-          ${{ env.RUN_GPU_ACCEPTANCE == 'true' && matrix.profile == 'vfio-passthrough' &&
-            matrix.target.model == 'gb202' && matrix.driver_branch == '620' &&
-            github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough }}
-        env:
-          VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.preparation.outputs.redactor }}
-        run: |
-          LLVM_PROFILE_FILE="$QEMU_COVERAGE_PROFILES/pci-%p%c.profraw" \
-            scripts/smoke-test.sh --gpu-binary build/virtual-gpu --profile vfio-passthrough --model pci
-      - name: Test ${{ matrix.target.model }} with ${{ matrix.profile }}
-        if: env.RUN_GPU_ACCEPTANCE == 'true'
-        shell: bash
-        env:
-          VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.preparation.outputs.redactor }}
-          VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
-          # Record FSP boot milestones and error kinds for GB202 (#92).
-          RUST_LOG: ${{ matrix.target.model == 'gb202' && 'virtual_gpu::fsp_boot=debug' || '' }}
-          GPU_MODEL: ${{ matrix.target.model }}
-          GPU_PROFILE: ${{ matrix.profile }}
-          DRIVER_BRANCH: ${{ matrix.driver_branch }}
-          NCCL_RANKS: ${{ matrix.target.nccl_ranks }}
-          CHECK_MIG: ${{ matrix.profile == 'driver' && matrix.target.mig == true }}
-        run: |
-          options=()
-          if [[ -n "$NCCL_RANKS" ]]; then options+=(--nccl-ranks "$NCCL_RANKS"); fi
-          if [[ "$CHECK_MIG" == true ]]; then options+=(--mig); fi
-          scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" \
-            --driver-branch "$DRIVER_BRANCH" --profile "$GPU_PROFILE" "${options[@]}"
-      - name: Record the executable used for QEMU coverage
-        if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.coverage_source
-        run: sha256sum build/virtual-gpu | cut -d ' ' -f 1 > "$QEMU_COVERAGE_PROFILES/executable.sha256"
-      - name: Retain the QEMU acceptance profiles
-        if: env.RUN_GPU_ACCEPTANCE == 'true' && matrix.target.coverage_source
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
-        with:
-          name: qemu-profiles-${{ matrix.target.model }}-${{ matrix.driver_branch }}-${{ matrix.profile }}
-          path: ${{ env.QEMU_COVERAGE_PROFILES }}/
-          if-no-files-found: error
-          overwrite: true
-      - name: Upload GPU acceptance results
-        if: env.RUN_GPU_ACCEPTANCE == 'true'
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
-        with:
-          name: acceptance-result-stock-${{ matrix.target.model }}-${{ matrix.target.nccl_ranks || 'default' }}-${{ matrix.driver_branch }}-${{ matrix.profile }}
-          path: build/acceptance.json
-          if-no-files-found: error
-          overwrite: true
+          scenario: ${{ toJSON(matrix) }}
+          build: ${{ toJSON(needs.build-virtual-gpu.outputs) }}
+
+  vfio-acceptance:
+    name: acceptance (${{ matrix.target.model }}${{ matrix.driver_branch == '580' && ', R580' || '' }}, VFIO)
+    if: github.event_name == 'workflow_dispatch' && (inputs.release_tag != '' || inputs.vfio_passthrough)
+    needs: [rust-quality, build-virtual-gpu]
+    strategy:
+      fail-fast: false
+      matrix:
+        driver_branch: *stock_drivers
+        profile: [vfio-passthrough]
+        target:
+          - *stock_gb202
+          - *stock_gb100
+          - *stock_gb102
+          - *stock_gh100
+          - *stock_h100_pcie
+          - *stock_h200_sxm
+          - *stock_rtx_pro_6000_server
+          - *stock_rtx_pro_6000_workstation
+          - *stock_gr100
+        exclude:
+          - *skip_gr100_580
+    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@fd0a29b6899392833b4ba7093e2b07a07457d61e
+    with:
+      runner: ubuntu-26.04
+      checkpoint: first-pci
+      # Keep the existing GB202 budget, including 12 minutes for the opt-in PCI guest.
+      timeout-minutes: ${{ matrix.target.model == 'gb202' && (inputs.vfio_passthrough && 92 || 80) || 60 }}
+      scenario: ${{ toJSON(matrix) }}
+      build: ${{ toJSON(needs.build-virtual-gpu.outputs) }}
 
   build-virtual-gpu:
     name: Build Virtual GPU for CUDA acceptance
@@ -313,7 +264,7 @@ jobs:
 
   qemu-acceptance-coverage:
     name: QEMU acceptance coverage (${{ matrix.target.model }}, R${{ matrix.driver_branch }})
-    needs: [rust-quality, acceptance, build-virtual-gpu, cuda-compatibility]
+    needs: [rust-quality, acceptance, vfio-acceptance, build-virtual-gpu, cuda-compatibility]
     if: >-
       ${{ !cancelled() && needs.rust-quality.outputs.docs-only == 'false' &&
         needs.build-virtual-gpu.result == 'success' }}
@@ -793,6 +744,7 @@ jobs:
     needs:
       - rust-quality
       - acceptance
+      - vfio-acceptance
       - qemu-acceptance-coverage
       - build-virtual-gpu
       - build-upstream-cuda-tests
@@ -811,6 +763,7 @@ jobs:
           DOCS_ONLY: ${{ needs.rust-quality.outputs.docs-only }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           STOCK_RESULT: ${{ needs.acceptance.result }}
+          VFIO_RESULT: ${{ needs.vfio-acceptance.result }}
           QEMU_COVERAGE_RESULT: ${{ needs.qemu-acceptance-coverage.result }}
           GPU_BUILD_RESULT: ${{ needs.build-virtual-gpu.result }}
           UPSTREAM_BUILD_RESULT: ${{ needs.build-upstream-cuda-tests.result }}
@@ -820,6 +773,10 @@ jobs:
           COMPAT_BUILD_RESULT: ${{ needs.build-cuda-compatibility.result }}
           COMPAT_RESULT: ${{ needs.cuda-compatibility.result }}
         run: |
+          if [[ -n "$RELEASE_TAG" && "$VFIO_RESULT" != success ]]; then
+            echo "Release requires successful nested VFIO acceptance (got $VFIO_RESULT)." >&2
+            exit 1
+          fi
           case "$SCOPE_RESULT/$DOCS_ONLY/$STOCK_RESULT/$QEMU_COVERAGE_RESULT/$GPU_BUILD_RESULT/$UPSTREAM_BUILD_RESULT/$UPSTREAM_RESULT/$PTX_BUILD_RESULT/$CUDA_COMPONENTS_RESULT/$COMPAT_BUILD_RESULT/$COMPAT_RESULT" in
             success/true/success/skipped/skipped/skipped/skipped/skipped/skipped/skipped/skipped)
               if [[ -n "$RELEASE_TAG" ]]; then

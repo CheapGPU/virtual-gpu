@@ -67,11 +67,19 @@ CUDA checks, or see the
 [configurable PCI example](docs/testing.md#test-a-configurable-pci-device-in-github-actions).
 
 ```yaml
-- uses: CheapGPU/virtual-gpu@main
-  with:
-    profile: vfio-passthrough
-    model: gb202
+jobs:
+  nested:
+    uses: CheapGPU/virtual-gpu/.github/workflows/virtual-gpu.yml@main
+    with:
+      profile: vfio-passthrough
+      model: gb202
 ```
+
+The reusable workflow builds once and can move a slow first PCI cycle to
+two fresh runners. Pin the workflow to a commit for reproducible runs.
+With `driver-and-vfio` the direct driver job runs independently and only
+the nested job can retry. Calling the composite action inside `steps`
+keeps the test on the caller's runner.
 
 ## Support matrix
 

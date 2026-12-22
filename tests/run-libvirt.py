@@ -31,6 +31,7 @@ from cuda_compatibility_cases import (
 )
 from cuda_local_cases import CUDA_MODELS, FABRIC_CUDA_MODELS, LAUNCH_CASES, LOCAL_COPY_LENGTHS
 from cuda_peer_cases import PEER_COPY_LENGTHS, gpu_pci_address, peer_pairs
+from wait_for_domain import FirstPciTimeout
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -406,6 +407,10 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
             f"VIRTUAL_GPU_PCI_TIMEOUT={PCI_TIMEOUT_MINUTES * 60}",
             f"VIRTUAL_GPU_OUTER_TIMEOUT={timeout_seconds}",
         )
+        if checkpoint := os.getenv("VIRTUAL_GPU_FIRST_PCI_SECONDS"):
+            if not checkpoint.isdecimal() or int(checkpoint) < 1:
+                raise ValueError("Expected a positive first PCI cycle limit")
+            kvm_env += (f"VIRTUAL_GPU_FIRST_PCI_SECONDS={int(checkpoint)}",)
         if cccl_guest_memory_mib is not None:
             kvm_env += (f"VIRTUAL_GPU_CCCL_GUEST_MEMORY_MIB={cccl_guest_memory_mib}",)
     if fabric is not None:
@@ -537,7 +542,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
                 print(device_transcript, end="", flush=True)
         transcript = console.read_text(errors="replace")
         inner_log = inner_console.read_text(errors="replace") if nested_cuda else None
-        cuda_transcript = check_guest_result(transcript, inner_log=inner_log)
+        cuda_transcript = check_guest_result(transcript, inner_log=inner_log, pci_fixture=model == "pci")
         sample_gpus = []
         upstream_transcript = cuda_transcript
         if mig_upstream:
@@ -639,9 +644,17 @@ def guest_log_message(raw):
     return GUEST_LOG_PREFIX.sub("", raw)
 
 
-def check_guest_result(transcript, *, inner_log=None):
+def check_guest_result(transcript, *, inner_log=None, pci_fixture=False):
     lines = transcript.splitlines()
     if "GPU_VFIO_TEST_RESULT=0" not in lines:
+        # Require both the controller's timeout and verified reattachment.
+        # Other processes can also return EX_TEMPFAIL.
+        if (inner_log is not None or pci_fixture) and f"GPU_VFIO_TEST_RESULT={os.EX_TEMPFAIL}" in lines:
+            messages = {guest_log_message(line) for line in lines}
+            if "VFIO_TEST_CARD_RELEASED cycle=1" in messages and any(
+                line.startswith("VFIO_TEST_CARD_WAIT cycle=1 outcome=timed_out ") for line in messages
+            ):
+                raise FirstPciTimeout()
         raise RuntimeError("guest VM did not report a passing result")
     if inner_log is None:
         return transcript
@@ -1307,4 +1320,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except FirstPciTimeout:
+        # The workflow can hand this case off only after normal outer QEMU exit.
+        raise SystemExit(os.EX_TEMPFAIL)
