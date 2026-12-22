@@ -1347,7 +1347,7 @@ impl Instruction {
                         || (opcode == 0x7297
                             && (mode as u8) < 64
                             && (mode as u8).is_multiple_of(2)))
-                    && (opcode == 0x7897 || operand & !0x8000_003f == 0) =>
+                    && (opcode == 0x7897 || operand == 0xff || operand & !0x8000_003f == 0) =>
             {
                 // UIADD3.64 with discarded carry outputs. URZ encodes as 0xff.
                 Self::AddUniformPair {
@@ -1356,7 +1356,11 @@ impl Instruction {
                     right: if opcode == 0x7897 {
                         ScalarOperand::Immediate(operand)
                     } else {
-                        ScalarOperand::Register(operand as u8)
+                        ScalarOperand::Register(if operand == 0xff {
+                            UNIFORM_ZERO_REGISTER as u8
+                        } else {
+                            operand as u8
+                        })
                     },
                     third: (mode as u8 != 0xff).then_some(mode as u8),
                     negate_left: mode & 0x100 != 0,

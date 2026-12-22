@@ -7,6 +7,21 @@ fn words(value: u64) -> [u32; 2] {
 }
 
 #[test]
+fn thrust_merge_by_key_wide_uniform_add_reads_zero_pair() {
+    // UIADD3.64 UR4, UPT, UPT, -UR42, URZ, URZ from the released CTest.
+    let code = [(0x0000_00ff_2a04_7297, 0x000f_c800_0fff_e1ff), EXIT];
+    for source in [0u64, 1, 0x1_0000_0000, 0xfedc_ba98_7654_3210] {
+        let grid = execute(&code, 1, |grid| {
+            grid.ctas[0].lanes[0].uniform[42..44].copy_from_slice(&words(source));
+        });
+        assert_eq!(
+            grid.ctas[0].lanes[0].uniform[4..6],
+            words(source.wrapping_neg())
+        );
+    }
+}
+
+#[test]
 fn gb202_align_uses_full_width_uniform_subtraction_comparison_and_selection() {
     let code = [
         // The subtraction and both selections are from the SM120 std::align kernel.
