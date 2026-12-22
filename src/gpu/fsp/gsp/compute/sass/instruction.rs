@@ -380,6 +380,7 @@ pub(super) enum Instruction {
         uniform: u8,
         offset: i32,
         width: usize,
+        signed: bool,
     },
     StoreShared {
         src: u8,
@@ -3684,17 +3685,26 @@ impl Instruction {
                     kind => kind,
                 })?,
             },
-            0x7984 if mode & !0x0800_0000 <= 0xc00 && (operand as u8) < 64 => Self::LoadShared {
-                dst,
-                address: src,
-                uniform: if mode & 0x0800_0000 != 0 {
-                    operand as u8
-                } else {
-                    63
-                },
-                offset: (operand as i32) >> 8,
-                width: local_or_shared_width(mode & !0x0800_0000)?,
-            },
+            0x7984 if mode & !0x0800_0000 <= 0xc00 && (operand as u8) < 64 => {
+                let kind = mode & !0x0800_0000;
+                let (width, signed) = match kind {
+                    0x200 => (1, true),
+                    0x600 => (2, true),
+                    _ => (local_or_shared_width(kind)?, false),
+                };
+                Self::LoadShared {
+                    dst,
+                    address: src,
+                    uniform: if mode & 0x0800_0000 != 0 {
+                        operand as u8
+                    } else {
+                        63
+                    },
+                    offset: (operand as i32) >> 8,
+                    width,
+                    signed,
+                }
+            }
             0x7988 | 0x7388
                 if dst == 0
                     && mode & 0x0800_0000 != 0
