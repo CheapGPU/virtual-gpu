@@ -512,6 +512,18 @@ fn cccl_mdspan_uniform_address_add_uses_an_immediate_base() {
 }
 
 #[test]
+fn thrust_merge_by_key_uniform_address_high_reads_zero_register() {
+    // The released SM120 merge_by_key case reaches ULEA.HI with encoded URZ.
+    let code = [(0x0000_0003_0201_7291, 0x000f_e200_080f_04ff), EXIT];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.uniform[2] = 0x1234_5678;
+        lane.uniform[3] = 42;
+    });
+    assert_eq!(grid.ctas[0].lanes[0].uniform[1], 42);
+}
+
+#[test]
 fn cccl_mdspan_address_high_adds_the_immediate_after_shifting() {
     // LEA.HI R4, R5, 0x1, RZ, 0x19 from the released SM120 case.
     let code = [(0x0000_0001_0504_7811, 0x040f_e200_078f_c8ff), EXIT];
