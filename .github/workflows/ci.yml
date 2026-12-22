@@ -209,9 +209,10 @@ jobs:
           - *stock_gr100
         exclude:
           - *skip_gr100_580
-    uses: CheapGPU/github-actions/.github/workflows/vfio-acceptance.yml@cbe8d6240d8a14f29d551ac8248ba697c7b6f5a7
+    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@fd0a29b6899392833b4ba7093e2b07a07457d61e
     with:
       runner: ubuntu-26.04
+      checkpoint: first-pci
       # Keep the existing GB202 budget, including 12 minutes for the opt-in PCI guest.
       timeout-minutes: ${{ matrix.target.model == 'gb202' && (inputs.vfio_passthrough && 92 || 80) || 60 }}
       scenario: ${{ toJSON(matrix) }}

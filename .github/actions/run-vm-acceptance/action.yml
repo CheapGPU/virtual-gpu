@@ -7,7 +7,7 @@ inputs:
   build:
     description: Verified executable IDs and digests from the build job.
     required: true
-  first-pci-seconds:
+  checkpoint-seconds:
     description: First GPU PCI cycle limit supplied by the nested VFIO workflow.
     required: false
 outputs:
@@ -38,39 +38,43 @@ runs:
       env:
         VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.preparation.outputs.redactor }}
         VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
-        VIRTUAL_GPU_FIRST_PCI_SECONDS: ${{ inputs.first-pci-seconds }}
+        VIRTUAL_GPU_FIRST_PCI_SECONDS: ${{ inputs.checkpoint-seconds }}
         # Record FSP boot milestones and error kinds for GB202 (#92).
         RUST_LOG: ${{ fromJSON(inputs.scenario).target.model == 'gb202' && 'virtual_gpu::fsp_boot=debug' || '' }}
         GPU_MODEL: ${{ fromJSON(inputs.scenario).target.model }}
         GPU_PROFILE: ${{ fromJSON(inputs.scenario).profile }}
         DRIVER_BRANCH: ${{ fromJSON(inputs.scenario).driver_branch }}
+        PCI_VENDOR: ${{ fromJSON(inputs.scenario).target.vendor-id }}
+        PCI_DEVICE: ${{ fromJSON(inputs.scenario).target.device-id }}
+        PCI_CLASS: ${{ fromJSON(inputs.scenario).target.class-code }}
+        EXTRA_PCI: ${{ fromJSON(inputs.scenario).target.coverage_source && fromJSON(inputs.scenario).target.model == 'gb202' && fromJSON(inputs.scenario).driver_branch == '620' && fromJSON(inputs.scenario).profile == 'vfio-passthrough' && github.event.inputs.vfio_passthrough == 'true' }}
         NCCL_RANKS: ${{ fromJSON(inputs.scenario).target.nccl_ranks }}
         CHECK_MIG: ${{ fromJSON(inputs.scenario).profile == 'driver' && fromJSON(inputs.scenario).target.mig == true }}
       run: |
         options=()
         if [[ -n "$NCCL_RANKS" ]]; then options+=(--nccl-ranks "$NCCL_RANKS"); fi
         if [[ "$CHECK_MIG" == true ]]; then options+=(--mig); fi
-        status=0
-        scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" \
-          --driver-branch "$DRIVER_BRANCH" --profile "$GPU_PROFILE" "${options[@]}" || status=$?
-        if (( status == 0 )); then
-          echo 'result=passed' >> "$GITHUB_OUTPUT"
-        elif [[ "$GPU_PROFILE" != vfio-passthrough || "$status" != 75 ]] ||
-             ! grep -Fxq 'result=first-pci-timeout' "$GITHUB_OUTPUT"; then
-          exit "$status"
+        if [[ -n "$PCI_VENDOR" ]]; then options+=(--vendor "$PCI_VENDOR"); fi
+        if [[ -n "$PCI_DEVICE" ]]; then options+=(--device "$PCI_DEVICE"); fi
+        if [[ -n "$PCI_CLASS" ]]; then options+=(--class-code "$PCI_CLASS"); fi
+        run_acceptance() {
+          local status=0
+          scripts/smoke-test.sh --gpu-binary build/virtual-gpu "$@" || status=$?
+          if (( status != 0 )); then
+            if [[ "$GPU_PROFILE" == vfio-passthrough && "$status" == 75 ]] &&
+               grep -Fxq 'result=first-pci-timeout' "$GITHUB_OUTPUT"; then
+              exit 0
+            fi
+            exit "$status"
+          fi
+        }
+        run_acceptance --model "$GPU_MODEL" --driver-branch "$DRIVER_BRANCH" --profile "$GPU_PROFILE" "${options[@]}"
+        if [[ "$EXTRA_PCI" == true ]]; then
+          # Collect the separate PCI fixture's coverage in the same successful attempt.
+          VIRTUAL_GPU_ACCEPTANCE_RESULT='' LLVM_PROFILE_FILE="$QEMU_COVERAGE_PROFILES/pci-%p%c.profraw" \
+            run_acceptance --profile vfio-passthrough --model pci
         fi
-    # Only run the extra fixture once the runner has passed the GPU case.
-    - name: Test PCI passthrough and group rejection
-      if: >-
-        steps.test.outputs.result == 'passed' && fromJSON(inputs.scenario).profile == 'vfio-passthrough' &&
-        fromJSON(inputs.scenario).target.model == 'gb202' && fromJSON(inputs.scenario).driver_branch == '620' &&
-        github.event.inputs.vfio_passthrough == 'true'
-      shell: bash
-      env:
-        VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.preparation.outputs.redactor }}
-      run: |
-        LLVM_PROFILE_FILE="$QEMU_COVERAGE_PROFILES/pci-%p%c.profraw" \
-          scripts/smoke-test.sh --gpu-binary build/virtual-gpu --profile vfio-passthrough --model pci
+        echo 'result=passed' >> "$GITHUB_OUTPUT"
     - name: Record the executable used for QEMU coverage
       if: steps.test.outputs.result == 'passed' && fromJSON(inputs.scenario).target.coverage_source
       shell: bash
@@ -84,7 +88,7 @@ runs:
         if-no-files-found: error
         overwrite: true
     - name: Upload GPU acceptance results
-      if: steps.test.outputs.result == 'passed'
+      if: steps.test.outputs.result == 'passed' && !fromJSON(inputs.build).revision
       uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
       with:
         name: acceptance-result-stock-${{ fromJSON(inputs.scenario).target.model }}-${{ fromJSON(inputs.scenario).target.nccl_ranks || 'default' }}-${{ fromJSON(inputs.scenario).driver_branch }}-${{ fromJSON(inputs.scenario).profile }}

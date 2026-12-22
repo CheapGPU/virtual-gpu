@@ -361,15 +361,16 @@ It retains early kernel notices, warnings, errors and the fixture's own
 progress messages. The CUDA guest keeps its stock console settings.
 
 For manual and release runs, the
-[shared VFIO workflow](https://github.com/CheapGPU/github-actions/blob/cbe8d6240d8a14f29d551ac8248ba697c7b6f5a7/.github/workflows/vfio-acceptance.yml)
+[shared VFIO workflow](https://github.com/CheapGPU/github-actions/blob/fd0a29b6899392833b4ba7093e2b07a07457d61e/.github/workflows/nested-vm.yml)
 allows 60 seconds from the start of the first GPU PCI wait through guest
 shutdown. If that limit expires, the controller must confirm device
 reattachment and the outer VM must exit cleanly. GitHub then runs the same
 case and build on a fresh runner, up to three attempts in total. GitHub
 chooses the CPU. A third timeout or any other error fails the case.
 Only a passing attempt uploads acceptance results and coverage profiles.
-The second PCI cycle, CUDA and the configurable PCI fixture keep their
-existing deadlines. Local runs do not request fresh runners.
+The same first-cycle limit applies to the configurable PCI fixture. The
+second PCI cycle and CUDA keep their existing deadlines. Local runs and
+individual composite steps do not request fresh runners.
 
 The PCI and CUDA guests request their own poweroff. Once the controller sees
 that request, it allows up to 90 seconds for a clean libvirt shutdown, using
@@ -410,13 +411,15 @@ Use the `pci` model with the `vfio-passthrough` profile to set a custom PCI
 identity. Quote PCI IDs and class codes to preserve leading zeros.
 
 ```yaml
-- uses: CheapGPU/virtual-gpu@main
-  with:
-    profile: vfio-passthrough
-    model: pci
-    vendor-id: '1002'
-    device-id: '73bf'
-    class-code: '030000'
+jobs:
+  pci:
+    uses: CheapGPU/virtual-gpu/.github/workflows/virtual-gpu.yml@main
+    with:
+      profile: vfio-passthrough
+      model: pci
+      vendor-id: '1002'
+      device-id: '73bf'
+      class-code: '030000'
 ```
 
 See the [coverage notes](support-matrix.md#nested-vfio-passthrough) for

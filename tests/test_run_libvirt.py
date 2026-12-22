@@ -357,6 +357,10 @@ class TestGuestResult(unittest.TestCase):
         released = "[ 60.2] cloud-init[12]: VFIO_TEST_CARD_RELEASED cycle=1\n"
         with self.assertRaises(wait_for_domain.FirstPciTimeout):
             runner.check_guest_result(timeout + result + released, inner_log="")
+        with self.assertRaises(wait_for_domain.FirstPciTimeout):
+            runner.check_guest_result(timeout + result + released, pci_fixture=True)
+        with self.assertRaisesRegex(RuntimeError, "did not report a passing result"):
+            runner.check_guest_result(timeout + result + released)
         for outer in (result + released, timeout + result, timeout + released + "GPU_VFIO_TEST_RESULT=1\n",
                       timeout.replace("cycle=1", "cycle=2") + result + released):
             with self.subTest(outer=outer), self.assertRaisesRegex(RuntimeError, "did not report a passing result"):
