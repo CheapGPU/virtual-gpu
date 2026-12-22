@@ -6,6 +6,8 @@ from pathlib import Path
 import sys
 from xml.etree import ElementTree
 
+MAX_CTEST_DIAGNOSTIC_BYTES = 32 * 1024
+
 
 def no_cuda_device(output):
     return "cudaErrorNoDevice" in output or "no CUDA-capable device is detected" in output
@@ -15,6 +17,9 @@ roster, ctest, lit_roster, lit = map(Path, sys.argv[1:])
 expected = Counter(roster.read_text().splitlines())
 actual = Counter()
 unexercised = []
+diagnostic_bytes = 0
+omitted_diagnostics = 0
+deferred_diagnostics = []
 for test in ElementTree.parse(ctest).getroot().iter("testcase"):
     name = test.attrib["name"]
     actual[name] += 1
@@ -47,7 +52,20 @@ for test in ElementTree.parse(ctest).getroot().iter("testcase"):
             # CTest failure body over the VM's serial console (#499).
             excerpt = (output[:4096] + "\n...[truncated]...\n" + output[-4096:]
                        if len(output) > 8192 else output)
-            print(f"CCCL_CTEST_DIAGNOSTIC\t{name}\t{json.dumps(excerpt)}")
+            diagnostic = f"CCCL_CTEST_DIAGNOSTIC\t{name}\t{json.dumps(excerpt)}"
+            size = len((diagnostic + "\n").encode("utf-8"))
+            # Hundreds of failures otherwise fill the serial stream before
+            # the case roster and suite result reach the host (#518). Emit
+            # the first failure now; defer later diagnostics until after the
+            # CTest and lit markers, and bound their aggregate bytes.
+            if diagnostic_bytes == 0:
+                print(diagnostic)
+                diagnostic_bytes += size
+            elif diagnostic_bytes + size <= MAX_CTEST_DIAGNOSTIC_BYTES:
+                deferred_diagnostics.append(diagnostic)
+                diagnostic_bytes += size
+            else:
+                omitted_diagnostics += 1
 missing = expected - actual
 if not expected or missing:
     sys.exit(f"Missing expected CCCL CTest results: {dict(missing)}")
@@ -67,5 +85,9 @@ for test in results:
     elif outcome in ("UNSUPPORTED", "UNRESOLVED"):
         unexercised.append(test["name"])
     print(f"CCCL_LIT_CASE\t{test['name']}\t{outcome}")
+for diagnostic in deferred_diagnostics:
+    print(diagnostic)
+if omitted_diagnostics:
+    print(f"CCCL_CTEST_DIAGNOSTICS_OMITTED\t{omitted_diagnostics}")
 if unexercised:
     sys.exit(f"Unexercised CCCL cases: {len(unexercised)}")
