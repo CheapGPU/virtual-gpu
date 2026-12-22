@@ -103,6 +103,7 @@ pub(super) enum TensorInstruction {
     TryWait {
         dst: usize,
         address: u8,
+        offset: i32,
         token: u8,
         uniform_address: bool,
     },
@@ -275,6 +276,7 @@ impl Cta {
             TensorInstruction::TryWait {
                 dst,
                 address,
+                offset,
                 token,
                 uniform_address,
             } => {
@@ -283,7 +285,7 @@ impl Cta {
                 } else {
                     lane.registers[usize::from(address)]
                 };
-                let offset = local_shared_range(address, 0, 0, 8, rank)?.start;
+                let offset = local_shared_range(address, 0, offset, 8, rank)?.start;
                 ensure_transaction_barrier(&mut self.tensor_barriers, &self.shared, offset)?;
                 let barrier = self
                     .tensor_barriers
@@ -462,6 +464,47 @@ mod tests {
     }
 
     #[test]
+    fn released_merge_by_key_checks_the_offset_barrier_phase() {
+        // R580 uses R0/R7 and R620 uses R9/R2 for the same phase check.
+        let encodings = [
+            (0x001e_4007_0000_75a7, 0usize, 7usize),
+            (0x001e_4002_0900_75a7, 9, 2),
+        ];
+        let model = Model::RTX_5090;
+        let framebuffer =
+            File::from(memfd_create("gpu-offset-phase-check", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let initial = (1u64 << 20) - 1;
+        let state = (initial << 43) | (initial << 1);
+        for (low, address, token) in encodings {
+            let decoded = Instruction::decode(low, 0x000e_2400_0804_11ff).unwrap();
+            let Instruction::Tensor(instruction) = decoded.instruction else {
+                panic!("SYNCS.PHASECHK.TRANS64.TRYWAIT did not decode");
+            };
+            let mut cta = Cta::new(1, 0x2000, 0);
+            cta.lanes[0].registers[address] = 0x10;
+            cta.lanes[0].registers[token] = 0;
+            let mut barrier = TransactionBarrier::initialize(state).unwrap();
+            barrier.arrive(0).unwrap();
+            cta.tensor_barriers.insert(0x1e50, barrier);
+            cta.execute_tensor(
+                instruction,
+                0,
+                true,
+                0,
+                &memory,
+                &mut StagedWrites::default(),
+            )
+            .unwrap();
+            assert!(cta.lanes[0].predicates[2]);
+            assert!(!cta.tensor_barriers.contains_key(&0x10));
+        }
+    }
+
+    #[test]
     fn synchronous_bulk_copy_retires_expected_barrier_bytes() {
         let model = Model::H100_SXM;
         let framebuffer =
@@ -625,6 +668,7 @@ mod tests {
             let wait = TensorInstruction::TryWait {
                 dst: 0,
                 address: 27,
+                offset: 0,
                 token: 3,
                 uniform_address: false,
             };

@@ -2713,15 +2713,11 @@ impl Instruction {
                     completed_bulk: false,
                 })
             }
-            0x75a7
-                if mode & !0x000e_0000 == 0x0800_11ff
-                    && ((mode >> 17) & 7) < 7
-                    && dst < 7
-                    && operand < 256 =>
-            {
+            0x75a7 if mode & !0x000e_0000 == 0x0800_11ff && ((mode >> 17) & 7) < 7 && dst < 7 => {
                 Self::Tensor(TensorInstruction::TryWait {
                     dst: ((mode >> 17) & 7) as usize,
                     address: src,
+                    offset: (operand as i32) >> 8,
                     token: operand as u8,
                     uniform_address: false,
                 })
@@ -2736,6 +2732,7 @@ impl Instruction {
                 Self::Tensor(TensorInstruction::TryWait {
                     dst: ((mode >> 17) & 7) as usize,
                     address: (mode & 0x3f) as u8,
+                    offset: 0,
                     token: operand as u8,
                     uniform_address: true,
                 })
