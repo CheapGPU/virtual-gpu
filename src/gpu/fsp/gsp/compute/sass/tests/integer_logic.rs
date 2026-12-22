@@ -524,6 +524,25 @@ fn thrust_merge_by_key_uniform_address_high_reads_zero_register() {
 }
 
 #[test]
+fn thrust_merge_by_key_wide_uniform_compare_ors_inverted_predicate() {
+    // UISETP.NE.U64.OR UP0, UPT, UR4, URZ, !UP0 from the released CTest.
+    let code = [(0x0000_00ff_0400_728c, 0x002f_d200_0c71_5470), EXIT];
+    for (value, input, expected) in [
+        (0u64, true, false),
+        (0, false, true),
+        (0x1_0000_0000, true, true),
+    ] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[4] = value as u32;
+            lane.uniform[5] = (value >> 32) as u32;
+            lane.uniform_predicates[0] = input;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].uniform_predicates[0], expected);
+    }
+}
+
+#[test]
 fn cccl_mdspan_address_high_adds_the_immediate_after_shifting() {
     // LEA.HI R4, R5, 0x1, RZ, 0x19 from the released SM120 case.
     let code = [(0x0000_0001_0504_7811, 0x040f_e200_078f_c8ff), EXIT];
