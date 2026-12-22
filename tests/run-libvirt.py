@@ -31,16 +31,13 @@ from cuda_compatibility_cases import (
 )
 from cuda_local_cases import CUDA_MODELS, FABRIC_CUDA_MODELS, LAUNCH_CASES, LOCAL_COPY_LENGTHS
 from cuda_peer_cases import PEER_COPY_LENGTHS, gpu_pci_address, peer_pairs
+from wait_for_domain import FirstPciTimeout
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 UBUNTU_ARCHIVE = "https://azure.archive.ubuntu.com/ubuntu"
 VM_TOOLS_URL = "https://raw.githubusercontent.com/CheapGPU/github-actions"
-VM_CPU_PROFILES_REF = "9612cf2e800efe0605167a67649039cbe4fd0201"
-VM_CPU_PROFILES_SHA256 = "70a7042695194100db2544a0cc41b09a28109ec9ead9f5f5a7dc14e347a71988"
-VM_CONSOLE_REF = "2818b7536638791dd389f45cb94ed344cfd9bdc4"
-QEMU_SHUTDOWN_SHA256 = "34291256d292338754d6de7ef1511383bf1cab22273808ef06bef9dac5b9c98e"
-BOOT_FAILURE_DETECTOR_SHA256 = "44678a6b9643accae74c677bcaa0863e9afdd91bf9209a2564d3b5cc1662fe3a"
+VM_TOOLS = json.loads(pathlib.Path(__file__).with_name("vm-tools.json").read_text())
 # Both PCI cycles share the existing standalone PCI scenario budget. Counting
 # 90 polls cut off the first kernel boot after 109–254 seconds in #380.
 PCI_TIMEOUT_MINUTES = 12
@@ -199,7 +196,9 @@ def vfio_device(socket, bus):
     })]
 
 
-def load_vm_tool(work, ref, path, checksum):
+def load_vm_tool(work, path):
+    ref = VM_TOOLS["revision"]
+    checksum = VM_TOOLS["sha256"][path]
     script = work / pathlib.Path(path).name
     if path.startswith("capture-vm-console/") and os.environ.get("GITHUB_ACTIONS") == "true":
         # The pinned console action bundles both helpers beside its detector.
@@ -217,7 +216,7 @@ def load_vm_tool(work, ref, path, checksum):
 
 
 def load_vm_cpu_profiles(work):
-    script = load_vm_tool(work, VM_CPU_PROFILES_REF, "vm-cpu-profiles/vm_cpu_profiles.py", VM_CPU_PROFILES_SHA256)
+    script = load_vm_tool(work, "vm-cpu-profiles/vm_cpu_profiles.py")
     return runpy.run_path(str(script))
 
 
@@ -396,7 +395,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         profile_name, vcpus=4 if fabric else None, virtual_gpu=fabric is not None,
     )
     profiles["report_cpu"]("runner", profile_name, profile.vcpus)
-    shutdown = load_vm_tool(work, VM_CONSOLE_REF, "capture-vm-console/qemu_shutdown.py", QEMU_SHUTDOWN_SHA256)
+    shutdown = load_vm_tool(work, "capture-vm-console/qemu_shutdown.py")
     phases = runpy.run_path(str(shutdown))["VmPhases"]
     if not driver:
         vm_scripts = (pathlib.Path(profiles["__file__"]), shutdown, "wait_for_domain.py")
@@ -406,6 +405,10 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
             f"VIRTUAL_GPU_PCI_TIMEOUT={PCI_TIMEOUT_MINUTES * 60}",
             f"VIRTUAL_GPU_OUTER_TIMEOUT={timeout_seconds}",
         )
+        if checkpoint := os.getenv("VIRTUAL_GPU_FIRST_PCI_SECONDS"):
+            if not checkpoint.isdecimal() or int(checkpoint) < 1:
+                raise ValueError("Expected a positive first PCI cycle limit")
+            kvm_env += (f"VIRTUAL_GPU_FIRST_PCI_SECONDS={int(checkpoint)}",)
         if cccl_guest_memory_mib is not None:
             kvm_env += (f"VIRTUAL_GPU_CCCL_GUEST_MEMORY_MIB={cccl_guest_memory_mib}",)
     if fabric is not None:
@@ -435,9 +438,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         prepare_disks(work, image, "nvidia-driver-guest.sh", [model, *test_arguments],
                       driver_and_cuda, seed_files, driver_branch=driver_branch, guest_env=guest_env)
     elif nested_cuda:
-        detector = load_vm_tool(
-            work, VM_CONSOLE_REF, "capture-vm-console/systemd_boot_failure.py", BOOT_FAILURE_DETECTOR_SHA256,
-        )
+        detector = load_vm_tool(work, "capture-vm-console/systemd_boot_failure.py")
         prepare_seed(work, "nvidia-driver-guest.sh", [model, *test_arguments],
                      driver_and_cuda, seed_files, name="inner-seed.iso",
                      result_marker="GPU_NESTED_CUDA_RESULT", driver_branch=driver_branch)
@@ -537,7 +538,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
                 print(device_transcript, end="", flush=True)
         transcript = console.read_text(errors="replace")
         inner_log = inner_console.read_text(errors="replace") if nested_cuda else None
-        cuda_transcript = check_guest_result(transcript, inner_log=inner_log)
+        cuda_transcript = check_guest_result(transcript, inner_log=inner_log, pci_fixture=model == "pci")
         sample_gpus = []
         upstream_transcript = cuda_transcript
         if mig_upstream:
@@ -639,9 +640,17 @@ def guest_log_message(raw):
     return GUEST_LOG_PREFIX.sub("", raw)
 
 
-def check_guest_result(transcript, *, inner_log=None):
+def check_guest_result(transcript, *, inner_log=None, pci_fixture=False):
     lines = transcript.splitlines()
     if "GPU_VFIO_TEST_RESULT=0" not in lines:
+        # Require both the controller's timeout and verified reattachment.
+        # Other processes can also return EX_TEMPFAIL.
+        if (inner_log is not None or pci_fixture) and f"GPU_VFIO_TEST_RESULT={os.EX_TEMPFAIL}" in lines:
+            messages = {guest_log_message(line) for line in lines}
+            if "VFIO_TEST_CARD_RELEASED cycle=1" in messages and any(
+                line.startswith("VFIO_TEST_CARD_WAIT cycle=1 outcome=timed_out ") for line in messages
+            ):
+                raise FirstPciTimeout()
         raise RuntimeError("guest VM did not report a passing result")
     if inner_log is None:
         return transcript
@@ -1307,4 +1316,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except FirstPciTimeout:
+        # The workflow can hand this case off only after normal outer QEMU exit.
+        raise SystemExit(os.EX_TEMPFAIL)
