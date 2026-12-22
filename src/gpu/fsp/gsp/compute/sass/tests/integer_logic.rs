@@ -765,13 +765,14 @@ fn cccl_mdspan_bulk_copy_arrival_completes_the_uniform_barrier() {
 }
 
 #[test]
-fn thrust_merge_by_key_zero_bulk_copy_preserves_barrier_completion() {
-    // The released kernel issues 16-byte and zero-byte UBLKCPs before a
-    // SYNCS.ARRIVE that expects the earlier copy's 16 bytes.
+fn thrust_merge_by_key_bulk_copies_accumulate_before_barrier_arrival() {
+    // The released kernel issues two 16-byte UBLKCPs and a zero-byte copy
+    // before a SYNCS.ARRIVE that expects 32 completed bytes.
     let code = [
         (0x0000_0004_06ff_75b2, 0x0044_e200_0800_0100),
         (0x0000_000a_0800_73ba, 0x0085_ea00_0800_020c),
         (0x0000_000a_0800_73ba, 0x0085_ea00_0800_020d),
+        (0x0000_000a_0800_73ba, 0x0085_ea00_0800_020e),
         (0x0000_0011_00ff_79a7, 0x0005_e600_0800_00ff),
         (0x0000_0003_0000_75a7, 0x000e_e400_0802_11ff),
         EXIT,
@@ -786,10 +787,11 @@ fn thrust_merge_by_key_zero_bulk_copy_preserves_barrier_completion() {
         lane.uniform[8] = 0x3000;
         lane.uniform[10] = 0;
         lane.uniform[12] = 1;
-        lane.uniform[13] = 0;
+        lane.uniform[13] = 1;
+        lane.uniform[14] = 0;
         lane.registers[0] = 16;
         lane.registers[3] = 0;
-        lane.registers[17] = 16;
+        lane.registers[17] = 32;
     });
     assert!(grid.ctas[0].lanes[0].predicates[1]);
     assert!(grid.ctas[0].tensor_barriers.contains_key(&16));

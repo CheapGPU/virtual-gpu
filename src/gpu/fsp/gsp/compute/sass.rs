@@ -2344,12 +2344,12 @@ impl Lane {
                     .ok_or_else(|| invalid("Bulk copy exceeds CTA shared allocation"))?;
                 inputs.memory.read(pair(uniform, source)?, bytes)?;
                 // UBLKCP.S.G has completed by the time its issuing lane
-                // reaches the following transaction-barrier arrival.
-                // A zero-byte copy has no completion to publish; preserve a
-                // prior nonzero copy until its barrier arrival consumes it.
-                if size != 0 {
-                    self.completed_bulk_copy_bytes = size;
-                }
+                // reaches the following transaction-barrier arrival. Several
+                // copies may contribute to one arrival's transaction count.
+                self.completed_bulk_copy_bytes =
+                    self.completed_bulk_copy_bytes
+                        .checked_add(size)
+                        .ok_or_else(|| invalid("Bulk copy completion count wraps"))?;
             }
             Instruction::BulkCopySharedToGlobal {
                 global,
