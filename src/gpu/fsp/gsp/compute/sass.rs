@@ -39,11 +39,15 @@ const MAX_CTA_THREADS: u32 = 1024;
 // instructions in one thread but passes 14,156 assertions at this bound (#454).
 // Keep the per-grid bound below to cap total work across threads.
 const MAX_INSTRUCTIONS_PER_THREAD: usize = 1 << 21;
-// Released CCCL v3.6.1 nvmath transpose's 12,504 x 256 grid exhausted
-// 2^33 instructions after 9,200 blocks, and its 97,969 x 256 grid
-// exhausted 2^34. Both complete with 2^36. Keep a finite grid budget and
-// the independent per-thread instruction limit.
-const MAX_INSTRUCTIONS_PER_GRID: usize = 1 << 36;
+// Released CCCL v3.6.1 copy_if's 610,080-CTA grid exhausted 2^36 after
+// about 395,600 CTAs (#516). Its measured rate projects to about 106 billion
+// instructions; the two larger grids project to about 212 and 424 billion if
+// per-CTA work remains similar. Keep a finite 2^39 budget for that workload,
+// alongside the independent per-thread instruction limit.
+const MAX_INSTRUCTIONS_PER_GRID: usize = 1 << 39;
+// Preserve the existing launch-size guard when extending the runtime budget.
+// A longer-running valid grid must not admit a larger QMD launch by accident.
+const MAX_GRID_THREADS: u64 = 1 << 36;
 // Most instructions are near the entry point. Cache called code by GPU
 // virtual address and bound it independently of the execution budget.
 const ENTRY_CACHE_INSTRUCTIONS: usize = 4096;
@@ -141,9 +145,7 @@ impl Grid {
             .into_iter()
             .try_fold(1u32, u32::checked_mul)
             .and_then(|clusters| clusters.checked_mul(cluster_size))
-            .filter(|&blocks| {
-                u64::from(blocks) * u64::from(threads) <= MAX_INSTRUCTIONS_PER_GRID as u64
-            })
+            .filter(|&blocks| u64::from(blocks) * u64::from(threads) <= MAX_GRID_THREADS)
             .ok_or_else(|| invalid("grid exceeds the software execution budget"))?;
         let entry = usize::try_from(program / INSTRUCTION_BYTES)
             .map_err(|_| invalid("Shader entry point exceeds the execution address space"))?;
