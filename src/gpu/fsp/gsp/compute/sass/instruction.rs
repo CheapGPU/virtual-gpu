@@ -735,6 +735,8 @@ pub(super) enum Instruction {
     UniformUnsignedToFloatUpward(u8, u8),
     FloatToUnsigned(u8, u8),
     FloatToSigned(u8, u8),
+    UniformFloatToSigned(u8, u8),
+    SignedDoubleToSignedTruncate(u8, u8),
     SignedDoubleToWideTruncate(u8, u8),
     Reciprocal(u8, u8, bool),
     ReciprocalDoubleHigh(u8, ScalarOperand),
@@ -834,6 +836,7 @@ impl Instruction {
                 | 0x73ba              // UBLKCP uses a uniform guard
                 | 0x728c | 0x788c     // UISETP
                 | 0x7285              // UIMNMX
+                | 0x725c              // UF2I
                 | 0x7287 | 0x7487 | 0x7c87 // USEL
                 | 0x7892              // ULOP3
                 | 0x7299              // USHF with register count
@@ -3035,6 +3038,7 @@ impl Instruction {
                                     | 0x03f0_e800
                                     | 0x03f0_e802
                                     | 0x03f0_4800
+                                    | 0x03f0_4802
                             ))) =>
             {
                 Self::PackedHalfCompare {
@@ -3048,7 +3052,7 @@ impl Instruction {
                     right_uniform: opcode == 0x7e34,
                     comparison: match mode & !0x000e_0000 {
                         0x03f0_e800 | 0x03f0_e802 => FloatComparison::GreaterOrEqualUnordered,
-                        0x03f0_4800 => FloatComparison::Greater,
+                        0x03f0_4800 | 0x03f0_4802 => FloatComparison::Greater,
                         _ => FloatComparison::NotEqualUnordered,
                     },
                 }
@@ -3384,6 +3388,17 @@ impl Instruction {
             }
             0x7305 if mode == 0x0020_f100 && src == 0 && operand < 256 => {
                 Self::FloatToSigned(dst, operand as u8)
+            }
+            0x725c if mode == 0x0820_f100 && src == 0 && operand < 64 && dst < 64 => {
+                Self::UniformFloatToSigned(dst, operand as u8)
+            }
+            0x7311
+                if mode == 0x0030_d100
+                    && src == 0
+                    && operand < 255
+                    && operand.is_multiple_of(2) =>
+            {
+                Self::SignedDoubleToSignedTruncate(dst, operand as u8)
             }
             0x7311
                 if mode == 0x0030_d900

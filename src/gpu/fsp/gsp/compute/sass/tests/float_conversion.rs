@@ -274,6 +274,32 @@ fn blackwell_tensor_division_selection_and_conversions() {
                 .unwrap();
             assert_eq!(lane.registers[2], expected, "F2I.TRUNC.NTZ {input:08x}");
         }
+        // R620 JIT emits UF2I.TRUNC.NTZ UR4, UR4 for the same async buffer.
+        let uniform_to_signed =
+            Instruction::decode(0x0000_0004_0004_725c, 0x020f_cc00_0820_f100).unwrap();
+        for (input, expected) in [
+            (3.75f32.to_bits(), 3),
+            ((-3.75f32).to_bits(), (-3i32) as u32),
+            (f32::NAN.to_bits(), i32::MIN as u32),
+        ] {
+            lane.uniform[4] = input;
+            lane.execute_for_test(&uniform_to_signed, memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.uniform[4], expected, "UF2I.TRUNC.NTZ {input:08x}");
+        }
+        // Released async buffer: F2I.F64.TRUNC R34, R4.
+        let double_to_signed =
+            Instruction::decode(0x0000_0004_0022_7311, 0x0040_ac00_0030_d100).unwrap();
+        for (input, expected) in [
+            (3.75f64, 3),
+            (-3.75f64, (-3i32) as u32),
+            (f64::NAN, i32::MIN as u32),
+        ] {
+            set_pair(&mut lane.registers, 4, input.to_bits()).unwrap();
+            lane.execute_for_test(&double_to_signed, memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.registers[34], expected, "F2I.F64.TRUNC {input}");
+        }
     });
 }
 
@@ -696,22 +722,25 @@ fn released_pstl_packed_half_comparison_reads_lane_right_operand() {
         }
         // Released is_sorted_comp: HSETP2.BF16_V2.GT.AND P0, PT,
         // R8.H0_H0, R5.H0_H0, PT.
-        let gt = Instruction::decode(0x2000_0005_0800_7234, 0x004f_da00_03f0_4800).unwrap();
-        for (left, right, expected) in [
-            (0x4000, 0x3f80, true),
-            (0x3f80, 0x3f80, false),
-            (0x3f80, 0x4000, false),
-            (0x7fc1, 0x3f80, false),
-        ] {
-            let mut lane = Lane::default();
-            lane.registers[8] = left;
-            lane.registers[5] = right;
-            lane.execute_for_test(&gt, memory, &mut StagedWrites::default())
-                .unwrap();
-            assert_eq!(
-                lane.predicates[0], expected,
-                "BF16 GT {left:04x} {right:04x}"
-            );
+        for mode in [0x03f0_4800, 0x03f0_4802] {
+            let gt =
+                Instruction::decode(0x2000_0005_0800_7234, 0x004f_da00_0000_0000 | mode).unwrap();
+            for (left, right, expected) in [
+                (0x4000, 0x3f80, true),
+                (0x3f80, 0x3f80, false),
+                (0x3f80, 0x4000, false),
+                (0x7fc1, 0x3f80, false),
+            ] {
+                let mut lane = Lane::default();
+                lane.registers[8] = left;
+                lane.registers[5] = right;
+                lane.execute_for_test(&gt, memory, &mut StagedWrites::default())
+                    .unwrap();
+                assert_eq!(
+                    lane.predicates[0], expected,
+                    "BF16 GT {left:04x} {right:04x}"
+                );
+            }
         }
     });
 }

@@ -3394,6 +3394,22 @@ impl Lane {
                     (input as i32) as u32
                 };
             }
+            Instruction::UniformFloatToSigned(dst, src) => {
+                let input = f32::from_bits(uniform[usize::from(src)]);
+                uniform[usize::from(dst)] = if input.is_nan() {
+                    i32::MIN as u32
+                } else {
+                    (input as i32) as u32
+                };
+            }
+            Instruction::SignedDoubleToSignedTruncate(dst, src) => {
+                let input = f64::from_bits(pair(registers, src)?);
+                registers[usize::from(dst)] = if input.is_nan() {
+                    i32::MIN as u32
+                } else {
+                    (input as i32) as u32
+                };
+            }
             Instruction::SignedDoubleToWideTruncate(dst, src) => {
                 let input = f64::from_bits(pair(registers, src)?);
                 // PTX cvt.rzi.s64.f64 saturates out-of-range values and maps NaN to MININT.
