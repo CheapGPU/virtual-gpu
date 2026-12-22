@@ -191,6 +191,7 @@ pub(super) enum Instruction {
     },
     StoreGlobal {
         src: u8,
+        second_source: Option<u8>,
         address: u8,
         descriptor: u8,
         offset: i32,
@@ -253,6 +254,7 @@ pub(super) enum Instruction {
     UniformXor(u8, u8, u8),
     UniformXor3(u8, u8, u8, u8),
     UniformOr(u8, u8, u8),
+    UniformOr3(u8, u8, u8, u8),
     ReduceWarpAnd(u8, u8),
     ReduceWarpMin(u8, u8),
     ReduceWarpSum(u8, u8),
@@ -668,6 +670,8 @@ pub(super) enum Instruction {
         right: u8,
         bfloat: bool,
         target: usize,
+        second_target: usize,
+        left_broadcast: bool,
         right_uniform: bool,
     },
     PackedHalfAddUniform {
@@ -675,10 +679,11 @@ pub(super) enum Instruction {
         left: u8,
         right: u8,
         left_broadcast: bool,
+        bfloat: bool,
     },
     FloatDivideRangeCheck(u8, u8, usize),
     PackFloatToHalf(u8, u8, u8),
-    PackBfloatFromFloatImmediate(u8, u8, u32),
+    PackBfloatFromFloat(u8, u8, ScalarOperand),
     HalfToFloat {
         dst: u8,
         src: u8,
@@ -702,7 +707,7 @@ pub(super) enum Instruction {
     UnsignedWideToDoubleUniform(u8, u8),
     IntToNarrowFloat {
         dst: u8,
-        src: u8,
+        source: ScalarOperand,
         bfloat: bool,
         source_uniform: bool,
         destination_uniform: bool,
@@ -1390,10 +1395,12 @@ impl Instruction {
                     && (operand as u8).is_multiple_of(4)
                     && src.is_multiple_of(2)
                     && (mode & !0x3f) == 0x0f12_1800
-                    && dst == (operand as u8) + 4 =>
+                    && dst < 252
+                    && dst.is_multiple_of(4) =>
             {
                 Self::StoreGlobal {
                     src: operand as u8,
+                    second_source: Some(dst),
                     address: src,
                     descriptor: mode as u8,
                     // The released sample's second ENL2.256 store encodes
@@ -1447,6 +1454,7 @@ impl Instruction {
                 };
                 Self::StoreGlobal {
                     src: operand as u8,
+                    second_source: None,
                     address: src,
                     descriptor: mode as u8,
                     offset: (operand as i32) >> 8,
@@ -1764,6 +1772,10 @@ impl Instruction {
             // ULOP3.LUT with URZ as the third input and truth table 0xfc is OR.
             0x7292 if dst < 64 && src < 64 && operand < 64 && mode == 0x0f8e_fcff => {
                 Self::UniformOr(dst, src, operand as u8)
+            }
+            // LUT 0xfe is the OR of its three uniform register inputs.
+            0x7292 if dst < 64 && src < 64 && operand < 64 && mode & !0x3f == 0x0f8e_fe00 => {
+                Self::UniformOr3(dst, src, operand as u8, mode as u8)
             }
             0x73c4 if dst < 64 && operand == 0 && mode == 0 => Self::ReduceWarpAnd(dst, src),
             0x73c4 if dst < 64 && operand == 0 && mode == 0x10000 => Self::ReduceWarpMin(dst, src),
@@ -2892,13 +2904,14 @@ impl Instruction {
                     greater_or_equal_unordered: mode & 0x8000 != 0,
                 }
             }
-            // Both operands broadcast their low half; the second predicate
-            // destination and the input predicate are PT.
+            // The right operand broadcasts its low half and the input
+            // predicate is PT. The left operand can broadcast its low half or
+            // compare both packed halves into separate predicate destinations.
             0x7e34 | 0x7234
                 if dst == 0
                     && operand & !0x3f == 0x2000_0000
                     && ((opcode == 0x7e34
-                        && matches!(mode & !0x000e_0000, 0x0bf0_d800 | 0x0bf0_d802))
+                        && matches!(mode & !0x007e_0800, 0x0b80_d000 | 0x0b80_d002))
                         || (opcode == 0x7234
                             && matches!(mode & !0x000e_0000, 0x03f0_d800 | 0x03f0_d802))) =>
             {
@@ -2907,6 +2920,8 @@ impl Instruction {
                     right: operand as u8,
                     bfloat: mode & 2 != 0,
                     target: ((mode >> 17) & 7) as usize,
+                    second_target: ((mode >> 20) & 7) as usize,
+                    left_broadcast: mode & 0x800 != 0,
                     right_uniform: opcode == 0x7e34,
                 }
             }
@@ -3069,7 +3084,12 @@ impl Instruction {
             0x723e if mode == 0xff && operand < 256 => {
                 Self::PackFloatToHalf(dst, src, operand as u8)
             }
-            0x783e if mode == 0x10ff => Self::PackBfloatFromFloatImmediate(dst, src, operand),
+            0x783e if mode == 0x10ff => {
+                Self::PackBfloatFromFloat(dst, src, ScalarOperand::Immediate(operand))
+            }
+            0x723e if mode == 0x10ff && src == ZERO_REGISTER && operand < 256 => {
+                Self::PackBfloatFromFloat(dst, src, ScalarOperand::Register(operand as u8))
+            }
             // HADD2.F32 with -RZ and either half broadcast is an exact widening.
             0x7230
                 if src == ZERO_REGISTER
@@ -3083,13 +3103,15 @@ impl Instruction {
                 }
             }
             0x7e30
-                if matches!(mode, 0x0800_0000 | 0x0800_0800) && operand & !0x3f == 0x2000_0000 =>
+                if matches!(mode, 0x0800_0000 | 0x0800_0800 | 0x0820_0000 | 0x0820_0800)
+                    && operand & !0x3f == 0x2000_0000 =>
             {
                 Self::PackedHalfAddUniform {
                     dst,
                     left: src,
                     right: operand as u8,
                     left_broadcast: mode & 0x800 != 0,
+                    bfloat: mode & 0x20_0000 != 0,
                 }
             }
             0x7306 | 0x7d06
@@ -3206,10 +3228,27 @@ impl Instruction {
             {
                 Self::IntToNarrowFloat {
                     dst,
-                    src: operand as u8,
+                    source: ScalarOperand::Register(operand as u8),
                     bfloat: mode & 0x2000 != 0,
                     source_uniform: opcode != 0x7306,
                     destination_uniform: opcode == 0x725a,
+                }
+            }
+            0x785a | 0x7906
+                if src == 0
+                    && (opcode != 0x785a || dst < 64)
+                    && if opcode == 0x785a {
+                        matches!(mode, 0x0820_0c00 | 0x0820_2400)
+                    } else {
+                        matches!(mode, 0x0020_0c00 | 0x0020_2400)
+                    } =>
+            {
+                Self::IntToNarrowFloat {
+                    dst,
+                    source: ScalarOperand::Immediate(operand),
+                    bfloat: mode & 0x2000 != 0,
+                    source_uniform: false,
+                    destination_uniform: opcode == 0x785a,
                 }
             }
             0x7305 if matches!(mode, 0x0020_f000 | 0x0021_f000) && src == 0 && operand < 256 => {

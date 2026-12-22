@@ -538,6 +538,9 @@ impl Grid {
                 // The selected lanes are all at dispatch.pc. Bind their slice
                 // and successor PC once for instructions that execute independently.
                 let first_thread = dispatch.warp * WARP_THREADS;
+                let block = self.block;
+                let offset =
+                    (dispatch.pc as i128 - self.entry as i128) * i128::from(INSTRUCTION_BYTES);
                 let cta = &mut self.ctas[self.rank];
                 let lanes = &mut cta.lanes[first_thread..];
                 let next_pc = dispatch.pc + 1;
@@ -558,7 +561,13 @@ impl Grid {
                             (first_thread + lane_index) as u32,
                             &mut self.writes,
                             &mut cta.shared,
-                        )?;
+                        )
+                        .inspect_err(|error| {
+                            log::error!(
+                                "Shader block {block} thread {} at offset {offset:#x} failed: {error}",
+                                first_thread + lane_index
+                            );
+                        })?;
                     }
                     Ok(())
                 };
@@ -1470,6 +1479,13 @@ fn pair(registers: &[u32], index: u8) -> io::Result<u64> {
 
 fn set_pair(registers: &mut [u32], index: u8, value: u64) -> io::Result<()> {
     let index = usize::from(index);
+    // A wide result targeting RZ or URZ is discarded, while predicate outputs
+    // from the same instruction still take effect.
+    if (registers.len() == 256 && index == usize::from(ZERO_REGISTER))
+        || (registers.len() == 64 && index == UNIFORM_ZERO_REGISTER)
+    {
+        return Ok(());
+    }
     if index % 2 != 0 || index + 1 >= registers.len() {
         return Err(invalid("Invalid destination register pair"));
     }
@@ -2376,6 +2392,11 @@ impl Lane {
                 uniform[usize::from(dst)] =
                     uniform[usize::from(left)] | uniform[usize::from(right)];
             }
+            Instruction::UniformOr3(dst, left, right, third) => {
+                uniform[usize::from(dst)] = uniform[usize::from(left)]
+                    | uniform[usize::from(right)]
+                    | uniform[usize::from(third)];
+            }
             Instruction::Logic {
                 dst,
                 left,
@@ -3119,10 +3140,11 @@ impl Lane {
                 right,
                 bfloat,
                 target,
+                second_target,
+                left_broadcast,
                 right_uniform,
             } => {
-                let decode = |word: u32| {
-                    let bits = word & 0xffff;
+                let decode = |bits: u32| {
                     if bfloat {
                         f32::from_bits(bits << 16)
                     } else {
@@ -3131,29 +3153,43 @@ impl Lane {
                         f32::from_bits(single.to_bits() as u32)
                     }
                 };
-                let left = decode(registers[usize::from(left)]);
-                let right = decode(if right_uniform {
+                let left = registers[usize::from(left)];
+                let right = if right_uniform {
                     uniform[usize::from(right)]
                 } else {
                     registers[usize::from(right)]
-                });
-                predicates[target] = left != right;
+                };
+                let right = decode(right & 0xffff);
+                predicates[target] = decode(left & 0xffff) != right;
+                if second_target != 7 {
+                    let second_left = if left_broadcast { left } else { left >> 16 };
+                    predicates[second_target] = decode(second_left & 0xffff) != right;
+                }
             }
             Instruction::PackedHalfAddUniform {
                 dst,
                 left,
                 right,
                 left_broadcast,
+                bfloat,
             } => {
                 let source = registers[usize::from(left)];
                 let add = |bits: u16| {
-                    Half::from_bits(u128::from(bits))
-                        .add_r(
-                            Half::from_bits(u128::from(uniform[usize::from(right)] as u16)),
-                            Round::NearestTiesToEven,
-                        )
-                        .value
-                        .to_bits() as u32
+                    let other = uniform[usize::from(right)] as u16;
+                    if bfloat {
+                        BFloat::from_bits(u128::from(bits))
+                            .add_r(
+                                BFloat::from_bits(u128::from(other)),
+                                Round::NearestTiesToEven,
+                            )
+                            .value
+                            .to_bits() as u32
+                    } else {
+                        Half::from_bits(u128::from(bits))
+                            .add_r(Half::from_bits(u128::from(other)), Round::NearestTiesToEven)
+                            .value
+                            .to_bits() as u32
+                    }
                 };
                 let low = add(source as u16);
                 let high = add(if left_broadcast {
@@ -3184,8 +3220,18 @@ impl Lane {
                 registers[usize::from(dst)] =
                     ((high.to_bits() as u32) << 16) | low.to_bits() as u32;
             }
-            Instruction::PackBfloatFromFloatImmediate(dst, high, low) => {
-                let high = Single::from_bits(u128::from(registers[usize::from(high)]));
+            Instruction::PackBfloatFromFloat(dst, high, low) => {
+                let high = if high == ZERO_REGISTER {
+                    0
+                } else {
+                    registers[usize::from(high)]
+                };
+                let low = match low {
+                    ScalarOperand::Immediate(value) => value,
+                    ScalarOperand::Register(source) if source == ZERO_REGISTER => 0,
+                    ScalarOperand::Register(source) => registers[usize::from(source)],
+                };
+                let high = Single::from_bits(u128::from(high));
                 let low = Single::from_bits(u128::from(low));
                 let high: BFloat = high.convert(&mut false).value;
                 let low: BFloat = low.convert(&mut false).value;
@@ -3258,15 +3304,15 @@ impl Lane {
             }
             Instruction::IntToNarrowFloat {
                 dst,
-                src,
+                source,
                 bfloat,
                 source_uniform,
                 destination_uniform,
             } => {
-                let word = if source_uniform {
-                    uniform[usize::from(src)]
-                } else {
-                    registers[usize::from(src)]
+                let word = match source {
+                    ScalarOperand::Immediate(value) => value,
+                    ScalarOperand::Register(src) if source_uniform => uniform[usize::from(src)],
+                    ScalarOperand::Register(src) => registers[usize::from(src)],
                 };
                 let value = i128::from(word as i32);
                 let result = if bfloat {
@@ -3651,6 +3697,7 @@ impl Lane {
             }
             Instruction::StoreGlobal {
                 src,
+                second_source,
                 address,
                 descriptor,
                 offset,
@@ -3682,8 +3729,10 @@ impl Lane {
                     writes.stage_subword(address, &registers[start].to_le_bytes()[..width])?;
                 } else {
                     let words = width / 4;
-                    if src != ZERO_REGISTER
-                        && (!start.is_multiple_of(words.min(4)) || start + words > registers.len())
+                    if second_source.is_some_and(|_| width != 32)
+                        || src != ZERO_REGISTER
+                            && (!start.is_multiple_of(words.min(4))
+                                || start + words > registers.len())
                     {
                         return Err(invalid("Invalid global store source registers"));
                     }
@@ -3691,11 +3740,30 @@ impl Lane {
                     // spans two adjacent slots before publication.
                     let zero = [0; MAX_GLOBAL_LOAD_BYTES / 4];
                     let source = if src == ZERO_REGISTER {
-                        &zero[..words]
+                        &zero[..words.min(4)]
                     } else {
-                        &registers[start..start + words]
+                        &registers[start..start + words.min(4)]
                     };
-                    for (index, chunk) in source.chunks(4).enumerate() {
+                    let upper = if let Some(second_source) = second_source {
+                        let second_start = usize::from(second_source);
+                        if !second_start.is_multiple_of(4) || second_start + 4 > registers.len() {
+                            return Err(invalid("Invalid global store second source registers"));
+                        }
+                        &registers[second_start..second_start + 4]
+                    } else if words > 4 {
+                        if src == ZERO_REGISTER {
+                            &zero[4..words]
+                        } else {
+                            &registers[start + 4..start + words]
+                        }
+                    } else {
+                        &[]
+                    };
+                    for (index, chunk) in [source, upper]
+                        .into_iter()
+                        .filter(|part| !part.is_empty())
+                        .enumerate()
+                    {
                         let part = address
                             .checked_add((index * 16) as u64)
                             .ok_or_else(|| invalid("Global store address wraps"))?;
@@ -4127,6 +4195,17 @@ mod tests {
         assert_eq!(pair(&lane.registers, 16).unwrap(), 0);
         assert!(lane.predicates[4]);
 
+        // Released CCCL remove_copy_if: IADD.64 RZ, P1, R22, UR4.
+        let discard = Instruction::decode(0x0000_0004_16ff_7c35, 0x040f_e400_0f82_0200).unwrap();
+        set_pair(&mut lane.registers, 22, u64::MAX).unwrap();
+        set_pair(&mut lane.uniform, 4, 1).unwrap();
+        lane.predicates[1] = false;
+        lane.execute_for_test(&discard, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert!(lane.predicates[1]);
+        assert_eq!(lane.registers[usize::from(ZERO_REGISTER)], 0);
+        assert!(set_pair(&mut lane.registers, 3, 1).is_err());
+
         // Released CCCL PSTL: IADD.64.X R18, R24, UR10, P4.
         let extended = Instruction::decode(0x0000_000a_1812_7c35, 0x000f_e400_0a0e_0600).unwrap();
         set_pair(&mut lane.registers, 24, 10).unwrap();
@@ -4422,6 +4501,7 @@ mod tests {
                 Decoded {
                     instruction: Instruction::StoreGlobal {
                         src: 8,
+                        second_source: None,
                         address: 2,
                         descriptor: 0,
                         offset,
