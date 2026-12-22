@@ -360,6 +360,17 @@ The PCI fixture uses `loglevel=6` to limit serial I/O during nested startup.
 It retains early kernel notices, warnings, errors and the fixture's own
 progress messages. The CUDA guest keeps its stock console settings.
 
+For manual and release runs, the
+[shared VFIO workflow](https://github.com/CheapGPU/github-actions/blob/cbe8d6240d8a14f29d551ac8248ba697c7b6f5a7/.github/workflows/vfio-acceptance.yml)
+allows 60 seconds from the start of the first GPU PCI wait through guest
+shutdown. If that limit expires, the controller must confirm device
+reattachment and the outer VM must exit cleanly. GitHub then runs the same
+case and build on a fresh runner, up to three attempts in total. GitHub
+chooses the CPU. A third timeout or any other error fails the case.
+Only a passing attempt uploads acceptance results and coverage profiles.
+The second PCI cycle, CUDA and the configurable PCI fixture keep their
+existing deadlines. Local runs do not request fresh runners.
+
 The PCI and CUDA guests request their own poweroff. Once the controller sees
 that request, it allows up to 90 seconds for a clean libvirt shutdown, using
 the [shared QEMU exit limit](https://github.com/CheapGPU/github-actions/blob/2818b7536638791dd389f45cb94ed344cfd9bdc4/actions/capture-vm-console/qemu_shutdown.py).

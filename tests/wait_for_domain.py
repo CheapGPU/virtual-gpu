@@ -7,6 +7,10 @@ import subprocess
 import time
 
 
+class FirstPciTimeout(RuntimeError):
+    """The shorter CI budget for the first GPU PCI cycle expired."""
+
+
 def uptime():
     # Both PCI cycles and CUDA run in the same Linux host. Its boot clock
     # includes setup time even across separate invocations of this script.
@@ -34,10 +38,17 @@ def guest_phase(console, detect_boot_failure):
     return "early_console" if log else "console_unavailable"
 
 
-def wait_for_domain(domain, console, deadline, exit_timeout, *, cycle=None, detect_boot_failure=None):
+def wait_for_domain(domain, console, deadline, exit_timeout, *, cycle=None, detect_boot_failure=None,
+                    first_pci_seconds=None):
     started = uptime()
+    # Only the shared VFIO workflow supplies this checkpoint. The original
+    # scenario budget can expire first, in which case retrying is inappropriate.
+    first_deadline = None
+    if cycle == 1 and first_pci_seconds is not None and started + first_pci_seconds < deadline:
+        first_deadline = deadline = started + first_pci_seconds
     phase = "console_unavailable"
     poweroff = None
+    running = False
     state = "timed out"
     try:
         while (remaining := deadline - uptime()) > 0:
@@ -46,6 +57,7 @@ def wait_for_domain(domain, console, deadline, exit_timeout, *, cycle=None, dete
                 stdout=subprocess.PIPE, timeout=remaining, env={**os.environ, "LC_ALL": "C"},
             )
             observed = uptime()
+            running = result.stdout.startswith("running")
             if observed >= deadline:
                 break
             if poweroff is None:
@@ -61,6 +73,8 @@ def wait_for_domain(domain, console, deadline, exit_timeout, *, cycle=None, dete
                 break
             time.sleep(max(0, min(1, deadline - uptime())))
     except subprocess.TimeoutExpired:
+        # A stalled libvirt query does not establish a slow guest.
+        running = False
         state = "timed out"
     except subprocess.CalledProcessError:
         state = "unavailable"
@@ -84,6 +98,8 @@ def wait_for_domain(domain, console, deadline, exit_timeout, *, cycle=None, dete
     else:
         print(f"VFIO_NESTED_CUDA_WAIT outcome={outcome} {timing}")
         print(f"VFIO_NESTED_CUDA_STATE={state}")
+    if running and outcome == "timed_out" and deadline == first_deadline:
+        raise FirstPciTimeout()
     return outcome == "shutdown"
 
 
@@ -109,9 +125,14 @@ def main():
 
         detector = detect_boot_failure
         deadline = min(deadline, uptime() + args.cuda_timeout)
+    checkpoint = os.environ.get("VIRTUAL_GPU_FIRST_PCI_SECONDS")
     return wait_for_domain(args.domain, args.console, deadline, QEMU_EXIT_TIMEOUT_SECONDS,
-                           cycle=args.pci_cycle, detect_boot_failure=detector)
+                           cycle=args.pci_cycle, detect_boot_failure=detector,
+                           first_pci_seconds=int(checkpoint) if checkpoint else None)
 
 
 if __name__ == "__main__":
-    raise SystemExit(0 if main() else 1)
+    try:
+        raise SystemExit(0 if main() else 1)
+    except FirstPciTimeout:
+        raise SystemExit(os.EX_TEMPFAIL)
