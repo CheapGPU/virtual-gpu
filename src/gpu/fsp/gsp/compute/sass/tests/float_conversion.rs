@@ -694,6 +694,25 @@ fn released_pstl_packed_half_comparison_reads_lane_right_operand() {
                 "BF16 GEU {left:04x} {right:04x}"
             );
         }
+        // Released is_sorted_comp: HSETP2.BF16_V2.GT.AND P0, PT,
+        // R8.H0_H0, R5.H0_H0, PT.
+        let gt = Instruction::decode(0x2000_0005_0800_7234, 0x004f_da00_03f0_4800).unwrap();
+        for (left, right, expected) in [
+            (0x4000, 0x3f80, true),
+            (0x3f80, 0x3f80, false),
+            (0x3f80, 0x4000, false),
+            (0x7fc1, 0x3f80, false),
+        ] {
+            let mut lane = Lane::default();
+            lane.registers[8] = left;
+            lane.registers[5] = right;
+            lane.execute_for_test(&gt, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(
+                lane.predicates[0], expected,
+                "BF16 GT {left:04x} {right:04x}"
+            );
+        }
     });
 }
 

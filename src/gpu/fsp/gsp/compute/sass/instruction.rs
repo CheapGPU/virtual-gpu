@@ -60,6 +60,7 @@ pub(super) enum Instruction {
         index: u8,
         width: usize,
         uniform: bool,
+        signed: bool,
     },
     ReadThreadId {
         dst: u8,
@@ -690,7 +691,7 @@ pub(super) enum Instruction {
         left_broadcast: bool,
         left_high: bool,
         right_uniform: bool,
-        greater_or_equal_unordered: bool,
+        comparison: FloatComparison,
     },
     PackedHalfAddUniform {
         dst: u8,
@@ -863,7 +864,7 @@ impl Instruction {
         let instruction = match opcode {
             0x7b82 if operand & 0xf800_003f == 0 => {
                 let width = match mode {
-                    0 => 1,
+                    0 | 0x200 => 1,
                     0x400 => 2,
                     0x800 => 4,
                     0xa00 => 8,
@@ -876,6 +877,7 @@ impl Instruction {
                     index: src,
                     width,
                     uniform: false,
+                    signed: mode == 0x200,
                 }
             }
             0x7ab9 if src == 0 && operand & 0xf800_003f == 0 && matches!(mode, 0x800 | 0xa00) => {
@@ -886,6 +888,7 @@ impl Instruction {
                     index: ZERO_REGISTER,
                     width: if mode == 0xa00 { 8 } else { 4 },
                     uniform: true,
+                    signed: false,
                 }
             }
             0x77ac if (src < 64 || src == ZERO_REGISTER) && operand & 0xf800_001f == 0 => {
@@ -904,6 +907,7 @@ impl Instruction {
                     index: src,
                     width,
                     uniform: true,
+                    signed: false,
                 }
             }
             0x7919 if matches!(mode, 0x2100 | 0x2200 | 0x2300) && src == 0 && operand == 0 => {
@@ -1756,7 +1760,7 @@ impl Instruction {
             0x7c25
                 if operand < 64
                     && (mode & !0x000e_00ff == 0x0f80_0000
-                        || mode == 0x0f8e_02ff
+                        || mode & !0x000e_00ff == 0x0f80_0200
                         || mode & !0x0380_00ff == 0x080e_0400) =>
             {
                 Self::MultiplyWideMixed {
@@ -1768,7 +1772,7 @@ impl Instruction {
                     addend_uniform: false,
                     carry_out: (((mode >> 17) & 7) < 7).then_some(((mode >> 17) & 7) as usize),
                     carry_in: (mode & 0x400 != 0).then_some(((mode >> 23) & 7) as u8),
-                    signed: mode == 0x0f8e_02ff,
+                    signed: mode & 0x200 != 0,
                 }
             }
             0x7e25 if operand < 64 && mode & !0xff == 0x0f8e_0000 => Self::MultiplyWideMixed {
@@ -3030,18 +3034,23 @@ impl Instruction {
                                     | 0x03f0_dc02
                                     | 0x03f0_e800
                                     | 0x03f0_e802
+                                    | 0x03f0_4800
                             ))) =>
             {
                 Self::PackedHalfCompare {
                     left: src,
                     right: operand as u8,
-                    bfloat: mode & 2 != 0,
+                    bfloat: mode & 2 != 0 || mode & !0x000e_0000 == 0x03f0_4800,
                     target: ((mode >> 17) & 7) as usize,
                     second_target: ((mode >> 20) & 7) as usize,
                     left_broadcast: mode & 0x800 != 0,
                     left_high: mode & 0x400 != 0,
                     right_uniform: opcode == 0x7e34,
-                    greater_or_equal_unordered: mode & 0x3000 == 0x2000,
+                    comparison: match mode & !0x000e_0000 {
+                        0x03f0_e800 | 0x03f0_e802 => FloatComparison::GreaterOrEqualUnordered,
+                        0x03f0_4800 => FloatComparison::Greater,
+                        _ => FloatComparison::NotEqualUnordered,
+                    },
                 }
             }
             0x742a

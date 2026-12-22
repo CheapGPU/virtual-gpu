@@ -1428,6 +1428,7 @@ impl Decoded {
             index: ZERO_REGISTER,
             width,
             uniform,
+            signed: _,
         } = self.instruction
         else {
             return self;
@@ -1728,6 +1729,7 @@ impl Lane {
                 index,
                 width,
                 uniform: true,
+                signed: _,
             } => {
                 let offset =
                     uniform[usize::from(index) & UNIFORM_ZERO_REGISTER].wrapping_add_signed(offset);
@@ -1757,13 +1759,18 @@ impl Lane {
                 index,
                 width,
                 uniform: false,
+                signed,
             } => {
                 let offset = registers[usize::from(index)].wrapping_add_signed(offset);
                 let value = constant_value(inputs.constants, bank, offset, width)?;
                 if width == 8 {
                     set_pair(registers, dst, value)?;
                 } else {
-                    registers[usize::from(dst)] = value as u32;
+                    registers[usize::from(dst)] = if signed {
+                        (value as u8 as i8 as i32) as u32
+                    } else {
+                        value as u32
+                    };
                 }
             }
             Instruction::ReadThreadId { dst, axis } => {
@@ -3164,7 +3171,7 @@ impl Lane {
                 left_broadcast,
                 left_high,
                 right_uniform,
-                greater_or_equal_unordered,
+                comparison,
             } => {
                 let decode = |bits: u32| {
                     if bfloat {
@@ -3183,12 +3190,13 @@ impl Lane {
                 };
                 let right = decode(right & 0xffff);
                 let first_left = if left_high { left >> 16 } else { left };
-                let compare = |value: f32| {
-                    if greater_or_equal_unordered {
+                let compare = |value: f32| match comparison {
+                    FloatComparison::Greater => value > right,
+                    FloatComparison::GreaterOrEqualUnordered => {
                         value.is_nan() || right.is_nan() || value >= right
-                    } else {
-                        value != right
                     }
+                    FloatComparison::NotEqualUnordered => value != right,
+                    _ => unreachable!(),
                 };
                 predicates[target] = compare(decode(first_left & 0xffff));
                 if second_target != 7 {
@@ -4550,6 +4558,7 @@ mod tests {
                     offset: 0,
                     width: 4,
                     uniform: false,
+                    signed: false,
                 },
                 TRUE_PREDICATE,
             ),
@@ -4701,6 +4710,7 @@ mod tests {
             (0x013f_ff00_0608_7b82, 0x0000_0800),       // LDC R8, c[4][R6-0x4]
             (0x0000_0000_ff0a_7b82, 0x0000_0400),       // LDC.U16 R10, c[0][0x0]
             (0x0000_e300_ff00_7b82, 0x0000_0000),       // LDC.U8 R0, c[0][0x38c]
+            (0x0000_e540_ff01_7b82, 0x0000_0200),       // LDC.S8 R1, c[0][0x395]
             (0x0000_7040_ff0c_77ac, 0x0800_0400),       // LDCU.U16 UR12, c[0][0x382]
             (0x0000_7700_ff07_77ac, 0x000e_6200_0800_0000), // LDCU.U8 UR7, c[0][0x3b8]
             (0x0000_0000_0000_794d, 0x0380_0000),       // EXIT
@@ -4715,6 +4725,7 @@ mod tests {
         let mut constants = ConstantBanks::default();
         constants[0] = vec![0xff; 0x400];
         constants[0][0x382..0x384].copy_from_slice(&0x1234u16.to_le_bytes());
+        constants[0][0x395] = 0x80;
         constants[0][0x3b8] = 0x80;
         constants[4] = [0u32, 0, 0, 0, 11, 22, 33, 44]
             .into_iter()
@@ -4725,7 +4736,7 @@ mod tests {
         grid.ctas[0].lanes[0].registers[6] = 20;
         grid.ctas[0].lanes[1].registers[6] = 24;
         assert!(!grid.step(&memory, &mut 1).unwrap());
-        assert!(grid.step(&memory, &mut 16).unwrap());
+        assert!(grid.step(&memory, &mut 20).unwrap());
         let [enabled, disabled] = grid.ctas[0].lanes.as_slice() else {
             unreachable!();
         };
@@ -4739,6 +4750,8 @@ mod tests {
         assert_eq!(disabled.registers[10], 0xffff);
         assert_eq!(enabled.registers[0], 0xff);
         assert_eq!(disabled.registers[0], 0xff);
+        assert_eq!(enabled.registers[1], 0xffff_ff80);
+        assert_eq!(disabled.registers[1], 0xffff_ff80);
         assert_eq!(enabled.uniform[12], 0x1234);
         assert_eq!(disabled.uniform[12], 0x1234);
 

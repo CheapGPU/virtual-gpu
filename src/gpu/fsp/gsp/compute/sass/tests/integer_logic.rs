@@ -71,6 +71,18 @@ fn cccl_pstl_wide_multiply_adds_uniform_register_pair() {
         pair(&grid.ctas[0].lanes[0].registers, 2).unwrap(),
         (-15i64) as u64
     );
+    // The same released reduction also accumulates into R2.
+    let signed_accumulate = [(0x0000_0004_0b02_7c25, 0x004f_d400_0f8e_0202), EXIT];
+    let grid = execute(&signed_accumulate, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.registers[11] = (-3i32) as u32;
+        lane.registers[2] = 7;
+        lane.uniform[4] = 5;
+    });
+    assert_eq!(
+        pair(&grid.ctas[0].lanes[0].registers, 2).unwrap(),
+        (-8i64) as u64
+    );
 }
 
 #[test]
