@@ -551,6 +551,8 @@ impl Grid {
                 let cta = &mut self.ctas[self.rank];
                 let lanes = &mut cta.lanes[first_thread..];
                 let next_pc = dispatch.pc + 1;
+                // P7 and UP7 are always true, so skip the lane predicate lookup.
+                let unconditional = decoded.predicate == TRUE_PREDICATE && !decoded.inverted;
                 let mut issue = |lane_index: usize, lane: &mut Lane| -> io::Result<()> {
                     if lane.remaining == 0 {
                         return Err(Self::lane_budget_error(
@@ -562,7 +564,7 @@ impl Grid {
                     }
                     lane.remaining -= 1;
                     lane.pc = next_pc;
-                    if lane.enabled(decoded) {
+                    if unconditional || lane.enabled(decoded) {
                         lane.execute(
                             &inputs,
                             (first_thread + lane_index) as u32,
@@ -1031,9 +1033,13 @@ impl Grid {
         // A later warp or block may enable this instruction. Retain its
         // encoding in the entry cache so disabled warps need no new page
         // walk, and defer decoding until a lane actually executes it.
-        if self.ctas[self.rank].predicated_lanes(dispatch, predicate, inverted, uniform_predicate)
-            == 0
-        {
+        // An unconditional dispatch cannot be disabled by any lane predicate.
+        let enabled = if predicate == TRUE_PREDICATE && !inverted {
+            dispatch.lanes
+        } else {
+            self.ctas[self.rank].predicated_lanes(dispatch, predicate, inverted, uniform_predicate)
+        };
+        if enabled == 0 {
             if let (Some(offset), None) = (entry_index, cached) {
                 self.entry_instructions[offset] = Some(CachedInstruction::Encoded { low, high });
             }
