@@ -222,6 +222,11 @@ pub(super) enum Instruction {
         value: u8,
         predicate: usize,
     },
+    AtomicSharedMin {
+        address_uniform: u8,
+        offset: i32,
+        value: u8,
+    },
     UniformMultiplyAdd {
         dst: u8,
         left: u8,
@@ -1510,20 +1515,26 @@ impl Instruction {
                     offset: (operand as i32) >> 8,
                 }
             }
-            0x798e if dst == 0 && mode & !0x3f == 0x0c92_e500 && operand < 256 => Self::Atomic {
-                system: true,
-                dst: ZERO_REGISTER,
-                predicate: TRUE_PREDICATE,
-                address: src,
-                descriptor: (mode & 0x3f) as u8,
-                offset: (operand as i32) >> 8,
-                operands: AtomicOperands::Extremum {
-                    src: operand as u8,
-                    wide: true,
-                    signed: false,
-                    minimum: true,
-                },
-            },
+            0x798e
+                if dst == 0
+                    && matches!(mode & !0x3f, 0x0c92_e100 | 0x0c92_e500)
+                    && operand < 256 =>
+            {
+                Self::Atomic {
+                    system: true,
+                    dst: ZERO_REGISTER,
+                    predicate: TRUE_PREDICATE,
+                    address: src,
+                    descriptor: (mode & 0x3f) as u8,
+                    offset: (operand as i32) >> 8,
+                    operands: AtomicOperands::Extremum {
+                        src: operand as u8,
+                        wide: mode & 0x400 != 0,
+                        signed: false,
+                        minimum: true,
+                    },
+                }
+            }
             // ATOMS.CAST.SPIN.64 reports whether the shared-memory CAS won;
             // the released kernel branches back to its load when it did not.
             0x758d if dst == 0 && mode & !0xff == 0x0180_0400 => Self::AtomicSharedCompareSwap {
@@ -1533,6 +1544,16 @@ impl Instruction {
                 value: mode as u8,
                 predicate: ((mode >> 17) & 7) as usize,
             },
+            // Released PSTL none_of: ATOMS.MIN RZ, [UR6+0x4], R2.
+            0x798c
+                if dst == ZERO_REGISTER && src == ZERO_REGISTER && mode & !0x3f == 0x0880_0000 =>
+            {
+                Self::AtomicSharedMin {
+                    address_uniform: (mode & 0x3f) as u8,
+                    offset: (operand as i32) >> 8,
+                    value: operand as u8,
+                }
+            }
             0x738b | 0x73a9 if mode & !0x000e_00ff == 0x0010_a100 => Self::Atomic {
                 system: false,
                 dst,
