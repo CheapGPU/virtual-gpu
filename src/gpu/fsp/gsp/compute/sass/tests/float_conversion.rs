@@ -70,6 +70,43 @@ fn cccl_fabric_packs_float_and_immediate_as_bfloat_pair() {
 }
 
 #[test]
+fn cccl_pstl_packs_float_register_as_low_bfloat_half() {
+    with_memory(|memory| {
+        // Released remove_copy_if: F2FP.BF16.F32.PACK_AB R20, RZ, R20.
+        let pack = Instruction::decode(0x0000_0014_ff14_723e, 0x000f_e400_0000_10ff).unwrap();
+        for (input, expected) in [
+            (1.5f32.to_bits(), 0x3fc0),
+            (0x3f80_8000, 0x3f80),
+            (0x3f81_8000, 0x3f82),
+        ] {
+            let mut lane = Lane::default();
+            lane.registers[20] = input;
+            lane.execute_for_test(&pack, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[20], expected);
+        }
+    });
+}
+
+#[test]
+fn cccl_pstl_adds_packed_bfloat_halves_from_uniform_broadcast() {
+    with_memory(|memory| {
+        let packed = Instruction::decode(0x2000_0004_160d_7e30, 0x002f_ca00_0820_0000).unwrap();
+        let broadcast = Instruction::decode(0x2000_0004_0000_7e30, 0x002f_ca00_0820_0800).unwrap();
+        let mut lane = Lane::default();
+        lane.registers[22] = 0x4000_3fc0; // 2.0 and 1.5.
+        lane.registers[0] = 0x4000_3fc0;
+        lane.uniform[4] = 0x3f80; // Broadcast 1.0.
+        lane.execute_for_test(&packed, memory, &mut StagedWrites::default())
+            .unwrap();
+        lane.execute_for_test(&broadcast, memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[13], 0x4040_4020); // 3.0 and 2.5.
+        assert_eq!(lane.registers[0], 0x4020_4020); // 2.5 in both halves.
+    });
+}
+
+#[test]
 fn cccl_cub_adds_uniform_and_lane_floats() {
     with_memory(|memory| {
         let add = Instruction::decode(0x0000_0006_0304_7e21, 0x000f_d800_0800_0000).unwrap();
@@ -234,6 +271,10 @@ fn packed_half_conversion_preserves_rounding_and_signed_zero() {
         let pack = Instruction::decode(0x0000_0005_0408_723e, 0xff).unwrap();
         // HADD2.F32 widens the low half of R8 into R10.
         let widen = Instruction::decode(0x2000_0008_ff0a_7230, 0x4100).unwrap();
+        // HADD2 R13, R12, UR4.H0_H0 and HADD2 R7, R10.H0_H0, UR4.H0_H0.
+        let add_pair = Instruction::decode(0x2000_0004_0c0d_7e30, 0x002f_c400_0800_0000).unwrap();
+        let add_broadcast =
+            Instruction::decode(0x2000_0004_0a07_7e30, 0x000f_e200_0800_0800).unwrap();
         let mut writes = StagedWrites::default();
         for (inputs, packed, expanded) in [
             // The midpoints around 1 + 2^-10 round to the even half on each side.
@@ -253,6 +294,16 @@ fn packed_half_conversion_preserves_rounding_and_signed_zero() {
             lane.execute_for_test(&widen, memory, &mut writes).unwrap();
             assert_eq!(lane.registers[10], expanded, "widen {packed:08x}");
         }
+        let mut lane = Lane::default();
+        lane.uniform[4] = 0xdead_3c00; // Only UR4.H0 contributes to either half.
+        lane.registers[12] = 0x4000_3c00;
+        lane.registers[10] = 0xc000_3800;
+        lane.execute_for_test(&add_pair, memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.registers[13], 0x4200_4000);
+        lane.execute_for_test(&add_broadcast, memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.registers[7], 0x3e00_3e00);
     });
 }
 
@@ -321,6 +372,22 @@ fn cccl_pstl_uniform_narrow_conversions_write_the_selected_register_file() {
                 .unwrap();
             assert_eq!(lane.uniform[7], expected);
         }
+        // The released remove_copy_if executable uses literal 42 in both
+        // uniform and lane forms of signed integer-to-narrow-float conversion.
+        for (uniform_mode, lane_mode, expected) in [
+            (0x000f_e200_0820_2400, 0x000e_a200_0020_2400, 0x4228),
+            (0x000f_e200_0820_0c00, 0x000e_a200_0020_0c00, 0x5140),
+        ] {
+            let to_uniform = Instruction::decode(0x0000_002a_0005_785a, uniform_mode).unwrap();
+            let to_lane = Instruction::decode(0x0000_002a_0005_b906, lane_mode).unwrap();
+            let mut lane = Lane::default();
+            lane.execute_for_test(&to_uniform, memory, &mut StagedWrites::default())
+                .unwrap();
+            lane.execute_for_test(&to_lane, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.uniform[5], expected);
+            assert_eq!(lane.registers[5], expected);
+        }
     });
 }
 
@@ -355,6 +422,9 @@ fn cccl_pstl_i2fp_converts_signed_uniform_with_nearest_rounding() {
         let nearest = Instruction::decode(0x0000_0004_0004_7c45, 0x002f_d200_0820_1400).unwrap();
         let to_uniform = Instruction::decode(0x0000_0004_0004_725e, 0x010f_e200_0820_1400).unwrap();
         let upward = Instruction::decode(0x0000_0004_0004_7306, 0x002e_6200_0020_9400).unwrap();
+        // I2FP.F32.S32 R5, R11 from the released pstl_remove_copy_if executable.
+        let lane_signed =
+            Instruction::decode(0x0000_000b_0005_7245, 0x004f_e200_0020_1400).unwrap();
         let mut writes = StagedWrites::default();
         for (input, expected) in [
             (0i32, 0.0f32),
@@ -368,9 +438,13 @@ fn cccl_pstl_i2fp_converts_signed_uniform_with_nearest_rounding() {
             let mut lane = Lane::default();
             lane.uniform[4] = input as u32;
             lane.registers[4] = 0x7fc0_0000;
+            lane.registers[11] = input as u32;
             lane.execute_for_test(&nearest, memory, &mut writes)
                 .unwrap();
             assert_eq!(lane.registers[4], expected.to_bits(), "input {input}");
+            lane.execute_for_test(&lane_signed, memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.registers[5], expected.to_bits(), "lane input {input}");
             lane.execute_for_test(&to_uniform, memory, &mut writes)
                 .unwrap();
             assert_eq!(lane.uniform[4], expected.to_bits(), "uniform input {input}");
@@ -387,6 +461,9 @@ fn cccl_pstl_i2f_f64_writes_an_exact_register_pair() {
     with_memory(|memory| {
         let instruction =
             Instruction::decode(0x0000_0004_0004_7d12, 0x002e_7400_0820_1c00).unwrap();
+        // @!P0 I2F.F64 R22, R24 from the released pstl_shift_right executable.
+        let lane_instruction =
+            Instruction::decode(0x0000_0018_0016_8312, 0x0002_a200_0020_1c00).unwrap();
         for input in [0i32, -1, 16_777_217, i32::MAX, i32::MIN] {
             let mut lane = Lane::default();
             lane.uniform[4] = input as u32;
@@ -395,6 +472,13 @@ fn cccl_pstl_i2f_f64_writes_an_exact_register_pair() {
                 .unwrap();
             assert_eq!(
                 pair(&lane.registers, 4).unwrap(),
+                f64::from(input).to_bits()
+            );
+            lane.registers[24] = input as u32;
+            lane.execute_for_test(&lane_instruction, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(
+                pair(&lane.registers, 22).unwrap(),
                 f64::from(input).to_bits()
             );
         }
@@ -538,6 +622,88 @@ fn blackwell_hfma2_adds_packed_half_immediates_to_negated_zero() {
             lane.execute_for_test(&instruction, memory, &mut writes)
                 .unwrap();
             assert_eq!(lane.registers[dst], expected, "instruction {low:016x}");
+        }
+    });
+}
+
+#[test]
+fn released_pstl_unsigned_wide_to_float_uses_both_words_and_nearest_rounding() {
+    with_memory(|memory| {
+        // I2F.U64 R27, R4 from the released SM120 pstl_remove_copy_if executable.
+        let convert = Instruction::decode(0x0000_0004_001b_7312, 0x0003_e200_0030_1000).unwrap();
+        for (low, expected) in [(0, 0x4f80_0000), (384, 0x4f80_0001), (768, 0x4f80_0002)] {
+            let mut lane = Lane::default();
+            lane.registers[4] = low;
+            lane.registers[5] = 1;
+            lane.execute_for_test(&convert, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[27], expected, "low word {low}");
+        }
+    });
+}
+
+#[test]
+fn released_pstl_packed_half_comparison_reads_lane_right_operand() {
+    with_memory(|memory| {
+        // HSETP2.NEU.AND P0, PT, R5.H0_H0, R6.H0_H0, PT.
+        let low = 0x2000_0006_0500_7234;
+        for (mode, left, right, expected) in [
+            (0x03f0_d800, 0x3c00, 0x3c00, false),
+            (0x03f0_d800, 0x3c00, 0x4000, true),
+            // 0x7c01 is NaN as FP16 but finite as BF16.
+            (0x03f0_d800, 0x7c01, 0x7c01, true),
+            (0x03f0_d802, 0x7c01, 0x7c01, false),
+        ] {
+            let compare = Instruction::decode(low, 0x004f_da00_0000_0000 | mode).unwrap();
+            let mut lane = Lane::default();
+            lane.registers[5] = left;
+            lane.registers[6] = right;
+            lane.uniform[6] = left;
+            lane.execute_for_test(&compare, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.predicates[0], expected, "mode {mode:08x}");
+        }
+    });
+}
+
+#[test]
+fn released_pstl_packed_half_comparison_writes_both_predicates() {
+    with_memory(|memory| {
+        // HSETP2.NEU.AND P0, P2, R17, UR5.H0_H0, PT.
+        for (mode, left, right, low_differs, high_differs) in [
+            (0x001f_c600_0ba0_d000, 0x4000_3c00, 0x3c00, false, true),
+            (0x001f_c600_0ba0_d000, 0x3c00_4000, 0x3c00, true, false),
+            (0x001f_c600_0ba0_d002, 0x4000_3f80, 0x3f80, false, true),
+            (0x001f_c600_0ba0_d002, 0x3f80_4000, 0x3f80, true, false),
+        ] {
+            let compare = Instruction::decode(0x2000_0005_1100_7e34, mode).unwrap();
+            let mut lane = Lane::default();
+            lane.registers[17] = left;
+            lane.uniform[5] = right;
+            lane.execute_for_test(&compare, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.predicates[0], low_differs, "mode {mode:016x}");
+            assert_eq!(lane.predicates[2], high_differs, "mode {mode:016x}");
+        }
+    });
+}
+
+#[test]
+fn released_pstl_packed_half_comparison_broadcasts_high_lane_half() {
+    with_memory(|memory| {
+        // HSETP2.NEU.AND P6, PT, R0.H1_H1, R5.H0_H0, PT.
+        for (mode, left, right, expected) in [
+            (0x001f_e200_03fc_dc00, 0x4000_3c00, 0x4000, false),
+            (0x001f_e200_03fc_dc00, 0x4000_3c00, 0x3c00, true),
+            (0x001f_e200_03fc_dc02, 0x4000_3f80, 0x3f80, true),
+        ] {
+            let compare = Instruction::decode(0x2000_0005_0000_9234, mode).unwrap();
+            let mut lane = Lane::default();
+            lane.registers[0] = left;
+            lane.registers[5] = right;
+            lane.execute_for_test(&compare, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.predicates[6], expected, "mode {mode:016x}");
         }
     });
 }

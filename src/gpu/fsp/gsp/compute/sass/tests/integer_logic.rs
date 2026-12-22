@@ -4,9 +4,93 @@ use super::super::{pair, set_pair};
 use super::control_flow::{execute, EXIT};
 
 #[test]
+fn cccl_pstl_selects_uniform_operand_with_lane_predicate() {
+    // Released remove_copy_if includes both P1 and !P6 forms.
+    for (instruction, p1, p6, expected) in [
+        (
+            (0x0000_0006_3a3a_7c07, 0x000f_e200_0880_0000),
+            true,
+            false,
+            0x1111,
+        ),
+        (
+            (0x0000_0006_3a3a_7c07, 0x000f_e200_0880_0000),
+            false,
+            false,
+            0x2222,
+        ),
+        (
+            (0x0000_0012_3a3a_7c07, 0x000f_e200_0f00_0000),
+            false,
+            false,
+            0x1111,
+        ),
+        (
+            (0x0000_0012_3a3a_7c07, 0x000f_e200_0f00_0000),
+            false,
+            true,
+            0x3333,
+        ),
+    ] {
+        let grid = execute(&[instruction, EXIT], 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.registers[58] = 0x1111;
+            lane.uniform[6] = 0x2222;
+            lane.uniform[18] = 0x3333;
+            lane.predicates[1] = p1;
+            lane.predicates[6] = p6;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].registers[58], expected);
+    }
+}
+
+#[test]
+fn cccl_pstl_wide_multiply_adds_uniform_register_pair() {
+    // Released remove_copy_if: IMAD.WIDE.U32 R8, R4, R14, UR10.
+    let code = [(0x0000_000a_0408_7e25, 0x008f_c800_0f8e_000e), EXIT];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.registers[4] = 3;
+        lane.registers[14] = 5;
+        lane.uniform[10] = 2;
+        lane.uniform[11] = 1;
+    });
+    assert_eq!(
+        pair(&grid.ctas[0].lanes[0].registers, 8).unwrap(),
+        0x1_0000_0011
+    );
+}
+
+#[test]
+fn cccl_pstl_uniform_multiply_accepts_urz_addend_encoding() {
+    // Released replace_copy_if: UIMAD UR6, UR9, UR6, URZ.
+    let code = [(0x0000_0006_0906_72a4, 0x000f_c800_0f8e_02ff), EXIT];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.uniform[9] = 7;
+        lane.uniform[6] = 3;
+    });
+    assert_eq!(grid.ctas[0].lanes[0].uniform[6], 21);
+}
+
+#[test]
+fn cccl_pstl_uniform_left_shift_reads_high_word() {
+    // Released replace_copy_if: USHF.L.U64.HI UR4, UR4, 0x4, UR5.
+    let code = [(0x0000_0004_0404_7899, 0x000f_e200_0801_0205), EXIT];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.uniform[4] = 0x1234_5678;
+        lane.uniform[5] = 0x9abc_def0;
+    });
+    assert_eq!(grid.ctas[0].lanes[0].uniform[4], 0xabcd_ef01);
+}
+
+#[test]
 fn cccl_barrier_uniform_or_and_unsigned_warp_reduction() {
     let code = [
         (0x0000_0006_0406_7292, 0x000f_e200_0f8e_fcff), // ULOP3.LUT OR UR6, UR4, UR6.
+        (0x0000_0005_0606_7292, 0x000f_ca00_0f8e_fe07), // ULOP3.LUT OR UR6, UR6, UR5, UR7.
+        (0x7fff_fffc_0604_7892, 0x000f_e200_0f8e_e2ff), // ULOP3.LUT UR4, UR6, mask, URZ, 0xe2.
         (0x0000_0000_0005_73c4, 0x000e_2400_0000_0000), // REDUX.AND UR5, R0.
         (0x0000_0000_0708_73c4, 0x000f_f000_0000_c200), // REDUX.SUM.S32 UR8, R7.
         (0x0000_0000_0709_73c4, 0x000e_2400_0000_c000), // REDUX.SUM UR9, R7.
@@ -16,12 +100,14 @@ fn cccl_barrier_uniform_or_and_unsigned_warp_reduction() {
         for (index, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
             lane.uniform[4] = 0x01;
             lane.uniform[6] = 0x20;
+            lane.uniform[7] = 0x25;
             lane.registers[0] = [0xffff, 0xff0f, 0x0fff, 0xffff][index];
             lane.registers[7] = [1, u32::MAX - 1, 3, 4][index];
         }
     });
     for lane in &grid.ctas[0].lanes {
-        assert_eq!(lane.uniform[6], 0x21);
+        assert_eq!(lane.uniform[6], 0x25);
+        assert_eq!(lane.uniform[4], 0x24);
         assert_eq!(lane.uniform[5], 0x0f0f);
         assert_eq!(lane.uniform[8], 6);
         assert_eq!(lane.uniform[9], 6);
@@ -400,6 +486,37 @@ fn cccl_mdspan_256_bit_global_transfer_round_trips_eight_words() {
             0x1234_0005,
             0x1234_0006,
             0x1234_0007,
+        ]
+    );
+}
+
+#[test]
+fn cccl_pstl_256_bit_store_uses_independent_register_halves() {
+    // Released remove_copy_if: STG.E.ENL2.256 desc[UR4][R2.64], R4, R12.
+    let code = [
+        (0xf800_0004_020c_797f, 0x002f_e200_0f12_1804),
+        (0xfe00_0004_0214_797e, 0x004e_a200_0812_1918),
+        EXIT,
+    ];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.registers[2] = 0x4000;
+        for index in 0..4 {
+            lane.registers[4 + index] = 0x1234_0000 + index as u32;
+            lane.registers[12 + index] = 0x5678_0000 + index as u32;
+        }
+    });
+    assert_eq!(
+        grid.ctas[0].lanes[0].registers[20..28],
+        [
+            0x1234_0000,
+            0x1234_0001,
+            0x1234_0002,
+            0x1234_0003,
+            0x5678_0000,
+            0x5678_0001,
+            0x5678_0002,
+            0x5678_0003,
         ]
     );
 }
