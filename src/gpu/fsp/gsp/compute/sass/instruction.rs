@@ -1454,7 +1454,7 @@ impl Instruction {
                 }
             }
             0x797f
-                if matches!(operand & !0x3f, 0xf800_0000 | 0xf801_0000)
+                if operand & 0xf800_0000 == 0xf800_0000
                     && (operand as u8) < 252
                     && (operand as u8).is_multiple_of(4)
                     && src.is_multiple_of(2)
@@ -1467,9 +1467,9 @@ impl Instruction {
                     second_source: Some(dst),
                     address: src,
                     descriptor: mode as u8,
-                    // The released sample's second ENL2.256 store encodes
-                    // a 0x2000-byte displacement with operand bit 16.
-                    offset: if operand & 0x1_0000 != 0 { 0x2000 } else { 0 },
+                    // Bits 8..26 hold a signed displacement in 32-byte units.
+                    // Bits 0..7 name the first four-register source.
+                    offset: ((operand & !0xff).wrapping_shl(5) as i32) >> 8,
                     width: 32,
                     system: false,
                     generic: false,

@@ -573,6 +573,7 @@ fn cccl_mdspan_bulk_copy_moves_global_bytes_into_cta_shared_memory() {
 
 #[test]
 fn cccl_mdspan_256_bit_global_transfer_round_trips_eight_words() {
+    let expected: [u32; 8] = std::array::from_fn(|index| 0x1234_0000 + index as u32);
     // STG.E.ENL2.256 desc[UR36][R2.64], R4, R8.
     // LDG.E.ENL2.256 R12, R8, desc[UR4][R2.64].
     let code = [
@@ -583,23 +584,24 @@ fn cccl_mdspan_256_bit_global_transfer_round_trips_eight_words() {
     let grid = execute(&code, 1, |grid| {
         let lane = &mut grid.ctas[0].lanes[0];
         lane.registers[2] = 0x4000;
-        for (index, value) in lane.registers[4..12].iter_mut().enumerate() {
-            *value = 0x1234_0000 + index as u32;
-        }
+        lane.registers[4..12].copy_from_slice(&expected);
     });
-    assert_eq!(
-        grid.ctas[0].lanes[0].registers[8..16],
-        [
-            0x1234_0000,
-            0x1234_0001,
-            0x1234_0002,
-            0x1234_0003,
-            0x1234_0004,
-            0x1234_0005,
-            0x1234_0006,
-            0x1234_0007,
-        ]
-    );
+    assert_eq!(grid.ctas[0].lanes[0].registers[8..16], expected);
+
+    // The same official mdspan executable emits ENL2 stores at signed
+    // displacements, including -0x2020. Read back from the effective address.
+    let code = [
+        (0xfffe_ff10_1a14_797f, 0x0001_e200_0f12_1804),
+        (0xfe00_0004_2808_797e, 0x004e_a200_0812_190c),
+        EXIT,
+    ];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.registers[26] = 0x6020;
+        lane.registers[40] = 0x4000;
+        lane.registers[16..24].copy_from_slice(&expected);
+    });
+    assert_eq!(grid.ctas[0].lanes[0].registers[8..16], expected);
 }
 
 #[test]
