@@ -703,6 +703,9 @@ fn released_pstl_unsigned_wide_to_float_uses_both_words_and_nearest_rounding() {
     with_memory(|memory| {
         // I2F.U64 R27, R4 from the released SM120 pstl_remove_copy_if executable.
         let convert = Instruction::decode(0x0000_0004_001b_7312, 0x0003_e200_0030_1000).unwrap();
+        // I2F.U64 R15, UR12 from the released SM120 CUB adjacent_difference.
+        let from_uniform =
+            Instruction::decode(0x0000_000c_000f_7d12, 0x001f_e200_0830_1000).unwrap();
         for (low, expected) in [(0, 0x4f80_0000), (384, 0x4f80_0001), (768, 0x4f80_0002)] {
             let mut lane = Lane::default();
             lane.registers[4] = low;
@@ -710,6 +713,11 @@ fn released_pstl_unsigned_wide_to_float_uses_both_words_and_nearest_rounding() {
             lane.execute_for_test(&convert, memory, &mut StagedWrites::default())
                 .unwrap();
             assert_eq!(lane.registers[27], expected, "low word {low}");
+            lane.uniform[12] = low;
+            lane.uniform[13] = 1;
+            lane.execute_for_test(&from_uniform, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[15], expected, "uniform low word {low}");
         }
     });
 }

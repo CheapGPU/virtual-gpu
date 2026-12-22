@@ -3340,6 +3340,18 @@ impl Instruction {
                     rounding: Round::NearestTiesToEven,
                 }
             }
+            0x7d12
+                if mode == 0x0830_1000 && src == 0 && operand < 63 && operand.is_multiple_of(2) =>
+            {
+                Self::IntToFloat {
+                    dst,
+                    src: operand as u8,
+                    format: IntToFloatFormat::U64,
+                    uniform: true,
+                    destination_uniform: false,
+                    rounding: Round::NearestTiesToEven,
+                }
+            }
             0x7312
                 if mode == 0x0030_1800
                     && src == 0
