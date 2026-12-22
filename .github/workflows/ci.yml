@@ -47,9 +47,11 @@ jobs:
           # The event base can be earlier than the candidate's immediate parent.
           fetch-depth: 0
           persist-credentials: false
+      - name: Verify shared VM tools and action versions
+        uses: CheapGPU/github-actions/actions/check-tool-versions@c8f0885364fdba6ebb6b5a79ed609b36c59f7502
       - name: Determine GPU acceptance scope
         id: scope
-        uses: CheapGPU/github-actions/actions/ci-scope@a4c6bbe4691b7ec895bbd488b6538ec7ca470a9c
+        uses: CheapGPU/github-actions/actions/ci-scope@c8f0885364fdba6ebb6b5a79ed609b36c59f7502
       - name: Install Rust quality tools
         run: rustup component add rustfmt clippy
       - name: Check Rust formatting
@@ -67,7 +69,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust coverage tools
-        uses: CheapGPU/github-actions/actions/setup-rust-coverage@a4c6bbe4691b7ec895bbd488b6538ec7ca470a9c
+        uses: CheapGPU/github-actions/actions/setup-rust-coverage@c8f0885364fdba6ebb6b5a79ed609b36c59f7502
       - name: Run Rust tests and generate coverage
         run: scripts/coverage.sh ci
       - name: Add coverage summary
@@ -209,7 +211,7 @@ jobs:
           - *stock_gr100
         exclude:
           - *skip_gr100_580
-    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@fd0a29b6899392833b4ba7093e2b07a07457d61e
+    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@c8f0885364fdba6ebb6b5a79ed609b36c59f7502
     with:
       runner: ubuntu-26.04
       checkpoint: first-pci

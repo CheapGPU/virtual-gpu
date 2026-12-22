@@ -37,11 +37,7 @@ from wait_for_domain import FirstPciTimeout
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 UBUNTU_ARCHIVE = "https://azure.archive.ubuntu.com/ubuntu"
 VM_TOOLS_URL = "https://raw.githubusercontent.com/CheapGPU/github-actions"
-VM_CPU_PROFILES_REF = "9612cf2e800efe0605167a67649039cbe4fd0201"
-VM_CPU_PROFILES_SHA256 = "70a7042695194100db2544a0cc41b09a28109ec9ead9f5f5a7dc14e347a71988"
-VM_CONSOLE_REF = "2818b7536638791dd389f45cb94ed344cfd9bdc4"
-QEMU_SHUTDOWN_SHA256 = "34291256d292338754d6de7ef1511383bf1cab22273808ef06bef9dac5b9c98e"
-BOOT_FAILURE_DETECTOR_SHA256 = "44678a6b9643accae74c677bcaa0863e9afdd91bf9209a2564d3b5cc1662fe3a"
+VM_TOOLS = json.loads(pathlib.Path(__file__).with_name("vm-tools.json").read_text())
 # Both PCI cycles share the existing standalone PCI scenario budget. Counting
 # 90 polls cut off the first kernel boot after 109–254 seconds in #380.
 PCI_TIMEOUT_MINUTES = 12
@@ -200,7 +196,9 @@ def vfio_device(socket, bus):
     })]
 
 
-def load_vm_tool(work, ref, path, checksum):
+def load_vm_tool(work, path):
+    ref = VM_TOOLS["revision"]
+    checksum = VM_TOOLS["sha256"][path]
     script = work / pathlib.Path(path).name
     if path.startswith("capture-vm-console/") and os.environ.get("GITHUB_ACTIONS") == "true":
         # The pinned console action bundles both helpers beside its detector.
@@ -218,7 +216,7 @@ def load_vm_tool(work, ref, path, checksum):
 
 
 def load_vm_cpu_profiles(work):
-    script = load_vm_tool(work, VM_CPU_PROFILES_REF, "vm-cpu-profiles/vm_cpu_profiles.py", VM_CPU_PROFILES_SHA256)
+    script = load_vm_tool(work, "vm-cpu-profiles/vm_cpu_profiles.py")
     return runpy.run_path(str(script))
 
 
@@ -397,7 +395,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         profile_name, vcpus=4 if fabric else None, virtual_gpu=fabric is not None,
     )
     profiles["report_cpu"]("runner", profile_name, profile.vcpus)
-    shutdown = load_vm_tool(work, VM_CONSOLE_REF, "capture-vm-console/qemu_shutdown.py", QEMU_SHUTDOWN_SHA256)
+    shutdown = load_vm_tool(work, "capture-vm-console/qemu_shutdown.py")
     phases = runpy.run_path(str(shutdown))["VmPhases"]
     if not driver:
         vm_scripts = (pathlib.Path(profiles["__file__"]), shutdown, "wait_for_domain.py")
@@ -440,9 +438,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         prepare_disks(work, image, "nvidia-driver-guest.sh", [model, *test_arguments],
                       driver_and_cuda, seed_files, driver_branch=driver_branch, guest_env=guest_env)
     elif nested_cuda:
-        detector = load_vm_tool(
-            work, VM_CONSOLE_REF, "capture-vm-console/systemd_boot_failure.py", BOOT_FAILURE_DETECTOR_SHA256,
-        )
+        detector = load_vm_tool(work, "capture-vm-console/systemd_boot_failure.py")
         prepare_seed(work, "nvidia-driver-guest.sh", [model, *test_arguments],
                      driver_and_cuda, seed_files, name="inner-seed.iso",
                      result_marker="GPU_NESTED_CUDA_RESULT", driver_branch=driver_branch)
