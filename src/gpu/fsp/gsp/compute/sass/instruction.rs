@@ -1510,7 +1510,7 @@ impl Instruction {
                     signed: mode == 0x0c1e_1300,
                 }
             }
-            0x7986 | 0x7985 if dst == 0 && (mode as u8) < 64 => {
+            0x7986 | 0x7985 if dst == 0 && (mode as u8) < 127 => {
                 let encoding = mode & !0xff;
                 let (width, system) = match encoding {
                     // The released CUB warp stores use EF eviction priority.
@@ -2547,7 +2547,7 @@ impl Instruction {
                     signed: false,
                 }
             }
-            0x72ca if matches!(mode, 0x000e_0000 | 0x008e_0000) && operand == 0 && dst < 64 => {
+            0x72ca if matches!(mode, 0x000e_0000 | 0x008e_0000) && operand == 0 && dst < 128 => {
                 Self::MoveToUniform(dst, src)
             }
             0x7890 if mode == 0x0fff_e0ff && dst < 64 && src < 64 => {

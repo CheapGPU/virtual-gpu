@@ -61,6 +61,9 @@ const MAX_THREAD_LOCAL_BYTES: usize = 512 * 1024;
 const THREAD_LOCAL_WINDOW_END: usize = 1 << 24;
 const ZERO_REGISTER: u8 = 255;
 const UNIFORM_ZERO_REGISTER: usize = 63;
+// The released SM120 mdspan copy writes UR74 and uses UR74/UR75 as a
+// global-store descriptor. Keep that pair in the warp-uniform register bank.
+const UNIFORM_REGISTERS: usize = 128;
 const TRUE_PREDICATE: usize = 7;
 
 enum StorePublication {
@@ -1372,7 +1375,7 @@ struct Lane {
     optimization_stack: u32,
     return_pc_low: u32,
     registers: [u32; 256],
-    uniform: [u32; 64],
+    uniform: [u32; UNIFORM_REGISTERS],
     predicates: [bool; 8],
     uniform_predicates: [bool; 8],
     barrier_result: Option<bool>,
@@ -1391,7 +1394,7 @@ impl Default for Lane {
             optimization_stack: 0,
             return_pc_low: 0,
             registers: [0; 256],
-            uniform: [0; 64],
+            uniform: [0; UNIFORM_REGISTERS],
             predicates: [false, false, false, false, false, false, false, true],
             uniform_predicates: [false, false, false, false, false, false, false, true],
             barrier_result: None,
@@ -1474,7 +1477,7 @@ fn pair(registers: &[u32], index: u8) -> io::Result<u64> {
     let index = usize::from(index);
     // RZ and URZ supply zero for both words of a wide source operand.
     if (registers.len() == 256 && index == usize::from(ZERO_REGISTER))
-        || (registers.len() == 64 && index == UNIFORM_ZERO_REGISTER)
+        || (registers.len() == UNIFORM_REGISTERS && index == UNIFORM_ZERO_REGISTER)
     {
         return Ok(0);
     }
@@ -1489,7 +1492,7 @@ fn set_pair(registers: &mut [u32], index: u8, value: u64) -> io::Result<()> {
     // A wide result targeting RZ or URZ is discarded, while predicate outputs
     // from the same instruction still take effect.
     if (registers.len() == 256 && index == usize::from(ZERO_REGISTER))
-        || (registers.len() == 64 && index == UNIFORM_ZERO_REGISTER)
+        || (registers.len() == UNIFORM_REGISTERS && index == UNIFORM_ZERO_REGISTER)
     {
         return Ok(());
     }

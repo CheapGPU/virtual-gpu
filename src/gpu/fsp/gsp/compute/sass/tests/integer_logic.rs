@@ -748,6 +748,25 @@ fn cccl_cub_predicated_r2ur_broadcast_reaches_the_whole_warp() {
     for lane in &grid.ctas[0].lanes {
         assert_eq!(lane.uniform[9], 11);
     }
+
+    // SM120 mdspan copy moves R46 to UR74, then uses the uniform pair as a
+    // global-store descriptor. Its flat descriptor is zero in this replay.
+    let code = [
+        (0x0000_0000_2e4a_72ca, 0x000f_e400_000e_0000),
+        (0x0000_001f_0400_7986, 0x000f_e200_0c10_194a),
+        (0x0000_0004_0206_7980, 0x0c10_1900),
+        EXIT,
+    ];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.registers[2] = 0x4000;
+        lane.registers[4] = 0x4000;
+        lane.registers[31] = 0x1234_5678;
+        lane.uniform[74] = 0xdead_beef;
+    });
+    let lane = &grid.ctas[0].lanes[0];
+    assert_eq!(lane.uniform[74], 0);
+    assert_eq!(lane.registers[6], 0x1234_5678);
 }
 
 #[test]
