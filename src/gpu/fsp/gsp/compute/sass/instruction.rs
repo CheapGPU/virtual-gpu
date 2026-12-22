@@ -1436,7 +1436,7 @@ impl Instruction {
             }
             // ENL2 names two four-register halves of a 256-bit transfer.
             0x797e
-                if operand & !0x3f == 0xfe00_0000
+                if operand & !0x3ff == 0xfe00_0000
                     && dst < 252
                     && dst.is_multiple_of(4)
                     && src.is_multiple_of(2)
@@ -1447,7 +1447,9 @@ impl Instruction {
                     dst,
                     address: src,
                     descriptor: operand as u8,
-                    offset: 0,
+                    // The released mdspan copy uses 0, +0x20, +0x40 and
+                    // +0x60 bytes in this two-bit displacement field.
+                    offset: ((operand >> 8) & 3) as i32 * 32,
                     width: 32,
                     generic: false,
                     signed: false,
