@@ -64,9 +64,13 @@ run_suite() {
     lit_status=0
     verification_status=0
     report=$(mktemp -d)
+    # #499: a failing CCCL buffer case emitted over 400 MB to the serial log.
+    # Bound the JUnit output and let cccl-results.py print a short diagnostic.
     ctest --test-dir "$build" --no-tests=error \
         --tests-from-file "$root/ctest-tests.txt" --timeout 300 -j 1 \
-        --output-on-failure --output-junit "$report/ctest.xml" || ctest_status=$?
+        --test-output-size-failed 1048576 \
+        --test-output-truncation middle \
+        --output-junit "$report/ctest.xml" || ctest_status=$?
     # The physical libcu++ replay did not need the longer CTest bound.
     lit --verbose -Dtest_executable_mode=replay --filter "$(cat "$root/lit-filter")" \
         --timeout 120 -j 1 --output "$report/lit.json" \
