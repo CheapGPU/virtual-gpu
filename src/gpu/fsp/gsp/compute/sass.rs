@@ -2043,17 +2043,28 @@ impl Lane {
                         (value as u32).wrapping_add(uniform[usize::from(addend)]);
                 }
             }
-            Instruction::MultiplyWideByUniform {
+            Instruction::MultiplyWideMixed {
                 dst,
                 left,
                 right,
+                right_uniform,
                 addend,
+                addend_uniform,
                 carry_out,
                 carry_in,
             } => {
-                let value = u64::from(registers[usize::from(left)])
-                    * u64::from(uniform[usize::from(right)]);
-                let (value, carry) = value.overflowing_add(pair(registers, addend)?);
+                let right = if right_uniform {
+                    uniform[usize::from(right)]
+                } else {
+                    registers[usize::from(right)]
+                };
+                let value = u64::from(registers[usize::from(left)]) * u64::from(right);
+                let addend = if addend_uniform {
+                    pair(uniform, addend)?
+                } else {
+                    pair(registers, addend)?
+                };
+                let (value, carry) = value.overflowing_add(addend);
                 let (value, extra_carry) = value.overflowing_add(u64::from(
                     carry_in.is_some_and(|encoded| predicate_value(predicates, encoded)),
                 ));
@@ -2652,9 +2663,12 @@ impl Lane {
                 left,
                 right,
                 condition,
+                uniform_right,
             } => {
                 registers[usize::from(dst)] = if predicate_value(predicates, condition) {
                     registers[usize::from(left)]
+                } else if uniform_right {
+                    right.value(uniform)
                 } else {
                     right.value(registers)
                 };
@@ -3142,6 +3156,7 @@ impl Lane {
                 target,
                 second_target,
                 left_broadcast,
+                left_high,
                 right_uniform,
             } => {
                 let decode = |bits: u32| {
@@ -3160,9 +3175,14 @@ impl Lane {
                     registers[usize::from(right)]
                 };
                 let right = decode(right & 0xffff);
-                predicates[target] = decode(left & 0xffff) != right;
+                let first_left = if left_high { left >> 16 } else { left };
+                predicates[target] = decode(first_left & 0xffff) != right;
                 if second_target != 7 {
-                    let second_left = if left_broadcast { left } else { left >> 16 };
+                    let second_left = if left_broadcast {
+                        first_left
+                    } else {
+                        left >> 16
+                    };
                     predicates[second_target] = decode(second_left & 0xffff) != right;
                 }
             }

@@ -4,6 +4,64 @@ use super::super::{pair, set_pair};
 use super::control_flow::{execute, EXIT};
 
 #[test]
+fn cccl_pstl_selects_uniform_operand_with_lane_predicate() {
+    // Released remove_copy_if includes both P1 and !P6 forms.
+    for (instruction, p1, p6, expected) in [
+        (
+            (0x0000_0006_3a3a_7c07, 0x000f_e200_0880_0000),
+            true,
+            false,
+            0x1111,
+        ),
+        (
+            (0x0000_0006_3a3a_7c07, 0x000f_e200_0880_0000),
+            false,
+            false,
+            0x2222,
+        ),
+        (
+            (0x0000_0012_3a3a_7c07, 0x000f_e200_0f00_0000),
+            false,
+            false,
+            0x1111,
+        ),
+        (
+            (0x0000_0012_3a3a_7c07, 0x000f_e200_0f00_0000),
+            false,
+            true,
+            0x3333,
+        ),
+    ] {
+        let grid = execute(&[instruction, EXIT], 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.registers[58] = 0x1111;
+            lane.uniform[6] = 0x2222;
+            lane.uniform[18] = 0x3333;
+            lane.predicates[1] = p1;
+            lane.predicates[6] = p6;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].registers[58], expected);
+    }
+}
+
+#[test]
+fn cccl_pstl_wide_multiply_adds_uniform_register_pair() {
+    // Released remove_copy_if: IMAD.WIDE.U32 R8, R4, R14, UR10.
+    let code = [(0x0000_000a_0408_7e25, 0x008f_c800_0f8e_000e), EXIT];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.registers[4] = 3;
+        lane.registers[14] = 5;
+        lane.uniform[10] = 2;
+        lane.uniform[11] = 1;
+    });
+    assert_eq!(
+        pair(&grid.ctas[0].lanes[0].registers, 8).unwrap(),
+        0x1_0000_0011
+    );
+}
+
+#[test]
 fn cccl_barrier_uniform_or_and_unsigned_warp_reduction() {
     let code = [
         (0x0000_0006_0406_7292, 0x000f_e200_0f8e_fcff), // ULOP3.LUT OR UR6, UR4, UR6.

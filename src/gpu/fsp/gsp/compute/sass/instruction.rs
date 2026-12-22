@@ -224,11 +224,13 @@ pub(super) enum Instruction {
         carry_out: usize,
         carry_in: Option<usize>,
     },
-    MultiplyWideByUniform {
+    MultiplyWideMixed {
         dst: u8,
         left: u8,
         right: u8,
+        right_uniform: bool,
         addend: u8,
+        addend_uniform: bool,
         carry_out: Option<usize>,
         carry_in: Option<u8>,
     },
@@ -536,6 +538,7 @@ pub(super) enum Instruction {
         left: u8,
         right: ScalarOperand,
         condition: u8,
+        uniform_right: bool,
     },
     SelectPair {
         dst: u8,
@@ -672,6 +675,7 @@ pub(super) enum Instruction {
         target: usize,
         second_target: usize,
         left_broadcast: bool,
+        left_high: bool,
         right_uniform: bool,
     },
     PackedHalfAddUniform {
@@ -1676,15 +1680,27 @@ impl Instruction {
                     && (mode & !0x000e_00ff == 0x0f80_0000
                         || mode & !0x0380_00ff == 0x080e_0400) =>
             {
-                Self::MultiplyWideByUniform {
+                Self::MultiplyWideMixed {
                     dst,
                     left: src,
                     right: operand as u8,
+                    right_uniform: true,
                     addend: mode as u8,
+                    addend_uniform: false,
                     carry_out: (((mode >> 17) & 7) < 7).then_some(((mode >> 17) & 7) as usize),
                     carry_in: (mode & 0x400 != 0).then_some(((mode >> 23) & 7) as u8),
                 }
             }
+            0x7e25 if operand < 64 && mode & !0xff == 0x0f8e_0000 => Self::MultiplyWideMixed {
+                dst,
+                left: src,
+                right: mode as u8,
+                right_uniform: false,
+                addend: operand as u8,
+                addend_uniform: true,
+                carry_out: None,
+                carry_in: None,
+            },
             0x7290
                 if dst < 64
                     && src == ZERO_REGISTER
@@ -2612,8 +2628,16 @@ impl Instruction {
                     left: src,
                     right,
                     condition: ((mode >> 23) & 15) as u8,
+                    uniform_right: false,
                 }
             }
+            0x7c07 if mode & !0x0780_0000 == 0x0800_0000 && operand < 64 => Self::Select {
+                dst,
+                left: src,
+                right: ScalarOperand::Register(operand as u8),
+                condition: ((mode >> 23) & 15) as u8,
+                uniform_right: true,
+            },
             0x7407 | 0x7607 | 0x7e07 | 0x7487 | 0x7c87
                 if match opcode {
                     0x7e07 => mode & !0x0780_0000 == 0x0800_0000 && operand < 64,
@@ -2913,7 +2937,10 @@ impl Instruction {
                     && ((opcode == 0x7e34
                         && matches!(mode & !0x007e_0800, 0x0b80_d000 | 0x0b80_d002))
                         || (opcode == 0x7234
-                            && matches!(mode & !0x000e_0000, 0x03f0_d800 | 0x03f0_d802))) =>
+                            && matches!(
+                                mode & !0x000e_0000,
+                                0x03f0_d800 | 0x03f0_d802 | 0x03f0_dc00 | 0x03f0_dc02
+                            ))) =>
             {
                 Self::PackedHalfNotEqual {
                     left: src,
@@ -2922,6 +2949,7 @@ impl Instruction {
                     target: ((mode >> 17) & 7) as usize,
                     second_target: ((mode >> 20) & 7) as usize,
                     left_broadcast: mode & 0x800 != 0,
+                    left_high: mode & 0x400 != 0,
                     right_uniform: opcode == 0x7e34,
                 }
             }

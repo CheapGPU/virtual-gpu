@@ -687,3 +687,23 @@ fn released_pstl_packed_half_comparison_writes_both_predicates() {
         }
     });
 }
+
+#[test]
+fn released_pstl_packed_half_comparison_broadcasts_high_lane_half() {
+    with_memory(|memory| {
+        // HSETP2.NEU.AND P6, PT, R0.H1_H1, R5.H0_H0, PT.
+        for (mode, left, right, expected) in [
+            (0x001f_e200_03fc_dc00, 0x4000_3c00, 0x4000, false),
+            (0x001f_e200_03fc_dc00, 0x4000_3c00, 0x3c00, true),
+            (0x001f_e200_03fc_dc02, 0x4000_3f80, 0x3f80, true),
+        ] {
+            let compare = Instruction::decode(0x2000_0005_0000_9234, mode).unwrap();
+            let mut lane = Lane::default();
+            lane.registers[0] = left;
+            lane.registers[5] = right;
+            lane.execute_for_test(&compare, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.predicates[6], expected, "mode {mode:016x}");
+        }
+    });
+}
