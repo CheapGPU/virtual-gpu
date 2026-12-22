@@ -62,10 +62,35 @@ fn cccl_pstl_wide_multiply_adds_uniform_register_pair() {
 }
 
 #[test]
+fn cccl_pstl_uniform_multiply_accepts_urz_addend_encoding() {
+    // Released replace_copy_if: UIMAD UR6, UR9, UR6, URZ.
+    let code = [(0x0000_0006_0906_72a4, 0x000f_c800_0f8e_02ff), EXIT];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.uniform[9] = 7;
+        lane.uniform[6] = 3;
+    });
+    assert_eq!(grid.ctas[0].lanes[0].uniform[6], 21);
+}
+
+#[test]
+fn cccl_pstl_uniform_left_shift_reads_high_word() {
+    // Released replace_copy_if: USHF.L.U64.HI UR4, UR4, 0x4, UR5.
+    let code = [(0x0000_0004_0404_7899, 0x000f_e200_0801_0205), EXIT];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.uniform[4] = 0x1234_5678;
+        lane.uniform[5] = 0x9abc_def0;
+    });
+    assert_eq!(grid.ctas[0].lanes[0].uniform[4], 0xabcd_ef01);
+}
+
+#[test]
 fn cccl_barrier_uniform_or_and_unsigned_warp_reduction() {
     let code = [
         (0x0000_0006_0406_7292, 0x000f_e200_0f8e_fcff), // ULOP3.LUT OR UR6, UR4, UR6.
         (0x0000_0005_0606_7292, 0x000f_ca00_0f8e_fe07), // ULOP3.LUT OR UR6, UR6, UR5, UR7.
+        (0x7fff_fffc_0604_7892, 0x000f_e200_0f8e_e2ff), // ULOP3.LUT UR4, UR6, mask, URZ, 0xe2.
         (0x0000_0000_0005_73c4, 0x000e_2400_0000_0000), // REDUX.AND UR5, R0.
         (0x0000_0000_0708_73c4, 0x000f_f000_0000_c200), // REDUX.SUM.S32 UR8, R7.
         (0x0000_0000_0709_73c4, 0x000e_2400_0000_c000), // REDUX.SUM UR9, R7.
@@ -82,6 +107,7 @@ fn cccl_barrier_uniform_or_and_unsigned_warp_reduction() {
     });
     for lane in &grid.ctas[0].lanes {
         assert_eq!(lane.uniform[6], 0x25);
+        assert_eq!(lane.uniform[4], 0x24);
         assert_eq!(lane.uniform[5], 0x0f0f);
         assert_eq!(lane.uniform[8], 6);
         assert_eq!(lane.uniform[9], 6);

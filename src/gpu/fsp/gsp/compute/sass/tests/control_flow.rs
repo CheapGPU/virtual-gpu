@@ -37,6 +37,20 @@ pub(super) fn execute(code: &[(u64, u64)], threads: u32, setup: impl FnOnce(&mut
 }
 
 #[test]
+fn cccl_pstl_prefetch_hint_allows_following_instructions() {
+    // Released replace_copy_if: CCTL.E.PF2 [R6].
+    let code = [
+        (0x0000_0000_0600_798f, 0x0001_e800_0080_0100),
+        (0x0000_002a_0004_7802, 0x0000_0f00), // MOV R4, 42.
+        EXIT,
+    ];
+    let grid = execute(&code, 1, |grid| {
+        grid.ctas[0].lanes[0].registers[6] = 0x3000;
+    });
+    assert_eq!(grid.ctas[0].lanes[0].registers[4], 42);
+}
+
+#[test]
 fn exit_requires_both_the_instruction_and_source_predicate() {
     let code = [
         (0x094d, 0x000f_ea00_0080_0000), // @P0 EXIT P1 from SM120 std::align.

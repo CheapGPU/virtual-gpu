@@ -215,6 +215,13 @@ pub(super) enum Instruction {
         offset: i32,
         operands: AtomicOperands,
     },
+    AtomicSharedCompareSwap {
+        address: u8,
+        offset: i32,
+        compare: u8,
+        value: u8,
+        predicate: usize,
+    },
     UniformMultiplyAdd {
         dst: u8,
         left: u8,
@@ -1254,6 +1261,30 @@ impl Instruction {
                     carry_in: None,
                 }
             }
+            0x7235 if mode & !0x000e_0100 == 0x0780_0200 && operand & !0x8000_00ff == 0 => {
+                Self::AddWide {
+                    dst,
+                    left: src,
+                    right: ScalarOperand::Register(operand as u8),
+                    uniform_right: false,
+                    negate_left: mode & 0x100 != 0,
+                    negate_right: operand & 0x8000_0000 != 0,
+                    carry_out: (((mode >> 17) & 7) < 7).then_some(((mode >> 17) & 7) as usize),
+                    carry_in: None,
+                }
+            }
+            0x7235 if mode & !0x0380_0100 == 0x000e_0600 && operand & !0x8000_00ff == 0 => {
+                Self::AddWide {
+                    dst,
+                    left: src,
+                    right: ScalarOperand::Register(operand as u8),
+                    uniform_right: false,
+                    negate_left: mode & 0x100 != 0,
+                    negate_right: operand & 0x8000_0000 != 0,
+                    carry_out: None,
+                    carry_in: Some(((mode >> 23) & 7) as u8),
+                }
+            }
             0x7c35 if mode & !0x000e_0100 == 0x0f80_0200 && operand & !0x8000_003f == 0 => {
                 Self::AddWide {
                     dst,
@@ -1427,7 +1458,8 @@ impl Instruction {
                         0x0c1e_1b00 | 0x0c1e_9b00 | 0x0c1e_fb00 | 0x0c1f_5100 | 0x0c1f_5b00,
                     )
                     | (0x7980, 0x0c10_1b00 | 0x0c10_fb00 | 0x0c11_5b00) => 8,
-                    (0x7981, 0x0c1e_1d00 | 0x0c1f_5d00)
+                    // CONSTANT is a cache policy on the same 128-bit load.
+                    (0x7981, 0x0c1e_1d00 | 0x0c1e_9d00 | 0x0c1f_5d00)
                     | (0x7980, 0x0c10_1d00 | 0x0c10_bd00 | 0x0c10_fd00 | 0x0c11_5d00) => 16,
                     _ => return Err(invalid("Unsupported global load encoding")),
                 };
@@ -1478,6 +1510,29 @@ impl Instruction {
                     offset: (operand as i32) >> 8,
                 }
             }
+            0x798e if dst == 0 && mode & !0x3f == 0x0c92_e500 && operand < 256 => Self::Atomic {
+                system: true,
+                dst: ZERO_REGISTER,
+                predicate: TRUE_PREDICATE,
+                address: src,
+                descriptor: (mode & 0x3f) as u8,
+                offset: (operand as i32) >> 8,
+                operands: AtomicOperands::Extremum {
+                    src: operand as u8,
+                    wide: true,
+                    signed: false,
+                    minimum: true,
+                },
+            },
+            // ATOMS.CAST.SPIN.64 reports whether the shared-memory CAS won;
+            // the released kernel branches back to its load when it did not.
+            0x758d if dst == 0 && mode & !0xff == 0x0180_0400 => Self::AtomicSharedCompareSwap {
+                address: src,
+                offset: (operand as i32) >> 8,
+                compare: operand as u8,
+                value: mode as u8,
+                predicate: ((mode >> 17) & 7) as usize,
+            },
             0x738b | 0x73a9 if mode & !0x000e_00ff == 0x0010_a100 => Self::Atomic {
                 system: false,
                 dst,
@@ -1652,8 +1707,7 @@ impl Instruction {
                     && src < 64
                     && (matches!(opcode, 0x78a4 | 0x78a5) || operand < 64)
                     && (matches!(opcode, 0x72a4 | 0x78a4)
-                        && (mode & !0x3f == 0x0f8e_0200
-                            || opcode == 0x78a4 && mode == 0x0f8e_02ff)
+                        && (mode & !0x3f == 0x0f8e_0200 || mode == 0x0f8e_02ff)
                         || matches!(opcode, 0x72a5 | 0x78a5)
                             && (mode & !0x000e_003f == 0x0f80_0000
                                 || mode & !0x0380_003f == 0x080e_0400
@@ -1753,7 +1807,7 @@ impl Instruction {
                 if dst < 64
                     && src < 64
                     && operand < 32
-                    && (matches!(mode & !0x3f, 0x0800_0600 | 0x0801_0e00)
+                    && (matches!(mode & !0x3f, 0x0800_0600 | 0x0801_0200 | 0x0801_0e00)
                         || mode == 0x0800_06ff) =>
             {
                 // Blackwell USHF.L.U32 can encode URZ as 0xff.
@@ -1801,7 +1855,7 @@ impl Instruction {
             0x7892
                 if dst < 64
                     && src < 64
-                    && matches!(mode, 0x0f8e_c03f | 0x0f8e_c0ff | 0x0f8e_fcff) =>
+                    && matches!(mode, 0x0f8e_c03f | 0x0f8e_c0ff | 0x0f8e_e2ff | 0x0f8e_fcff) =>
             {
                 Self::UniformBitwiseImmediate {
                     dst,
@@ -2087,6 +2141,8 @@ impl Instruction {
             // per-SM caches or deferred hardware errors to drain.
             0x79ab | 0x75ab if mode == 0 && low >> 16 == 0 => Self::Nop,
             0x798f if mode == 0x0200_0000 && low >> 16 == 0xff00 => Self::Nop,
+            // PF2 only requests an L2 prefetch; it does not change shader-visible state.
+            0x798f if dst == 0 && operand == 0 && mode == 0x0080_0100 => Self::Nop,
             0x7919 if mode == 0x2f00 && src == 0 && operand == 0 => Self::ReadSharedWindow(dst),
             0x79c3 if mode == 0x2f00 && src == 0 && operand == 0 && dst < 64 => {
                 Self::MoveUniformImmediate(dst, super::SHARED_WINDOW_HIGH)

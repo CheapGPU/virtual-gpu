@@ -3907,6 +3907,35 @@ impl Lane {
                 // The predicate reports execution of the atomic path, including CAS mismatch.
                 predicates[predicate] = true;
             }
+            Instruction::AtomicSharedCompareSwap {
+                address,
+                offset,
+                compare,
+                value,
+                predicate,
+            } => {
+                let range = local_shared_range(
+                    registers[usize::from(address)],
+                    0,
+                    offset,
+                    8,
+                    inputs.cluster_rank,
+                )?;
+                if !range.start.is_multiple_of(8) {
+                    return Err(invalid("Unaligned shared compare-and-swap"));
+                }
+                let bytes = shared
+                    .get_mut(range)
+                    .ok_or_else(|| invalid("CTA atomic exceeds shared allocation"))?;
+                let expected = pair(registers, compare)?;
+                let replacement = pair(registers, value)?;
+                let previous = AtomicOperation::CompareExchange64 {
+                    compare: expected,
+                    value: replacement,
+                }
+                .execute_shared(bytes);
+                predicates[predicate] = previous == expected;
+            }
         }
         registers[usize::from(ZERO_REGISTER)] = 0;
         uniform[UNIFORM_ZERO_REGISTER] = 0;
@@ -4137,7 +4166,7 @@ mod tests {
     }
 
     #[test]
-    fn wide_uniform_arithmetic_covers_released_cccl_carry_modes() {
+    fn wide_arithmetic_covers_released_cccl_carry_modes() {
         let model = Model::H100_SXM;
         let framebuffer =
             File::from(memfd_create("gpu-uniform-multiply", MemfdFlags::CLOEXEC).unwrap());
@@ -4225,6 +4254,23 @@ mod tests {
         assert!(lane.predicates[1]);
         assert_eq!(lane.registers[usize::from(ZERO_REGISTER)], 0);
         assert!(set_pair(&mut lane.registers, 3, 1).is_err());
+
+        // Released CCCL replace_copy_if: IADD.64 RZ, P0, R26, R30 and
+        // IADD.64.X R36, RZ, R16, P0 use lane register pairs.
+        let carry = Instruction::decode(0x0000_001e_1aff_7235, 0x0c0f_e400_0780_0200).unwrap();
+        let extended_lane =
+            Instruction::decode(0x0000_0010_ff24_7235, 0x000f_cc00_000e_0600).unwrap();
+        set_pair(&mut lane.registers, 26, u64::MAX).unwrap();
+        set_pair(&mut lane.registers, 30, 1).unwrap();
+        set_pair(&mut lane.registers, 16, 0x1234).unwrap();
+        lane.predicates[0] = false;
+        lane.execute_for_test(&carry, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert!(lane.predicates[0]);
+        assert_eq!(lane.registers[usize::from(ZERO_REGISTER)], 0);
+        lane.execute_for_test(&extended_lane, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 36).unwrap(), 0x1235);
 
         // Released CCCL PSTL: IADD.64.X R18, R24, UR10, P4.
         let extended = Instruction::decode(0x0000_000a_1812_7c35, 0x000f_e400_0a0e_0600).unwrap();
@@ -4807,6 +4853,22 @@ mod tests {
             assert_eq!(&lane.registers[252..255], &values[..3]);
             assert_eq!(lane.registers[usize::from(ZERO_REGISTER)], 0);
         }
+
+        // Released replace_copy_if: LDG.E.128.CONSTANT R28,
+        // desc[UR38][R4.64+0x10]. Its cache policy does not change the load width.
+        let constant = Instruction::decode(0x0000_1026_041c_7981, 0x0001_6800_0c1e_9d00).unwrap();
+        assert!(matches!(
+            constant.instruction,
+            Instruction::LoadGlobal {
+                dst: 28,
+                address: 4,
+                descriptor: 38,
+                offset: 16,
+                width: 16,
+                generic: false,
+                signed: false
+            }
+        ));
     }
 
     #[test]

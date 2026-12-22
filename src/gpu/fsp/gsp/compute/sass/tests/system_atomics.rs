@@ -6,6 +6,69 @@ use vfio_user::DmaMapFlags;
 use super::*;
 
 #[test]
+fn cccl_pstl_shared_cas_reports_whether_the_lane_won() {
+    // Released replace_copy_if: ATOMS.CAST.SPIN.64 P0, [R3+0x8], R20, R22.
+    let code = [
+        (0x0000_0814_0300_758d, 0x000e_2400_0180_0416),
+        control_flow::EXIT,
+    ];
+    const INITIAL: u64 = 0x1122_3344_5566_7788;
+    const REPLACEMENT: u64 = 0x8877_6655_4433_2211;
+    for (expected, won) in [(INITIAL, true), (INITIAL + 1, false)] {
+        let grid = control_flow::execute(&code, 1, |grid| {
+            grid.ctas[0].shared[24..32].copy_from_slice(&INITIAL.to_le_bytes());
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.registers[3] = 16;
+            set_pair(&mut lane.registers, 20, expected).unwrap();
+            set_pair(&mut lane.registers, 22, REPLACEMENT).unwrap();
+        });
+        let value = u64::from_le_bytes(grid.ctas[0].shared[24..32].try_into().unwrap());
+        assert_eq!(value, if won { REPLACEMENT } else { INITIAL });
+        assert_eq!(grid.ctas[0].lanes[0].predicates[0], won);
+    }
+}
+
+#[test]
+fn cccl_pstl_global_min64_reduces_without_return_value() {
+    // Released replace_copy_if: REDG.E.MIN.64.STRONG.GPU
+    // desc[UR10][R4.64], R2.
+    let instruction = Instruction::decode(0x0000_0002_0400_798e, 0x000f_e200_0c92_e50a).unwrap();
+    let model = Model::RTX_5090;
+    let framebuffer = File::from(
+        memfd_create(
+            "sass-global-min-test",
+            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+        )
+        .unwrap(),
+    );
+    framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+    fcntl_add_seals(&framebuffer, SealFlags::SHRINK).unwrap();
+    let bar = Bar2::new(framebuffer, model);
+    bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+        .unwrap();
+    let dma = DmaMappings::default();
+    let memory = Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+    let address = 0x4000;
+    // The unsuffixed .64 minimum is unsigned; a signed minimum would retain
+    // this high-bit initial value instead of accepting the first candidate.
+    memory
+        .write(address, &(u64::MAX - 1).to_le_bytes())
+        .unwrap();
+    let mut lane = Lane::default();
+    set_pair(&mut lane.registers, 4, address).unwrap();
+    let mut writes = StagedWrites::default();
+    for (candidate, expected) in [(50, 50u64), (75, 50), (5, 5)] {
+        set_pair(&mut lane.registers, 2, candidate).unwrap();
+        lane.execute_for_test(&instruction, &memory, &mut writes)
+            .unwrap();
+        let mut bytes = [0; 8];
+        memory.read(address, &mut bytes).unwrap();
+        assert_eq!(u64::from_le_bytes(bytes), expected);
+        assert_eq!(lane.registers[usize::from(ZERO_REGISTER)], 0);
+    }
+}
+
+#[test]
 fn system_atomics_return_previous_values_to_competing_lanes() {
     let model = Model::RTX_5090;
     let sealed_file = |length| {
