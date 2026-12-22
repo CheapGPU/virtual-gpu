@@ -61,6 +61,9 @@ const MAX_THREAD_LOCAL_BYTES: usize = 512 * 1024;
 const THREAD_LOCAL_WINDOW_END: usize = 1 << 24;
 const ZERO_REGISTER: u8 = 255;
 const UNIFORM_ZERO_REGISTER: usize = 63;
+// The released SM120 mdspan copy writes UR74 and uses UR74/UR75 as a
+// global-store descriptor. Keep that pair in the warp-uniform register bank.
+const UNIFORM_REGISTERS: usize = 128;
 const TRUE_PREDICATE: usize = 7;
 
 enum StorePublication {
@@ -548,6 +551,8 @@ impl Grid {
                 let cta = &mut self.ctas[self.rank];
                 let lanes = &mut cta.lanes[first_thread..];
                 let next_pc = dispatch.pc + 1;
+                // P7 and UP7 are always true, so skip the lane predicate lookup.
+                let unconditional = decoded.predicate == TRUE_PREDICATE && !decoded.inverted;
                 let mut issue = |lane_index: usize, lane: &mut Lane| -> io::Result<()> {
                     if lane.remaining == 0 {
                         return Err(Self::lane_budget_error(
@@ -559,7 +564,7 @@ impl Grid {
                     }
                     lane.remaining -= 1;
                     lane.pc = next_pc;
-                    if lane.enabled(decoded) {
+                    if unconditional || lane.enabled(decoded) {
                         lane.execute(
                             &inputs,
                             (first_thread + lane_index) as u32,
@@ -891,6 +896,7 @@ impl Grid {
     fn local_load(&self, dispatch: Dispatch, decoded: Decoded, count: usize) -> Option<LocalLoad> {
         let Instruction::LoadGlobal {
             dst,
+            second_destination,
             address,
             descriptor,
             offset,
@@ -901,7 +907,8 @@ impl Grid {
         else {
             return None;
         };
-        if count < 2 || !valid_load_destination(dst, width) {
+        // Split ENL2 destinations use the scalar lane path below.
+        if count < 2 || second_destination.is_some() || !valid_load_destination(dst, width) {
             return None;
         }
 
@@ -1026,9 +1033,13 @@ impl Grid {
         // A later warp or block may enable this instruction. Retain its
         // encoding in the entry cache so disabled warps need no new page
         // walk, and defer decoding until a lane actually executes it.
-        if self.ctas[self.rank].predicated_lanes(dispatch, predicate, inverted, uniform_predicate)
-            == 0
-        {
+        // An unconditional dispatch cannot be disabled by any lane predicate.
+        let enabled = if predicate == TRUE_PREDICATE && !inverted {
+            dispatch.lanes
+        } else {
+            self.ctas[self.rank].predicated_lanes(dispatch, predicate, inverted, uniform_predicate)
+        };
+        if enabled == 0 {
             if let (Some(offset), None) = (entry_index, cached) {
                 self.entry_instructions[offset] = Some(CachedInstruction::Encoded { low, high });
             }
@@ -1370,7 +1381,7 @@ struct Lane {
     optimization_stack: u32,
     return_pc_low: u32,
     registers: [u32; 256],
-    uniform: [u32; 64],
+    uniform: [u32; UNIFORM_REGISTERS],
     predicates: [bool; 8],
     uniform_predicates: [bool; 8],
     barrier_result: Option<bool>,
@@ -1389,7 +1400,7 @@ impl Default for Lane {
             optimization_stack: 0,
             return_pc_low: 0,
             registers: [0; 256],
-            uniform: [0; 64],
+            uniform: [0; UNIFORM_REGISTERS],
             predicates: [false, false, false, false, false, false, false, true],
             uniform_predicates: [false, false, false, false, false, false, false, true],
             barrier_result: None,
@@ -1472,7 +1483,7 @@ fn pair(registers: &[u32], index: u8) -> io::Result<u64> {
     let index = usize::from(index);
     // RZ and URZ supply zero for both words of a wide source operand.
     if (registers.len() == 256 && index == usize::from(ZERO_REGISTER))
-        || (registers.len() == 64 && index == UNIFORM_ZERO_REGISTER)
+        || (registers.len() == UNIFORM_REGISTERS && index == UNIFORM_ZERO_REGISTER)
     {
         return Ok(0);
     }
@@ -1487,7 +1498,7 @@ fn set_pair(registers: &mut [u32], index: u8, value: u64) -> io::Result<()> {
     // A wide result targeting RZ or URZ is discarded, while predicate outputs
     // from the same instruction still take effect.
     if (registers.len() == 256 && index == usize::from(ZERO_REGISTER))
-        || (registers.len() == 64 && index == UNIFORM_ZERO_REGISTER)
+        || (registers.len() == UNIFORM_REGISTERS && index == UNIFORM_ZERO_REGISTER)
     {
         return Ok(());
     }
@@ -3333,6 +3344,11 @@ impl Lane {
                 let result = Double::from_i128_r(value, Round::NearestTiesToEven).value;
                 set_pair(registers, dst, result.to_bits() as u64)?;
             }
+            Instruction::FloatToDouble(dst, src) => {
+                let input = Single::from_bits(u128::from(registers[usize::from(src)]));
+                let result: Double = input.convert(&mut false).value;
+                set_pair(registers, dst, result.to_bits() as u64)?;
+            }
             Instruction::SignedWideToDouble(dst, src) => {
                 let value = i128::from(pair(registers, src)? as i64);
                 let result = Double::from_i128_r(value, Round::NearestTiesToEven).value;
@@ -3706,6 +3722,7 @@ impl Lane {
             }
             Instruction::LoadGlobal {
                 dst,
+                second_destination,
                 address,
                 descriptor,
                 offset,
@@ -3715,7 +3732,15 @@ impl Lane {
             } => {
                 let address =
                     global_address(registers, uniform, address, descriptor, offset, width)?;
-                if !valid_load_destination(dst, width) {
+                if let Some(second) = second_destination {
+                    if width != 32
+                        || !valid_load_destination(dst, 16)
+                        || !valid_load_destination(second, 16)
+                        || usize::from(dst).abs_diff(usize::from(second)) < 4
+                    {
+                        return Err(invalid("Invalid split global load destinations"));
+                    }
+                } else if !valid_load_destination(dst, width) {
                     return Err(invalid("Invalid global load destination registers"));
                 }
                 let start = usize::from(dst);
@@ -3763,9 +3788,8 @@ impl Lane {
                     {
                         inputs.memory.read(address, &mut bytes[..width])?;
                     }
-                    for (index, destination) in
-                        registers[start..start + words].iter_mut().enumerate()
-                    {
+                    let mut loaded = [0; MAX_GLOBAL_LOAD_BYTES / 4];
+                    for (index, destination) in loaded[..words].iter_mut().enumerate() {
                         let input: [u8; 4] = bytes[index * 4..index * 4 + 4].try_into().unwrap();
                         *destination = match staged[index] {
                             Some((word, 0xf)) => word,
@@ -3782,6 +3806,13 @@ impl Lane {
                             }
                             None => u32::from_le_bytes(input),
                         };
+                    }
+                    if let Some(second) = second_destination {
+                        registers[start..start + 4].copy_from_slice(&loaded[..4]);
+                        let second = usize::from(second);
+                        registers[second..second + 4].copy_from_slice(&loaded[4..8]);
+                    } else {
+                        registers[start..start + words].copy_from_slice(&loaded[..words]);
                     }
                 }
             }
@@ -4715,6 +4746,7 @@ mod tests {
         let load = Decoded {
             instruction: Instruction::LoadGlobal {
                 dst: 4,
+                second_destination: None,
                 address: 6,
                 descriptor: 0,
                 offset: 0,
@@ -4978,6 +5010,7 @@ mod tests {
             constant.instruction,
             Instruction::LoadGlobal {
                 dst: 28,
+                second_destination: None,
                 address: 4,
                 descriptor: 38,
                 offset: 16,

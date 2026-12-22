@@ -183,6 +183,7 @@ pub(super) enum Instruction {
     },
     LoadGlobal {
         dst: u8,
+        second_destination: Option<u8>,
         address: u8,
         descriptor: u8,
         offset: i32,
@@ -725,6 +726,7 @@ pub(super) enum Instruction {
         src: u8,
         uniform: bool,
     },
+    FloatToDouble(u8, u8),
     SignedWideToDouble(u8, u8),
     UnsignedWideToDouble(u8, u8),
     UnsignedWideToDoubleUniform(u8, u8),
@@ -1435,25 +1437,30 @@ impl Instruction {
             }
             // ENL2 names two four-register halves of a 256-bit transfer.
             0x797e
-                if operand & !0x3f == 0xfe00_0000
+                if operand & !0x3ff == 0xfe00_0000
                     && dst < 252
                     && dst.is_multiple_of(4)
                     && src.is_multiple_of(2)
                     && (mode & !0xff) == 0x0812_1900
-                    && (mode as u8) == dst + 4 =>
+                    && (mode as u8) < 252
+                    && (mode as u8).is_multiple_of(4)
+                    && (mode as u8) != dst =>
             {
                 Self::LoadGlobal {
                     dst,
+                    second_destination: Some(mode as u8),
                     address: src,
                     descriptor: operand as u8,
-                    offset: 0,
+                    // The released mdspan copy uses 0, +0x20, +0x40 and
+                    // +0x60 bytes in this two-bit displacement field.
+                    offset: ((operand >> 8) & 3) as i32 * 32,
                     width: 32,
                     generic: false,
                     signed: false,
                 }
             }
             0x797f
-                if matches!(operand & !0x3f, 0xf800_0000 | 0xf801_0000)
+                if operand & 0xf800_0000 == 0xf800_0000
                     && (operand as u8) < 252
                     && (operand as u8).is_multiple_of(4)
                     && src.is_multiple_of(2)
@@ -1466,9 +1473,9 @@ impl Instruction {
                     second_source: Some(dst),
                     address: src,
                     descriptor: mode as u8,
-                    // The released sample's second ENL2.256 store encodes
-                    // a 0x2000-byte displacement with operand bit 16.
-                    offset: if operand & 0x1_0000 != 0 { 0x2000 } else { 0 },
+                    // Bits 8..26 hold a signed displacement in 32-byte units.
+                    // Bits 0..7 name the first four-register source.
+                    offset: ((operand & !0xff).wrapping_shl(5) as i32) >> 8,
                     width: 32,
                     system: false,
                     generic: false,
@@ -1494,6 +1501,7 @@ impl Instruction {
                 };
                 Self::LoadGlobal {
                     dst,
+                    second_destination: None,
                     address: src,
                     descriptor: operand as u8,
                     offset: (operand as i32) >> 8,
@@ -1502,7 +1510,7 @@ impl Instruction {
                     signed: mode == 0x0c1e_1300,
                 }
             }
-            0x7986 | 0x7985 if dst == 0 && (mode as u8) < 64 => {
+            0x7986 | 0x7985 if dst == 0 && (mode as u8) < 127 => {
                 let encoding = mode & !0xff;
                 let (width, system) = match encoding {
                     // The released CUB warp stores use EF eviction priority.
@@ -2239,12 +2247,17 @@ impl Instruction {
                 }
             }
             0x7291
-                if dst < 64 && src < 64 && operand < 64 && mode & !0x0380_f8ff == 0x080f_0400 =>
+                if dst < 64
+                    && src < 64
+                    && operand < 64
+                    && ((mode as u8) < 64 || mode as u8 == 0xff)
+                    && mode & !0x0380_f8ff == 0x080f_0400 =>
             {
                 Self::UniformAddressAddHigh {
                     dst,
                     low: src,
-                    high: mode as u8,
+                    // The encoded 0xff operand reads URZ, not register 255.
+                    high: (mode as u8) & UNIFORM_ZERO_REGISTER as u8,
                     base: operand as u8,
                     shift: (mode >> 11) & 31,
                     carry: ((mode >> 23) & 7) as usize,
@@ -2539,7 +2552,7 @@ impl Instruction {
                     signed: false,
                 }
             }
-            0x72ca if matches!(mode, 0x000e_0000 | 0x008e_0000) && operand == 0 && dst < 64 => {
+            0x72ca if matches!(mode, 0x000e_0000 | 0x008e_0000) && operand == 0 && dst < 128 => {
                 Self::MoveToUniform(dst, src)
             }
             0x7890 if mode == 0x0fff_e0ff && dst < 64 && src < 64 => {
@@ -3334,6 +3347,16 @@ impl Instruction {
                     src: operand as u8,
                     uniform: false,
                 }
+            }
+            // CCCL SM120 mdspan copy uses F2F.F64.F32 to widen a lane float.
+            0x7310
+                if mode == 0x0020_1800
+                    && src == 0
+                    && operand < 256
+                    && dst < 255
+                    && dst.is_multiple_of(2) =>
+            {
+                Self::FloatToDouble(dst, operand as u8)
             }
             0x7d12
                 if mode == 0x0830_1800
