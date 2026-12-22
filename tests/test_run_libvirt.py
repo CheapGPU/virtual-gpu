@@ -182,6 +182,9 @@ class TestNestedVmWait(unittest.TestCase):
         self.enterContext(patch.object(wait_for_domain, "uptime", lambda: self.now))
         self.enterContext(patch.object(time, "sleep", self.advance))
         self.query = self.enterContext(patch.object(subprocess, "run"))
+        self.stats = self.enterContext(patch.object(subprocess, "check_output"))
+        self.stats.return_value = "Domain: 'vm'\n  state.state=1\n  vcpu.0.state=1\n"
+        self.diagnostics = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
 
     def advance(self, seconds):
         self.now += seconds
@@ -197,6 +200,7 @@ class TestNestedVmWait(unittest.TestCase):
         self.query.side_effect = query
         self.assertTrue(wait_for_domain.wait_for_domain("vm", self.console, 300, 90, cycle=1))
         self.assertIn("last_phase=poweroff_requested", self.output.getvalue())
+        self.stats.assert_not_called()
 
     def test_first_pci_checkpoint_starts_when_the_controller_begins_waiting(self):
         self.now = 200
@@ -207,35 +211,55 @@ class TestNestedVmWait(unittest.TestCase):
         self.assertEqual(self.now, 260)
         self.assertIn("cycle=1 outcome=timed_out last_phase=kernel_boot elapsed_seconds=60.00",
                       self.output.getvalue())
+        self.stats.assert_called_once()
 
-    def test_final_pci_poll_across_the_checkpoint_requires_a_running_domain(self):
-        self.console.write_bytes(b"Linux version 6.17\n")
+    def test_poll_timeout_at_first_pci_checkpoint_uses_pre_destroy_state(self):
+        def query(command, *, timeout, **kwargs):
+            self.advance(timeout)
+            raise subprocess.TimeoutExpired(command, timeout)
 
-        def wait(state, duration=0.05, deadline=720):
-            def query(command, *, timeout, **kwargs):
-                if self.now == 0:
-                    # Leave 10 ms before the checkpoint after the next sleep.
-                    self.advance(58.99)
-                    return subprocess.CompletedProcess(command, 0, "running")
-                self.advance(min(duration, timeout))
-                if duration > timeout:
-                    raise subprocess.TimeoutExpired(command, timeout)
-                return subprocess.CompletedProcess(command, 0, state)
-
-            self.now = 0
-            self.query.side_effect = query
-            return wait_for_domain.wait_for_domain(
-                "vm", self.console, deadline, 90, cycle=1, first_pci_seconds=60,
-            )
-
+        self.query.side_effect = query
         with self.assertRaises(wait_for_domain.FirstPciTimeout):
-            wait("running (booted)")
-        self.assertIn("outcome=timed_out last_phase=kernel_boot elapsed_seconds=60.04", self.output.getvalue())
-        self.assertFalse(wait("shut off (shutdown)"))
-        self.assertFalse(wait("running", duration=2))
-        self.assertLessEqual(self.now, 61)
-        self.assertFalse(wait("running", deadline=60.01))
-        self.assertLessEqual(self.now, 60.01)
+            wait_for_domain.wait_for_domain("vm", self.console, 720, 90, cycle=1, first_pci_seconds=60)
+        self.assertEqual(self.now, 60)
+        self.stats.assert_called_once()
+        self.assertIn("vcpu.0.state=1", self.diagnostics.getvalue())
+
+    def test_late_shutdown_cannot_pass_or_request_a_retry(self):
+        def query(command, *, timeout, **kwargs):
+            self.advance(timeout)
+            return subprocess.CompletedProcess(command, 0, "shut off (shutdown)")
+
+        self.query.side_effect = query
+        self.assertFalse(wait_for_domain.wait_for_domain(
+            "vm", self.console, 720, 90, cycle=1, first_pci_seconds=60,
+        ))
+
+    def test_a_running_poll_cannot_replace_missing_or_nonrunning_pre_destroy_state(self):
+        self.query.return_value.stdout = "running"
+        for stats in ("", "vcpu.0.state=1", "state.state=3", "state.state=5", "state.state=6",
+                      "state.state=1\nstate.state=6", "state.state=10",
+                      subprocess.CalledProcessError(1, ["virsh"], output="state.state=1"),
+                      subprocess.TimeoutExpired(["virsh"], 1), OSError()):
+            with self.subTest(stats=stats):
+                self.now = 0
+                self.stats.side_effect = [stats]
+                self.assertFalse(wait_for_domain.wait_for_domain(
+                    "vm", self.console, 720, 90, cycle=1, first_pci_seconds=60,
+                ))
+
+    def test_first_pci_checkpoint_cannot_extend_the_scenario_deadline(self):
+        self.query.return_value.stdout = "running"
+
+        def stats(command, *, timeout, **kwargs):
+            self.advance(timeout)
+            return "state.state=1"
+
+        self.stats.side_effect = stats
+        self.assertFalse(wait_for_domain.wait_for_domain(
+            "vm", self.console, 61, 90, cycle=1, first_pci_seconds=60,
+        ))
+        self.assertEqual(self.now, 61)
 
     def test_other_deadlines_and_libvirt_failures_do_not_request_a_retry(self):
         self.query.return_value.stdout = "running"

@@ -211,10 +211,12 @@ run_domain() {
         if [ "$scenario" = cuda ]; then
             echo 'VFIO_NESTED_CUDA_STATE=start failed'
         fi
+        # The wait controller collects the pre-destroy snapshot for guests
+        # that reached it. A startup failure bypasses that controller.
+        virsh domstats --state --vcpu "$guest_domain" >&2 || true
         status=1
     fi
     if [ "$status" -ne 0 ]; then
-        virsh domstats --state --vcpu "$guest_domain" >&2 || true
         virsh destroy "$guest_domain" || status=1
     fi
     virsh undefine "$guest_domain" || return 1
