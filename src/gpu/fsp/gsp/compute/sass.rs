@@ -3402,8 +3402,13 @@ impl Lane {
                     (input as i32) as u32
                 };
             }
-            Instruction::SignedDoubleToSignedTruncate(dst, src) => {
-                let input = f64::from_bits(pair(registers, src)?);
+            Instruction::SignedDoubleToSignedTruncate {
+                dst,
+                src,
+                uniform_source,
+            } => {
+                let input =
+                    f64::from_bits(pair(if uniform_source { uniform } else { registers }, src)?);
                 registers[usize::from(dst)] = if input.is_nan() {
                     i32::MIN as u32
                 } else {

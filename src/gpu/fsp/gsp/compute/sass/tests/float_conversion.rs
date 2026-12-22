@@ -300,6 +300,15 @@ fn blackwell_tensor_division_selection_and_conversions() {
                 .unwrap();
             assert_eq!(lane.registers[34], expected, "F2I.F64.TRUNC {input}");
         }
+        // R620 also reads a uniform double pair: F2I.F64.TRUNC R0, UR4.
+        let uniform_double_to_signed =
+            Instruction::decode(0x0000_0004_0000_7d11, 0x020f_6400_0830_d100).unwrap();
+        for (input, expected) in [(3.75f64, 3), (-3.75f64, (-3i32) as u32)] {
+            set_pair(&mut lane.uniform, 4, input.to_bits()).unwrap();
+            lane.execute_for_test(&uniform_double_to_signed, memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.registers[0], expected, "F2I.F64.TRUNC UR4 {input}");
+        }
     });
 }
 

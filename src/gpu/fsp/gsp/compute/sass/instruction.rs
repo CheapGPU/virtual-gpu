@@ -736,7 +736,11 @@ pub(super) enum Instruction {
     FloatToUnsigned(u8, u8),
     FloatToSigned(u8, u8),
     UniformFloatToSigned(u8, u8),
-    SignedDoubleToSignedTruncate(u8, u8),
+    SignedDoubleToSignedTruncate {
+        dst: u8,
+        src: u8,
+        uniform_source: bool,
+    },
     SignedDoubleToWideTruncate(u8, u8),
     Reciprocal(u8, u8, bool),
     ReciprocalDoubleHigh(u8, ScalarOperand),
@@ -3398,7 +3402,20 @@ impl Instruction {
                     && operand < 255
                     && operand.is_multiple_of(2) =>
             {
-                Self::SignedDoubleToSignedTruncate(dst, operand as u8)
+                Self::SignedDoubleToSignedTruncate {
+                    dst,
+                    src: operand as u8,
+                    uniform_source: false,
+                }
+            }
+            0x7d11
+                if mode == 0x0830_d100 && src == 0 && operand < 63 && operand.is_multiple_of(2) =>
+            {
+                Self::SignedDoubleToSignedTruncate {
+                    dst,
+                    src: operand as u8,
+                    uniform_source: true,
+                }
             }
             0x7311
                 if mode == 0x0030_d900
