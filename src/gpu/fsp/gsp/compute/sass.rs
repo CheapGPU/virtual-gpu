@@ -4859,6 +4859,14 @@ mod tests {
             [2, u32::MAX]
         );
 
+        // CCCL launch smoke uses a 32-bit strong-GPU load at a 4-byte displacement.
+        let mut strong_grid = pending_load(&[0x3000], 4);
+        set_pair(&mut strong_grid.ctas[0].lanes[0].registers, 2, 0x3000).unwrap();
+        strong_grid.dispatch.as_mut().unwrap().1 =
+            Instruction::decode(0x0000_0404_0200_7980, 0x000e_a800_0c10_f900).unwrap();
+        assert!(!strong_grid.step(&memory, &mut 1).unwrap());
+        assert_eq!(strong_grid.ctas[0].lanes[0].registers[0], 2);
+
         // CCCL mdspan uses the U8 constant-cache policy with a descriptor.
         let mut byte_grid = pending_load(&[0x3004], 1);
         let byte_lane = &mut byte_grid.ctas[0].lanes[0];
