@@ -361,10 +361,16 @@ It retains early kernel notices, warnings, errors and the fixture's own
 progress messages. The CUDA guest keeps its stock console settings.
 
 For manual and release runs, the
-[shared VFIO workflow](https://github.com/CheapGPU/github-actions/blob/fd0a29b6899392833b4ba7093e2b07a07457d61e/.github/workflows/nested-vm.yml)
+[shared VFIO workflow](https://github.com/CheapGPU/github-actions/blob/35cc3b6f633d04083e32c9c79b80785c2101a7b2/.github/workflows/nested-vm.yml)
 allows 60 seconds from the start of the first GPU PCI wait through guest
-shutdown. If that limit expires, the controller must confirm device
-reattachment and the outer VM must exit cleanly. GitHub then runs the same
+shutdown. If that limit expires, even during a `virsh domstate` poll, the
+controller checks the `virsh domstats` snapshot collected before destroying
+the domain. Only a successful snapshot showing a running guest can qualify
+for a retry. An unknown state, a late shutdown or an expired scenario or
+poweroff deadline fails the attempt.
+
+For a retry, the controller must also confirm device reattachment and
+the outer VM must exit cleanly. GitHub then runs the same
 case and build on a fresh runner, up to three attempts in total. GitHub
 chooses the CPU. A third timeout or any other error fails the case.
 Only a passing attempt uploads acceptance results and coverage profiles.

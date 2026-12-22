@@ -4,6 +4,7 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
+import sys
 import time
 
 
@@ -38,27 +39,42 @@ def guest_phase(console, detect_boot_failure):
     return "early_console" if log else "console_unavailable"
 
 
+def report_domain_stats(domain, timeout):
+    """Log the pre-destroy snapshot and verify VIR_DOMAIN_RUNNING."""
+    try:
+        stats = subprocess.check_output(
+            ["virsh", "domstats", "--state", "--vcpu", domain], text=True, timeout=timeout,
+        )
+    except (subprocess.SubprocessError, OSError) as error:
+        print(f"Could not confirm domain state before cleanup: {error}", file=sys.stderr)
+        return False
+    print(stats, end="", file=sys.stderr)
+    # state.state is the numeric virDomainState, independent of vCPU states.
+    states = [line.strip() for line in stats.splitlines() if line.lstrip().startswith("state.state=")]
+    return states == ["state.state=1"]
+
+
 def wait_for_domain(domain, console, deadline, exit_timeout, *, cycle=None, detect_boot_failure=None,
                     first_pci_seconds=None):
     started = uptime()
     # Only the shared VFIO workflow supplies this checkpoint. The original
     # scenario budget can expire first, in which case retrying is inappropriate.
-    first_deadline = None
-    if cycle == 1 and first_pci_seconds is not None and started + first_pci_seconds < deadline:
-        first_deadline = deadline = started + first_pci_seconds
+    wait_until = deadline
+    if cycle == 1 and first_pci_seconds is not None:
+        wait_until = min(deadline, started + first_pci_seconds)
     phase = "console_unavailable"
     poweroff = None
-    running = False
     state = "timed out"
     try:
-        while (remaining := deadline - uptime()) > 0:
+        while (remaining := wait_until - uptime()) > 0:
             result = subprocess.run(
                 ["virsh", "domstate", domain, "--reason"], check=True, text=True,
                 stdout=subprocess.PIPE, timeout=remaining, env={**os.environ, "LC_ALL": "C"},
             )
             observed = uptime()
-            running = result.stdout.startswith("running")
-            if observed >= deadline:
+            if observed >= wait_until:
+                if not result.stdout.startswith("running"):
+                    state = "domain not running at deadline"
                 break
             if poweroff is None:
                 phase = guest_phase(console, detect_boot_failure)
@@ -68,14 +84,13 @@ def wait_for_domain(domain, console, deadline, exit_timeout, *, cycle=None, dete
                 if phase == "poweroff_requested":
                     poweroff = observed
                     deadline = min(deadline, poweroff + exit_timeout)
+                    wait_until = min(wait_until, deadline)
             if result.stdout.startswith("shut off"):
                 state = result.stdout.strip()
                 break
-            time.sleep(max(0, min(1, deadline - uptime())))
+            time.sleep(max(0, min(1, wait_until - uptime())))
     except subprocess.TimeoutExpired:
-        # A stalled libvirt query does not establish a slow guest.
-        running = False
-        state = "timed out"
+        print("Timed out querying the libvirt domain state")
     except subprocess.CalledProcessError:
         state = "unavailable"
     except OSError:
@@ -98,9 +113,19 @@ def wait_for_domain(domain, console, deadline, exit_timeout, *, cycle=None, dete
     else:
         print(f"VFIO_NESTED_CUDA_WAIT outcome={outcome} {timing}")
         print(f"VFIO_NESTED_CUDA_STATE={state}")
-    if running and outcome == "timed_out" and deadline == first_deadline:
+    if outcome == "shutdown":
+        return True
+
+    # The last poll can time out at the checkpoint. Use the same snapshot
+    # we collect before destroy, never the last successful poll, for retries.
+    checkpoint = outcome == "timed_out" and wait_until <= finished < deadline
+    # Bound cleanup diagnostics by the exit window. A retry must also fit
+    # within the original scenario and poweroff deadlines.
+    timeout = min(exit_timeout, deadline - finished) if checkpoint else exit_timeout
+    running = report_domain_stats(domain, timeout)
+    if checkpoint and running and uptime() < deadline:
         raise FirstPciTimeout()
-    return outcome == "shutdown"
+    return False
 
 
 def main():
