@@ -4,6 +4,21 @@ use super::super::{pair, set_pair};
 use super::control_flow::{execute, EXIT};
 
 #[test]
+fn released_cub_discarded_uniform_minmax_preserves_inputs() {
+    // UIMNMX.S64 UPT, UPT, UR4, UR4, 0x800, UPT, !UPT.
+    let code = [(0x0000_0800_0404_7885, 0x000f_e200_0bff_e600), EXIT];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.uniform[4] = 0x8000_0000;
+        lane.uniform[5] = 0xffff_ffff;
+        lane.uniform_predicates[0] = true;
+    });
+    let lane = &grid.ctas[0].lanes[0];
+    assert_eq!(lane.uniform[4..6], [0x8000_0000, 0xffff_ffff]);
+    assert!(lane.uniform_predicates[0]);
+}
+
+#[test]
 fn cccl_pstl_selects_uniform_operand_with_lane_predicate() {
     // Released remove_copy_if includes both P1 and !P6 forms.
     for (instruction, p1, p6, expected) in [
