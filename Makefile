@@ -3,4 +3,4 @@ all:
 	./scripts/build.sh
 
 test:
-	cargo test --locked --target-dir build/cargo
+	cargo test --locked --target-dir target
