@@ -1803,6 +1803,15 @@ fn predicate_value(predicates: &[bool; 8], encoded: u8) -> bool {
     predicates[usize::from(encoded & 7)] ^ (encoded & 8 != 0)
 }
 
+fn signed_float_to_int(input: f32) -> u32 {
+    // PTX cvt.rzi.s32 maps NaN to MININT, unlike Rust's NaN-to-integer cast.
+    if input.is_nan() {
+        i32::MIN as u32
+    } else {
+        (input as i32) as u32
+    }
+}
+
 fn integer_addend(word: u32, negated: bool, extended: bool) -> u64 {
     if negated {
         // IADD3.X takes the complement and uses the carry from the preceding word.
@@ -3120,6 +3129,9 @@ impl Lane {
             }
             Instruction::FloatCompare {
                 target,
+                input_predicate,
+                invert_input_predicate,
+                swap_operands,
                 left,
                 right,
                 uniform_right,
@@ -3128,7 +3140,7 @@ impl Lane {
                 flush_subnormal: ftz,
             } => {
                 let left = flush_subnormal(f32::from_bits(registers[usize::from(left)]), ftz);
-                let left = if absolute_left { left.abs() } else { left };
+                let mut left = if absolute_left { left.abs() } else { left };
                 let right_word = if uniform_right {
                     match right {
                         ScalarOperand::Register(index) => uniform[usize::from(index)],
@@ -3137,9 +3149,14 @@ impl Lane {
                 } else {
                     right.value(registers)
                 };
-                let right = flush_subnormal(f32::from_bits(right_word), ftz);
+                let mut right = flush_subnormal(f32::from_bits(right_word), ftz);
+                if swap_operands {
+                    std::mem::swap(&mut left, &mut right);
+                }
                 let unordered = left.is_nan() || right.is_nan();
-                predicates[target] = match comparison {
+                let input = predicates[input_predicate] ^ invert_input_predicate;
+                let compared = match comparison {
+                    FloatComparison::Less => left < right,
                     FloatComparison::Greater => left > right,
                     FloatComparison::GreaterOrEqual => left >= right,
                     FloatComparison::GreaterOrEqualUnordered => unordered || left >= right,
@@ -3147,6 +3164,7 @@ impl Lane {
                     FloatComparison::NotEqualUnordered => left != right,
                     FloatComparison::Nan => unordered,
                 };
+                predicates[target] = compared && input;
             }
             Instruction::DoubleCompareImmediate {
                 target,
@@ -3161,6 +3179,7 @@ impl Lane {
                 let right = f64::from_bits(right);
                 let unordered = left.is_nan() || right.is_nan();
                 let compared = match comparison {
+                    FloatComparison::Less => left < right,
                     FloatComparison::Greater => left > right,
                     FloatComparison::GreaterOrEqual => left >= right,
                     FloatComparison::GreaterOrEqualUnordered => unordered || left >= right,
@@ -3187,11 +3206,20 @@ impl Lane {
                 left,
                 right,
                 target,
+                input_predicate,
+                invert_input_predicate,
+                swap_operands,
+                combine_or,
                 comparison,
             } => {
-                let left = f64::from_bits(pair(registers, left)?);
-                let right = f64::from_bits(pair(registers, right)?);
-                predicates[target] = match comparison {
+                let mut left = f64::from_bits(pair(registers, left)?);
+                let mut right = f64::from_bits(pair(registers, right)?);
+                if swap_operands {
+                    std::mem::swap(&mut left, &mut right);
+                }
+                let input = predicates[input_predicate] ^ invert_input_predicate;
+                let compared = match comparison {
+                    FloatComparison::Less => left < right,
                     FloatComparison::Greater => left > right,
                     FloatComparison::GreaterOrEqual => left >= right,
                     FloatComparison::GreaterUnordered => {
@@ -3202,6 +3230,11 @@ impl Lane {
                     FloatComparison::GreaterOrEqualUnordered => {
                         left.is_nan() || right.is_nan() || left >= right
                     }
+                };
+                predicates[target] = if combine_or {
+                    compared || input
+                } else {
+                    compared && input
                 };
             }
             Instruction::DoubleAddImmediate(dst, left, right, negate_left) => {
@@ -3318,6 +3351,8 @@ impl Lane {
                 bfloat,
                 target,
                 second_target,
+                input_predicate,
+                invert_input_predicate,
                 left_broadcast,
                 left_high,
                 right_uniform,
@@ -3342,20 +3377,24 @@ impl Lane {
                 let first_left = if left_high { left >> 16 } else { left };
                 let compare = |value: f32| match comparison {
                     FloatComparison::Greater => value > right,
+                    FloatComparison::Less => value < right,
                     FloatComparison::GreaterOrEqualUnordered => {
                         value.is_nan() || right.is_nan() || value >= right
                     }
                     FloatComparison::NotEqualUnordered => value != right,
                     _ => unreachable!(),
                 };
-                predicates[target] = compare(decode(first_left & 0xffff));
+                // Read the incoming predicate before writing the result: the
+                // released GEU form uses !P0 as input and P0 as output.
+                let input = predicates[input_predicate] ^ invert_input_predicate;
+                predicates[target] = compare(decode(first_left & 0xffff)) && input;
                 if second_target != 7 {
                     let second_left = if left_broadcast {
                         first_left
                     } else {
                         left >> 16
                     };
-                    predicates[second_target] = compare(decode(second_left & 0xffff));
+                    predicates[second_target] = compare(decode(second_left & 0xffff)) && input;
                 }
             }
             Instruction::PackedHalfAddUniform {
@@ -3457,6 +3496,7 @@ impl Lane {
                     IntToFloatFormat::U64 => {
                         Single::from_u128_r(u128::from(pair(source, src)?), rounding)
                     }
+                    IntToFloatFormat::S16 => Single::from_i128_r(i128::from(word as i16), rounding),
                     IntToFloatFormat::S32 => Single::from_i128_r(i128::from(word as i32), rounding),
                 };
                 if destination_uniform {
@@ -3469,13 +3509,18 @@ impl Lane {
                 dst,
                 src,
                 uniform: source_is_uniform,
+                short,
             } => {
                 let word = if source_is_uniform {
                     uniform[usize::from(src)]
                 } else {
                     registers[usize::from(src)]
                 };
-                let value = i128::from(word as i32);
+                let value = if short {
+                    i128::from(word as i16)
+                } else {
+                    i128::from(word as i32)
+                };
                 let result = Double::from_i128_r(value, Round::NearestTiesToEven).value;
                 set_pair(registers, dst, result.to_bits() as u64)?;
             }
@@ -3505,13 +3550,18 @@ impl Lane {
                 bfloat,
                 source_uniform,
                 destination_uniform,
+                short,
             } => {
                 let word = match source {
                     ScalarOperand::Immediate(value) => value,
                     ScalarOperand::Register(src) if source_uniform => uniform[usize::from(src)],
                     ScalarOperand::Register(src) => registers[usize::from(src)],
                 };
-                let value = i128::from(word as i32);
+                let value = if short {
+                    i128::from(word as i16)
+                } else {
+                    i128::from(word as i32)
+                };
                 let result = if bfloat {
                     BFloat::from_i128_r(value, Round::NearestTiesToEven)
                         .value
@@ -3542,20 +3592,22 @@ impl Lane {
             }
             Instruction::FloatToSigned(dst, src) => {
                 let input = f32::from_bits(registers[usize::from(src)]);
-                // PTX cvt.rzi.s32.f32 maps NaN to MININT.
-                registers[usize::from(dst)] = if input.is_nan() {
-                    i32::MIN as u32
+                registers[usize::from(dst)] = signed_float_to_int(input);
+            }
+            Instruction::NarrowFloatToSigned { dst, src, bfloat } => {
+                let bits = registers[usize::from(src)] & 0xffff;
+                let input = if bfloat {
+                    f32::from_bits(bits << 16)
                 } else {
-                    (input as i32) as u32
+                    let half = Half::from_bits(u128::from(bits));
+                    let single: Single = half.convert(&mut false).value;
+                    f32::from_bits(single.to_bits() as u32)
                 };
+                registers[usize::from(dst)] = signed_float_to_int(input);
             }
             Instruction::UniformFloatToSigned(dst, src) => {
                 let input = f32::from_bits(uniform[usize::from(src)]);
-                uniform[usize::from(dst)] = if input.is_nan() {
-                    i32::MIN as u32
-                } else {
-                    (input as i32) as u32
-                };
+                uniform[usize::from(dst)] = signed_float_to_int(input);
             }
             Instruction::SignedDoubleToSignedTruncate {
                 dst,
@@ -6657,6 +6709,30 @@ mod tests {
                     100 + thread as u32 + u32::from(valid) * 2
                 );
                 assert_eq!(lane.predicates[2], valid);
+            }
+        }
+
+        // Released pstl_min_element: SHFL.DOWN PT, R8, R2, 0x1, 0x1f.
+        // This encoding keeps both the distance and the bound in the word.
+        for bound in [31u32, 3] {
+            let mut grid = Grid::new(0, Default::default(), [1; 3], [64, 1, 1], 0, [1; 3]).unwrap();
+            grid.entry_instructions[0] = Some(CachedInstruction::Encoded {
+                low: 0x0820_0000_0208_7f89 | (u64::from(bound) << 40),
+                high: 0x0002_a200_000e_0000,
+            });
+            grid.entry_instructions[1] = Some(CachedInstruction::Encoded {
+                low: 0x794d,
+                high: 0x0380_0000,
+            });
+            for (thread, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+                lane.registers[2] = 100 + thread as u32;
+            }
+            let mut budget = 128;
+            assert!(grid.step(&memory, &mut budget).unwrap());
+            for (thread, lane) in grid.ctas[0].lanes.iter().enumerate() {
+                let valid = ((thread % WARP_THREADS) as u32) < bound;
+                let source = thread + usize::from(valid);
+                assert_eq!(lane.registers[8], 100 + source as u32);
             }
         }
     }
