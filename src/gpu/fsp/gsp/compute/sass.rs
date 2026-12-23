@@ -314,13 +314,17 @@ impl Grid {
                         }
                         _ => {}
                     }
-                    if let Instruction::BranchIfDivergent { mask, offset } = decoded.instruction {
-                        decoded.instruction =
-                            if self.ctas[self.rank].is_divergent(dispatch, mask)? {
-                                Instruction::Branch(offset, TRUE_PREDICATE as u8)
-                            } else {
-                                Instruction::Nop
-                            };
+                    if let Instruction::BranchIfDivergent { mask, offset }
+                    | Instruction::BranchIfConverged { mask, offset } = decoded.instruction
+                    {
+                        let divergent = self.ctas[self.rank].is_divergent(dispatch, mask)?;
+                        decoded.instruction = if divergent
+                            == matches!(decoded.instruction, Instruction::BranchIfDivergent { .. })
+                        {
+                            Instruction::Branch(offset, TRUE_PREDICATE as u8)
+                        } else {
+                            Instruction::Nop
+                        };
                     }
                     if let Instruction::MoveToUniform(dst, src) = decoded.instruction {
                         let enabled = self.ctas[self.rank].predicated_lanes(
@@ -3770,6 +3774,7 @@ impl Lane {
             | Instruction::BeginCollective { .. }
             | Instruction::EndCollective
             | Instruction::BranchIfDivergent { .. }
+            | Instruction::BranchIfConverged { .. }
             | Instruction::MoveToUniform(..)
             | Instruction::ReduceWarpAnd(..)
             | Instruction::ReduceWarpMin(..)
@@ -5226,6 +5231,14 @@ mod tests {
             constant_grid.ctas[0].lanes[0].registers[29..31],
             [2, u32::MAX]
         );
+
+        // CCCL launch smoke uses a 32-bit strong-GPU load at a 4-byte displacement.
+        let mut strong_grid = pending_load(&[0x3000], 4);
+        set_pair(&mut strong_grid.ctas[0].lanes[0].registers, 2, 0x3000).unwrap();
+        strong_grid.dispatch.as_mut().unwrap().1 =
+            Instruction::decode(0x0000_0404_0200_7980, 0x000e_a800_0c10_f900).unwrap();
+        assert!(!strong_grid.step(&memory, &mut 1).unwrap());
+        assert_eq!(strong_grid.ctas[0].lanes[0].registers[0], 2);
 
         // CCCL mdspan uses the U8 constant-cache policy with a descriptor.
         let mut byte_grid = pending_load(&[0x3004], 1);

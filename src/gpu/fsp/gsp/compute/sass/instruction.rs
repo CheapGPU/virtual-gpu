@@ -316,6 +316,10 @@ pub(super) enum Instruction {
         mask: u8,
         offset: isize,
     },
+    BranchIfConverged {
+        mask: u8,
+        offset: isize,
+    },
     BeginReconvergence {
         id: usize,
         offset: isize,
@@ -1477,7 +1481,7 @@ impl Instruction {
                     (0x7980, 0x0c10_1500) => 2,
                     (0x7981, 0x0c1e_1500 | 0x0c1e_9500 | 0x0c1f_5500) => 2,
                     (0x7981, 0x0c1e_1900 | 0x0c1e_9900 | 0x0c1e_f900 | 0x0c1f_5900)
-                    | (0x7980, 0x0c10_1900 | 0x0c10_b900 | 0x0c11_5900) => 4,
+                    | (0x7980, 0x0c10_1900 | 0x0c10_b900 | 0x0c10_f900 | 0x0c11_5900) => 4,
                     (
                         0x7981,
                         0x0c1e_1b00 | 0x0c1e_9b00 | 0x0c1e_fb00 | 0x0c1f_5100 | 0x0c1f_5b00,
@@ -2028,6 +2032,19 @@ impl Instruction {
                     && !inverted =>
             {
                 Self::BranchIfDivergent {
+                    mask: src,
+                    offset: branch_offset(dst, operand, mode),
+                }
+            }
+            0x7947
+                if mode & !0x0003_ffff == 0x0b80_0000
+                    && operand & 3 == 3
+                    && dst & 3 == 0
+                    && src < 64
+                    && predicate == TRUE_PREDICATE
+                    && !inverted =>
+            {
+                Self::BranchIfConverged {
                     mask: src,
                     offset: branch_offset(dst, operand, mode),
                 }
