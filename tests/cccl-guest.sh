@@ -64,9 +64,13 @@ run_suite() {
     lit_status=0
     verification_status=0
     report=$(mktemp -d)
+    # #499: a failing CCCL buffer case emitted over 400 MB to the serial log.
+    # Bound the JUnit output and let cccl-results.py print a short diagnostic.
     ctest --test-dir "$build" --no-tests=error \
         --tests-from-file "$root/ctest-tests.txt" --timeout 300 -j 1 \
-        --output-on-failure --output-junit "$report/ctest.xml" || ctest_status=$?
+        --test-output-size-failed 1048576 \
+        --test-output-truncation middle \
+        --output-junit "$report/ctest.xml" || ctest_status=$?
     # The physical libcu++ replay did not need the longer CTest bound.
     lit --verbose -Dtest_executable_mode=replay --filter "$(cat "$root/lit-filter")" \
         --timeout 120 -j 1 --output "$report/lit.json" \
@@ -74,9 +78,13 @@ run_suite() {
 
     # CTest ignores names missing from --tests-from-file. Reconcile its native
     # result with the requested list before accepting the run.
-    python3 /root/cccl-results.py "$root/ctest-tests.txt" "$report/ctest.xml" "$root/lit-tests.txt" "$report/lit.json" || verification_status=$?
+    # Cloud-init's journal-forwarded stdout can still be draining when the
+    # guest powers off, allowing shutdown messages to split result lines.
+    # Write the bounded report to the existing serial console directly so
+    # every line is sent before this script returns.
+    python3 /root/cccl-results.py "$root/ctest-tests.txt" "$report/ctest.xml" "$root/lit-tests.txt" "$report/lit.json" > /dev/ttyS0 || verification_status=$?
     printf 'CCCL_SUITE_RESULT %s ctest=%s lit=%s verification=%s\n' \
-        "$1" "$ctest_status" "$lit_status" "$verification_status"
+        "$1" "$ctest_status" "$lit_status" "$verification_status" > /dev/ttyS0
     rm -r "$report"
     test "$ctest_status" -eq 0 && test "$lit_status" -eq 0 && test "$verification_status" -eq 0
 }

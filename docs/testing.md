@@ -82,9 +82,11 @@ without pushing.
 ### Check QEMU acceptance coverage
 
 CI requires the following QEMU acceptance line coverage on both R580 and R620.
-The GB202 report uses the direct-driver profiles for pull requests and merge
-groups. Releases and manual VFIO runs also include nested VFIO profiles from
-the same instrumented executable.
+The GB202 report combines direct-driver and CUDA compatibility profiles from
+the same instrumented executable. Manual runs without a release tag run the
+compatibility suite only for GB202 on both driver branches. Releases and manual
+VFIO runs also include nested VFIO profiles. Selecting `vfio_passthrough` adds
+the configurable PCI profiles to the R620 report.
 
 | Model | Measured source | Minimum |
 | --- | --- | ---: |
@@ -282,10 +284,15 @@ Pass `20` as the second argument to `scripts/configure-cccl-tests.sh` for
 the upstream C++20 GPU configuration. This creates a separate build directory
 such as `sm120-cpp20`; use `20` with the lit filter helper in that build. List
 the requested CTest GPU cases in `ctest-tests.txt`, one name per line from the
-versioned inventory and the selected build's CTest registration. The upstream
+versioned inventory and the selected build's CTest registration. Generate the
+applicable roster with `python3 scripts/cccl-ctest-roster.py sm120-cpp17`;
+`--unexercised` prints the known empty selections separately. The upstream
 NoopExecutor only compiles lit executables; its status for a runtime-expected-
 failure case is not a GPU result. Confirm the selected executables exist before
-packaging and report build failures separately.
+packaging and report build failures separately. For the pinned SM120/C++17 build,
+the inventory records 24 CUB CTest selections that match no Catch2 test case
+on physical GB202. Report these selections separately and omit them from the
+applicable execution roster; do not count their CTest exit status as a pass.
 
 Package the build with the same lit filter used to compile it and run it under
 the stock guest driver. The `.` filter includes compile-only, negative-compile,
@@ -314,7 +321,7 @@ by default. For upstream tests that use multiple devices, add
 Set `VM_CONSOLE_DIR` to an existing directory to keep the nested VM's full
 console with the native failure diagnostics. The host prints its per-case
 results in the main log.
-CTest and lit report their own outcomes. Treat absent or skipped CTest results,
+CTest and lit report their own outcomes. Treat absent, skipped, or empty CTest results,
 unsupported lit cases, and execution failures as incomplete qualification. The upstream
 CCCL run is available on demand. See [#323](https://github.com/CheapGPU/virtual-gpu/issues/323)
 for the expanded qualification.
@@ -360,6 +367,24 @@ The PCI fixture uses `loglevel=6` to limit serial I/O during nested startup.
 It retains early kernel notices, warnings, errors and the fixture's own
 progress messages. The CUDA guest keeps its stock console settings.
 
+For manual and release runs, the
+[shared VFIO workflow](https://github.com/CheapGPU/github-actions/blob/35cc3b6f633d04083e32c9c79b80785c2101a7b2/.github/workflows/nested-vm.yml)
+allows 60 seconds from the start of the first GPU PCI wait through guest
+shutdown. If that limit expires, even during a `virsh domstate` poll, the
+controller checks the `virsh domstats` snapshot collected before destroying
+the domain. Only a successful snapshot showing a running guest can qualify
+for a retry. An unknown state, a late shutdown or an expired scenario or
+poweroff deadline fails the attempt.
+
+For a retry, the controller must also confirm device reattachment and
+the outer VM must exit cleanly. GitHub then runs the same
+case and build on a fresh runner, up to three attempts in total. GitHub
+chooses the CPU. A third timeout or any other error fails the case.
+Only a passing attempt uploads acceptance results and coverage profiles.
+The same first-cycle limit applies to the configurable PCI fixture. The
+second PCI cycle and CUDA keep their existing deadlines. Local runs and
+individual composite steps do not request fresh runners.
+
 The PCI and CUDA guests request their own poweroff. Once the controller sees
 that request, it allows up to 90 seconds for a clean libvirt shutdown, using
 the [shared QEMU exit limit](https://github.com/CheapGPU/github-actions/blob/2818b7536638791dd389f45cb94ed344cfd9bdc4/actions/capture-vm-console/qemu_shutdown.py).
@@ -399,13 +424,15 @@ Use the `pci` model with the `vfio-passthrough` profile to set a custom PCI
 identity. Quote PCI IDs and class codes to preserve leading zeros.
 
 ```yaml
-- uses: CheapGPU/virtual-gpu@main
-  with:
-    profile: vfio-passthrough
-    model: pci
-    vendor-id: '1002'
-    device-id: '73bf'
-    class-code: '030000'
+jobs:
+  pci:
+    uses: CheapGPU/virtual-gpu/.github/workflows/virtual-gpu.yml@main
+    with:
+      profile: vfio-passthrough
+      model: pci
+      vendor-id: '1002'
+      device-id: '73bf'
+      class-code: '030000'
 ```
 
 See the [coverage notes](support-matrix.md#nested-vfio-passthrough) for

@@ -34,6 +34,8 @@ if [ ! -c /dev/kvm ]; then
     exit 1
 fi
 
+# Install before apt starts libvirtd so its first hook scan covers every PCI domain.
+python3 "$profile" install-nested-memory-hook
 export DEBIAN_FRONTEND=noninteractive
 apt-get -qq update
 apt-get -qq install -y --no-install-recommends busybox-static cpio \
@@ -103,7 +105,7 @@ for pci in /sys/bus/pci/devices/*; do
             echo "VFIO_TEST_CARD_GUEST_IRQ irq=\$irq"
         fi
         if [ "$model" = gb202 ] && check_bar 0 16777216 "\$memory" &&
-            check_bar 1 268435456 "\$prefetchable_64bit" &&
+            check_bar 1 4294967296 "\$prefetchable_64bit" &&
             check_bar 3 33554432 "\$prefetchable_64bit"; then
             echo "VFIO_TEST_CARD_GUEST_GB202_BARS"
         fi
@@ -209,11 +211,13 @@ run_domain() {
         if [ "$scenario" = cuda ]; then
             echo 'VFIO_NESTED_CUDA_STATE=start failed'
         fi
+        # The wait controller collects the pre-destroy snapshot for guests
+        # that reached it. A startup failure bypasses that controller.
+        virsh domstats --state --vcpu "$guest_domain" >&2 || true
         status=1
     fi
     if [ "$status" -ne 0 ]; then
-        virsh domstats --state --vcpu "$guest_domain" >&2 || true
-        virsh destroy "$guest_domain" || true
+        virsh destroy "$guest_domain" || status=1
     fi
     virsh undefine "$guest_domain" || return 1
     return "$status"
@@ -233,17 +237,20 @@ for cycle in 1 2; do
     virsh nodedev-detach "$node"
     test "$(basename "$(readlink "$isolated/driver")")" = vfio-pci
     pci_status=0
-    if ! run_domain "$positive_logs" --pci-cycle "$cycle" ||
+    # Preserve the controller's first-cycle timeout only through successful
+    # cleanup. A failed device check or reattachment must fail this attempt.
+    run_domain "$positive_logs" --pci-cycle "$cycle" || pci_status=$?
+    if [ "$pci_status" -ne 0 ] ||
         ! grep -F "VFIO_TEST_CARD_GUEST_FOUND $vendor:$device class=$class" "$positive_logs" ||
         ! grep -E '^VFIO_TEST_CARD_GUEST_IRQ irq=[1-9][0-9]*' "$positive_logs" ||
         { [ "$model" = gb202 ] && ! grep -F 'VFIO_TEST_CARD_GUEST_GB202_BARS' "$positive_logs"; }; then
         tail -c 32768 "$positive_logs" >&2 || true
-        pci_status=1
+        if [ "$pci_status" -eq 0 ]; then pci_status=1; fi
     fi
     virsh nodedev-reattach "$node"
     test "$(readlink "$isolated/driver" || true)" = "$original_driver"
     printf 'VFIO_TEST_CARD_RELEASED cycle=%s\n' "$cycle"
-    test "$pci_status" -eq 0
+    if [ "$pci_status" -ne 0 ]; then exit "$pci_status"; fi
 done
 
 node=$(node_name "$shared")

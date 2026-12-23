@@ -182,6 +182,9 @@ class TestNestedVmWait(unittest.TestCase):
         self.enterContext(patch.object(wait_for_domain, "uptime", lambda: self.now))
         self.enterContext(patch.object(time, "sleep", self.advance))
         self.query = self.enterContext(patch.object(subprocess, "run"))
+        self.stats = self.enterContext(patch.object(subprocess, "check_output"))
+        self.stats.return_value = "Domain: 'vm'\n  state.state=1\n  vcpu.0.state=1\n"
+        self.diagnostics = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
 
     def advance(self, seconds):
         self.now += seconds
@@ -197,6 +200,81 @@ class TestNestedVmWait(unittest.TestCase):
         self.query.side_effect = query
         self.assertTrue(wait_for_domain.wait_for_domain("vm", self.console, 300, 90, cycle=1))
         self.assertIn("last_phase=poweroff_requested", self.output.getvalue())
+        self.stats.assert_not_called()
+
+    def test_first_pci_checkpoint_starts_when_the_controller_begins_waiting(self):
+        self.now = 200
+        self.console.write_bytes(b"Linux version 6.17\n")
+        self.query.return_value.stdout = "running"
+        with self.assertRaises(wait_for_domain.FirstPciTimeout):
+            wait_for_domain.wait_for_domain("vm", self.console, 720, 90, cycle=1, first_pci_seconds=60)
+        self.assertEqual(self.now, 260)
+        self.assertIn("cycle=1 outcome=timed_out last_phase=kernel_boot elapsed_seconds=60.00",
+                      self.output.getvalue())
+        self.stats.assert_called_once()
+
+    def test_poll_timeout_at_first_pci_checkpoint_uses_pre_destroy_state(self):
+        def query(command, *, timeout, **kwargs):
+            self.advance(timeout)
+            raise subprocess.TimeoutExpired(command, timeout)
+
+        self.query.side_effect = query
+        with self.assertRaises(wait_for_domain.FirstPciTimeout):
+            wait_for_domain.wait_for_domain("vm", self.console, 720, 90, cycle=1, first_pci_seconds=60)
+        self.assertEqual(self.now, 60)
+        self.stats.assert_called_once()
+        self.assertIn("vcpu.0.state=1", self.diagnostics.getvalue())
+
+    def test_late_shutdown_cannot_pass_or_request_a_retry(self):
+        def query(command, *, timeout, **kwargs):
+            self.advance(timeout)
+            return subprocess.CompletedProcess(command, 0, "shut off (shutdown)")
+
+        self.query.side_effect = query
+        self.assertFalse(wait_for_domain.wait_for_domain(
+            "vm", self.console, 720, 90, cycle=1, first_pci_seconds=60,
+        ))
+
+    def test_a_running_poll_cannot_replace_missing_or_nonrunning_pre_destroy_state(self):
+        self.query.return_value.stdout = "running"
+        for stats in ("", "vcpu.0.state=1", "state.state=3", "state.state=5", "state.state=6",
+                      "state.state=1\nstate.state=6", "state.state=10",
+                      subprocess.CalledProcessError(1, ["virsh"], output="state.state=1"),
+                      subprocess.TimeoutExpired(["virsh"], 1), OSError()):
+            with self.subTest(stats=stats):
+                self.now = 0
+                self.stats.side_effect = [stats]
+                self.assertFalse(wait_for_domain.wait_for_domain(
+                    "vm", self.console, 720, 90, cycle=1, first_pci_seconds=60,
+                ))
+
+    def test_first_pci_checkpoint_cannot_extend_the_scenario_deadline(self):
+        self.query.return_value.stdout = "running"
+
+        def stats(command, *, timeout, **kwargs):
+            self.advance(timeout)
+            return "state.state=1"
+
+        self.stats.side_effect = stats
+        self.assertFalse(wait_for_domain.wait_for_domain(
+            "vm", self.console, 61, 90, cycle=1, first_pci_seconds=60,
+        ))
+        self.assertEqual(self.now, 61)
+
+    def test_other_deadlines_and_libvirt_failures_do_not_request_a_retry(self):
+        self.query.return_value.stdout = "running"
+        for cycle, deadline in ((1, 50), (1, 60), (2, 720), (None, 1800)):
+            with self.subTest(cycle=cycle, deadline=deadline):
+                self.now = 0
+                self.assertFalse(wait_for_domain.wait_for_domain(
+                    "vm", self.console, deadline, 90, cycle=cycle, first_pci_seconds=60,
+                ))
+                self.assertEqual(self.now, deadline)
+        self.now = 0
+        self.query.side_effect = subprocess.TimeoutExpired(["virsh"], 60)
+        self.assertFalse(wait_for_domain.wait_for_domain(
+            "vm", self.console, 720, 90, cycle=1, first_pci_seconds=60,
+        ))
 
     def test_poweroff_marker_starts_one_bounded_exit_wait(self):
         self.console.write_bytes(b"VFIO_NESTED_CUDA_POWEROFF_REQUESTED\n")
@@ -232,7 +310,9 @@ class TestNestedVmWait(unittest.TestCase):
         ]
         for reason in ("unavailable", "crashed"):
             with self.subTest(reason=reason):
-                self.assertFalse(wait_for_domain.wait_for_domain("vm", self.console, 720, 90, cycle=1))
+                self.assertFalse(wait_for_domain.wait_for_domain(
+                    "vm", self.console, 720, 90, cycle=1, first_pci_seconds=60,
+                ))
                 self.assertIn(reason, self.output.getvalue())
 
 
@@ -322,6 +402,22 @@ class TestGuestResult(unittest.TestCase):
                 RuntimeError, "guest VM did not report a passing result"
             ):
                 runner.check_cx7_transfer_result(prefix + rc + payload + unsuccessful, 2)
+
+    def test_retry_requires_first_pci_timeout_and_reattachment_in_outer_log(self):
+        result = "GPU_VFIO_TEST_RESULT=75\n"
+        timeout = ("[ 60.1] cloud-init[12]: VFIO_TEST_CARD_WAIT cycle=1 outcome=timed_out "
+                   "last_phase=kernel_boot elapsed_seconds=60.00 shutdown_seconds=unobserved\n")
+        released = "[ 60.2] cloud-init[12]: VFIO_TEST_CARD_RELEASED cycle=1\n"
+        with self.assertRaises(wait_for_domain.FirstPciTimeout):
+            runner.check_guest_result(timeout + result + released, inner_log="")
+        with self.assertRaises(wait_for_domain.FirstPciTimeout):
+            runner.check_guest_result(timeout + result + released, pci_fixture=True)
+        with self.assertRaisesRegex(RuntimeError, "did not report a passing result"):
+            runner.check_guest_result(timeout + result + released)
+        for outer in (result + released, timeout + result, timeout + released + "GPU_VFIO_TEST_RESULT=1\n",
+                      timeout.replace("cycle=1", "cycle=2") + result + released):
+            with self.subTest(outer=outer), self.assertRaisesRegex(RuntimeError, "did not report a passing result"):
+                runner.check_guest_result(outer, inner_log=timeout + released + result)
 
     def test_nested_guest_requires_success_and_reattachment_results(self):
         outer = "GPU_VFIO_TEST_RESULT=0\n"

@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::io::{self, ErrorKind};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::ops::Range;
+use std::sync::atomic::AtomicU32;
+use std::sync::{Arc, RwLock};
 
 use rustc_apfloat::{
     ieee::{BFloat, Double, Half, Single},
@@ -18,6 +20,7 @@ use super::{ConstantBanks, Memory};
 mod cluster;
 mod cta;
 mod instruction;
+mod parallel;
 mod tensor;
 
 use cluster::{local_shared_range, MAX_CTAS_PER_CLUSTER, SHARED_WINDOW_HIGH};
@@ -109,6 +112,10 @@ pub(super) struct Grid {
     store_publication: Option<StorePublication>,
     remaining: usize,
     writes: StagedWrites,
+    parallel_workers: Option<Vec<Grid>>,
+    parallel_worker: bool,
+    parallel_publication: Option<StorePublication>,
+    next_parallel_cluster: Option<Arc<AtomicU32>>,
 }
 
 impl Grid {
@@ -171,6 +178,10 @@ impl Grid {
             store_publication: None,
             remaining: MAX_INSTRUCTIONS_PER_GRID,
             writes: StagedWrites::default(),
+            parallel_workers: None,
+            parallel_worker: false,
+            parallel_publication: None,
+            next_parallel_cluster: None,
         })
     }
 
@@ -187,7 +198,22 @@ impl Grid {
     }
 
     pub(super) fn step(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
+        if !self.parallel_worker && self.parallel_workers.is_none() {
+            self.start_parallel_workers()?;
+        }
+        if self.parallel_workers.is_some() {
+            return self.step_parallel(memory, budget);
+        }
+        self.step_serial(memory, budget)
+    }
+
+    fn step_serial(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
         while self.block < self.blocks && *budget != 0 {
+            // Shared stores can be validated and published only after every
+            // parallel cluster has stopped at a service-slice boundary.
+            if self.parallel_worker && self.store_publication.is_some() {
+                return Ok(false);
+            }
             if self.dispatch.is_none()
                 || self.dispatch.is_some_and(|(_, decoded)| {
                     matches!(
@@ -454,7 +480,7 @@ impl Grid {
                 Instruction::ReduceAdd64 { .. } | Instruction::Atomic { .. }
             );
             if atomic
-                && !self.writes.page_slots.is_empty()
+                && !self.writes.is_empty()
                 && self.ctas[self.rank].predicated_lanes(
                     dispatch,
                     decoded.predicate,
@@ -670,7 +696,7 @@ impl Grid {
                         self.execute_cluster_instruction(decoded.instruction, dispatch.warp, bit)?;
                     }
                     Instruction::MemoryFence => {
-                        if !self.writes.page_slots.is_empty() {
+                        if !self.writes.is_empty() {
                             self.store_publication = Some(StorePublication::Validate);
                         }
                     }
@@ -1086,8 +1112,113 @@ impl Grid {
     }
 }
 
+enum StagedWrites {
+    Local(StagedWriteBuffer),
+    Shared(Arc<RwLock<StagedWriteBuffer>>),
+}
+
+impl Default for StagedWrites {
+    fn default() -> Self {
+        Self::Local(StagedWriteBuffer::default())
+    }
+}
+
+impl StagedWrites {
+    fn share(&mut self) -> Self {
+        match self {
+            Self::Local(writes) => {
+                let shared = Arc::new(RwLock::new(std::mem::take(writes)));
+                *self = Self::Shared(Arc::clone(&shared));
+                Self::Shared(shared)
+            }
+            Self::Shared(shared) => Self::Shared(Arc::clone(shared)),
+        }
+    }
+
+    fn split(address: u64) -> (u64, usize) {
+        StagedWriteBuffer::split(address)
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Local(writes) => writes.page_slots.is_empty(),
+            Self::Shared(writes) => writes.read().unwrap().page_slots.is_empty(),
+        }
+    }
+
+    fn read(&self, address: u64) -> Option<(u32, u8)> {
+        match self {
+            Self::Local(writes) => writes.read(address),
+            Self::Shared(writes) => writes.read().unwrap().read(address),
+        }
+    }
+
+    fn read_words(
+        &self,
+        address: u64,
+        count: usize,
+    ) -> [Option<(u32, u8)>; MAX_GLOBAL_LOAD_BYTES / size_of::<u32>()] {
+        let read = |writes: &StagedWriteBuffer| {
+            std::array::from_fn(|index| {
+                (index < count)
+                    .then(|| writes.read(address + (index * size_of::<u32>()) as u64))
+                    .flatten()
+            })
+        };
+        match self {
+            Self::Local(writes) => read(writes),
+            Self::Shared(writes) => read(&writes.read().unwrap()),
+        }
+    }
+
+    fn overlaps(&self, page: u64, words: std::ops::RangeInclusive<usize>) -> bool {
+        match self {
+            Self::Local(writes) => writes.overlaps(page, words),
+            Self::Shared(writes) => writes.read().unwrap().overlaps(page, words),
+        }
+    }
+
+    fn stage(&mut self, address: u64, values: &[u32]) -> io::Result<()> {
+        match self {
+            Self::Local(writes) => writes.stage(address, values),
+            Self::Shared(writes) => writes.write().unwrap().stage(address, values),
+        }
+    }
+
+    fn stage_subword(&mut self, address: u64, bytes: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Local(writes) => writes.stage_subword(address, bytes),
+            Self::Shared(writes) => writes.write().unwrap().stage_subword(address, bytes),
+        }
+    }
+
+    fn try_stage_uniform_range(&mut self, address: u64, length: usize, value: u32) -> bool {
+        match self {
+            Self::Local(writes) => writes.try_stage_uniform_range(address, length, value),
+            Self::Shared(writes) => writes
+                .write()
+                .unwrap()
+                .try_stage_uniform_range(address, length, value),
+        }
+    }
+
+    fn validate(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
+        match self {
+            Self::Local(writes) => writes.validate(memory, budget),
+            Self::Shared(writes) => writes.write().unwrap().validate(memory, budget),
+        }
+    }
+
+    fn publish(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
+        match self {
+            Self::Local(writes) => writes.publish(memory, budget),
+            Self::Shared(writes) => writes.write().unwrap().publish(memory, budget),
+        }
+    }
+}
+
 #[derive(Default)]
-struct StagedWrites {
+struct StagedWriteBuffer {
     // Ordered addresses drive validation and publication. Slot indices stay
     // valid as staging storage grows, so consecutive stores can reuse a slot.
     page_slots: BTreeMap<u64, usize>,
@@ -1163,7 +1294,7 @@ impl DirtyPage {
     }
 }
 
-impl StagedWrites {
+impl StagedWriteBuffer {
     fn split(address: u64) -> (u64, usize) {
         let offset = (address as usize) & (STAGING_PAGE_BYTES - 1);
         (address - offset as u64, offset / size_of::<u32>())
@@ -3781,12 +3912,10 @@ impl Lane {
                 } else {
                     let words = width / 4;
                     let mut bytes = [0; MAX_GLOBAL_LOAD_BYTES];
-                    let staged =
-                        std::array::from_fn::<_, { MAX_GLOBAL_LOAD_BYTES / 4 }, _>(|index| {
-                            (index < words)
-                                .then(|| writes.read(address + (index * 4) as u64))
-                                .flatten()
-                        });
+                    // A naturally aligned multiword load must see one staged
+                    // store version across all its words, including another
+                    // CTA's status and payload written together.
+                    let staged = writes.read_words(address, words);
                     if staged[..words]
                         .iter()
                         .any(|word| !matches!(word, Some((_, 0xf))))
@@ -4085,8 +4214,9 @@ mod tests {
     mod thread_local_memory;
 
     use std::fs::File;
+    use std::sync::Barrier;
 
-    use rustix::fs::{memfd_create, MemfdFlags};
+    use rustix::fs::{fcntl_add_seals, memfd_create, MemfdFlags, SealFlags};
 
     use super::*;
     use crate::dma::DmaMappings;
@@ -4139,6 +4269,249 @@ mod tests {
             )
             .is_ok());
         }
+    }
+
+    #[test]
+    fn concurrent_wide_load_observes_one_staged_store_version() {
+        let model = Model::H100_SXM;
+        let framebuffer = File::from(memfd_create("gpu-wide-status", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let address = 0x10_000;
+        for width in [8, 16] {
+            let words = width / size_of::<u32>();
+            let mut writes = StagedWrites::default();
+            writes.stage(address, &[0; 4][..words]).unwrap();
+            let mut writer = writes.share();
+            let mut reader = writes.share();
+            let start = Barrier::new(2);
+            let load = Decoded {
+                instruction: Instruction::LoadGlobal {
+                    dst: 4,
+                    address: 2,
+                    descriptor: 0,
+                    offset: 0,
+                    width,
+                    generic: false,
+                    signed: false,
+                },
+                predicate: TRUE_PREDICATE,
+                inverted: false,
+                uniform_predicate: false,
+            };
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    for version in 0..100_000u32 {
+                        writer.stage(address, &[version & 1; 4][..words]).unwrap();
+                    }
+                });
+                let mut lane = Lane::default();
+                set_pair(&mut lane.registers, 2, address).unwrap();
+                start.wait();
+                for _ in 0..100_000 {
+                    lane.execute_for_test(&load, &memory, &mut reader).unwrap();
+                    assert!(lane.registers[4..4 + words]
+                        .iter()
+                        .all(|&word| word == lane.registers[4]));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn parallel_clusters_publish_each_cta_store_once() {
+        // Force the parallel path even on a single-core CI runner.
+        for threads in [2, 8] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let model = Model::H100_SXM;
+                let framebuffer =
+                    File::from(memfd_create("gpu-parallel-ctas", MemfdFlags::CLOEXEC).unwrap());
+                let bar = Bar2::new(framebuffer, model);
+                bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+                    .unwrap();
+                let dma = DmaMappings::default();
+                let memory =
+                    Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model)
+                        .unwrap();
+                let program = 0x3000;
+                for (pc, (low, high)) in [
+                    (0x0000_0000_0000_7919u64, 0x2500u64), // S2R R0, SR_CTAID.X
+                    (0x0100_0000_ff04_7b82, 0x0a00),       // LDC.64 R4, c[4][0]
+                    (0x0000_0004_0002_7825, 0x078e_0004),  // IMAD.WIDE.U32 R2, R0, 4, R4
+                    (0x0000_0000_0200_7986, 0x0c10_193f),  // STG.E [R2], R0
+                    (0x0000_0000_0000_7992, 0x000f_ec00_0000_2000), // MEMBAR.SC.GPU
+                    (0x794d, 0x0380_0000),                 // EXIT
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let address = program + pc as u64 * INSTRUCTION_BYTES;
+                    memory.write(address, &low.to_le_bytes()).unwrap();
+                    memory.write(address + 8, &high.to_le_bytes()).unwrap();
+                }
+                let output = 0x10_000u64;
+                memory.write(output, &[0xff; 512]).unwrap();
+                let mut constants = ConstantBanks::default();
+                constants[4] = output.to_le_bytes().to_vec();
+                let mut grid =
+                    Grid::new(program, constants, [128, 1, 1], [1; 3], 0, [1; 3]).unwrap();
+                // Small slices force the CTA stores and fences to resume across
+                // service calls, as they do in the real GPU worker.
+                for _ in 0..1024 {
+                    if grid.step(&memory, &mut 8).unwrap() {
+                        break;
+                    }
+                }
+                assert_eq!(grid.block, grid.blocks);
+                assert!(grid.parallel_workers.is_some());
+                assert!(grid.validate_writes(&memory, &mut 8192).unwrap());
+                assert!(grid.publish(&memory, &mut 8192).unwrap());
+                let mut actual = [0; 512];
+                memory.read(output, &mut actual).unwrap();
+                for (index, bytes) in actual.chunks_exact(4).enumerate() {
+                    assert_eq!(u32::from_le_bytes(bytes.try_into().unwrap()), index as u32);
+                }
+
+                // A later CTA crosses the only mapped virtual page. No earlier
+                // CTA's staged store may leak when whole-grid validation fails.
+                let last = program + 4 * INSTRUCTION_BYTES;
+                memory.write(last, &0x794du64.to_le_bytes()).unwrap();
+                memory
+                    .write(last + 8, &0x0380_0000u64.to_le_bytes())
+                    .unwrap();
+                let near_end = 0x1f_ff00u64;
+                memory.write(near_end, &[0xff; 256]).unwrap();
+                let mut constants = ConstantBanks::default();
+                constants[4] = near_end.to_le_bytes().to_vec();
+                let mut invalid =
+                    Grid::new(program, constants, [128, 1, 1], [1; 3], 0, [1; 3]).unwrap();
+                for _ in 0..1024 {
+                    if invalid.step(&memory, &mut 8).unwrap() {
+                        break;
+                    }
+                }
+                assert_eq!(invalid.block, invalid.blocks);
+                assert!(invalid.validate_writes(&memory, &mut 8192).is_err());
+                let mut untouched = [0; 256];
+                memory.read(near_end, &mut untouched).unwrap();
+                assert_eq!(untouched, [0xff; 256]);
+            });
+        }
+    }
+
+    #[test]
+    fn concurrent_gpu_scope_atomics_each_observe_a_distinct_previous_value() {
+        let model = Model::H100_SXM;
+        let framebuffer = File::from(
+            memfd_create(
+                "gpu-parallel-atomic",
+                MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+            )
+            .unwrap(),
+        );
+        framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+        fcntl_add_seals(&framebuffer, SealFlags::SHRINK).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+            .unwrap();
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let address = 0x10_000;
+        memory.write(address, &0u32.to_le_bytes()).unwrap();
+        let mut previous = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|worker_index| {
+                    scope.spawn(move || {
+                        (0..64)
+                            .map(|_| {
+                                if worker_index % 2 == 0 {
+                                    memory.worker_atomic(address, AtomicOperation::Add32(1))
+                                } else {
+                                    memory.system_atomic(address, AtomicOperation::Add32(1))
+                                }
+                                .unwrap()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        previous.sort_unstable();
+        assert_eq!(previous, (0..512).collect::<Vec<_>>());
+        let mut actual = [0; 4];
+        memory.read(address, &mut actual).unwrap();
+        assert_eq!(u32::from_le_bytes(actual), 512);
+    }
+
+    #[test]
+    fn parallel_ctas_execute_global_atomic_add_without_lost_updates() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let model = Model::H100_SXM;
+            let framebuffer =
+                File::from(memfd_create("gpu-parallel-atomic-grid", MemfdFlags::CLOEXEC).unwrap());
+            let bar = Bar2::new(framebuffer, model);
+            bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+                .unwrap();
+            let dma = DmaMappings::default();
+            let memory =
+                Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+            let target = 0x10_000u64;
+            memory.write(target, &0u32.to_le_bytes()).unwrap();
+            let program = 0x3000;
+            for (pc, (low, high)) in [
+                (0x0001_0000_0002_7802u64, 0x0f00u64), // MOV R2, 0x10000
+                (0x0000_0001_0004_7802, 0x0f00),       // MOV R4, 1
+                (0x8000_0004_0201_798a, 0x0002_a800_0810_f13f), // ATOMG.ADD R1, [R2], R4
+                (0x794d, 0x0380_0000),                 // EXIT
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let address = program + pc as u64 * INSTRUCTION_BYTES;
+                memory.write(address, &low.to_le_bytes()).unwrap();
+                memory.write(address + 8, &high.to_le_bytes()).unwrap();
+            }
+            let mut grid =
+                Grid::new(program, Default::default(), [128, 1, 1], [1; 3], 0, [1; 3]).unwrap();
+            for _ in 0..64 {
+                if grid.step(&memory, &mut 64).unwrap() {
+                    break;
+                }
+            }
+            assert_eq!(grid.block, grid.blocks);
+            assert!(grid.parallel_workers.is_some());
+            let mut actual = [0; 4];
+            memory.read(target, &mut actual).unwrap();
+            assert_eq!(u32::from_le_bytes(actual), 128);
+
+            let mut limited =
+                Grid::new(program, Default::default(), [128, 1, 1], [1; 3], 0, [1; 3]).unwrap();
+            limited.remaining = 8;
+            let mut budget = 64;
+            assert!(!limited.step(&memory, &mut budget).unwrap());
+            assert_eq!(budget, 56);
+            assert_eq!(limited.remaining, 0);
+            assert_eq!(
+                limited.step(&memory, &mut 64).unwrap_err().to_string(),
+                "shader exceeds the per-grid execution budget"
+            );
+        });
     }
 
     #[test]

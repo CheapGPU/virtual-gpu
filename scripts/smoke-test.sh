@@ -42,8 +42,11 @@ statuses=("${PIPESTATUS[@]}")
 printf '\n::%s::\n' "$command_token"
 if (( statuses[1] != 0 )); then
     printf '%s\n' 'VM acceptance diagnostic redaction failed.' >&2
+    exit 1
 fi
-if (( statuses[0] != 0 )); then
-    exit "${statuses[0]}"
+# Only the controller can request a fresh runner. A setup command returning
+# the same exit code, or a failed redaction, must fail the job.
+if (( statuses[0] == 75 )) && [[ -n ${VIRTUAL_GPU_FIRST_PCI_SECONDS:-} && -n ${GITHUB_OUTPUT:-} ]]; then
+    echo 'result=first-pci-timeout' >> "$GITHUB_OUTPUT" || exit 1
 fi
-exit "${statuses[1]}"
+exit "${statuses[0]}"
