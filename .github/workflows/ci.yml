@@ -70,12 +70,22 @@ jobs:
   rust-coverage:
     name: Rust unit tests and coverage
     runs-on: ubuntu-26.04
+    env:
+      # Cache compiler intermediates while keeping per-run measurements outside target/.
+      CARGO_LLVM_COV_BUILD_DIR: ${{ github.workspace }}/target/llvm-cov-target
+      CARGO_LLVM_COV_TARGET_DIR: ${{ github.workspace }}/build/coverage-data
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install Rust coverage tools
         uses: CheapGPU/github-actions/actions/setup-rust-coverage@35cc3b6f633d04083e32c9c79b80785c2101a7b2
+      - name: Set up Rust and restore coverage build caches
+        uses: tonypottera24/github-actions/actions/setup-rust@fd53035a0c4a60d633e6fb088fdabba173a9facc
+        with:
+          cache-key: virtual-gpu-coverage-cargo-llvm-cov-0.9.1
+          # Merge queue refs consume caches without writing their own copies.
+          cache-write: ${{ github.event_name != 'merge_group' }}
       - name: Run Rust tests and generate coverage
         run: scripts/coverage.sh ci
       - name: Add coverage summary
