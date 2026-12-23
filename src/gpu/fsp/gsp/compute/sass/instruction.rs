@@ -3265,19 +3265,24 @@ impl Instruction {
                 Self::UnsignedWideToDoubleUniform(dst, operand as u8)
             }
             0x7312
-                if mode == 0x0030_1000
+                if matches!(mode, 0x0030_1000 | 0x0030_9000)
                     && src == 0
                     && operand < 255
                     && operand.is_multiple_of(2)
                     && dst < 255 =>
             {
+                // Released CCCL copy_if uses the RP form for a 64-bit index.
                 Self::IntToFloat {
                     dst,
                     src: operand as u8,
                     format: IntToFloatFormat::U64,
                     uniform: false,
                     destination_uniform: false,
-                    rounding: Round::NearestTiesToEven,
+                    rounding: if mode == 0x0030_9000 {
+                        Round::TowardPositive
+                    } else {
+                        Round::NearestTiesToEven
+                    },
                 }
             }
             0x7312

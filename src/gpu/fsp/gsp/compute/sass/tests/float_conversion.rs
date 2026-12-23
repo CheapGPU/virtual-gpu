@@ -627,17 +627,37 @@ fn blackwell_hfma2_adds_packed_half_immediates_to_negated_zero() {
 }
 
 #[test]
-fn released_pstl_unsigned_wide_to_float_uses_both_words_and_nearest_rounding() {
+fn released_unsigned_wide_to_float_uses_both_words_and_encoded_rounding() {
     with_memory(|memory| {
         // I2F.U64 R27, R4 from the released SM120 pstl_remove_copy_if executable.
         let convert = Instruction::decode(0x0000_0004_001b_7312, 0x0003_e200_0030_1000).unwrap();
-        for (low, expected) in [(0, 0x4f80_0000), (384, 0x4f80_0001), (768, 0x4f80_0002)] {
+        for (low, expected) in [
+            (0, 0x4f80_0000),
+            (1, 0x4f80_0000), // Nearest-even keeps 2^32 rather than rounding up.
+            (384, 0x4f80_0001),
+            (768, 0x4f80_0002),
+        ] {
             let mut lane = Lane::default();
             lane.registers[4] = low;
             lane.registers[5] = 1;
             lane.execute_for_test(&convert, memory, &mut StagedWrites::default())
                 .unwrap();
             assert_eq!(lane.registers[27], expected, "low word {low}");
+        }
+
+        // I2F.U64.RP R0, R6 from the unchanged CCCL copy_if.cdp_1 executable.
+        let upward = Instruction::decode(0x0000_0006_0000_7312, 0x000e_2400_0030_9000).unwrap();
+        for (input, expected) in [
+            (0x1_0000_0001u64, 0x4f80_0001),
+            (0x1_0000_0100, 0x4f80_0001),
+            (0x1_0000_0200, 0x4f80_0001),
+            (0x2_0000_0001, 0x5000_0001),
+        ] {
+            let mut lane = Lane::default();
+            set_pair(&mut lane.registers, 6, input).unwrap();
+            lane.execute_for_test(&upward, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[0], expected, "input {input:016x}");
         }
     });
 }
