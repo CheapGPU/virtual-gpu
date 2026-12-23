@@ -558,6 +558,24 @@ fn cccl_pstl_i2f_f64_writes_an_exact_register_pair() {
 }
 
 #[test]
+fn cccl_mdspan_f2f_f64_f32_widens_the_observed_register_form() {
+    with_memory(|memory| {
+        // F2F.F64.F32 R4, R2 from the official SM120 mdspan copy executable.
+        let widen = Instruction::decode(0x0000_0002_0004_7310, 0x004e_2600_0020_1800).unwrap();
+        for input in [0.0f32, -0.0, 1.5, -3.25, f32::MAX, f32::INFINITY] {
+            let mut lane = Lane::default();
+            lane.registers[2] = input.to_bits();
+            lane.execute_for_test(&widen, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(
+                pair(&lane.registers, 4).unwrap(),
+                f64::from(input).to_bits()
+            );
+        }
+    });
+}
+
+#[test]
 fn packed_half_comparisons_distinguish_ordered_and_unordered_conditions() {
     with_memory(|memory| {
         let gt_half = Instruction::decode(0xc500_c500_1e00_7434, 0x03f0_4800).unwrap();

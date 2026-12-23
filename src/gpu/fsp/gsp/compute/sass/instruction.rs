@@ -183,6 +183,7 @@ pub(super) enum Instruction {
     },
     LoadGlobal {
         dst: u8,
+        second_destination: Option<u8>,
         address: u8,
         descriptor: u8,
         offset: i32,
@@ -379,6 +380,7 @@ pub(super) enum Instruction {
         uniform: u8,
         offset: i32,
         width: usize,
+        signed: bool,
     },
     StoreShared {
         src: u8,
@@ -725,6 +727,7 @@ pub(super) enum Instruction {
         src: u8,
         uniform: bool,
     },
+    FloatToDouble(u8, u8),
     SignedWideToDouble(u8, u8),
     UnsignedWideToDouble(u8, u8),
     UnsignedWideToDoubleUniform(u8, u8),
@@ -845,7 +848,8 @@ impl Instruction {
         // Read the guard before decoding so a disabled lane can skip the instruction.
         matches!(
             0x7000 | (low as u16 & 0x0fff),
-            0x7297 | 0x7897            // UIADD3.64
+            0x7290 | 0x7890            // UIADD3
+                | 0x7297 | 0x7897     // UIADD3.64
                 | 0x73ba              // UBLKCP uses a uniform guard
                 | 0x728c | 0x788c     // UISETP
                 | 0x7285              // UIMNMX
@@ -1181,6 +1185,7 @@ impl Instruction {
                     && (src < 64 || src == ZERO_REGISTER)
                     && (opcode == 0x7890
                         || operand & !0x8000_003f == 0
+                        || (operand == u32::from(ZERO_REGISTER) && mode == 0x0fff_e0ff)
                         || (operand == u32::from(ZERO_REGISTER)
                             && (mode == 0x0fff_e1ff || mode & !0x0380_0000 == 0x087f_e4ff)))
                     && (matches!(mode, 0x0ff1_e03f | 0x0fff_e03f | 0x087f_e43f | 0x0ff1_e0ff)
@@ -1246,17 +1251,19 @@ impl Instruction {
                 }
             }
             // CCCL mdspan and PSTL use PT carry destinations and lane third sources.
-            0x7c10 if mode & !0x9ff == 0x0fff_e000 && operand < 64 => Self::AddUniform {
-                dst,
-                left: src,
-                right: operand as u8,
-                third: Some(mode as u8),
-                negate_left: mode & 0x100 != 0,
-                negate_right: false,
-                negate_third: mode & 0x800 != 0,
-                carry_in: None,
-                carry_out: TRUE_PREDICATE,
-            },
+            0x7c10 if mode & !0x9ff == 0x0fff_e000 && operand & !0x8000_003f == 0 => {
+                Self::AddUniform {
+                    dst,
+                    left: src,
+                    right: (operand & 0x3f) as u8,
+                    third: Some(mode as u8),
+                    negate_left: mode & 0x100 != 0,
+                    negate_right: operand & 0x8000_0000 != 0,
+                    negate_third: mode & 0x800 != 0,
+                    carry_in: None,
+                    carry_out: TRUE_PREDICATE,
+                }
+            }
             0x7c35 if mode & !0x100 == 0x0f8e_0000 && operand & !0x8000_003f == 0 => {
                 Self::AddUniform {
                     dst,
@@ -1345,7 +1352,7 @@ impl Instruction {
                         || (opcode == 0x7297
                             && (mode as u8) < 64
                             && (mode as u8).is_multiple_of(2)))
-                    && (opcode == 0x7897 || operand & !0x8000_003f == 0) =>
+                    && (opcode == 0x7897 || operand == 0xff || operand & !0x8000_003f == 0) =>
             {
                 // UIADD3.64 with discarded carry outputs. URZ encodes as 0xff.
                 Self::AddUniformPair {
@@ -1354,7 +1361,11 @@ impl Instruction {
                     right: if opcode == 0x7897 {
                         ScalarOperand::Immediate(operand)
                     } else {
-                        ScalarOperand::Register(operand as u8)
+                        ScalarOperand::Register(if operand == 0xff {
+                            UNIFORM_ZERO_REGISTER as u8
+                        } else {
+                            operand as u8
+                        })
                     },
                     third: (mode as u8 != 0xff).then_some(mode as u8),
                     negate_left: mode & 0x100 != 0,
@@ -1435,25 +1446,30 @@ impl Instruction {
             }
             // ENL2 names two four-register halves of a 256-bit transfer.
             0x797e
-                if operand & !0x3f == 0xfe00_0000
+                if operand & !0x3ff == 0xfe00_0000
                     && dst < 252
                     && dst.is_multiple_of(4)
                     && src.is_multiple_of(2)
                     && (mode & !0xff) == 0x0812_1900
-                    && (mode as u8) == dst + 4 =>
+                    && (mode as u8) < 252
+                    && (mode as u8).is_multiple_of(4)
+                    && (mode as u8) != dst =>
             {
                 Self::LoadGlobal {
                     dst,
+                    second_destination: Some(mode as u8),
                     address: src,
                     descriptor: operand as u8,
-                    offset: 0,
+                    // The released mdspan copy uses 0, +0x20, +0x40 and
+                    // +0x60 bytes in this two-bit displacement field.
+                    offset: ((operand >> 8) & 3) as i32 * 32,
                     width: 32,
                     generic: false,
                     signed: false,
                 }
             }
             0x797f
-                if matches!(operand & !0x3f, 0xf800_0000 | 0xf801_0000)
+                if operand & 0xf800_0000 == 0xf800_0000
                     && (operand as u8) < 252
                     && (operand as u8).is_multiple_of(4)
                     && src.is_multiple_of(2)
@@ -1466,9 +1482,9 @@ impl Instruction {
                     second_source: Some(dst),
                     address: src,
                     descriptor: mode as u8,
-                    // The released sample's second ENL2.256 store encodes
-                    // a 0x2000-byte displacement with operand bit 16.
-                    offset: if operand & 0x1_0000 != 0 { 0x2000 } else { 0 },
+                    // Bits 8..26 hold a signed displacement in 32-byte units.
+                    // Bits 0..7 name the first four-register source.
+                    offset: ((operand & !0xff).wrapping_shl(5) as i32) >> 8,
                     width: 32,
                     system: false,
                     generic: false,
@@ -1494,6 +1510,7 @@ impl Instruction {
                 };
                 Self::LoadGlobal {
                     dst,
+                    second_destination: None,
                     address: src,
                     descriptor: operand as u8,
                     offset: (operand as i32) >> 8,
@@ -1502,17 +1519,19 @@ impl Instruction {
                     signed: mode == 0x0c1e_1300,
                 }
             }
-            0x7986 | 0x7985 if dst == 0 && (mode as u8) < 64 => {
+            0x7986 | 0x7985 if dst == 0 && (mode as u8) < 127 => {
                 let encoding = mode & !0xff;
                 let (width, system) = match encoding {
-                    0x0c10_1100 => (1, false),
-                    0x0c10_1500 => (2, false),
+                    // The released CUB warp stores use EF eviction priority.
+                    // Cache policy does not change the checked memory write.
+                    0x0c00_1100 | 0x0c10_1100 | 0x0c10_b100 | 0x0c10_f100 => (1, false),
+                    0x0c00_1500 | 0x0c10_1500 | 0x0c10_b500 | 0x0c10_f500 => (2, false),
+                    0x0c00_1900 | 0x0c10_1900 | 0x0c10_b900 | 0x0c10_f900 => (4, false),
+                    0x0c00_1b00 | 0x0c10_1b00 | 0x0c10_bb00 | 0x0c10_fb00 => (8, false),
+                    0x0c11_5100 => (1, true),
                     0x0c11_5500 => (2, true),
-                    0x0c10_1900 | 0x0c10_b900 => (4, false),
-                    0x0c10_1b00 => (8, false),
-                    0x0c10_fb00 => (8, true),
                     0x0c10_1d00 | 0x0c10_bd00 | 0x0c10_fd00 => (16, false),
-                    0x0c11_5100 | 0x0c11_5900 => (4, true),
+                    0x0c11_5900 => (4, true),
                     0x0c11_5b00 => (8, true),
                     0x0c11_5d00 => (16, true),
                     _ => return Err(invalid("Unsupported global store encoding")),
@@ -2237,12 +2256,17 @@ impl Instruction {
                 }
             }
             0x7291
-                if dst < 64 && src < 64 && operand < 64 && mode & !0x0380_f8ff == 0x080f_0400 =>
+                if dst < 64
+                    && src < 64
+                    && operand < 64
+                    && ((mode as u8) < 64 || mode as u8 == 0xff)
+                    && mode & !0x0380_f8ff == 0x080f_0400 =>
             {
                 Self::UniformAddressAddHigh {
                     dst,
                     low: src,
-                    high: mode as u8,
+                    // The encoded 0xff operand reads URZ, not register 255.
+                    high: (mode as u8) & UNIFORM_ZERO_REGISTER as u8,
                     base: operand as u8,
                     shift: (mode >> 11) & 31,
                     carry: ((mode >> 23) & 7) as usize,
@@ -2342,6 +2366,8 @@ impl Instruction {
                     || matches!(mode & !0x000e_0000, 0x0bf1_2070 | 0x0bf1_4070 | 0x0bf1_5070)
                     || (opcode == 0x728c
                         && matches!(mode & !0x078e_0000, 0x0871_2470 | 0x0871_3470))
+                    || (opcode == 0x728c && mode & !0x000e_0000 == 0x0c71_5470)
+                    || (opcode == 0x728c && mode & !0x000e_0000 == 0x0bf1_4270)
                     || (opcode == 0x728c
                         && matches!(
                             mode & !0x000e_0000,
@@ -2537,7 +2563,7 @@ impl Instruction {
                     signed: false,
                 }
             }
-            0x72ca if matches!(mode, 0x000e_0000 | 0x008e_0000) && operand == 0 && dst < 64 => {
+            0x72ca if matches!(mode, 0x000e_0000 | 0x008e_0000) && operand == 0 && dst < 128 => {
                 Self::MoveToUniform(dst, src)
             }
             0x7890 if mode == 0x0fff_e0ff && dst < 64 && src < 64 => {
@@ -2636,27 +2662,33 @@ impl Instruction {
                     load,
                 })
             }
-            0x75b2 if mode == 0x0800_0100 && dst == ZERO_REGISTER && src < 64 && operand < 64 => {
+            0x75b2
+                if mode == 0x0800_0100
+                    && dst == ZERO_REGISTER
+                    && src < 64
+                    && (operand as u8) < 64 =>
+            {
                 Self::Tensor(TensorInstruction::InitializeBarrier {
                     address: src,
+                    offset: (operand as i32) >> 8,
                     state: operand as u8,
                 })
             }
-            0x79a7 if mode == 0x0800_00ff && operand < 256 => {
-                Self::Tensor(TensorInstruction::Arrive {
-                    dst,
-                    address: src,
-                    bytes: Some(operand as u8),
-                    uniform_address: false,
-                    completed_bulk: false,
-                })
-            }
+            0x79a7 if mode == 0x0800_00ff => Self::Tensor(TensorInstruction::Arrive {
+                dst,
+                address: src,
+                offset: (operand as i32) >> 8,
+                bytes: Some(operand as u8),
+                uniform_address: false,
+                completed_bulk: false,
+            }),
             0x79a7
                 if mode == 0x0810_00ff && dst == ZERO_REGISTER && src < 64 && operand == 0xff =>
             {
                 Self::Tensor(TensorInstruction::Arrive {
                     dst,
                     address: src,
+                    offset: 0,
                     bytes: None,
                     uniform_address: false,
                     completed_bulk: false,
@@ -2671,6 +2703,7 @@ impl Instruction {
                 Self::Tensor(TensorInstruction::Arrive {
                     dst,
                     address: (mode & 0x3f) as u8,
+                    offset: 0,
                     bytes: Some(operand as u8),
                     uniform_address: true,
                     completed_bulk: true,
@@ -2680,20 +2713,17 @@ impl Instruction {
                 Self::Tensor(TensorInstruction::Arrive {
                     dst,
                     address: mode as u8 & 63,
+                    offset: 0,
                     bytes: None,
                     uniform_address: true,
                     completed_bulk: false,
                 })
             }
-            0x75a7
-                if mode & !0x000e_0000 == 0x0800_11ff
-                    && ((mode >> 17) & 7) < 7
-                    && dst < 7
-                    && operand < 256 =>
-            {
+            0x75a7 if mode & !0x000e_0000 == 0x0800_11ff && ((mode >> 17) & 7) < 7 && dst < 7 => {
                 Self::Tensor(TensorInstruction::TryWait {
                     dst: ((mode >> 17) & 7) as usize,
                     address: src,
+                    offset: (operand as i32) >> 8,
                     token: operand as u8,
                     uniform_address: false,
                 })
@@ -2708,6 +2738,7 @@ impl Instruction {
                 Self::Tensor(TensorInstruction::TryWait {
                     dst: ((mode >> 17) & 7) as usize,
                     address: (mode & 0x3f) as u8,
+                    offset: 0,
                     token: operand as u8,
                     uniform_address: true,
                 })
@@ -3333,6 +3364,16 @@ impl Instruction {
                     uniform: false,
                 }
             }
+            // CCCL SM120 mdspan copy uses F2F.F64.F32 to widen a lane float.
+            0x7310
+                if mode == 0x0020_1800
+                    && src == 0
+                    && operand < 256
+                    && dst < 255
+                    && dst.is_multiple_of(2) =>
+            {
+                Self::FloatToDouble(dst, operand as u8)
+            }
             0x7d12
                 if mode == 0x0830_1800
                     && src == 0
@@ -3645,17 +3686,26 @@ impl Instruction {
                     kind => kind,
                 })?,
             },
-            0x7984 if mode & !0x0800_0000 <= 0xc00 && (operand as u8) < 64 => Self::LoadShared {
-                dst,
-                address: src,
-                uniform: if mode & 0x0800_0000 != 0 {
-                    operand as u8
-                } else {
-                    63
-                },
-                offset: (operand as i32) >> 8,
-                width: local_or_shared_width(mode & !0x0800_0000)?,
-            },
+            0x7984 if mode & !0x0800_0000 <= 0xc00 && (operand as u8) < 64 => {
+                let kind = mode & !0x0800_0000;
+                let (width, signed) = match kind {
+                    0x200 => (1, true),
+                    0x600 => (2, true),
+                    _ => (local_or_shared_width(kind)?, false),
+                };
+                Self::LoadShared {
+                    dst,
+                    address: src,
+                    uniform: if mode & 0x0800_0000 != 0 {
+                        operand as u8
+                    } else {
+                        63
+                    },
+                    offset: (operand as i32) >> 8,
+                    width,
+                    signed,
+                }
+            }
             0x7988 | 0x7388
                 if dst == 0
                     && mode & 0x0800_0000 != 0
@@ -3793,6 +3843,7 @@ mod tests {
             Instruction::Tensor(TensorInstruction::Arrive {
                 dst: ZERO_REGISTER,
                 address: 3,
+                offset: 0,
                 bytes: None,
                 uniform_address: false,
                 completed_bulk: false,
@@ -3816,7 +3867,7 @@ mod tests {
                 address: 2,
                 descriptor: 36,
                 width: 8,
-                system: true,
+                system: false,
                 generic: false,
                 ..
             }

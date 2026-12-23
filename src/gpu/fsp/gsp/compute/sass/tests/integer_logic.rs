@@ -2,6 +2,79 @@
 
 use super::super::{pair, set_pair};
 use super::control_flow::{execute, EXIT};
+use super::*;
+
+#[test]
+fn released_cub_ef_stores_write_mapped_global_bytes() {
+    // The released warp-store CTests use ST.E.EF and ST.E.EF.U8.
+    let model = Model::RTX_5090;
+    let framebuffer = File::from(memfd_create("cub-ef-store", MemfdFlags::CLOEXEC).unwrap());
+    framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+    let bar = Bar2::new(framebuffer, model);
+    bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+        .unwrap();
+    let dma = DmaMappings::default();
+    let memory = Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+    let mut lane = Lane::default();
+    let mut writes = StagedWrites::default();
+    let mut budget = 16;
+
+    lane.registers[4] = 0x4000;
+    lane.registers[7] = 0x1234_5678;
+    let word = Instruction::decode(0x0000_0007_0400_7985, 0x001f_e200_0c00_1904).unwrap();
+    lane.execute_for_test(&word, &memory, &mut writes).unwrap();
+    assert!(writes.publish(&memory, &mut budget).unwrap());
+    let mut bytes = [0; 4];
+    memory.read(0x4000, &mut bytes).unwrap();
+    assert_eq!(bytes, 0x1234_5678u32.to_le_bytes());
+
+    lane.registers[4] = 0x4004;
+    lane.registers[3] = 0xab;
+    let byte = Instruction::decode(0x0000_0003_0400_8985, 0x0011_e200_0c00_1104).unwrap();
+    lane.execute_for_test(&byte, &memory, &mut writes).unwrap();
+    budget = 16;
+    assert!(writes.publish(&memory, &mut budget).unwrap());
+    let mut stored = [0; 1];
+    memory.read(0x4004, &mut stored).unwrap();
+    assert_eq!(stored, [0xab]);
+
+    lane.registers[2] = 0x4008;
+    lane.registers[3] = 0;
+    lane.registers[5] = 0xcdef;
+    let half = Instruction::decode(0x0000_0005_0200_7985, 0x001f_e800_0c00_1504).unwrap();
+    lane.execute_for_test(&half, &memory, &mut writes).unwrap();
+    budget = 16;
+    assert!(writes.publish(&memory, &mut budget).unwrap());
+    let mut stored = [0; 2];
+    memory.read(0x4008, &mut stored).unwrap();
+    assert_eq!(stored, 0xcdefu16.to_le_bytes());
+
+    lane.registers[16] = 0x4010;
+    lane.registers[17] = 0;
+    lane.registers[2] = 0x89ab_cdef;
+    lane.registers[3] = 0x0123_4567;
+    let wide = Instruction::decode(0x0000_0002_1000_7985, 0x001f_e800_0c00_1b04).unwrap();
+    lane.execute_for_test(&wide, &memory, &mut writes).unwrap();
+    budget = 16;
+    assert!(writes.publish(&memory, &mut budget).unwrap());
+    let mut stored = [0; 8];
+    memory.read(0x4010, &mut stored).unwrap();
+    assert_eq!(stored, 0x0123_4567_89ab_cdefu64.to_le_bytes());
+
+    // The same released executable uses a byte-wide SYS store. Treating it
+    // as a word store rejects valid byte addresses as unaligned.
+    lane.registers[2] = 0x4019;
+    lane.registers[3] = 0;
+    lane.registers[9] = 0x5a;
+    let system_byte = Instruction::decode(0x0000_0009_0200_7985, 0x001f_e200_0c11_5104).unwrap();
+    lane.execute_for_test(&system_byte, &memory, &mut writes)
+        .unwrap();
+    budget = 16;
+    assert!(writes.publish(&memory, &mut budget).unwrap());
+    let mut stored = [0; 1];
+    memory.read(0x4019, &mut stored).unwrap();
+    assert_eq!(stored, [0x5a]);
+}
 
 #[test]
 fn released_cub_discarded_uniform_minmax_preserves_inputs() {
@@ -439,6 +512,70 @@ fn cccl_mdspan_uniform_address_add_uses_an_immediate_base() {
 }
 
 #[test]
+fn thrust_merge_by_key_uniform_address_high_reads_zero_register() {
+    // The released SM120 merge_by_key case reaches ULEA.HI with encoded URZ.
+    let code = [(0x0000_0003_0201_7291, 0x000f_e200_080f_04ff), EXIT];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.uniform[2] = 0x1234_5678;
+        lane.uniform[3] = 42;
+    });
+    assert_eq!(grid.ctas[0].lanes[0].uniform[1], 42);
+}
+
+#[test]
+fn thrust_merge_by_key_wide_uniform_compare_ors_inverted_predicate() {
+    // UISETP.NE.U64.OR UP0, UPT, UR4, URZ, !UP0 from the released CTest.
+    let code = [(0x0000_00ff_0400_728c, 0x002f_d200_0c71_5470), EXIT];
+    for (value, input, expected) in [
+        (0u64, true, false),
+        (0, false, true),
+        (0x1_0000_0000, true, true),
+    ] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[4] = value as u32;
+            lane.uniform[5] = (value >> 32) as u32;
+            lane.uniform_predicates[0] = input;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].uniform_predicates[0], expected);
+    }
+}
+
+#[test]
+fn thrust_merge_by_key_adds_with_negated_uniform_and_lane_sources() {
+    // IADD3 R45, PT, PT, R40, -UR46, -R45 from the released R580 CTest.
+    let code = [(0x8000_002e_282d_7c10, 0x000f_e200_0fff_e82d), EXIT];
+    for (left, uniform, third) in [(100u32, 30u32, 20u32), (0, 1, 2)] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.registers[40] = left;
+            lane.uniform[46] = uniform;
+            lane.registers[45] = third;
+        });
+        assert_eq!(
+            grid.ctas[0].lanes[0].registers[45],
+            left.wrapping_sub(uniform).wrapping_sub(third)
+        );
+    }
+}
+
+#[test]
+fn thrust_merge_by_key_uniform_add_reads_urz_under_inverted_guard() {
+    // @!UP0 UIADD3 UR5, UPT, UPT, UR4, URZ, URZ from the released R620 CTest.
+    let code = [(0x0000_00ff_0405_8290, 0x000f_c800_0fff_e0ff), EXIT];
+    for (predicate, expected) in [(false, 42u32), (true, 7)] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[4] = 42;
+            lane.uniform[5] = 7;
+            lane.uniform_predicates[0] = predicate;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].uniform[5], expected);
+    }
+}
+
+#[test]
 fn cccl_mdspan_address_high_adds_the_immediate_after_shifting() {
     // LEA.HI R4, R5, 0x1, RZ, 0x19 from the released SM120 case.
     let code = [(0x0000_0001_0504_7811, 0x040f_e200_078f_c8ff), EXIT];
@@ -500,33 +637,64 @@ fn cccl_mdspan_bulk_copy_moves_global_bytes_into_cta_shared_memory() {
 
 #[test]
 fn cccl_mdspan_256_bit_global_transfer_round_trips_eight_words() {
+    let expected: [u32; 8] = std::array::from_fn(|index| 0x1234_0000 + index as u32);
     // STG.E.ENL2.256 desc[UR36][R2.64], R4, R8.
-    // LDG.E.ENL2.256 R12, R8, desc[UR4][R2.64].
+    // LDG.E.ENL2.256 R12, R8, desc[UR4][R2.64], and the official mdspan
+    // copy's LDG.E.ENL2.256 R8, R4, desc[UR36][R42.64+0x20].
+    for (load_low, load_high, destination) in [
+        (0xfe00_0004_0208_797e, 0x004e_a200_0812_190c, 8),
+        (0xfe00_0124_2a04_797e, 0x000e_e800_0812_1908, 4),
+    ] {
+        let code = [
+            (0xf800_0004_0208_797f, 0x0041_e200_0f12_1824),
+            (load_low, load_high),
+            EXIT,
+        ];
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.registers[2] = 0x4000;
+            lane.registers[42] = 0x3fe0;
+            lane.registers[4..12].copy_from_slice(&expected);
+        });
+        assert_eq!(
+            grid.ctas[0].lanes[0].registers[destination..destination + 8],
+            expected
+        );
+    }
+
+    // The same 256-bit load can name separate four-register destinations.
+    // The gap between R12..R15 and R20..R23 must retain its prior values.
     let code = [
         (0xf800_0004_0208_797f, 0x0041_e200_0f12_1824),
-        (0xfe00_0004_0208_797e, 0x004e_a200_0812_190c),
+        (0xfe00_0024_2a0c_797e, 0x000f_2800_0812_1914),
         EXIT,
     ];
     let grid = execute(&code, 1, |grid| {
         let lane = &mut grid.ctas[0].lanes[0];
         lane.registers[2] = 0x4000;
-        for (index, value) in lane.registers[4..12].iter_mut().enumerate() {
-            *value = 0x1234_0000 + index as u32;
-        }
+        lane.registers[42] = 0x4000;
+        lane.registers[4..12].copy_from_slice(&expected);
+        lane.registers[16..20].fill(0xaabb_ccdd);
     });
-    assert_eq!(
-        grid.ctas[0].lanes[0].registers[8..16],
-        [
-            0x1234_0000,
-            0x1234_0001,
-            0x1234_0002,
-            0x1234_0003,
-            0x1234_0004,
-            0x1234_0005,
-            0x1234_0006,
-            0x1234_0007,
-        ]
-    );
+    let registers = &grid.ctas[0].lanes[0].registers;
+    assert_eq!(registers[12..16], expected[..4]);
+    assert_eq!(registers[16..20], [0xaabb_ccdd; 4]);
+    assert_eq!(registers[20..24], expected[4..]);
+
+    // The same official mdspan executable emits ENL2 stores at signed
+    // displacements, including -0x2020. Read back from the effective address.
+    let code = [
+        (0xfffe_ff10_1a14_797f, 0x0001_e200_0f12_1804),
+        (0xfe00_0004_2808_797e, 0x004e_a200_0812_190c),
+        EXIT,
+    ];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.registers[26] = 0x6020;
+        lane.registers[40] = 0x4000;
+        lane.registers[16..24].copy_from_slice(&expected);
+    });
+    assert_eq!(grid.ctas[0].lanes[0].registers[8..16], expected);
 }
 
 #[test]
@@ -597,6 +765,39 @@ fn cccl_mdspan_bulk_copy_arrival_completes_the_uniform_barrier() {
 }
 
 #[test]
+fn thrust_merge_by_key_bulk_copies_accumulate_before_barrier_arrival() {
+    // The released kernel issues two 16-byte UBLKCPs and a zero-byte copy
+    // before a SYNCS.ARRIVE that expects 32 completed bytes.
+    let code = [
+        (0x0000_0004_06ff_75b2, 0x0044_e200_0800_0100),
+        (0x0000_000a_0800_73ba, 0x0085_ea00_0800_020c),
+        (0x0000_000a_0800_73ba, 0x0085_ea00_0800_020d),
+        (0x0000_000a_0800_73ba, 0x0085_ea00_0800_020e),
+        (0x0000_0011_00ff_79a7, 0x0005_e600_0800_00ff),
+        (0x0000_0003_0000_75a7, 0x000e_e400_0802_11ff),
+        EXIT,
+    ];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        let initial = (1u64 << 20) - 1;
+        let state = (initial << 43) | (initial << 1);
+        lane.uniform[4] = state as u32;
+        lane.uniform[5] = (state >> 32) as u32;
+        lane.uniform[6] = 16;
+        lane.uniform[8] = 0x3000;
+        lane.uniform[10] = 0;
+        lane.uniform[12] = 1;
+        lane.uniform[13] = 1;
+        lane.uniform[14] = 0;
+        lane.registers[0] = 16;
+        lane.registers[3] = 0;
+        lane.registers[17] = 32;
+    });
+    assert!(grid.ctas[0].lanes[0].predicates[1]);
+    assert!(grid.ctas[0].tensor_barriers.contains_key(&16));
+}
+
+#[test]
 fn cccl_cub_shared_store_initializes_tensor_barrier_before_wait() {
     // The released CUB kernel stores this encoded 32-arrival state with STS.64,
     // then waits on the same shared-memory address with SYNCS.PHASECHK.
@@ -644,6 +845,28 @@ fn cccl_cub_predicated_r2ur_broadcast_reaches_the_whole_warp() {
     for lane in &grid.ctas[0].lanes {
         assert_eq!(lane.uniform[9], 11);
     }
+
+    // SM120 mdspan copy moves R46 to UR74, then uses the uniform pair as a
+    // global-store descriptor. Its flat descriptor is zero in this replay.
+    let code = [
+        (0x0000_0000_2e4a_72ca, 0x000f_e400_000e_0000),
+        (0x0000_0000_2f4b_72ca, 0x000f_e200_000e_0000),
+        (0x0000_001f_0400_7986, 0x000f_e200_0c10_194a),
+        (0x0000_0004_0206_7980, 0x0c10_1900),
+        EXIT,
+    ];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.registers[2] = 0x4000;
+        lane.registers[4] = 0x4000;
+        lane.registers[31] = 0x1234_5678;
+        lane.uniform[74] = 0xdead_beef;
+        lane.uniform[75] = 0xdead_beef;
+    });
+    let lane = &grid.ctas[0].lanes[0];
+    assert_eq!(lane.uniform[74], 0);
+    assert_eq!(lane.uniform[75], 0);
+    assert_eq!(lane.registers[6], 0x1234_5678);
 }
 
 #[test]

@@ -7,6 +7,41 @@ fn words(value: u64) -> [u32; 2] {
 }
 
 #[test]
+fn thrust_merge_by_key_wide_uniform_add_reads_zero_pair() {
+    // UIADD3.64 UR4, UPT, UPT, -UR42, URZ, URZ from the released CTest.
+    let code = [(0x0000_00ff_2a04_7297, 0x000f_c800_0fff_e1ff), EXIT];
+    for source in [0u64, 1, 0x1_0000_0000, 0xfedc_ba98_7654_3210] {
+        let grid = execute(&code, 1, |grid| {
+            grid.ctas[0].lanes[0].uniform[42..44].copy_from_slice(&words(source));
+        });
+        assert_eq!(
+            grid.ctas[0].lanes[0].uniform[4..6],
+            words(source.wrapping_neg())
+        );
+    }
+}
+
+#[test]
+fn thrust_merge_by_key_compares_signed_wide_uniform_registers() {
+    // UISETP.GT.S64.AND UP0, UPT, UR36, UR6, UPT from the released CTest.
+    let code = [(0x0000_0006_2400_728c, 0x000f_d200_0bf1_4270), EXIT];
+    for (left, right, expected) in [
+        (-1i64, -2i64, true),
+        (-2, -1, false),
+        (0, 1, false),
+        (1, 0, true),
+        (i64::MIN, 0, false),
+    ] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[36..38].copy_from_slice(&words(left as u64));
+            lane.uniform[6..8].copy_from_slice(&words(right as u64));
+        });
+        assert_eq!(grid.ctas[0].lanes[0].uniform_predicates[0], expected);
+    }
+}
+
+#[test]
 fn gb202_align_uses_full_width_uniform_subtraction_comparison_and_selection() {
     let code = [
         // The subtraction and both selections are from the SM120 std::align kernel.
