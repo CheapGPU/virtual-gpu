@@ -48,6 +48,7 @@ pub(super) enum IntToFloatFormat {
     U16,
     U32,
     U64,
+    S16,
     S32,
 }
 
@@ -625,6 +626,9 @@ pub(super) enum Instruction {
     },
     FloatCompare {
         target: usize,
+        input_predicate: usize,
+        invert_input_predicate: bool,
+        swap_operands: bool,
         left: u8,
         right: ScalarOperand,
         uniform_right: bool,
@@ -653,6 +657,10 @@ pub(super) enum Instruction {
         left: u8,
         right: u8,
         target: usize,
+        input_predicate: usize,
+        invert_input_predicate: bool,
+        swap_operands: bool,
+        combine_or: bool,
         comparison: FloatComparison,
     },
     DoubleAddImmediate(u8, u8, u64, bool),
@@ -694,6 +702,8 @@ pub(super) enum Instruction {
         bfloat: bool,
         target: usize,
         second_target: usize,
+        input_predicate: usize,
+        invert_input_predicate: bool,
         left_broadcast: bool,
         left_high: bool,
         right_uniform: bool,
@@ -726,6 +736,7 @@ pub(super) enum Instruction {
         dst: u8,
         src: u8,
         uniform: bool,
+        short: bool,
     },
     FloatToDouble(u8, u8),
     SignedWideToDouble(u8, u8),
@@ -737,11 +748,17 @@ pub(super) enum Instruction {
         bfloat: bool,
         source_uniform: bool,
         destination_uniform: bool,
+        short: bool,
     },
     UnsignedToFloat(u8, u8, Round),
     UniformUnsignedToFloatUpward(u8, u8),
     FloatToUnsigned(u8, u8),
     FloatToSigned(u8, u8),
+    NarrowFloatToSigned {
+        dst: u8,
+        src: u8,
+        bfloat: bool,
+    },
     UniformFloatToSigned(u8, u8),
     SignedDoubleToSignedTruncate {
         dst: u8,
@@ -835,6 +852,7 @@ pub(super) enum OperandSource {
 
 #[derive(Clone, Copy)]
 pub(super) enum FloatComparison {
+    Less,
     Greater,
     GreaterOrEqual,
     GreaterOrEqualUnordered,
@@ -999,6 +1017,16 @@ impl Instruction {
                     src,
                     lane: ScalarOperand::Immediate((operand >> 21) & 31),
                     clamp: ScalarOperand::Register(mode as u8),
+                    predicate: ((mode >> 17) & 7) as usize,
+                    mode: ShuffleMode::Down,
+                }
+            }
+            0x7f89 if mode & !0x000e_0000 == 0 && operand & !0x03ff_ff00 == 0x0800_0000 => {
+                Self::Shuffle {
+                    dst,
+                    src,
+                    lane: ScalarOperand::Immediate((operand >> 21) & 31),
+                    clamp: ScalarOperand::Immediate((operand >> 8) & 0x1fff),
                     predicate: ((mode >> 17) & 7) as usize,
                     mode: ShuffleMode::Down,
                 }
@@ -3042,6 +3070,8 @@ impl Instruction {
                             | 0x03f0_c000
                             | 0x03f0_d000
                             | 0x03f0_e000
+                            | 0x0470_b000
+                            | 0x0470_e000
                             | 0x03f1_c000
                             | 0x03f1_d000
                     ) =>
@@ -3053,12 +3083,15 @@ impl Instruction {
                 };
                 Self::FloatCompare {
                     target: ((mode >> 17) & 7) as usize,
+                    input_predicate: ((mode >> 23) & 7) as usize,
+                    invert_input_predicate: mode & 0x0400_0000 != 0,
+                    swap_operands: mode & 0xf000 == 0xb000,
                     left: src,
                     right,
                     uniform_right: opcode == 0x7c0b,
                     comparison: match mode & 0xf000 {
                         0x4000 => FloatComparison::Greater,
-                        0xe000 => FloatComparison::GreaterOrEqualUnordered,
+                        0xb000 | 0xe000 => FloatComparison::GreaterOrEqualUnordered,
                         0xc000 => FloatComparison::GreaterUnordered,
                         _ => FloatComparison::NotEqualUnordered,
                     },
@@ -3100,6 +3133,8 @@ impl Instruction {
                                     | 0x03f0_e802
                                     | 0x03f0_4800
                                     | 0x03f0_4802
+                                    | 0x0470_e800
+                                    | 0x0470_e802
                             ))) =>
             {
                 Self::PackedHalfCompare {
@@ -3108,11 +3143,15 @@ impl Instruction {
                     bfloat: mode & 2 != 0 || mode & !0x000e_0000 == 0x03f0_4800,
                     target: ((mode >> 17) & 7) as usize,
                     second_target: ((mode >> 20) & 7) as usize,
+                    input_predicate: ((mode >> 23) & 7) as usize,
+                    invert_input_predicate: mode & 0x0400_0000 != 0,
                     left_broadcast: mode & 0x800 != 0,
                     left_high: mode & 0x400 != 0,
                     right_uniform: opcode == 0x7e34,
                     comparison: match mode & !0x000e_0000 {
-                        0x03f0_e800 | 0x03f0_e802 => FloatComparison::GreaterOrEqualUnordered,
+                        0x03f0_e800 | 0x03f0_e802 | 0x0470_e800 | 0x0470_e802 => {
+                            FloatComparison::GreaterOrEqualUnordered
+                        }
                         0x03f0_4800 | 0x03f0_4802 => FloatComparison::Greater,
                         _ => FloatComparison::NotEqualUnordered,
                     },
@@ -3212,18 +3251,29 @@ impl Instruction {
                             | 0x03f0_c000
                             | 0x03f0_d000
                             | 0x03f0_e000
+                            | 0x0470_b000
+                            | 0x0470_e000
+                            | 0x0070_1400
+                            | 0x0070_e000
+                            | 0x00f0_1400
+                            | 0x00f0_e000
                     ) =>
             {
                 Self::DoubleCompareRegister {
                     left: src,
                     right: operand as u8,
                     target: ((mode >> 17) & 7) as usize,
+                    input_predicate: ((mode >> 23) & 7) as usize,
+                    invert_input_predicate: mode & 0x0400_0000 != 0,
+                    swap_operands: mode & 0xf000 == 0xb000,
+                    combine_or: mode & 0x400 != 0,
                     comparison: match mode & 0xf000 {
+                        0x1000 => FloatComparison::Less,
                         0x4000 => FloatComparison::Greater,
                         0x6000 => FloatComparison::GreaterOrEqual,
                         0x8000 => FloatComparison::Nan,
                         0xc000 => FloatComparison::GreaterUnordered,
-                        0xe000 => FloatComparison::GreaterOrEqualUnordered,
+                        0xb000 | 0xe000 => FloatComparison::GreaterOrEqualUnordered,
                         _ => FloatComparison::NotEqualUnordered,
                     },
                 }
@@ -3332,6 +3382,14 @@ impl Instruction {
                     rounding: Round::TowardPositive,
                 }
             }
+            0x7d06 if mode == 0x0810_1400 && src == 0 && operand < 64 => Self::IntToFloat {
+                dst,
+                src: operand as u8,
+                format: IntToFloatFormat::S16,
+                uniform: true,
+                destination_uniform: false,
+                rounding: Round::NearestTiesToEven,
+            },
             0x7c45 if mode == 0x0820_1400 && src == 0 && operand < 64 => Self::IntToFloat {
                 dst,
                 src: operand as u8,
@@ -3355,6 +3413,15 @@ impl Instruction {
                     dst,
                     src: operand as u8,
                     uniform: true,
+                    short: false,
+                }
+            }
+            0x7d12 if mode == 0x0810_1c00 && src == 0 && operand < 64 && dst & 1 == 0 => {
+                Self::IntToDouble {
+                    dst,
+                    src: operand as u8,
+                    uniform: true,
+                    short: true,
                 }
             }
             0x7312 if mode == 0x0020_1c00 && src == 0 && operand < 256 && dst & 1 == 0 => {
@@ -3362,6 +3429,7 @@ impl Instruction {
                     dst,
                     src: operand as u8,
                     uniform: false,
+                    short: false,
                 }
             }
             // CCCL SM120 mdspan copy uses F2F.F64.F32 to widen a lane float.
@@ -3436,7 +3504,7 @@ impl Instruction {
                     && operand < if opcode == 0x7306 { 256 } else { 64 }
                     && (opcode != 0x725a || dst < 64)
                     && if opcode == 0x7306 {
-                        matches!(mode, 0x0020_2400 | 0x0020_0c00)
+                        matches!(mode, 0x0020_2400 | 0x0020_0c00 | 0x0010_0c00 | 0x0010_2400)
                     } else {
                         matches!(mode, 0x0820_2400 | 0x0820_0c00)
                     } =>
@@ -3447,6 +3515,7 @@ impl Instruction {
                     bfloat: mode & 0x2000 != 0,
                     source_uniform: opcode != 0x7306,
                     destination_uniform: opcode == 0x725a,
+                    short: mode & 0x0010_0000 != 0,
                 }
             }
             0x785a | 0x7906
@@ -3464,6 +3533,7 @@ impl Instruction {
                     bfloat: mode & 0x2000 != 0,
                     source_uniform: false,
                     destination_uniform: opcode == 0x785a,
+                    short: false,
                 }
             }
             0x7305 if matches!(mode, 0x0020_f000 | 0x0021_f000) && src == 0 && operand < 256 => {
@@ -3471,6 +3541,13 @@ impl Instruction {
             }
             0x7305 if mode == 0x0020_f100 && src == 0 && operand < 256 => {
                 Self::FloatToSigned(dst, operand as u8)
+            }
+            0x7305 if matches!(mode, 0x0010_f100 | 0x0040_f100) && src == 0 && operand < 256 => {
+                Self::NarrowFloatToSigned {
+                    dst,
+                    src: operand as u8,
+                    bfloat: mode == 0x0040_f100,
+                }
             }
             0x725c if mode == 0x0820_f100 && src == 0 && operand < 64 && dst < 64 => {
                 Self::UniformFloatToSigned(dst, operand as u8)

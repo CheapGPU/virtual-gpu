@@ -806,6 +806,213 @@ fn released_pstl_packed_half_comparison_reads_lane_right_operand() {
 }
 
 #[test]
+fn released_pstl_geu_ands_an_inverted_input_predicate() {
+    with_memory(|memory| {
+        // pstl_max_element: @P6 HSETP2[.BF16_V2].GEU.AND P0, PT,
+        // R4.H0_H0, R3.H0_H0, !P0. The source P0 must be read before writing P0.
+        for (mode, left, right) in [
+            (0x000f_ca00_0470_e800, 0x4000, 0x3c00), // F16: 2 >= 1
+            (0x000f_ca00_0470_e802, 0x4000, 0x3f80), // BF16: 2 >= 1
+        ] {
+            let compare = Instruction::decode(0x2000_0003_0400_6234, mode).unwrap();
+            for (incoming, expected) in [(false, true), (true, false)] {
+                let mut lane = Lane::default();
+                lane.registers[4] = left;
+                lane.registers[3] = right;
+                lane.predicates[0] = incoming;
+                lane.execute_for_test(&compare, memory, &mut StagedWrites::default())
+                    .unwrap();
+                assert_eq!(lane.predicates[0], expected, "mode {mode:016x}");
+            }
+        }
+    });
+}
+
+#[test]
+fn released_pstl_narrow_float_to_signed_truncates_the_source_half() {
+    with_memory(|memory| {
+        // pstl_replace_if: F2I.BF16.TRUNC.NTZ and F2I.F16.TRUNC.NTZ.
+        for (mode, bits, expected) in [
+            (0x00be_2400_0040_f100, 0x4180, 16u32),
+            (0x00be_2400_0040_f100, 0xc180, (-16i32) as u32),
+            (0x00be_2400_0040_f100, 0x7fc0, i32::MIN as u32),
+            (0x00be_2400_0010_f100, 0x4180, 2u32),
+            (0x00be_2400_0010_f100, 0xc180, (-2i32) as u32),
+            (0x00be_2400_0010_f100, 0x7e00, i32::MIN as u32),
+        ] {
+            let convert = Instruction::decode(0x0000_001c_0010_7305, mode).unwrap();
+            let mut lane = Lane::default();
+            lane.registers[28] = 0xabcd_0000 | bits;
+            lane.execute_for_test(&convert, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(
+                lane.registers[16], expected,
+                "mode {mode:016x}, bits {bits:04x}"
+            );
+        }
+    });
+}
+
+#[test]
+fn released_pstl_uniform_s16_to_float_sign_extends_the_low_half() {
+    with_memory(|memory| {
+        // pstl_replace_if: I2F.S16 R31, UR4.
+        let convert = Instruction::decode(0x0000_0004_001f_7d06, 0x002e_7600_0810_1400).unwrap();
+        // The same released CTest also uses I2F.F64.S16 R16, UR4.
+        let widen = Instruction::decode(0x0000_0004_0010_7d12, 0x002e_7400_0810_1c00).unwrap();
+        for (source, expected) in [
+            (0xabcd_7fff, 32767.0f32),
+            (0xabcd_8000, -32768.0),
+            (0xabcd_ffff, -1.0),
+        ] {
+            let mut lane = Lane::default();
+            lane.uniform[4] = source;
+            lane.execute_for_test(&convert, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[31], expected.to_bits(), "UR4 {source:08x}");
+            lane.execute_for_test(&widen, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(
+                pair(&lane.registers, 16).unwrap(),
+                f64::from(expected).to_bits(),
+                "UR4 {source:08x} to F64"
+            );
+        }
+    });
+}
+
+#[test]
+fn released_pstl_s16_to_narrow_float_sign_extends_the_low_half() {
+    with_memory(|memory| {
+        for (mode, expected) in [
+            (0x001e_1800_0010_0c00, 0xbc00), // I2F.F16.S16 R3, R0
+            (0x001e_1800_0010_2400, 0xbf80), // I2F.BF16.S16 R3, R0
+        ] {
+            let convert = Instruction::decode(0x0000_0000_0003_8306, mode).unwrap();
+            let mut lane = Lane::default();
+            lane.registers[0] = 0xabcd_ffff;
+            lane.execute_for_test(&convert, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[3], expected, "mode {mode:016x}");
+        }
+    });
+}
+
+#[test]
+fn released_pstl_double_lt_or_then_geu_and_reuses_predicate() {
+    with_memory(|memory| {
+        // pstl_min_element: DSETP.LT.OR P1, PT, R6, R8, P1;
+        // then DSETP.GEU.AND P1, PT, R8, R6, P1.
+        let lt_or = Instruction::decode(0x0000_0008_0600_722a, 0x001e_2400_00f2_1400).unwrap();
+        let geu_and = Instruction::decode(0x0000_0006_0800_722a, 0x001e_2400_00f2_e000).unwrap();
+        for (left, right, incoming, after_or, after_and) in [
+            (2.0f64, 3.0f64, false, true, true),
+            (3.0, 2.0, true, true, false),
+            (3.0, 2.0, false, false, false),
+            (f64::NAN, 2.0, true, true, true),
+        ] {
+            let mut lane = Lane::default();
+            set_pair(&mut lane.registers, 6, left.to_bits()).unwrap();
+            set_pair(&mut lane.registers, 8, right.to_bits()).unwrap();
+            lane.predicates[1] = incoming;
+            lane.execute_for_test(&lt_or, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.predicates[1], after_or, "LT.OR {left}, {right}");
+            lane.execute_for_test(&geu_and, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.predicates[1], after_and, "GEU.AND {left}, {right}");
+        }
+    });
+}
+
+#[test]
+fn released_pstl_double_lt_or_then_geu_and_reuses_p0() {
+    with_memory(|memory| {
+        let lt_or = Instruction::decode(0x0000_0004_0200_722a, 0x004e_a400_0070_1400).unwrap();
+        let geu_and = Instruction::decode(0x0000_0002_0400_722a, 0x004e_a400_0070_e000).unwrap();
+        for (left, right, incoming, after_or, after_and) in [
+            (2.0f64, 3.0f64, false, true, true),
+            (3.0, 2.0, true, true, false),
+            (3.0, 2.0, false, false, false),
+            (f64::NAN, 2.0, true, true, true),
+        ] {
+            let mut lane = Lane::default();
+            set_pair(&mut lane.registers, 2, left.to_bits()).unwrap();
+            set_pair(&mut lane.registers, 4, right.to_bits()).unwrap();
+            lane.predicates[0] = incoming;
+            lane.execute_for_test(&lt_or, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.predicates[0], after_or, "LT.OR {left}, {right}");
+            lane.execute_for_test(&geu_and, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.predicates[0], after_and, "GEU.AND {left}, {right}");
+        }
+    });
+}
+
+#[test]
+fn released_pstl_float_leu_geu_use_the_prior_inverted_predicate() {
+    with_memory(|memory| {
+        for (low, high, left, right) in [
+            // pstl_max_element: FSETP.LEU.AND P0, PT, R2, R9, !P0.
+            (0x0000_0009_0200_620b, 0x000f_ca00_0470_b000, 2.0, 3.0),
+            // pstl_min_element: FSETP.GEU.AND P0, PT, R2, R9, !P0.
+            (0x0000_0009_0200_120b, 0x000f_ca00_0470_e000, 3.0, 2.0),
+        ] {
+            let compare = Instruction::decode(low, high).unwrap();
+            for (incoming, lhs, rhs, expected) in [
+                (false, left, right, true),
+                (true, left, right, false),
+                (false, right, left, false),
+                (false, f32::NAN, right, true),
+            ] {
+                let mut lane = Lane::default();
+                lane.registers[2] = lhs.to_bits();
+                lane.registers[9] = rhs.to_bits();
+                lane.predicates[0] = incoming;
+                lane.execute_for_test(&compare, memory, &mut StagedWrites::default())
+                    .unwrap();
+                assert_eq!(
+                    lane.predicates[0], expected,
+                    "word {low:016x}, {lhs}, {rhs}"
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn released_pstl_double_leu_geu_use_the_prior_inverted_predicate() {
+    with_memory(|memory| {
+        for (low, high, right_register, left, right) in [
+            // pstl_max_element: DSETP.LEU.AND P0, PT, R2, R10, !P0.
+            (0x0000_000a_0200_622a, 0x000e_2400_0470_b000, 10, 2.0, 3.0),
+            // pstl_min_element: DSETP.GEU.AND P0, PT, R2, R8, !P0.
+            (0x0000_0008_0200_122a, 0x000e_2400_0470_e000, 8, 3.0, 2.0),
+        ] {
+            let compare = Instruction::decode(low, high).unwrap();
+            for (incoming, lhs, rhs, expected) in [
+                (false, left, right, true),
+                (true, left, right, false),
+                (false, right, left, false),
+                (false, f64::NAN, right, true),
+            ] {
+                let mut lane = Lane::default();
+                set_pair(&mut lane.registers, 2, lhs.to_bits()).unwrap();
+                set_pair(&mut lane.registers, right_register, rhs.to_bits()).unwrap();
+                lane.predicates[0] = incoming;
+                lane.execute_for_test(&compare, memory, &mut StagedWrites::default())
+                    .unwrap();
+                assert_eq!(
+                    lane.predicates[0], expected,
+                    "word {low:016x}, {lhs}, {rhs}"
+                );
+            }
+        }
+    });
+}
+
+#[test]
 fn released_pstl_packed_half_comparison_writes_both_predicates() {
     with_memory(|memory| {
         // HSETP2.NEU.AND P0, P2, R17, UR5.H0_H0, PT.
