@@ -19,6 +19,7 @@ const GRID_NULL: u64 = 1;
 const GRID_CTA: u64 = 2;
 const GRID_GPC_CGA: u64 = 3;
 const GRID_GPU_CGA: u64 = 4;
+const GRID_GPU_GPC_CGA: u64 = 5;
 const MAX_DEPENDENT_GRIDS: usize = 32;
 // Eight-rank R620 NCCL initialization retains more than 32 independent
 // QMDs on one channel. This queue has a separate bound from chain depth.
@@ -275,6 +276,7 @@ impl Qmd {
         &self,
         memory: &Memory,
         cluster_dimensions: [u32; 3],
+        grid_scale: [u32; 3],
         channel_local_memory_window: Option<u64>,
     ) -> io::Result<sass::Grid> {
         let layout = self.layout;
@@ -282,11 +284,17 @@ impl Qmd {
         let program = self.bits(program_address, program_width) << program_shift;
         // CGA raster dimensions count clusters. Shader CTA coordinates still
         // span every block in each cluster.
-        let grid = [
+        let raster = [
             self.bits(layout.grid_dimensions, 32) as u32,
             self.bits(layout.grid_dimensions + 32, 16) as u32,
             self.bits(layout.grid_dimensions + 64, 16) as u32,
         ];
+        let mut grid = raster;
+        for axis in 0..3 {
+            grid[axis] = raster[axis]
+                .checked_mul(grid_scale[axis])
+                .ok_or_else(|| invalid("QMD grid dimensions overflow"))?;
+        }
         let block = [
             self.bits(layout.thread_dimensions, 16) as u32,
             self.bits(layout.thread_dimensions + 16, 16) as u32,
@@ -589,14 +597,24 @@ impl Execution {
         }
 
         let grid = match qmd.grid_type() {
-            GRID_CTA => Some(qmd.prepare_ctas(memory, [1; 3], queue.local_memory_window)?),
+            GRID_CTA => {
+                Some(qmd.prepare_ctas(memory, [1; 3], [1; 3], queue.local_memory_window)?)
+            }
             GRID_GPC_CGA => Some(qmd.prepare_ctas(
                 memory,
                 qmd.cluster_dimensions()?,
+                [1; 3],
                 queue.local_memory_window,
             )?),
             GRID_GPU_CGA => Some(qmd.prepare_ctas(
                 memory,
+                qmd.gpu_cluster_dimensions(),
+                [1; 3],
+                queue.local_memory_window,
+            )?),
+            GRID_GPU_GPC_CGA => Some(qmd.prepare_ctas(
+                memory,
+                qmd.cluster_dimensions()?,
                 qmd.gpu_cluster_dimensions(),
                 queue.local_memory_window,
             )?),
@@ -679,6 +697,7 @@ mod tests {
             (Model::Gr100, 1, GRID_GPC_CGA),
             (Model::RTX_5090, 2, GRID_GPC_CGA),
             (Model::RTX_5090, 2, GRID_GPU_CGA),
+            (Model::RTX_5090, 2, GRID_GPU_GPC_CGA),
         ] {
             program[0].1 = 0x2500 + axis as u64 * 0x100;
             let shader: Vec<_> = program
@@ -707,12 +726,20 @@ mod tests {
             for dimension in 0..3 {
                 set(
                     layout.grid_dimensions + dimension * 32,
-                    1 + u32::from(dimension == axis),
+                    1 + u32::from(grid_type != GRID_GPU_GPC_CGA && dimension == axis),
                 );
             }
             set(layout.thread_dimensions, 0x0001_0001);
             set(layout.thread_dimensions + 32, 1);
-            if grid_type == GRID_GPU_CGA {
+            if grid_type == GRID_GPU_GPC_CGA {
+                set(layout.cluster_dimensions, 0x01_01_01 + (1 << (axis * 8)));
+                for dimension in 0..3 {
+                    set(
+                        layout.gpu_cluster_dimensions + dimension * 16,
+                        1 + u32::from(dimension == axis),
+                    );
+                }
+            } else if grid_type == GRID_GPU_CGA {
                 for dimension in 0..3 {
                     set(
                         layout.gpu_cluster_dimensions + dimension * 16,

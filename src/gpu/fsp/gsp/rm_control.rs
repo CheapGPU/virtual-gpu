@@ -240,9 +240,22 @@ const GR_CONTEXT_MAIN: usize = 0;
 const GR_CONTEXT_PM: usize = 9;
 const GR_CONTEXT_PATCH: usize = 0x10;
 const GR_STATIC_SM_RECORD_SIZE: usize = 18;
+const GR_STATIC_LOCAL_TPC_ID: usize = 2;
 const GR_STATIC_LOCAL_SM_ID: usize = 4;
+const GR_STATIC_GLOBAL_TPC_ID: usize = 6;
 const GR_STATIC_SM_COUNT_OFFSET: usize = 240 * GR_STATIC_SM_RECORD_SIZE;
 const SMS_PER_TPC: u16 = 2;
+// Eight SMs admit the released cooperative grid's eight clusters and its
+// separate six-block cluster launch while keeping the virtual GPC compact.
+const GB202_TPCS_PER_GPC: u16 = 4;
+
+fn tpcs_per_gpc(model: Model) -> u16 {
+    if matches!(model, Model::Gb202(_)) {
+        GB202_TPCS_PER_GPC
+    } else {
+        1
+    }
+}
 const GR_INFO_SM_VERSION: usize = 0x0c;
 const GR_INFO_MAX_WARPS_PER_SM: usize = 0x0d;
 const GR_INFO_MAX_THREADS_PER_WARP: usize = 0x0e;
@@ -2123,7 +2136,7 @@ pub(super) fn reply(
                 params.copy_from_slice(request_params);
                 let count = (word(params, 0) & 0xffff) as usize;
                 for query in params[8..].chunks_exact_mut(GR_FS_QUERY_SIZE).take(count) {
-                    // The compute model has a single GPC and TPC on chiplet zero.
+                    // The compute model has one GPC on chiplet zero.
                     let status = match (word(query, 0) & 0xffff, word(query, 8)) {
                         (GR_FS_QUERY_GPC_COUNT, _) => {
                             put_word(query, 8, 1);
@@ -2134,7 +2147,7 @@ pub(super) fn reply(
                             NV_OK
                         }
                         (GR_FS_QUERY_TPC_MASK, 0) => {
-                            put_word(query, 12, 1);
+                            put_word(query, 12, (1u32 << tpcs_per_gpc(state.model)) - 1);
                             NV_OK
                         }
                         (GR_FS_QUERY_CHIPLET_GPC_MAP | GR_FS_QUERY_TPC_MASK, _) => {
@@ -2181,16 +2194,21 @@ pub(super) fn reply(
                 // Each zero field selects the base rate without a throttle.
             }
             GR_GET_FLOORSWEEPING_MASKS if state.model.has_compute_channels() => {
-                // Only GPC zero and its TPC zero are enabled on the compute model.
+                // Only GPC zero is enabled; its TPC mask matches the SM order.
                 let tpc_counts = if state.r620 {
                     GR_TPC_MASKS + R620_GR_STATIC_MAX_GPCS * size_of::<u32>()
                 } else {
                     GR_TPC_COUNTS
                 };
                 let physical_gpc_mask = 2 * tpc_counts - GR_TPC_MASKS;
-                for offset in [0, GR_TPC_MASKS, tpc_counts, physical_gpc_mask] {
-                    put_word(params, offset, 1);
-                }
+                put_word(params, 0, 1);
+                put_word(
+                    params,
+                    GR_TPC_MASKS,
+                    (1u32 << tpcs_per_gpc(state.model)) - 1,
+                );
+                put_word(params, tpc_counts, u32::from(tpcs_per_gpc(state.model)));
+                put_word(params, physical_gpc_mask, 1);
             }
             GR_GET_CONTEXT_BUFFERS_INFO if state.model.has_compute_channels() => {
                 // Externally managed UVM contexts also preallocate the
@@ -2205,18 +2223,35 @@ pub(super) fn reply(
                 }
             }
             GR_GET_GLOBAL_SM_ORDER if state.model.has_compute_channels() => {
-                // Expose one complete TPC on GPC zero. Stock CUDA derives
-                // its usable TPC count by grouping the two local SMs.
+                // Enumerate each complete TPC on GPC zero. Stock CUDA derives
+                // its usable SM count from these records and their count.
                 let (record_size, count_offset) = if state.r620 {
                     (20, 512 * 20)
                 } else {
                     (GR_STATIC_SM_RECORD_SIZE, GR_STATIC_SM_COUNT_OFFSET)
                 };
-                let second_sm = record_size + GR_STATIC_LOCAL_SM_ID;
-                params[second_sm..second_sm + 2].copy_from_slice(&1u16.to_le_bytes());
+                let tpcs = tpcs_per_gpc(state.model);
+                for tpc in 0..tpcs {
+                    for sm in 0..SMS_PER_TPC {
+                        let record = usize::from(tpc * SMS_PER_TPC + sm) * record_size;
+                        // R620 inserts virtualDpcId before migratableTpcId;
+                        // both versions end with virtualTpcId.
+                        for offset in [
+                            GR_STATIC_LOCAL_TPC_ID,
+                            GR_STATIC_GLOBAL_TPC_ID,
+                            record_size - 8,
+                            record_size - 2,
+                        ] {
+                            params[record + offset..record + offset + 2]
+                                .copy_from_slice(&tpc.to_le_bytes());
+                        }
+                        params[record + GR_STATIC_LOCAL_SM_ID..record + GR_STATIC_LOCAL_SM_ID + 2]
+                            .copy_from_slice(&sm.to_le_bytes());
+                    }
+                }
                 let counts = &mut params[count_offset..][..4];
-                counts[..2].copy_from_slice(&SMS_PER_TPC.to_le_bytes());
-                counts[2..].copy_from_slice(&1u16.to_le_bytes());
+                counts[..2].copy_from_slice(&(tpcs * SMS_PER_TPC).to_le_bytes());
+                counts[2..].copy_from_slice(&tpcs.to_le_bytes());
             }
             GR_GET_INFO => {
                 // The primary graphics record identifies each information slot.
@@ -2229,12 +2264,23 @@ pub(super) fn reply(
                     put_word(entry, 0, index as u32);
                 }
                 if let Some((major, minor)) = state.model.compute_capability() {
+                    // GB202 reports 1536 resident threads per SM to CUDA (48 warps).
+                    // A one-warp limit rejects even the released 8-block,
+                    // 64-thread cooperative launch before it reaches the emulator.
+                    let max_warps_per_sm = if matches!(state.model, Model::Gb202(_)) {
+                        48
+                    } else {
+                        1
+                    };
                     for (index, value) in [
                         (GR_INFO_SM_VERSION, u32::from(major) << 8 | u32::from(minor)),
-                        (GR_INFO_MAX_WARPS_PER_SM, 1),
+                        (GR_INFO_MAX_WARPS_PER_SM, max_warps_per_sm),
                         (GR_INFO_MAX_THREADS_PER_WARP, 32),
                         (GR_INFO_NUM_GPCS, 1),
-                        (GR_INFO_NUM_TPC_PER_GPC, 1),
+                        (
+                            GR_INFO_NUM_TPC_PER_GPC,
+                            u32::from(tpcs_per_gpc(state.model)),
+                        ),
                         (GR_INFO_NUM_SM_PER_TPC, u32::from(SMS_PER_TPC)),
                     ] {
                         put_word(params, index * 8 + 4, value);
