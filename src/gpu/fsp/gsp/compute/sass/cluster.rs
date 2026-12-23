@@ -2,6 +2,7 @@
 
 use std::io;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::{
     coordinates, invalid, pair, shared_range, Dispatch, Grid, Instruction, WARP_THREADS,
@@ -17,8 +18,18 @@ const SHARED_OFFSET_MASK: u32 = (1 << SHARED_RANK_SHIFT) - 1;
 
 impl Grid {
     pub(super) fn finish_cluster(&mut self) {
-        self.block = self.next_unlaunched;
-        self.next_unlaunched += self.ctas.len() as u32;
+        let next = if let Some(shared) = &self.next_parallel_cluster {
+            claim_cluster(shared, self.blocks, self.ctas.len() as u32).unwrap_or(self.blocks)
+        } else {
+            let next = self.next_unlaunched;
+            self.next_unlaunched = self.next_unlaunched.saturating_add(self.ctas.len() as u32);
+            next
+        };
+        self.activate_cluster(next);
+    }
+
+    pub(super) fn activate_cluster(&mut self, block: u32) {
+        self.block = block.min(self.blocks);
         if self.block < self.blocks {
             let cluster = coordinates(self.block / self.ctas.len() as u32, self.grid_dimensions);
             let origin: [u32; 3] =
@@ -44,7 +55,11 @@ impl Grid {
         if self.ctas.len() != 1 || self.grid_dimensions[1..] != [1, 1] {
             return Err(invalid("Unsupported cluster launch control grid"));
         }
-        let next = (self.next_unlaunched < self.blocks).then_some(self.next_unlaunched);
+        let next = if let Some(shared) = &self.next_parallel_cluster {
+            claim_cluster(shared, self.blocks, 1)
+        } else {
+            (self.next_unlaunched < self.blocks).then_some(self.next_unlaunched)
+        };
         let response = [next.unwrap_or(0), 0, u32::from(next.is_some()), 0];
         self.ctas[self.rank].complete_cluster_launch_control(
             result_address,
@@ -52,7 +67,7 @@ impl Grid {
             response,
             self.rank as u32,
         )?;
-        if next.is_some() {
+        if next.is_some() && self.next_parallel_cluster.is_none() {
             self.next_unlaunched += 1;
         }
         Ok(())
@@ -154,6 +169,20 @@ impl Grid {
     }
 }
 
+fn claim_cluster(next: &AtomicU32, limit: u32, stride: u32) -> Option<u32> {
+    let mut current = next.load(Ordering::SeqCst);
+    loop {
+        if current >= limit {
+            return None;
+        }
+        let after = current.saturating_add(stride);
+        match next.compare_exchange_weak(current, after, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return Some(current),
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 pub(super) fn local_shared_range(
     address: u32,
     uniform: u32,
@@ -218,5 +247,39 @@ mod tests {
         grid.ctas[0].shared[0x40..0x48].copy_from_slice(&initial_barrier());
         assert!(grid.cancel_next_cluster(120, 0x40).is_err());
         assert_eq!(grid.next_unlaunched, 1);
+    }
+
+    #[test]
+    fn parallel_cluster_cancellation_claims_distinct_unlaunched_blocks() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let mut grid =
+                Grid::new(0, Default::default(), [128, 1, 1], [1; 3], 128, [1; 3]).unwrap();
+            grid.start_parallel_workers().unwrap();
+            let workers = grid.parallel_workers.as_mut().unwrap();
+            assert_eq!(workers.len(), 2);
+            let mut claimed = std::thread::scope(|scope| {
+                workers
+                    .iter_mut()
+                    .map(|worker| {
+                        scope.spawn(|| {
+                            worker.ctas[0].shared[0x40..0x48].copy_from_slice(&initial_barrier());
+                            worker.cancel_next_cluster(0x10, 0x40).unwrap();
+                            u32::from_le_bytes(
+                                worker.ctas[0].shared[0x10..0x14].try_into().unwrap(),
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .map(|worker| worker.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            claimed.sort_unstable();
+            assert_eq!(claimed, [2, 3]);
+        });
     }
 }

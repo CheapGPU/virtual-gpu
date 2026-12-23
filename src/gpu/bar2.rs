@@ -4,7 +4,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::FileExt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rustix::fs::{fallocate, FallocateFlags};
 use rustix::io::{pread, Errno};
@@ -38,6 +38,7 @@ pub(crate) struct Bar2 {
     framebuffer: Arc<File>,
     model: Model,
     fabric: Option<GpuEndpoint>,
+    gpu_atomic: Mutex<()>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -144,6 +145,7 @@ impl Bar2 {
             framebuffer: Arc::new(framebuffer),
             model,
             fabric: None,
+            gpu_atomic: Mutex::new(()),
         }
     }
 
@@ -461,8 +463,8 @@ impl Bar2 {
         dma: &DmaMappings,
     ) -> io::Result<()> {
         let accesses = self.accesses(directory, address, 8, true, dma)?;
-        // The owning GPU worker serializes the reduction at GPU scope,
-        // including mapped host memory accessed by this GPU.
+        // Cluster workers share this GPU-scope reduction gate.
+        let _atomic = self.gpu_atomic.lock().unwrap();
         match accesses.as_slice() {
             [(Address::System(physical), 8)] => dma.add_u64(*physical, value),
             [(Address::Video(physical), 8)] => {
@@ -487,7 +489,9 @@ impl Bar2 {
     ) -> io::Result<u64> {
         let width = operation.width();
         let accesses = self.accesses(directory, address, width, true, dma)?;
-        // The GPU worker serializes SM- and GPU-scoped atomic operations.
+        // Cluster workers may execute concurrently; serialize the complete
+        // read/modify/write operation at GPU scope.
+        let _atomic = self.gpu_atomic.lock().unwrap();
         let mut word = [0; 8];
         let previous = match accesses.as_slice() {
             [(Address::System(physical), count)] if *count == width => {
@@ -526,6 +530,9 @@ impl Bar2 {
     ) -> io::Result<u64> {
         let width = operation.width();
         let accesses = self.accesses(directory, address, width, true, dma)?;
+        // System-scoped operations also participate in this GPU's ordering
+        // with its SM- and GPU-scoped cluster workers.
+        let _atomic = self.gpu_atomic.lock().unwrap();
         match accesses.as_slice() {
             [(Address::System(physical), count)] if *count == width => {
                 dma.system_atomic(*physical, operation)

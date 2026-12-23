@@ -9,6 +9,7 @@ license = "MIT"
 env_logger = { version = "0.11", default-features = false }
 log = "0.4"
 p384 = { version = "0.13.1", default-features = false, features = ["ecdsa"] }
+rayon = "1.12.0"
 rsa = { version = "0.10.0", default-features = false, features = ["std"] }
 rustc_apfloat = "0.2.3"
 rustix = { version = "1", features = ["event", "fs", "param", "process"] }
