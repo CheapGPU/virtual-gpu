@@ -4290,6 +4290,7 @@ mod tests {
             let load = Decoded {
                 instruction: Instruction::LoadGlobal {
                     dst: 4,
+                    second_destination: None,
                     address: 2,
                     descriptor: 0,
                     offset: 0,
