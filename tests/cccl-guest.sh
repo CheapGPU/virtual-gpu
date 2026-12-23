@@ -57,6 +57,13 @@ if grep -Fxq 'cub.test.block.run_length_decode' "$root/ctest-tests.txt"; then
     printf '%s\n' 'set_tests_properties([=[cub.test.block.run_length_decode]=] PROPERTIES TIMEOUT 600)' \
         >> "$build/cub/test/CTestTestfile.cmake"
 fi
+# The released large copy_if stencil passed several native sizes but ran for
+# over 27 minutes before reaching its final-size instruction on virtual GB202.
+# Preserve CTest's finite bound while allowing the full released case to run.
+if grep -Fxq 'thrust.cpp.cuda.test.cuda.copy_if.cdp_1' "$root/ctest-tests.txt"; then
+    printf '%s\n' 'set_tests_properties([=[thrust.cpp.cuda.test.cuda.copy_if.cdp_1]=] PROPERTIES TIMEOUT 14400)' \
+        >> "$build/thrust/testing/cuda/CTestTestfile.cmake"
+fi
 
 run_suite() {
     printf 'CCCL_SUITE_START %s sm=%s cxx=%s\n' "$1" "$architecture" "$dialect"
