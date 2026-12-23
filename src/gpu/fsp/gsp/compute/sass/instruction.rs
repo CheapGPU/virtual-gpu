@@ -60,6 +60,7 @@ pub(super) enum Instruction {
         index: u8,
         width: usize,
         uniform: bool,
+        signed: bool,
     },
     ReadThreadId {
         dst: u8,
@@ -245,6 +246,7 @@ pub(super) enum Instruction {
         addend_uniform: bool,
         carry_out: Option<usize>,
         carry_in: Option<u8>,
+        signed: bool,
     },
     UniformNegate {
         dst: u8,
@@ -680,7 +682,7 @@ pub(super) enum Instruction {
         bfloat: bool,
         greater_or_equal_unordered: bool,
     },
-    PackedHalfNotEqual {
+    PackedHalfCompare {
         left: u8,
         right: u8,
         bfloat: bool,
@@ -689,6 +691,7 @@ pub(super) enum Instruction {
         left_broadcast: bool,
         left_high: bool,
         right_uniform: bool,
+        comparison: FloatComparison,
     },
     PackedHalfAddUniform {
         dst: u8,
@@ -731,6 +734,13 @@ pub(super) enum Instruction {
     UnsignedToFloat(u8, u8, Round),
     UniformUnsignedToFloatUpward(u8, u8),
     FloatToUnsigned(u8, u8),
+    FloatToSigned(u8, u8),
+    UniformFloatToSigned(u8, u8),
+    SignedDoubleToSignedTruncate {
+        dst: u8,
+        src: u8,
+        uniform_source: bool,
+    },
     SignedDoubleToWideTruncate(u8, u8),
     Reciprocal(u8, u8, bool),
     ReciprocalDoubleHigh(u8, ScalarOperand),
@@ -830,6 +840,7 @@ impl Instruction {
                 | 0x73ba              // UBLKCP uses a uniform guard
                 | 0x728c | 0x788c     // UISETP
                 | 0x7285              // UIMNMX
+                | 0x725c              // UF2I
                 | 0x7287 | 0x7487 | 0x7c87 // USEL
                 | 0x7892              // ULOP3
                 | 0x7299              // USHF with register count
@@ -860,7 +871,7 @@ impl Instruction {
         let instruction = match opcode {
             0x7b82 if operand & 0xf800_003f == 0 => {
                 let width = match mode {
-                    0 => 1,
+                    0 | 0x200 => 1,
                     0x400 => 2,
                     0x800 => 4,
                     0xa00 => 8,
@@ -873,6 +884,7 @@ impl Instruction {
                     index: src,
                     width,
                     uniform: false,
+                    signed: mode == 0x200,
                 }
             }
             0x7ab9 if src == 0 && operand & 0xf800_003f == 0 && matches!(mode, 0x800 | 0xa00) => {
@@ -883,6 +895,7 @@ impl Instruction {
                     index: ZERO_REGISTER,
                     width: if mode == 0xa00 { 8 } else { 4 },
                     uniform: true,
+                    signed: false,
                 }
             }
             0x77ac if (src < 64 || src == ZERO_REGISTER) && operand & 0xf800_001f == 0 => {
@@ -901,6 +914,7 @@ impl Instruction {
                     index: src,
                     width,
                     uniform: true,
+                    signed: false,
                 }
             }
             0x7919 if matches!(mode, 0x2100 | 0x2200 | 0x2300) && src == 0 && operand == 0 => {
@@ -1753,6 +1767,7 @@ impl Instruction {
             0x7c25
                 if operand < 64
                     && (mode & !0x000e_00ff == 0x0f80_0000
+                        || mode & !0x000e_00ff == 0x0f80_0200
                         || mode & !0x0380_00ff == 0x080e_0400) =>
             {
                 Self::MultiplyWideMixed {
@@ -1764,6 +1779,7 @@ impl Instruction {
                     addend_uniform: false,
                     carry_out: (((mode >> 17) & 7) < 7).then_some(((mode >> 17) & 7) as usize),
                     carry_in: (mode & 0x400 != 0).then_some(((mode >> 23) & 7) as u8),
+                    signed: mode & 0x200 != 0,
                 }
             }
             0x7e25 if operand < 64 && mode & !0xff == 0x0f8e_0000 => Self::MultiplyWideMixed {
@@ -1775,6 +1791,7 @@ impl Instruction {
                 addend_uniform: true,
                 carry_out: None,
                 carry_in: None,
+                signed: false,
             },
             0x7290
                 if dst < 64
@@ -2533,19 +2550,21 @@ impl Instruction {
                     carry_out: ((mode >> 17) & 7) as usize,
                 }
             }
-            0x7811 if matches!(mode & !0xf800, 0x078e_00ff | 0x078f_00ff) => Self::AddressInteger {
-                dst,
-                low: src,
-                high: ZERO_REGISTER,
-                base: ScalarOperand::Immediate(operand),
-                negate_base: false,
-                uniform_base: false,
-                shift: (mode >> 11) & 31,
-                output_high: mode & 0x10000 != 0,
-                signed: false,
-                carry_in: 15,
-                carry_out: TRUE_PREDICATE,
-            },
+            0x7811 if matches!(mode & !0xf800, 0x078e_00ff | 0x078f_00ff | 0x078f_02ff) => {
+                Self::AddressInteger {
+                    dst,
+                    low: src,
+                    high: ZERO_REGISTER,
+                    base: ScalarOperand::Immediate(operand),
+                    negate_base: false,
+                    uniform_base: false,
+                    shift: (mode >> 11) & 31,
+                    output_high: mode & 0x10000 != 0,
+                    signed: mode & 0x200 != 0,
+                    carry_in: 15,
+                    carry_out: TRUE_PREDICATE,
+                }
+            }
             0x7224 if mode & !0xff == 0x078e_0a00 && src == ZERO_REGISTER && operand == 255 => {
                 Self::Negate(dst, mode as u8)
             }
@@ -3016,18 +3035,30 @@ impl Instruction {
                         || (opcode == 0x7234
                             && matches!(
                                 mode & !0x000e_0000,
-                                0x03f0_d800 | 0x03f0_d802 | 0x03f0_dc00 | 0x03f0_dc02
+                                0x03f0_d800
+                                    | 0x03f0_d802
+                                    | 0x03f0_dc00
+                                    | 0x03f0_dc02
+                                    | 0x03f0_e800
+                                    | 0x03f0_e802
+                                    | 0x03f0_4800
+                                    | 0x03f0_4802
                             ))) =>
             {
-                Self::PackedHalfNotEqual {
+                Self::PackedHalfCompare {
                     left: src,
                     right: operand as u8,
-                    bfloat: mode & 2 != 0,
+                    bfloat: mode & 2 != 0 || mode & !0x000e_0000 == 0x03f0_4800,
                     target: ((mode >> 17) & 7) as usize,
                     second_target: ((mode >> 20) & 7) as usize,
                     left_broadcast: mode & 0x800 != 0,
                     left_high: mode & 0x400 != 0,
                     right_uniform: opcode == 0x7e34,
+                    comparison: match mode & !0x000e_0000 {
+                        0x03f0_e800 | 0x03f0_e802 => FloatComparison::GreaterOrEqualUnordered,
+                        0x03f0_4800 | 0x03f0_4802 => FloatComparison::Greater,
+                        _ => FloatComparison::NotEqualUnordered,
+                    },
                 }
             }
             0x742a
@@ -3358,6 +3389,33 @@ impl Instruction {
             }
             0x7305 if matches!(mode, 0x0020_f000 | 0x0021_f000) && src == 0 && operand < 256 => {
                 Self::FloatToUnsigned(dst, operand as u8)
+            }
+            0x7305 if mode == 0x0020_f100 && src == 0 && operand < 256 => {
+                Self::FloatToSigned(dst, operand as u8)
+            }
+            0x725c if mode == 0x0820_f100 && src == 0 && operand < 64 && dst < 64 => {
+                Self::UniformFloatToSigned(dst, operand as u8)
+            }
+            0x7311
+                if mode == 0x0030_d100
+                    && src == 0
+                    && operand < 255
+                    && operand.is_multiple_of(2) =>
+            {
+                Self::SignedDoubleToSignedTruncate {
+                    dst,
+                    src: operand as u8,
+                    uniform_source: false,
+                }
+            }
+            0x7d11
+                if mode == 0x0830_d100 && src == 0 && operand < 63 && operand.is_multiple_of(2) =>
+            {
+                Self::SignedDoubleToSignedTruncate {
+                    dst,
+                    src: operand as u8,
+                    uniform_source: true,
+                }
             }
             0x7311
                 if mode == 0x0030_d900

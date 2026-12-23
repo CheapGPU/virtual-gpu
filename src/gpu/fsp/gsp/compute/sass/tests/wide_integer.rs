@@ -242,6 +242,15 @@ fn tensor_address_instructions_use_uniform_inputs_and_word_arithmetic() {
     });
     assert_eq!(grid.ctas[0].lanes[0].registers[5], 90);
     assert_eq!(grid.ctas[0].lanes[0].uniform[4], 6);
+
+    // Released exclusive_scan: LEA.HI.SX32 R7, R7, 0x2a, 0x1f.
+    let signed = [(0x0000_002a_0707_7811, 0x000f_ca00_078f_faff), EXIT];
+    for (input, expected) in [(1u32, 42u32), (u32::MAX, 41u32)] {
+        let grid = execute(&signed, 1, |grid| {
+            grid.ctas[0].lanes[0].registers[7] = input;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].registers[7], expected);
+    }
 }
 
 #[test]
