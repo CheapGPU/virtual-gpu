@@ -424,6 +424,11 @@ impl MemoryUpdate {
 
 // One slice counts SASS operations, staged writes, and FIFO commands.
 const GPU_WORK_SLICE: usize = 8192;
+// The official large CCCL copy_if case spends substantial time dispatching
+// 32 Rayon workers when each receives only 256 operations per service slice.
+// A sole queued channel can amortize that dispatch; queued peers retain the
+// smaller round-robin service bound.
+const GPU_SOLE_CHANNEL_WORK_SLICE: usize = 131_072;
 
 struct ScheduledChannel {
     client: u32,
@@ -657,7 +662,11 @@ impl Gsp {
             return false;
         }
 
-        let mut budget = GPU_WORK_SLICE;
+        let mut budget = if self.scheduled.is_empty() {
+            GPU_SOLE_CHANNEL_WORK_SLICE
+        } else {
+            GPU_WORK_SLICE
+        };
         let shared = self
             .shared_compute
             .entry((job.client, directory))
