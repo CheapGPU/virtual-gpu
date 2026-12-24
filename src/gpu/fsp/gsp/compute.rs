@@ -608,6 +608,18 @@ impl Execution {
         }
 
         let grid = match qmd.grid_type() {
+            // CCCL's batched copy emits a zero-work CTA descriptor that only
+            // schedules its dependent QMD. Its shader and all grid axes are
+            // zero, so completion must still process the dependency chain.
+            GRID_CTA
+                if qmd.layout.version == QMD_5_0.version
+                    && qmd.bits(qmd.layout.program.0, qmd.layout.program.1) == 0
+                    && qmd.bits(qmd.layout.grid_dimensions, 32) == 0
+                    && qmd.bits(qmd.layout.grid_dimensions + 32, 16) == 0
+                    && qmd.bits(qmd.layout.grid_dimensions + 64, 16) == 0 =>
+            {
+                None
+            }
             GRID_CTA => {
                 Some(qmd.prepare_ctas(memory, [1; 3], [1; 3], queue.local_memory_window)?)
             }
@@ -1016,6 +1028,71 @@ mod tests {
             memory.read(0x7000, &mut released).unwrap();
             assert_eq!(u32::from_le_bytes(released), expected);
         }
+    }
+
+    #[test]
+    fn qmd5_zero_work_cta_completes_its_dependent_schedule() {
+        let model = Model::RTX_5090;
+        let framebuffer =
+            File::from(memfd_create("gpu-qmd-zero-work", MemfdFlags::CLOEXEC).unwrap());
+        framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let directory = VirtualDirectory::new(0x1000, false, 21);
+        bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+            .unwrap();
+        let memory = Memory::new(&bar, directory, &dma, model).unwrap();
+
+        let mut child = [0; QMD_BYTES];
+        put_word(&mut child, 16, (GRID_NULL as u32) << 23);
+        child[58] = QMD_5_0.version;
+        put_word(&mut child, 36, 3); // Release one word on completion.
+        put_word(&mut child, 60, 0x7000);
+        put_word(&mut child, 68, 42);
+        memory.write(0x3200, &child).unwrap();
+
+        let mut parent = [0; QMD_BYTES];
+        put_word(&mut parent, 16, (GRID_CTA as u32) << 23);
+        parent[56] = memory.sass_version;
+        parent[58] = QMD_5_0.version;
+        parent[42] = 0x13; // Dependent SCHEDULE with prefetch.
+        put_word(&mut parent, 48, 0x3200 >> 8);
+        put_word(&mut parent, 136, 0x0001_0001); // One thread, no shader.
+        put_word(&mut parent, 140, 1);
+        memory.write(0x3000, &parent).unwrap();
+
+        let mut queue = ComputeQueue::default();
+        let mut shared = SharedCompute::default();
+        assert!(Execution::scheduled(0x3000)
+            .step(
+                &bar,
+                directory,
+                &dma,
+                model,
+                (&mut queue, &mut shared),
+                &mut 32
+            )
+            .unwrap());
+        let mut released = [0; 4];
+        memory.read(0x7000, &mut released).unwrap();
+        assert_eq!(u32::from_le_bytes(released), 42);
+
+        put_word(&mut parent, 156, 1); // Nonzero grid requires a real shader.
+        memory.write(0x3000, &parent).unwrap();
+        assert_eq!(
+            Execution::scheduled(0x3000)
+                .step(
+                    &bar,
+                    directory,
+                    &dma,
+                    model,
+                    (&mut queue, &mut shared),
+                    &mut 32
+                )
+                .unwrap_err()
+                .to_string(),
+            "QMD has no constant bank zero"
+        );
     }
 
     #[test]
