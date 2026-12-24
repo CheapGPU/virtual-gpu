@@ -62,6 +62,86 @@ fn cccl_launch_bra_conv_branches_only_for_converged_lanes() {
 }
 
 #[test]
+fn cccl_block_radix_sort_predicates_divergent_branch() {
+    let mut code = vec![(0x7918, 0); 16];
+    code[0] = (0x0000_0000_0034_7947, 0); // Branch on P0 to instruction 14.
+    code[1] = (0x0000_0002_0430_a947, 0x000f_ea00_0b80_0000); // @!P2 BRA.DIV UR4, +12.
+    code[2] = (0x0000_0007_0008_7802, 0xf00); // MOV R8, 7.
+    code[3] = EXIT;
+    code[14] = (0x0000_002a_0008_7802, 0xf00); // MOV R8, 42.
+    code[15] = EXIT;
+
+    for (predicate, expected) in [(false, 42), (true, 7)] {
+        let grid = execute(&code, 2, |grid| {
+            for lane in &mut grid.ctas[0].lanes {
+                lane.uniform[4] = u32::MAX;
+            }
+            grid.ctas[0].lanes[0].predicates[0] = true;
+            grid.ctas[0].lanes[1].predicates[2] = predicate;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].registers[8], 42);
+        assert_eq!(grid.ctas[0].lanes[1].registers[8], expected);
+    }
+}
+
+#[test]
+fn cccl_block_scan_uniform_address_reaches_inactive_lanes() {
+    let code = [
+        (0x0000_0000_0004_7947, 0),                     // @P0 BRA past UMOV.
+        (0x0000_0400_0004_7882, 0),                     // UMOV UR4, 0x400.
+        (0x0000_0004_0504_7291, 0x000f_e200_0f8e_c0ff), // ULEA UR4, UR5, UR4, 0x18.
+        EXIT,
+    ];
+    let grid = execute(&code, 2, |grid| {
+        grid.ctas[0].lanes[0].predicates[0] = true;
+        grid.ctas[0].lanes[0].uniform[4] = 0x1fff_ffff;
+    });
+    for lane in &grid.ctas[0].lanes {
+        assert_eq!(lane.uniform[4], 0x400);
+    }
+}
+
+#[test]
+fn cccl_block_scan_uniform_address_carry_reaches_inactive_lanes() {
+    let code = [
+        (0x0000_0000_0004_7947, 0),                     // @P0 BRA past ULEA.
+        (0x0000_0004_0504_7291, 0x000f_e200_0f8e_c0ff), // ULEA UR4, UR5, UR4, 0x18.
+        EXIT,
+    ];
+    let grid = execute(&code, 2, |grid| {
+        let lanes = &mut grid.ctas[0].lanes;
+        lanes[0].predicates[0] = true;
+        for lane in lanes {
+            lane.uniform[4] = 1;
+            lane.uniform[5] = 1;
+        }
+    });
+    for lane in &grid.ctas[0].lanes {
+        assert_eq!(lane.uniform[4], 0x0100_0001);
+    }
+}
+
+#[test]
+fn divergent_uniform_paths_do_not_interleave_a_shared_address_sequence() {
+    let code = [
+        (0x0000_0000_0014_7947, 0),                     // @P0 BRA to R2UR.
+        (0x0000_0400_0004_7882, 0),                     // UMOV UR4, 0x400.
+        (0x7918, 0),                                    // NOP between the uniform write and read.
+        (0x0000_0004_0504_7291, 0x000f_e200_0f8e_c0ff), // ULEA UR4, UR5, UR4, 0x18.
+        (0x0000_0004_0008_7c02, 0x0800_0f00),           // MOV R8, UR4.
+        EXIT,
+        (0x0000_0000_1604_72ca, 0x000e_0000), // R2UR UR4, R22.
+        EXIT,
+    ];
+    let grid = execute(&code, 2, |grid| {
+        let lanes = &mut grid.ctas[0].lanes;
+        lanes[0].predicates[0] = true;
+        lanes[0].registers[22] = 0x1fff_ffff;
+    });
+    assert_eq!(grid.ctas[0].lanes[1].registers[8], 0x400);
+}
+
+#[test]
 fn cccl_pstl_prefetch_hint_allows_following_instructions() {
     // Released replace_copy_if: CCTL.E.PF2 [R6].
     let code = [

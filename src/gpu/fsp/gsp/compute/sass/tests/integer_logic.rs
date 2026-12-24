@@ -260,6 +260,90 @@ fn cccl_cub_redux_min_uses_unsigned_active_lanes() {
 }
 
 #[test]
+fn cccl_cub_redux_max_uses_signed_active_lanes() {
+    let code = [
+        (0x0000_0000_0004_73c4, 0x004e_2400_0001_4200), // REDUX.MAX.S32 UR4, R0.
+        EXIT,
+    ];
+    let grid = execute(&code, 4, |grid| {
+        for (index, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.registers[0] = [u32::MAX, 3, 7, u32::MIN][index];
+        }
+    });
+    for lane in &grid.ctas[0].lanes {
+        assert_eq!(lane.uniform[4], 7);
+    }
+}
+
+#[test]
+fn cccl_cub_redux_signed_min_and_unsigned_max() {
+    let code = [
+        (0x0000_0000_0704_73c4, 0x000e_6200_0001_0200), // REDUX.MIN.S32 UR4, R7.
+        (0x0000_0000_0005_73c4, 0x002e_6200_0001_4000), // REDUX.MAX UR5, R0.
+        EXIT,
+    ];
+    let grid = execute(&code, 4, |grid| {
+        for (index, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.registers[7] = [u32::MAX, 3, 7, i32::MIN as u32][index];
+            lane.registers[0] = [1, 3, u32::MAX, 7][index];
+        }
+    });
+    for lane in &grid.ctas[0].lanes {
+        assert_eq!(lane.uniform[4], i32::MIN as u32);
+        assert_eq!(lane.uniform[5], u32::MAX);
+    }
+}
+
+#[test]
+fn cccl_block_radix_sort_reduces_warp_or() {
+    let code = [
+        (0x0000_0000_0f04_73c4, 0x000e_6200_0000_4000), // REDUX.OR UR4, R15.
+        EXIT,
+    ];
+    let grid = execute(&code, 4, |grid| {
+        for (index, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.registers[15] = [1, 2, 4, 8][index];
+        }
+    });
+    for lane in &grid.ctas[0].lanes {
+        assert_eq!(lane.uniform[4], 15);
+    }
+}
+
+#[test]
+fn cccl_block_radix_sort_match_any_returns_equal_lane_masks() {
+    let code = [
+        (0x0000_0000_0f0c_73a1, 0x000e_3000_000e_8000), // MATCH.ANY R12, R15.
+        EXIT,
+    ];
+    let grid = execute(&code, 4, |grid| {
+        for (index, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.registers[15] = [7, 2, 7, 2][index];
+        }
+    });
+    for (index, lane) in grid.ctas[0].lanes.iter().enumerate() {
+        assert_eq!(lane.registers[12], [0b0101, 0b1010, 0b0101, 0b1010][index]);
+    }
+}
+
+#[test]
+fn cccl_block_radix_sort_shuffle_up_respects_two_lane_segments() {
+    let code = [
+        (0x043e_0000_1e0d_7f89, 0x000e_a200_0000_0000), // SHFL.UP P0, R13, R30, 1, 0x1e00.
+        EXIT,
+    ];
+    let grid = execute(&code, 4, |grid| {
+        for (index, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.registers[30] = [10, 20, 30, 40][index];
+        }
+    });
+    for (index, lane) in grid.ctas[0].lanes.iter().enumerate() {
+        assert_eq!(lane.registers[13], [10, 10, 30, 30][index]);
+        assert_eq!(lane.predicates[0], index % 2 == 1);
+    }
+}
+
+#[test]
 fn cccl_sort_signed_uniform_minimum_uses_released_immediates() {
     let code = [
         (0x0000_0006_2627_784a, 0x000f_e200_0bfe_0100), // UVIMNMX.S32 UR39, UR38, 6, UPT.
@@ -573,6 +657,30 @@ fn thrust_merge_by_key_uniform_address_high_reads_zero_register() {
         lane.uniform[3] = 42;
     });
     assert_eq!(grid.ctas[0].lanes[0].uniform[1], 42);
+}
+
+#[test]
+fn cccl_device_copy_uniform_address_high_uses_immediate_high_word() {
+    // ULEA.HI UR4, UR4, 0x1, URZ, 0x13 from the released SM120 CTest.
+    let code = [(0x0000_0001_0404_7891, 0x000f_e200_0f8f_98ff), EXIT];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.uniform[4] = 0x1000_0000;
+        lane.uniform_predicates[7] = false;
+    });
+    assert_eq!(grid.ctas[0].lanes[0].uniform[4], 0x8_8000);
+}
+
+#[test]
+fn cccl_device_copy_uniform_integer_minimum_reads_register_operands() {
+    // UVIMNMX.U32 UR38, UR4, UR39, UPT from the released SM120 CTest.
+    let code = [(0x0000_0027_0426_724a, 0x000f_e200_0bfe_0000), EXIT];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.uniform[4] = 7;
+        lane.uniform[39] = 3;
+    });
+    assert_eq!(grid.ctas[0].lanes[0].uniform[38], 3);
 }
 
 #[test]

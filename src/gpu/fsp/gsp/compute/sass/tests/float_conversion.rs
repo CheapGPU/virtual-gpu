@@ -26,6 +26,60 @@ fn double_arithmetic_keeps_low_bits_and_compares_unordered_values() {
     }
 }
 
+#[test]
+fn cccl_block_reduce_selects_double_extremum_and_quiets_two_nans() {
+    with_memory(|memory| {
+        for (mode, minimum) in [
+            (0x002e_2200_0390_0000, true),
+            (0x002e_2200_0390_f000, false),
+        ] {
+            // DSETP.MIN/MAX.AND P0, P1, R4, R6, PT from the released CTest.
+            let compare = Instruction::decode(0x0000_0006_0400_722a, mode).unwrap();
+            for (left, right, selected, both_nan) in [
+                (2.0, 3.0, minimum, false),
+                (3.0, 2.0, !minimum, false),
+                (f64::NAN, 2.0, false, false),
+                (2.0, f64::NAN, true, false),
+                (f64::NAN, f64::NAN, true, true),
+            ] {
+                let mut lane = Lane::default();
+                set_pair(&mut lane.registers, 4, left.to_bits()).unwrap();
+                set_pair(&mut lane.registers, 6, right.to_bits()).unwrap();
+                lane.execute_for_test(&compare, memory, &mut StagedWrites::default())
+                    .unwrap();
+                assert_eq!(lane.predicates[0], selected, "mode {mode:016x}");
+                assert_eq!(lane.predicates[1], both_nan, "mode {mode:016x}");
+            }
+        }
+    });
+}
+
+#[test]
+fn cccl_block_reduce_selects_float_minimum_or_maximum() {
+    with_memory(|memory| {
+        for (mode, minimum) in [
+            (0x002f_e200_0380_0000, true),
+            (0x002f_e200_0780_0000, false),
+        ] {
+            let select = Instruction::decode(0x0000_000d_0202_7209, mode).unwrap();
+            let cases: [(f32, f32); 3] = [(2.0, 3.0), (3.0, 2.0), (f32::NAN, 2.0)];
+            for (left, right) in cases {
+                let mut lane = Lane::default();
+                lane.registers[2] = left.to_bits();
+                lane.registers[13] = right.to_bits();
+                lane.execute_for_test(&select, memory, &mut StagedWrites::default())
+                    .unwrap();
+                let expected = if minimum {
+                    left.min(right)
+                } else {
+                    left.max(right)
+                };
+                assert_eq!(lane.registers[2], expected.to_bits(), "mode {mode:016x}");
+            }
+        }
+    });
+}
+
 fn with_memory(test: impl FnOnce(&Memory<'_>)) {
     let model = Model::H100_SXM;
     let framebuffer =
@@ -313,6 +367,141 @@ fn blackwell_tensor_division_selection_and_conversions() {
 }
 
 #[test]
+fn cccl_block_radix_sort_multiplies_by_uniform_float() {
+    with_memory(|memory| {
+        // Released block radix sort: FMUL R14, R14, UR6.
+        let multiply = Instruction::decode(0x0000_0006_0e0e_7c20, 0x001f_c800_0840_0000).unwrap();
+        let mut lane = Lane::default();
+        lane.registers[14] = 1.5f32.to_bits();
+        lane.uniform[6] = 2.0f32.to_bits();
+        lane.execute_for_test(&multiply, memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[14], 3.0f32.to_bits());
+    });
+}
+
+#[test]
+fn cccl_device_ui2f_converts_signed_short_in_uniform_register() {
+    with_memory(|memory| {
+        // Released device test: UI2F.S16 UR4, UR4.
+        let convert = Instruction::decode(0x0000_0004_0004_725a, 0x020f_e200_0810_1400).unwrap();
+        let mut lane = Lane::default();
+        lane.uniform[4] = 0xffff_fffe;
+        lane.execute_for_test(&convert, memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.uniform[4], (-2.0f32).to_bits());
+    });
+}
+
+#[test]
+fn cccl_block_reduce_ui2f_converts_unsigned_short_in_uniform_register() {
+    with_memory(|memory| {
+        // Released block reduce: UI2F.U16 UR9, UR9.
+        let convert = Instruction::decode(0x0000_0009_0009_725a, 0x000f_e200_0810_1000).unwrap();
+        let mut lane = Lane::default();
+        lane.uniform[9] = 65_534;
+        lane.execute_for_test(&convert, memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.uniform[9], 65_534.0f32.to_bits());
+    });
+}
+
+#[test]
+fn cccl_block_fma_and_subtraction_read_uniform_operands() {
+    with_memory(|memory| {
+        // Released block radix sort and scan encodings.
+        let fma = Instruction::decode(0x0000_0007_0d0d_7c23, 0x000f_e200_0800_000e).unwrap();
+        let subtract = Instruction::decode(0x8000_0004_1010_7e21, 0x002f_e400_0800_0000).unwrap();
+        let mut lane = Lane::default();
+        lane.registers[13] = 1.5f32.to_bits();
+        lane.registers[14] = 0.25f32.to_bits();
+        lane.uniform[7] = 2.0f32.to_bits();
+        lane.registers[16] = 1.5f32.to_bits();
+        lane.uniform[4] = 2.0f32.to_bits();
+        lane.execute_for_test(&fma, memory, &mut StagedWrites::default())
+            .unwrap();
+        lane.execute_for_test(&subtract, memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[13], 3.25f32.to_bits());
+        assert_eq!(lane.registers[16], (-0.5f32).to_bits());
+    });
+}
+
+#[test]
+fn cccl_block_scan_negates_register_before_uniform_add() {
+    with_memory(|memory| {
+        // Released block scan: FADD R17, -R14, UR7.
+        let add = Instruction::decode(0x0000_0007_0e11_7e21, 0x010f_e200_0800_0100).unwrap();
+        let mut lane = Lane::default();
+        lane.registers[14] = 3.5f32.to_bits();
+        lane.uniform[7] = 2.0f32.to_bits();
+        lane.execute_for_test(&add, memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[17], (-1.5f32).to_bits());
+    });
+}
+
+#[test]
+fn cccl_block_reduce_detects_nan_with_absolute_operands() {
+    with_memory(|memory| {
+        // Released block reduce: FSETP.NAN.AND P2, PT, |R0|, |R0|, PT.
+        let compare = Instruction::decode(0x4000_0000_0000_720b, 0x000f_c800_03f4_8200).unwrap();
+        for (input, expected) in [(1.0f32, false), (f32::NAN, true)] {
+            let mut lane = Lane::default();
+            lane.registers[0] = input.to_bits();
+            lane.execute_for_test(&compare, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.predicates[2], expected);
+        }
+    });
+}
+
+#[test]
+fn cccl_block_radix_sort_packs_saturated_fp8() {
+    with_memory(|memory| {
+        // Released radix sort uses E5M2 and E4M3 with RZ as both the upper input and merge source.
+        let inputs = [
+            0.0f32,
+            -0.0,
+            1.0,
+            1.5,
+            -2.0,
+            60_000.0,
+            62_000.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        for (mode, expected) in [
+            (
+                0x0480_60ffu32,
+                [0x00, 0x80, 0x3c, 0x3e, 0xc0, 0x7b, 0x7b, 0x7b, 0xfb, 0x7f],
+            ),
+            (
+                0x0480_70ff,
+                [0x00, 0x80, 0x38, 0x3c, 0xc0, 0x7e, 0x7e, 0x7e, 0xfe, 0x7f],
+            ),
+        ] {
+            let pack = Instruction::decode(
+                0x0000_000d_ff0d_723e,
+                0x000f_ca00_0000_0000 | u64::from(mode),
+            )
+            .unwrap();
+            for (input, expected) in inputs.into_iter().zip(expected) {
+                let mut lane = Lane::default();
+                lane.registers[13] = input.to_bits();
+                lane.execute_for_test(&pack, memory, &mut StagedWrites::default())
+                    .unwrap();
+                assert_eq!(
+                    lane.registers[13], expected,
+                    "input {input:?} mode {mode:x}"
+                );
+            }
+        }
+    });
+}
+
+#[test]
 fn released_cub_f2i_truncates_into_wide_signed_and_unsigned() {
     with_memory(|memory| {
         // CUB adjacent_difference uses both signed and unsigned forms.
@@ -397,6 +586,19 @@ fn blackwell_i2f_u16_converts_the_low_halfword_to_float() {
                 .unwrap();
             assert_eq!(lane.registers[4], expected.to_bits(), "input {input:08x}");
         }
+    });
+}
+
+#[test]
+fn cccl_block_reduce_converts_uniform_u16_to_float() {
+    with_memory(|memory| {
+        // I2F.U16 R4, UR13 from the released SM120 CTest.
+        let convert = Instruction::decode(0x0000_000d_0004_7d06, 0x000e_a200_0810_1000).unwrap();
+        let mut lane = Lane::default();
+        lane.uniform[13] = 0xabcd_8000;
+        lane.execute_for_test(&convert, memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[4], 32768.0f32.to_bits());
     });
 }
 

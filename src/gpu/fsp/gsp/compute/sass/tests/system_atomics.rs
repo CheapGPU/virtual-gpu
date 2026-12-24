@@ -30,6 +30,28 @@ fn cccl_pstl_shared_min_uses_uniform_address_and_guard() {
 }
 
 #[test]
+fn cccl_block_reduce_shared_add_uses_uniform_address_and_guard() {
+    // @P0 ATOMS.ADD RZ, [UR5+0x10], R0 from the released SM120 CTest.
+    let code = [
+        (0x0000_1000_ffff_098c, 0x0003_e400_0800_0005),
+        control_flow::EXIT,
+    ];
+    for (guard, expected) in [(true, 13u32), (false, 10)] {
+        let grid = control_flow::execute(&code, 1, |grid| {
+            grid.ctas[0].shared[16..20].copy_from_slice(&10u32.to_le_bytes());
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[5] = 0;
+            lane.registers[0] = 3;
+            lane.predicates[0] = guard;
+        });
+        assert_eq!(
+            u32::from_le_bytes(grid.ctas[0].shared[16..20].try_into().unwrap()),
+            expected
+        );
+    }
+}
+
+#[test]
 fn cccl_pstl_shared_cas_reports_whether_the_lane_won() {
     // Released replace_copy_if: ATOMS.CAST.SPIN.64 P0, [R3+0x8], R20, R22.
     let code = [
@@ -53,12 +75,60 @@ fn cccl_pstl_shared_cas_reports_whether_the_lane_won() {
 }
 
 #[test]
-fn cccl_pstl_global_min_reduces_without_return_value() {
+fn cccl_block_reduce_shared_cas32_reports_whether_the_lane_won() {
+    // ATOMS.CAST.SPIN P0, [R0+0x10], R2, R3 from the released SM120 CTest.
+    let code = [
+        (0x0000_1002_0000_758d, 0x000e_2400_0180_0003),
+        control_flow::EXIT,
+    ];
+    for (compare, expected, won) in [(5u32, 9u32, true), (6, 5, false)] {
+        let grid = control_flow::execute(&code, 1, |grid| {
+            grid.ctas[0].shared[16..20].copy_from_slice(&5u32.to_le_bytes());
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.registers[0] = 0;
+            lane.registers[2] = compare;
+            lane.registers[3] = 9;
+        });
+        assert_eq!(
+            u32::from_le_bytes(grid.ctas[0].shared[16..20].try_into().unwrap()),
+            expected
+        );
+        assert_eq!(grid.ctas[0].lanes[0].predicates[0], won);
+    }
+}
+
+#[test]
+fn cccl_block_reduce_shared_cas_returns_the_previous_value() {
+    // ATOMS.CAS R5, [R2], R4, R5 from the released SM120 CTest.
+    let code = [
+        (0x0000_0004_0205_738d, 0x000e_6400_0000_0005),
+        control_flow::EXIT,
+    ];
+    for (compare, expected) in [(5u32, 9u32), (6, 5)] {
+        let grid = control_flow::execute(&code, 1, |grid| {
+            grid.ctas[0].shared[16..20].copy_from_slice(&5u32.to_le_bytes());
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.registers[2] = 16;
+            lane.registers[4] = compare;
+            lane.registers[5] = 9;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].registers[5], 5);
+        assert_eq!(
+            u32::from_le_bytes(grid.ctas[0].shared[16..20].try_into().unwrap()),
+            expected
+        );
+    }
+}
+
+#[test]
+fn cccl_global_extrema_reduce_without_return_value() {
     // Released replace_copy_if: REDG.E.MIN.64.STRONG.GPU
     // desc[UR10][R4.64], R2.
     let instruction = Instruction::decode(0x0000_0002_0400_798e, 0x000f_e200_0c92_e50a).unwrap();
     // Released none_of: @P0 REDG.E.MIN.STRONG.GPU desc[UR12][R2.64], R7.
     let min32 = Instruction::decode(0x0000_0007_0200_098e, 0x001f_e200_0c92_e10c).unwrap();
+    // Released device copy: @P0 REDG.E.MAX.STRONG.GPU desc[UR36][R2.64], R5.
+    let max32 = Instruction::decode(0x0000_0005_0200_098e, 0x0085_e200_0d12_e124).unwrap();
     let model = Model::RTX_5090;
     let framebuffer = File::from(
         memfd_create(
@@ -105,6 +175,16 @@ fn cccl_pstl_global_min_reduces_without_return_value() {
         memory.read(address32, &mut bytes).unwrap();
         assert_eq!(u32::from_le_bytes(bytes), expected);
         assert_eq!(lane.registers[usize::from(ZERO_REGISTER)], 0);
+    }
+    let max_address = address + 32;
+    memory.write(max_address, &5u32.to_le_bytes()).unwrap();
+    set_pair(&mut lane.registers, 2, max_address).unwrap();
+    for (candidate, expected) in [(7, 7u32), (3, 7), (u32::MAX, u32::MAX)] {
+        lane.registers[5] = candidate;
+        lane.execute_for_test(&max32, &memory, &mut writes).unwrap();
+        let mut bytes = [0; 4];
+        memory.read(max_address, &mut bytes).unwrap();
+        assert_eq!(u32::from_le_bytes(bytes), expected);
     }
 }
 

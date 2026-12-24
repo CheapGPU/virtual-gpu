@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, io};
 
-use super::{invalid, Decoded, Instruction, Lane};
+use super::{invalid, Decoded, Instruction, Lane, UNIFORM_ZERO_REGISTER};
 
 pub(super) const WARP_THREADS: usize = 32;
 const BARRIERS: usize = 16;
@@ -21,6 +21,7 @@ struct Reconvergence {
     target: usize,
     participating: u32,
     arrived: u32,
+    reconvergent: bool,
 }
 
 struct SavedReconvergence {
@@ -41,6 +42,9 @@ struct Warp {
     ready: u32,
     live: u32,
     next_lane: u32,
+    uniform_hold_remaining: u8,
+    uniform_hold_lane: u32,
+    uniform_hold_cooldown: bool,
     shared_pc: bool,
     active_reconvergence: u32,
     reconvergence: [Vec<Reconvergence>; BARRIERS],
@@ -184,11 +188,25 @@ impl Cta {
             if warp.ready == 0 {
                 continue;
             }
-            // Rotate between divergent paths so one polling path cannot prevent
-            // another path in the same warp from reaching its synchronization.
+            // Rotate divergent paths unless one is finishing a short sequence
+            // that writes and then consumes warp-wide uniform registers.
             let first = (warp.ready.rotate_right(warp.next_lane).trailing_zeros() + warp.next_lane)
                 % WARP_THREADS as u32;
-            warp.next_lane = (first + 1) % WARP_THREADS as u32;
+            if warp.uniform_hold_remaining != 0 && first == warp.uniform_hold_lane {
+                warp.uniform_hold_remaining -= 1;
+                if warp.uniform_hold_remaining == 0 {
+                    warp.uniform_hold_cooldown = true;
+                    warp.next_lane = (first + 1) % WARP_THREADS as u32;
+                } else {
+                    warp.next_lane = first;
+                }
+            } else {
+                warp.uniform_hold_remaining = 0;
+                if first != warp.uniform_hold_lane {
+                    warp.uniform_hold_cooldown = false;
+                }
+                warp.next_lane = (first + 1) % WARP_THREADS as u32;
+            }
             let lanes = &self.lanes[self.next_warp * WARP_THREADS..];
             let pc = lanes[first as usize].pc;
             let mut selected = warp.ready;
@@ -218,6 +236,20 @@ impl Cta {
     // Invalidate it when control flow changes or when parked lanes resume.
     pub fn invalidate_shared_pc(&mut self, warp: usize) {
         self.warps[warp].shared_pc = false;
+    }
+
+    pub fn keep_uniform_path(&mut self, dispatch: Dispatch) {
+        let warp = &mut self.warps[dispatch.warp];
+        if dispatch.lanes != warp.ready
+            && warp.uniform_hold_remaining == 0
+            && !warp.uniform_hold_cooldown
+        {
+            // Short bounded hold avoids another divergent path overwriting the
+            // warp's uniform operand before the current path consumes it.
+            warp.uniform_hold_lane = dispatch.first_lane;
+            warp.uniform_hold_remaining = 8;
+            warp.next_lane = dispatch.first_lane;
+        }
     }
 
     pub fn exited_lanes(&self, warp: usize) -> u32 {
@@ -338,8 +370,34 @@ impl Cta {
         enabled
     }
 
+    pub fn broadcast_uniform(&mut self, warp: usize, dst: u8, value: u32) {
+        let start = warp * WARP_THREADS;
+        let end = (start + WARP_THREADS).min(self.lanes.len());
+        let value = if usize::from(dst) == UNIFORM_ZERO_REGISTER {
+            0
+        } else {
+            value
+        };
+        for lane in &mut self.lanes[start..end] {
+            lane.uniform[usize::from(dst)] = value;
+        }
+    }
+
+    pub fn broadcast_uniform_predicate(&mut self, warp: usize, dst: usize, value: bool) {
+        let start = warp * WARP_THREADS;
+        let end = (start + WARP_THREADS).min(self.lanes.len());
+        for lane in &mut self.lanes[start..end] {
+            lane.uniform_predicates[dst] = if dst == 7 { true } else { value };
+        }
+    }
+
     pub fn open_reconvergence(&mut self, dispatch: Dispatch, decoded: Decoded) -> io::Result<()> {
-        let Instruction::BeginReconvergence { id, offset } = decoded.instruction else {
+        let Instruction::BeginReconvergence {
+            id,
+            offset,
+            reconvergent,
+        } = decoded.instruction
+        else {
             return Ok(());
         };
         let participating = self.predicated_lanes(
@@ -355,6 +413,18 @@ impl Cta {
             .checked_add_signed(offset)
             .ok_or_else(|| invalid("warp reconvergence target underflows"))?;
         let warp = &mut self.warps[dispatch.warp];
+        // RECONVERGENT scopes may be left by a branch that skips their BSYNC.
+        // Once every participant reaches a later BSSY, the old scope no longer
+        // owns the convergence register. A partial group cannot retire it.
+        warp.reconvergence[id].retain(|point| {
+            !(point.reconvergent
+                && point.target <= dispatch.pc
+                && point.arrived == 0
+                && point.participating & participating == point.participating)
+        });
+        if warp.reconvergence[id].is_empty() {
+            warp.active_reconvergence &= !(1 << id);
+        }
         if warp.reconvergence[id]
             .iter()
             .any(|point| point.participating & participating != 0)
@@ -380,6 +450,7 @@ impl Cta {
             target,
             participating,
             arrived: 0,
+            reconvergent,
         });
         Ok(())
     }
@@ -420,6 +491,7 @@ impl Cta {
                 target: pc,
                 participating,
                 arrived: lane,
+                reconvergent: false,
             });
             warp.ready &= !lane;
         }
@@ -699,6 +771,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn divergent_polling_path_does_not_starve_another_ready_path() {
+        let mut block = Cta::new(2, 0, 0);
+        block.lanes[1].pc = 1;
+        let mut other_path_ran = false;
+        for _ in 0..300 {
+            let dispatch = block.dispatch().unwrap();
+            if dispatch.lanes == 0b10 {
+                other_path_ran = true;
+                break;
+            }
+            // A polling path can write a uniform register on every turn.
+            block.keep_uniform_path(dispatch);
+        }
+        assert!(other_path_ran);
+    }
+
+    #[test]
+    fn reconvergent_scope_skipped_by_every_lane_releases_its_register() {
+        let mut block = Cta::new(2, 0, 0);
+        let first = block.dispatch().unwrap();
+        let begin = Decoded {
+            instruction: Instruction::BeginReconvergence {
+                id: 0,
+                offset: 1,
+                reconvergent: true,
+            },
+            predicate: super::super::TRUE_PREDICATE,
+            inverted: false,
+            uniform_predicate: false,
+        };
+        block.open_reconvergence(first, begin).unwrap();
+        for lane in &mut block.lanes {
+            lane.pc = 4;
+        }
+        let next = block.dispatch().unwrap();
+        block.open_reconvergence(next, begin).unwrap();
+        assert_eq!(block.warps[0].reconvergence[0].len(), 1);
+        assert_eq!(block.warps[0].reconvergence[0][0].source, 4);
+    }
+
+    #[test]
+    fn reconvergent_scope_waits_for_every_lane_before_reuse() {
+        let mut block = Cta::new(2, 0, 0);
+        let begin = Decoded {
+            instruction: Instruction::BeginReconvergence {
+                id: 0,
+                offset: 1,
+                reconvergent: true,
+            },
+            predicate: super::super::TRUE_PREDICATE,
+            inverted: false,
+            uniform_predicate: false,
+        };
+        let first = block.dispatch().unwrap();
+        block.open_reconvergence(first, begin).unwrap();
+        block.lanes[1].pc = 4;
+        block.invalidate_shared_pc(0);
+        let next = block.dispatch().unwrap();
+        assert_eq!(next.lanes, 2);
+        assert!(block.open_reconvergence(next, begin).is_err());
+    }
+
+    #[test]
     fn block_barrier_holds_lanes_until_the_other_warp_arrives() {
         let mut block = Cta::new(33, 16, 0);
         for index in 0..32 {
@@ -741,7 +876,11 @@ mod tests {
         let mut block = Cta::new(3, 0, 0);
         let dispatch = block.dispatch().unwrap();
         let begin = Decoded {
-            instruction: Instruction::BeginReconvergence { id: 0, offset: 3 },
+            instruction: Instruction::BeginReconvergence {
+                id: 0,
+                offset: 3,
+                reconvergent: false,
+            },
             predicate: super::super::TRUE_PREDICATE,
             inverted: false,
             uniform_predicate: false,
@@ -757,7 +896,11 @@ mod tests {
             .save_reconvergence(0, 0, inner_dispatch.lanes)
             .unwrap();
         let inner = Decoded {
-            instruction: Instruction::BeginReconvergence { id: 0, offset: 0 },
+            instruction: Instruction::BeginReconvergence {
+                id: 0,
+                offset: 0,
+                reconvergent: false,
+            },
             ..begin
         };
         let lane = inner_dispatch.lanes.trailing_zeros() as usize;
@@ -837,7 +980,11 @@ mod tests {
             ..first
         };
         let begin = Decoded {
-            instruction: Instruction::BeginReconvergence { id: 0, offset: 3 },
+            instruction: Instruction::BeginReconvergence {
+                id: 0,
+                offset: 3,
+                reconvergent: false,
+            },
             predicate: super::super::TRUE_PREDICATE,
             inverted: false,
             uniform_predicate: false,
