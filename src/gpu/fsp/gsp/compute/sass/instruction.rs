@@ -298,6 +298,7 @@ pub(super) enum Instruction {
         src: u8,
         operand: u32,
         or: bool,
+        or_reg: Option<u8>,
         predicate: Option<(usize, u8)>,
     },
     UniformXor(u8, u8, u8),
@@ -2059,9 +2060,11 @@ impl Instruction {
                     && (matches!(opcode, 0x72a4 | 0x78a4)
                         && (mode & !0x3f == 0x0f8e_0200 || mode == 0x0f8e_02ff)
                         || matches!(opcode, 0x72a5 | 0x78a5)
-                            && (mode & !0x000e_003f == 0x0f80_0000
+                            && (matches!(mode & !0x000e_003f, 0x0f80_0000 | 0x0f80_0200)
                                 || mode & !0x0380_003f == 0x080e_0400
-                                || mode == 0x0f8e_00ff)) =>
+                                // The released sm_120 DeviceScan also uses the
+                                // 0x200 form with URZ encoded as 0xff.
+                                || matches!(mode, 0x0f8e_00ff | 0x0f8e_02ff))) =>
             {
                 // The wide forms can encode URZ as 0x3f or 0xff.
                 // Both encodings use uniform register slot 63.
@@ -2223,6 +2226,19 @@ impl Instruction {
                     src,
                     operand,
                     or: mode == 0x0f8e_fcff,
+                    or_reg: None,
+                    predicate: None,
+                }
+            }
+            // LUT 0xf8 is (A & B) | C. DeviceScan masks a tile index before
+            // combining it with a third uniform register.
+            0x7892 if dst < 64 && src < 64 && mode & !0x3f == 0x0f8e_f800 => {
+                Self::UniformBitwiseImmediate {
+                    dst,
+                    src,
+                    operand,
+                    or: false,
+                    or_reg: Some((mode & 0x3f) as u8),
                     predicate: None,
                 }
             }
@@ -2234,6 +2250,7 @@ impl Instruction {
                     src,
                     operand,
                     or: false,
+                    or_reg: None,
                     predicate: Some((((mode >> 17) & 7) as usize, ((mode >> 23) & 15) as u8)),
                 }
             }
@@ -2268,19 +2285,21 @@ impl Instruction {
                 shift: (mode >> 11) & 31,
                 carry: ((mode >> 23) & 7) as usize,
             },
-            0x7c11 if operand < 64 && mode & !0xf800 == 0x0f8f_00ff => Self::AddressInteger {
-                dst,
-                low: src,
-                high: ZERO_REGISTER,
-                base: ScalarOperand::Register(operand as u8),
-                negate_base: false,
-                uniform_base: true,
-                shift: (mode >> 11) & 31,
-                output_high: true,
-                signed: false,
-                carry_in: 15,
-                carry_out: TRUE_PREDICATE,
-            },
+            0x7c11 if operand & !0x8000_003f == 0 && mode & !0xf800 == 0x0f8f_00ff => {
+                Self::AddressInteger {
+                    dst,
+                    low: src,
+                    high: ZERO_REGISTER,
+                    base: ScalarOperand::Register(operand as u8),
+                    negate_base: operand & 0x8000_0000 != 0,
+                    uniform_base: true,
+                    shift: (mode >> 11) & 31,
+                    output_high: true,
+                    signed: false,
+                    carry_in: 15,
+                    carry_out: TRUE_PREDICATE,
+                }
+            }
             0x7c36 if operand & !0x8000_003f == 0 && mode == 0x0800_0000 => Self::AddUniform {
                 dst,
                 left: src,
@@ -3043,7 +3062,6 @@ impl Instruction {
                 offset: (operand as i32) >> 8,
                 bytes: Some(operand as u8),
                 uniform_address: false,
-                completed_bulk: false,
             }),
             0x79a7
                 if mode == 0x0810_00ff && dst == ZERO_REGISTER && src < 64 && operand == 0xff =>
@@ -3054,7 +3072,6 @@ impl Instruction {
                     offset: 0,
                     bytes: None,
                     uniform_address: false,
-                    completed_bulk: false,
                 })
             }
             0x79a7
@@ -3069,7 +3086,6 @@ impl Instruction {
                     offset: 0,
                     bytes: Some(operand as u8),
                     uniform_address: true,
-                    completed_bulk: true,
                 })
             }
             0x79a7 if mode & !0x3f == 0x0810_0000 && src == ZERO_REGISTER && operand == 0xff => {
@@ -3079,7 +3095,6 @@ impl Instruction {
                     offset: 0,
                     bytes: None,
                     uniform_address: true,
-                    completed_bulk: false,
                 })
             }
             0x75a7 if mode & !0x000e_0000 == 0x0800_11ff && ((mode >> 17) & 7) < 7 && dst < 7 => {
@@ -4397,7 +4412,6 @@ mod tests {
                 offset: 0,
                 bytes: None,
                 uniform_address: false,
-                completed_bulk: false,
             })
         ));
         assert!(matches!(

@@ -2451,10 +2451,14 @@ impl Lane {
                 src,
                 operand,
                 or,
+                or_reg,
                 predicate,
             } => {
                 let value = uniform[usize::from(src)];
-                let result = if or { value | operand } else { value & operand };
+                let mut result = if or { value | operand } else { value & operand };
+                if let Some(register) = or_reg {
+                    result |= uniform[usize::from(register)];
+                }
                 if usize::from(dst) != UNIFORM_ZERO_REGISTER {
                     uniform[usize::from(dst)] = result;
                 }
@@ -5911,6 +5915,35 @@ mod tests {
 
             assert_eq!(&lane.uniform[4..6], &[0x200, 1]);
         }
+
+        // The released sm_120 DeviceScan uses this URZ encoding and a larger
+        // immediate for the same UIMAD.WIDE operation.
+        let instruction =
+            Instruction::decode(0x0000_1f80_0910_78a5, 0x000f_e200_0f8e_02ff).unwrap();
+        let mut lane = Lane::default();
+        lane.uniform[9] = 0x0080_0001;
+        lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+            .unwrap();
+        let expected = 0x0080_0001_u64 * 0x1f80;
+        assert_eq!(
+            &lane.uniform[16..18],
+            &[expected as u32, (expected >> 32) as u32]
+        );
+
+        // The same scan also uses a uniform register pair as its addend.
+        let instruction =
+            Instruction::decode(0x0000_7e00_0912_78a5, 0x004f_e200_0f8e_0216).unwrap();
+        let mut lane = Lane::default();
+        lane.uniform[9] = 0x0080_0001;
+        lane.uniform[22] = 5;
+        lane.uniform[23] = 1;
+        lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+            .unwrap();
+        let expected = 0x0080_0001_u64 * 0x7e00 + 0x1_0000_0005;
+        assert_eq!(
+            &lane.uniform[18..20],
+            &[expected as u32, (expected >> 32) as u32]
+        );
     }
 
     #[test]

@@ -98,7 +98,6 @@ pub(super) enum TensorInstruction {
         offset: i32,
         bytes: Option<u8>,
         uniform_address: bool,
-        completed_bulk: bool,
     },
     TryWait {
         dst: usize,
@@ -242,7 +241,6 @@ impl Cta {
                 offset,
                 bytes,
                 uniform_address,
-                completed_bulk,
             } => {
                 let address = if uniform_address {
                     lane.uniform[usize::from(address)]
@@ -257,17 +255,11 @@ impl Cta {
                     .get_mut(&offset)
                     .ok_or_else(|| invalid("Blackwell tensor barrier was not initialized"))?;
                 let token = u64::from(barrier.arrive(bytes)?) << 32;
-                if !completed_bulk && bytes != 0 && lane.completed_bulk_copy_bytes == bytes as usize
-                {
+                if bytes != 0 && lane.completed_bulk_copy_bytes == bytes as usize {
                     // The SASS bulk copy is synchronous in this interpreter.
                     // Retire its expected transaction bytes at this arrival.
                     barrier.update_transactions(-i64::from(bytes))?;
                     lane.completed_bulk_copy_bytes = 0;
-                }
-                if completed_bulk {
-                    // The bulk copy executes synchronously in the interpreter,
-                    // so its transaction bytes have retired before this arrival.
-                    barrier.update_transactions(-i64::from(bytes))?;
                 }
                 if dst != ZERO_REGISTER {
                     set_pair(&mut lane.registers, dst, token)?;
@@ -418,6 +410,37 @@ mod tests {
     }
 
     #[test]
+    fn cluster_response_and_uniform_arrival_complete_one_transaction() {
+        // UGETNEXTWORKID writes 16 bytes before the elected lane announces
+        // that transaction with SYNCS.ARRIVE.TRANS64 [UR4], R0.
+        let model = Model::RTX_5090;
+        let framebuffer =
+            File::from(memfd_create("gpu-cluster-arrival", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let mut cta = Cta::new(1, 64, 0);
+        let initial = (1u64 << 20) - 1;
+        let state = (initial << 43) | (initial << 1);
+        cta.shared[0x10..0x18].copy_from_slice(&state.to_le_bytes());
+        cta.complete_cluster_launch_control(0x20, 0x10, [1, 0, 1, 0], 0)
+            .unwrap();
+        assert_eq!(cta.tensor_barriers[&0x10].pending_bytes, -16);
+
+        let decoded = Instruction::decode(0x0000_0000_ffff_79a7, 0x0005_e200_0800_0004).unwrap();
+        let Instruction::Tensor(arrive) = decoded.instruction else {
+            panic!("uniform transaction arrival did not decode");
+        };
+        cta.lanes[0].uniform[4] = 0x10;
+        cta.lanes[0].registers[0] = 16;
+        cta.execute_tensor(arrive, 0, true, 0, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(cta.tensor_barriers[&0x10].phase, 1);
+        assert_eq!(cta.tensor_barriers[&0x10].pending_bytes, 0);
+    }
+
+    #[test]
     fn released_merge_by_key_initializes_the_offset_uniform_barrier() {
         // @UP0 SYNCS.EXCH.64 URZ, [UR6+0x1e40], UR4.
         let decoded = Instruction::decode(0x001e_4004_06ff_05b2, 0x0022_a400_0800_0100).unwrap();
@@ -550,7 +573,6 @@ mod tests {
                 offset: 0,
                 bytes: Some(2),
                 uniform_address: false,
-                completed_bulk: false,
             },
             0,
             true,
@@ -684,7 +706,6 @@ mod tests {
                 offset: 0,
                 bytes: Some(2),
                 uniform_address: false,
-                completed_bulk: false,
             };
             let wait = TensorInstruction::TryWait {
                 dst: 0,

@@ -403,6 +403,26 @@ fn tensor_address_instructions_use_uniform_inputs_and_word_arithmetic() {
     assert_eq!(grid.ctas[0].lanes[0].registers[5], 90);
     assert_eq!(grid.ctas[0].lanes[0].uniform[4], 6);
 
+    // DeviceScan subtracts a uniform tile bound from the shifted index.
+    let subtract = [(0x8000_0016_0247_7c11, 0x000f_c600_0f8f_60ff), EXIT];
+    for (index, bound, expected) in [(0x8000_0000, 0x20, 0x7e0), (0, 0x20, 0xffff_ffe0)] {
+        let grid = execute(&subtract, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.registers[2] = index;
+            lane.uniform[22] = bound;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].registers[71], expected);
+    }
+
+    // DeviceScan combines masked tile bits with a uniform address component.
+    let masked_or = [(0x0000_000f_0e09_7892, 0x000f_c600_0f8e_f809), EXIT];
+    let grid = execute(&masked_or, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.uniform[14] = 0x1234;
+        lane.uniform[9] = 0x10000;
+    });
+    assert_eq!(grid.ctas[0].lanes[0].uniform[9], 0x10004);
+
     // Released exclusive_scan: LEA.HI.SX32 R7, R7, 0x2a, 0x1f.
     let signed = [(0x0000_002a_0707_7811, 0x000f_ca00_078f_faff), EXIT];
     for (input, expected) in [(1u32, 42u32), (u32::MAX, 41u32)] {
