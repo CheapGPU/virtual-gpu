@@ -950,6 +950,28 @@ fn cccl_reference_uniform_high_shift_and_barrier_signed_wide_compare() {
 }
 
 #[test]
+fn released_cub_load_to_shared_compares_both_uniform_words_with_urz() {
+    // UISETP.NE.U64.AND UP0, UPT, UR4, URZ, UP0.
+    let code = [(0x0000_00ff_0400_728c, 0x000f_c800_0871_5070), EXIT];
+    for (value, expected) in [(0u64, false), (1u64 << 32, true)] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            set_pair(&mut lane.uniform, 4, value).unwrap();
+            lane.uniform_predicates[0] = true;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].uniform_predicates[0], expected);
+    }
+    // UISETP.EQ.U32.OR UP0, UPT, UR7, URZ, UP0.
+    let equal = [(0x0000_00ff_0700_728c, 0x004f_d200_0870_2470), EXIT];
+    for (value, expected) in [(0u32, true), (5, false)] {
+        let grid = execute(&equal, 1, |grid| {
+            grid.ctas[0].lanes[0].uniform[7] = value;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].uniform_predicates[0], expected);
+    }
+}
+
+#[test]
 fn tensor_copy_subtracts_a_uniform_register_from_an_immediate() {
     // UIADD3 UR4, UPT, UPT, -UR4, 0x100000, URZ.
     let code = [(0x0010_0000_0404_7890, 0x000f_c800_0fff_e1ff), EXIT];

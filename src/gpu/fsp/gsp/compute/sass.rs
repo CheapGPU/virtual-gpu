@@ -3089,6 +3089,11 @@ impl Lane {
                     + f32::from_bits(uniform[usize::from(right)]);
                 registers[usize::from(dst)] = sum.to_bits();
             }
+            Instruction::UniformFloatSubtract(dst, left, right) => {
+                let difference = f32::from_bits(uniform[usize::from(left)])
+                    - f32::from_bits(uniform[usize::from(right)]);
+                uniform[usize::from(dst)] = difference.to_bits();
+            }
             Instruction::FloatMultiply {
                 dst,
                 left,
@@ -3124,6 +3129,15 @@ impl Lane {
                 let addend = Single::from_bits(u128::from(addend.value(registers)));
                 registers[usize::from(dst)] =
                     left.mul_add_r(right, addend, rounding).value.to_bits() as u32;
+            }
+            Instruction::FloatMultiplyAddUniformAddend(dst, left, right, addend) => {
+                let left = Single::from_bits(u128::from(registers[usize::from(left)]));
+                let right = Single::from_bits(u128::from(registers[usize::from(right)]));
+                let addend = Single::from_bits(u128::from(uniform[usize::from(addend)]));
+                registers[usize::from(dst)] = left
+                    .mul_add_r(right, addend, Round::NearestTiesToEven)
+                    .value
+                    .to_bits() as u32;
             }
             Instruction::DoubleMultiplyAdd {
                 dst,
@@ -3332,6 +3346,12 @@ impl Lane {
                 let result = left.mul_r(right, rounding).value;
                 set_pair(registers, dst, result.to_bits() as u64)?;
             }
+            Instruction::DoubleMultiplyUniform(dst, left, right) => {
+                let left = Double::from_bits(u128::from(pair(registers, left)?));
+                let right = Double::from_bits(u128::from(pair(uniform, right)?));
+                let result = left.mul_r(right, Round::NearestTiesToEven).value;
+                set_pair(registers, dst, result.to_bits() as u64)?;
+            }
             Instruction::DoubleRoundTruncate(dst, src) => {
                 let value = f64::from_bits(pair(registers, src)?).trunc();
                 set_pair(registers, dst, value.to_bits())?;
@@ -3533,6 +3553,9 @@ impl Lane {
                     IntToFloatFormat::U32 => Single::from_u128_r(u128::from(word), rounding),
                     IntToFloatFormat::U64 => {
                         Single::from_u128_r(u128::from(pair(source, src)?), rounding)
+                    }
+                    IntToFloatFormat::S64 => {
+                        Single::from_i128_r(i128::from(pair(source, src)? as i64), rounding)
                     }
                     IntToFloatFormat::S16 => Single::from_i128_r(i128::from(word as i16), rounding),
                     IntToFloatFormat::S32 => Single::from_i128_r(i128::from(word as i32), rounding),

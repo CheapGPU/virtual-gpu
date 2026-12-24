@@ -48,6 +48,7 @@ pub(super) enum IntToFloatFormat {
     U16,
     U32,
     U64,
+    S64,
     S16,
     S32,
 }
@@ -607,6 +608,7 @@ pub(super) enum Instruction {
         flush_subnormal: bool,
     },
     FloatAddUniform(u8, u8, u8),
+    UniformFloatSubtract(u8, u8, u8),
     FloatMultiply {
         dst: u8,
         left: u8,
@@ -621,6 +623,7 @@ pub(super) enum Instruction {
         negate_left: bool,
         rounding: Round,
     },
+    FloatMultiplyAddUniformAddend(u8, u8, u8, u8),
     DoubleMultiplyAdd {
         dst: u8,
         left: u8,
@@ -690,6 +693,7 @@ pub(super) enum Instruction {
     },
     DoubleMultiplyImmediate(u8, u8, u64),
     DoubleMultiplyRegister(u8, u8, u8, Round),
+    DoubleMultiplyUniform(u8, u8, u8),
     DoubleRoundTruncate(u8, u8),
     FloatExtremumImmediate {
         dst: u8,
@@ -879,6 +883,8 @@ impl Instruction {
                 | 0x7297 | 0x7897     // UIADD3.64
                 | 0x7291              // ULEA
                 | 0x73ba              // UBLKCP uses a uniform guard
+                | 0x73bc              // UBLKPF uses a uniform guard
+                | 0x7254              // UFADD uses a uniform guard
                 | 0x75b2              // SYNCS.EXCH.64
                 | 0x728c | 0x788c     // UISETP
                 | 0x7285              // UIMNMX
@@ -1593,7 +1599,10 @@ impl Instruction {
                     (0x7980, 0x0c10_1500) => 2,
                     (0x7981, 0x0c1e_1500 | 0x0c1e_9500 | 0x0c1f_5500) => 2,
                     (0x7981, 0x0c1e_1900 | 0x0c1e_9900 | 0x0c1e_f900 | 0x0c1f_5900)
-                    | (0x7980, 0x0c10_1900 | 0x0c10_b900 | 0x0c10_f900 | 0x0c11_5900) => 4,
+                    | (
+                        0x7980,
+                        0x0c00_1900 | 0x0c10_1900 | 0x0c10_b900 | 0x0c10_f900 | 0x0c11_5900,
+                    ) => 4,
                     (
                         0x7981,
                         0x0c1e_1b00 | 0x0c1e_9b00 | 0x0c1e_fb00 | 0x0c1f_5100 | 0x0c1f_5b00,
@@ -1654,6 +1663,15 @@ impl Instruction {
                     offset: (operand as i32) >> 8,
                 }
             }
+            0x798e if dst == 0 && operand < 256 && mode & !0x3f == 0x0c12_e100 => Self::Atomic {
+                system: false,
+                dst: ZERO_REGISTER,
+                predicate: TRUE_PREDICATE,
+                address: src,
+                descriptor: (mode & 0x3f) as u8,
+                offset: 0,
+                operands: AtomicOperands::Add32(operand as u8),
+            },
             0x798e
                 if dst == 0
                     && matches!(mode & !0x3f, 0x0c92_e100 | 0x0c92_e500)
@@ -2271,6 +2289,20 @@ impl Instruction {
             // PREEXIT is a dependent-task launch hint. Child launches are not
             // modeled by this interpreter, so it has no execution effect.
             0x782d if low >> 16 == 0 && mode == 0 => Self::Nop,
+            // UBLKPF.L2 is a cache hint; memory remains in program order here.
+            0x73bc if dst == 0 && src < 64 && operand == 0 && mode & !0x3f == 0x0800_0000 => {
+                Self::Nop
+            }
+            // SYNCS.CCTL.IV invalidates the hardware synchronization cache.
+            // Barrier state is read directly from shared memory here.
+            0x79b1
+                if dst == 0
+                    && operand == 0
+                    && ((src == ZERO_REGISTER && mode & !0x3f == 0x0800_0000)
+                        || mode == 0x0800_00ff) =>
+            {
+                Self::Nop
+            }
             0x7992 if low >> 16 == 0 && matches!(mode, 0x2000 | 0x3000 | 0xa000 | 0xb000) => {
                 Self::MemoryFence
             }
@@ -2317,9 +2349,11 @@ impl Instruction {
             // The interpreter completes memory operations in order and has no
             // per-SM caches or deferred hardware errors to drain.
             0x79ab | 0x75ab if mode == 0 && low >> 16 == 0 => Self::Nop,
+            // CCTL.E.PF1/PF2 only request cache prefetches.
+            0x798f if dst == 0 && operand == 0 && matches!(mode, 0x0000_0100 | 0x0080_0100) => {
+                Self::Nop
+            }
             0x798f if mode == 0x0200_0000 && low >> 16 == 0xff00 => Self::Nop,
-            // PF2 only requests an L2 prefetch; it does not change shader-visible state.
-            0x798f if dst == 0 && operand == 0 && mode == 0x0080_0100 => Self::Nop,
             0x7919 if mode == 0x2f00 && src == 0 && operand == 0 => Self::ReadSharedWindow(dst),
             0x79c3 if mode == 0x2f00 && src == 0 && operand == 0 && dst < 64 => {
                 Self::MoveUniformImmediate(dst, super::SHARED_WINDOW_HIGH)
@@ -2460,9 +2494,15 @@ impl Instruction {
             }
             0x728c | 0x788c
                 if (mode & !0x000e_0200 == 0x0bf0_5070
-                    || matches!(mode & !0x000e_0000, 0x0bf1_2070 | 0x0bf1_4070 | 0x0bf1_5070)
+                    || matches!(
+                        mode & !0x000e_0000,
+                        0x0bf0_4070 | 0x0bf1_2070 | 0x0bf1_4070 | 0x0bf1_5070
+                    )
                     || (opcode == 0x728c
-                        && matches!(mode & !0x078e_0000, 0x0871_2470 | 0x0871_3470))
+                        && matches!(
+                            mode & !0x078e_0000,
+                            0x0870_2470 | 0x0871_2470 | 0x0871_3470 | 0x0871_5070
+                        ))
                     || (opcode == 0x728c && mode & !0x000e_0000 == 0x0c71_5470)
                     || (opcode == 0x728c && mode & !0x000e_0000 == 0x0bf1_4270)
                     || (opcode == 0x728c
@@ -3015,6 +3055,9 @@ impl Instruction {
             0x7e21 if mode == 0x0800_0000 && operand < 64 => {
                 Self::FloatAddUniform(dst, src, operand as u8)
             }
+            0x7254 if dst < 64 && src < 64 && operand == 0 && mode & !0x3f == 0x0800_0800 => {
+                Self::UniformFloatSubtract(dst, src, (mode & 0x3f) as u8)
+            }
             0x7220 if operand < 256 && matches!(mode, 0x0040_0000 | 0x0040_c000) => {
                 Self::FloatMultiply {
                     dst,
@@ -3051,6 +3094,9 @@ impl Instruction {
                         _ => Round::TowardZero,
                     },
                 }
+            }
+            0x7e23 if mode & !0xff == 0x0800_0000 && operand < 64 => {
+                Self::FloatMultiplyAddUniformAddend(dst, src, mode as u8, operand as u8)
             }
             0x722b | 0x742b
                 if mode & !0x9ff == 0
@@ -3386,6 +3432,15 @@ impl Instruction {
                     },
                 )
             }
+            0x7c28
+                if mode == 0x0800_0000
+                    && dst.is_multiple_of(2)
+                    && src.is_multiple_of(2)
+                    && operand < 63
+                    && operand.is_multiple_of(2) =>
+            {
+                Self::DoubleMultiplyUniform(dst, src, operand as u8)
+            }
             0x7313
                 if src == 0
                     && mode == 0x0030_d800
@@ -3561,6 +3616,18 @@ impl Instruction {
                     dst,
                     src: operand as u8,
                     format: IntToFloatFormat::U64,
+                    uniform: true,
+                    destination_uniform: false,
+                    rounding: Round::NearestTiesToEven,
+                }
+            }
+            0x7d12
+                if mode == 0x0830_1400 && src == 0 && operand < 63 && operand.is_multiple_of(2) =>
+            {
+                Self::IntToFloat {
+                    dst,
+                    src: operand as u8,
+                    format: IntToFloatFormat::S64,
                     uniform: true,
                     destination_uniform: false,
                     rounding: Round::NearestTiesToEven,
