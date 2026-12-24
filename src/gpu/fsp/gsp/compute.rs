@@ -226,7 +226,7 @@ impl Qmd {
         ((u128::from_le_bytes(bytes) >> shift) & ((1u128 << width) - 1)) as u64
     }
 
-    fn releases(&self, memory: &Memory) -> io::Result<[Option<(u64, u64, usize)>; 3]> {
+    fn releases(&self, memory: &Memory) -> io::Result<[Option<Release>; 3]> {
         let mut releases = [None; 3];
         for (index, (slot, start)) in releases
             .iter_mut()
@@ -237,9 +237,10 @@ impl Qmd {
             if flags & 1 == 0 {
                 continue;
             }
-            // Support plain stores with an optional system memory barrier.
-            // The VFIO backing store is coherent with subsequent accesses.
-            if flags & !0x100f != 0 {
+            // The released CCCL device launch uses a one-word RED_ADD release.
+            // Previously supported forms remain plain stores with an optional system barrier.
+            let add32 = self.layout.version == QMD_5_0.version && flags == 0x0013;
+            if flags & !0x100f != 0 && !add32 {
                 return Err(invalid("Unsupported QMD semaphore flags"));
             }
             let size = match (flags >> 1) & 3 {
@@ -252,7 +253,11 @@ impl Qmd {
                 return Err(invalid("Unaligned QMD semaphore"));
             }
             memory.check_write(address, size)?;
-            *slot = Some((address, self.bits(start + 64, 64), size));
+            *slot = Some(if add32 {
+                Release::Add32(address, self.bits(start + 64, 32) as u32)
+            } else {
+                Release::Store(address, self.bits(start + 64, 64), size)
+            });
         }
         Ok(releases)
     }
@@ -384,10 +389,16 @@ enum Task {
 struct Completion {
     grid: Option<sass::Grid>,
     stores_validated: bool,
-    releases: [Option<(u64, u64, usize)>; 3],
+    releases: [Option<Release>; 3],
     dependents: [Option<(u64, u64)>; 2],
     self_copy: Option<(u64, WaitingGrid)>,
     arrive_latch: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Release {
+    Store(u64, u64, usize),
+    Add32(u64, u32),
 }
 
 pub(super) struct Execution {
@@ -642,8 +653,15 @@ impl Execution {
 
     fn complete(&mut self, memory: &Memory, shared: &mut SharedCompute) -> io::Result<()> {
         let active = self.active.take().unwrap();
-        for (address, value, width) in active.releases.into_iter().flatten() {
-            memory.write(address, &value.to_le_bytes()[..width])?;
+        for release in active.releases.into_iter().flatten() {
+            match release {
+                Release::Store(address, value, width) => {
+                    memory.write(address, &value.to_le_bytes()[..width])?;
+                }
+                Release::Add32(address, value) => {
+                    memory.system_atomic(address, AtomicOperation::Add32(value))?;
+                }
+            }
         }
         if let Some(latch) = active.arrive_latch {
             shared.arrive_latch(latch);
@@ -673,7 +691,7 @@ impl Execution {
 mod tests {
     use std::fs::File;
 
-    use rustix::fs::{memfd_create, MemfdFlags};
+    use rustix::fs::{fcntl_add_seals, memfd_create, MemfdFlags, SealFlags};
 
     use super::super::put_word;
     use super::*;
@@ -998,6 +1016,62 @@ mod tests {
             memory.read(0x7000, &mut released).unwrap();
             assert_eq!(u32::from_le_bytes(released), expected);
         }
+    }
+
+    #[test]
+    fn qmd5_release_reduction_adds_without_accepting_other_operations() {
+        let model = Model::RTX_5090;
+        let framebuffer = File::from(
+            memfd_create(
+                "gpu-qmd-release-add",
+                MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+            )
+            .unwrap(),
+        );
+        framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+        fcntl_add_seals(&framebuffer, SealFlags::SHRINK).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let directory = VirtualDirectory::new(0x1000, false, 21);
+        bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+            .unwrap();
+        let memory = Memory::new(&bar, directory, &dma, model).unwrap();
+        let mut qmd = [0; QMD_BYTES];
+        put_word(&mut qmd, 16, (GRID_NULL as u32) << 23);
+        qmd[58] = QMD_5_0.version;
+        put_word(&mut qmd, 36, 0x13); // One-word unsigned RED_ADD release.
+        put_word(&mut qmd, 60, 0x7000);
+        put_word(&mut qmd, 68, 7);
+        memory.write(0x3000, &qmd).unwrap();
+        memory.write(0x7000, &5u32.to_le_bytes()).unwrap();
+
+        let mut queue = ComputeQueue::default();
+        let mut shared = SharedCompute::default();
+        for expected in [12, 19] {
+            assert!(Execution::scheduled(0x3000)
+                .step(
+                    &bar,
+                    directory,
+                    &dma,
+                    model,
+                    (&mut queue, &mut shared),
+                    &mut 32,
+                )
+                .unwrap());
+            let mut value = [0; 4];
+            memory.read(0x7000, &mut value).unwrap();
+            assert_eq!(u32::from_le_bytes(value), expected);
+        }
+
+        put_word(&mut qmd, 36, 0x33); // A different reduction operation.
+        assert_eq!(
+            Qmd::decode(qmd, &QMD_5_0)
+                .unwrap()
+                .releases(&memory)
+                .unwrap_err()
+                .to_string(),
+            "Unsupported QMD semaphore flags"
+        );
     }
 
     #[test]
