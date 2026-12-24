@@ -5,6 +5,22 @@ use super::control_flow::{execute, EXIT};
 use super::*;
 
 #[test]
+fn released_block_radix_sort_shifts_two_words_by_uniform_count() {
+    // SHF.R.U64 R17, R40, UR42, R41 from the released mem_1 radix-sort CTest.
+    let code = [(0x0000_002a_2811_7c19, 0x020f_d000_0800_1229), EXIT];
+    for shift in [4, 36] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.registers[40] = 0x0123_4567;
+            lane.registers[41] = 0x89ab_cdef;
+            lane.uniform[42] = shift;
+        });
+        let expected = (0x89ab_cdef_0123_4567u64 >> shift) as u32;
+        assert_eq!(grid.ctas[0].lanes[0].registers[17], expected);
+    }
+}
+
+#[test]
 fn released_warp_load_cache_forms_keep_their_element_width() {
     // All of these LD.E encodings occur in the released warp-load CTest.
     for (mode, expected_width) in [

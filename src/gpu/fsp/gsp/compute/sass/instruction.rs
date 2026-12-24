@@ -545,6 +545,7 @@ pub(super) enum Instruction {
         low: u8,
         high: u8,
         shift: u8,
+        uniform_shift: bool,
         wrap: bool,
     },
     ShiftRightHighRegister(u8, u8, u8),
@@ -2788,12 +2789,21 @@ impl Instruction {
             0x7c19 if mode & !0xff == 0x0801_1600 && src == ZERO_REGISTER && operand < 64 => {
                 Self::ShiftRightHighUniform(dst, mode as u8, operand as u8)
             }
+            0x7c19 if mode & !0xff == 0x0800_1200 && operand < 64 => Self::ShiftRightLow {
+                dst,
+                low: src,
+                high: mode as u8,
+                shift: operand as u8,
+                uniform_shift: true,
+                wrap: false,
+            },
             0x7219 if matches!(mode & !0xff, 0x1200 | 0x1e00) && operand < 256 => {
                 Self::ShiftRightLow {
                     dst,
                     low: src,
                     high: mode as u8,
                     shift: operand as u8,
+                    uniform_shift: false,
                     wrap: mode & !0xff == 0x1e00,
                 }
             }

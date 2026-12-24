@@ -2912,11 +2912,16 @@ impl Lane {
                 low,
                 high,
                 shift,
+                uniform_shift,
                 wrap,
             } => {
                 let value = u64::from(registers[usize::from(low)])
                     | (u64::from(registers[usize::from(high)]) << 32);
-                let shift = registers[usize::from(shift)];
+                let shift = if uniform_shift {
+                    uniform[usize::from(shift)]
+                } else {
+                    registers[usize::from(shift)]
+                };
                 let shift = if wrap { shift & 31 } else { shift };
                 registers[usize::from(dst)] = value.checked_shr(shift).unwrap_or(0) as u32;
             }
