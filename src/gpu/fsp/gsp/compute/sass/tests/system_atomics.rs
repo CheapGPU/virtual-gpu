@@ -52,6 +52,84 @@ fn cccl_block_reduce_shared_add_uses_uniform_address_and_guard() {
 }
 
 #[test]
+fn cccl_shared_popcount_increment_counts_active_lanes() {
+    // Radix sort uses R17/R65+URZ; topk also uses R0+UR40+0x400.
+    for (instruction, address_register, base, uniform_register, uniform_value, location) in [
+        (
+            (0x0000_0000_11ff_7f8c, 0x0003_e200_0d80_00ff),
+            17,
+            24,
+            4,
+            0,
+            24,
+        ),
+        (
+            (0x0000_0000_41ff_7f8c, 0x0001_e200_0d80_00ff),
+            65,
+            24,
+            4,
+            0,
+            24,
+        ),
+        (
+            (0x0000_0000_00ff_7f8c, 0x0007_e800_0d80_0004),
+            0,
+            4,
+            4,
+            20,
+            24,
+        ),
+        (
+            (0x0004_0000_00ff_7f8c, 0x0003_e400_0d80_0028),
+            0,
+            4,
+            40,
+            20,
+            0x418,
+        ),
+    ] {
+        let code = [instruction, control_flow::EXIT];
+        let grid = control_flow::execute(&code, 2, |grid| {
+            grid.ctas[0].shared.resize(location + 4, 0);
+            grid.ctas[0].shared[location..location + 4].copy_from_slice(&3u32.to_le_bytes());
+            for lane in &mut grid.ctas[0].lanes {
+                lane.registers[address_register] = base;
+                lane.uniform[uniform_register] = uniform_value;
+            }
+        });
+        assert_eq!(
+            u32::from_le_bytes(
+                grid.ctas[0].shared[location..location + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            5
+        );
+    }
+}
+
+#[test]
+fn cccl_topk_shared_add_returns_previous_value_with_overlapping_address_register() {
+    // ATOMS.ADD R0, [R0+0x82c], R5 from the released SM120 batched topk.
+    let code = [
+        (0x0008_2c05_0000_738c, 0x000e_6400_0000_0000),
+        control_flow::EXIT,
+    ];
+    let grid = control_flow::execute(&code, 1, |grid| {
+        grid.ctas[0].shared.resize(0x830, 0);
+        grid.ctas[0].shared[0x82c..0x830].copy_from_slice(&10u32.to_le_bytes());
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.registers[0] = 0;
+        lane.registers[5] = 3;
+    });
+    assert_eq!(grid.ctas[0].lanes[0].registers[0], 10);
+    assert_eq!(
+        u32::from_le_bytes(grid.ctas[0].shared[0x82c..0x830].try_into().unwrap()),
+        13
+    );
+}
+
+#[test]
 fn cccl_pstl_shared_cas_reports_whether_the_lane_won() {
     // Released replace_copy_if: ATOMS.CAST.SPIN.64 P0, [R3+0x8], R20, R22.
     let code = [
@@ -121,7 +199,7 @@ fn cccl_block_reduce_shared_cas_returns_the_previous_value() {
 }
 
 #[test]
-fn cccl_global_extrema_reduce_without_return_value() {
+fn cccl_global_atomic_updates() {
     // Released replace_copy_if: REDG.E.MIN.64.STRONG.GPU
     // desc[UR10][R4.64], R2.
     let instruction = Instruction::decode(0x0000_0002_0400_798e, 0x000f_e200_0c92_e50a).unwrap();
@@ -186,6 +264,34 @@ fn cccl_global_extrema_reduce_without_return_value() {
         memory.read(max_address, &mut bytes).unwrap();
         assert_eq!(u32::from_le_bytes(bytes), expected);
     }
+
+    // Released for_each_in_extents: REDG.E.ADD.STRONG.GPU
+    // desc[UR36][R16.64+0x400], R3.
+    let add = Instruction::decode(0x0004_0003_1000_798e, 0x000f_e200_0c12_e124).unwrap();
+    let add_address = address + 0x400;
+    memory.write(add_address, &10u32.to_le_bytes()).unwrap();
+    set_pair(&mut lane.registers, 16, address).unwrap();
+    lane.registers[3] = 3;
+    lane.execute_for_test(&add, &memory, &mut writes).unwrap();
+    let mut bytes = [0; 4];
+    memory.read(add_address, &mut bytes).unwrap();
+    assert_eq!(u32::from_le_bytes(bytes), 13);
+
+    // Device radix-sort keys uses ATOMG.E.ADD.STRONG.GPU with the destination
+    // sharing the address pair's low register.
+    let fetch_add = Instruction::decode(0x8000_0007_0404_79a8, 0x002e_a400_081e_f108).unwrap();
+    let fetch_add_address = address + 0x500;
+    memory
+        .write(fetch_add_address, &10u32.to_le_bytes())
+        .unwrap();
+    set_pair(&mut lane.registers, 4, fetch_add_address).unwrap();
+    lane.registers[7] = 3;
+    lane.execute_for_test(&fetch_add, &memory, &mut writes)
+        .unwrap();
+    assert_eq!(lane.registers[4], 10);
+    let mut bytes = [0; 4];
+    memory.read(fetch_add_address, &mut bytes).unwrap();
+    assert_eq!(u32::from_le_bytes(bytes), 13);
 }
 
 #[test]

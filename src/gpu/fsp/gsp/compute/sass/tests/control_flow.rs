@@ -382,6 +382,24 @@ fn block_barriers_make_the_writer_warps_shared_store_visible() {
 }
 
 #[test]
+fn cccl_radix_sort_exclusive_warp_sync_releases_masked_lanes() {
+    // WARPSYNC.EXCLUSIVE R4 from the released SM120 radix sort.
+    let code = [
+        (0x0000_0000_0400_7348, 0x000f_ea00_03a0_0000),
+        (0x0000_002a_0005_7802, 0xf00), // MOV R5, 42.
+        EXIT,
+    ];
+    let grid = execute(&code, 2, |grid| {
+        for lane in &mut grid.ctas[0].lanes {
+            lane.registers[4] = 0b11;
+        }
+    });
+    for lane in &grid.ctas[0].lanes {
+        assert_eq!(lane.registers[5], 42);
+    }
+}
+
+#[test]
 fn global_async_proxy_fence_publishes_generic_stores() {
     let model = Model::RTX_5090;
     let framebuffer = File::from(memfd_create("gpu-proxy-fence", MemfdFlags::CLOEXEC).unwrap());

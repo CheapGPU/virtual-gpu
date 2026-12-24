@@ -879,6 +879,11 @@ impl Grid {
                             instruction::ShuffleMode::Down => lane_index
                                 .checked_add(selector)
                                 .filter(|&source| source <= bound),
+                            instruction::ShuffleMode::Butterfly => {
+                                let source = lane_index ^ selector;
+                                (source & segment_mask == segment_base && source <= bound)
+                                    .then_some(source)
+                            }
                             instruction::ShuffleMode::Index => {
                                 let source = segment_base | (selector & lane_bits);
                                 (source <= bound).then_some(source)
@@ -2054,6 +2059,10 @@ impl Lane {
             Instruction::ReadLowerLaneMask(dst) => {
                 registers[usize::from(dst)] = (1 << (thread % WARP_THREADS as u32)) - 1;
             }
+            Instruction::ReadLowerEqualLaneMask(dst) => {
+                let lane = thread % WARP_THREADS as u32;
+                registers[usize::from(dst)] = ((1u64 << (lane + 1)) - 1) as u32;
+            }
             Instruction::ReadGreaterEqualLaneMask(dst) => {
                 registers[usize::from(dst)] = u32::MAX << (thread % WARP_THREADS as u32);
             }
@@ -2080,6 +2089,14 @@ impl Lane {
             }
             Instruction::Move(dst, src) => {
                 registers[usize::from(dst)] = registers[usize::from(src)]
+            }
+            Instruction::RegisterToPredicates { src, mask } => {
+                let value = registers[usize::from(src)];
+                for (index, predicate) in predicates[..7].iter_mut().enumerate() {
+                    if mask & (1 << index) != 0 {
+                        *predicate = value & (1 << index) != 0;
+                    }
+                }
             }
             Instruction::MoveUniform(dst, src) => {
                 uniform[usize::from(dst)] = uniform[usize::from(src)];
@@ -2601,7 +2618,9 @@ impl Lane {
                     u64::from(uniform[usize::from(low)]) | (u64::from(high.value(uniform)) << 32);
                 uniform[usize::from(dst)] = (((value << shift) >> 32) as u32)
                     .wrapping_add(uniform[usize::from(base)])
-                    .wrapping_add(u32::from(uniform_predicates[carry]));
+                    .wrapping_add(u32::from(
+                        carry.is_some_and(|index| uniform_predicates[index]),
+                    ));
             }
             Instruction::BulkCopyGlobalToShared {
                 shared: destination,
@@ -2981,13 +3000,14 @@ impl Lane {
                 right,
                 condition,
                 uniform_right,
+                negate_right,
             } => {
                 registers[usize::from(dst)] = if predicate_value(predicates, condition) {
                     registers[usize::from(left)]
                 } else if uniform_right {
-                    right.value(uniform)
+                    right.value(uniform) ^ (u32::from(negate_right) << 31)
                 } else {
-                    right.value(registers)
+                    right.value(registers) ^ (u32::from(negate_right) << 31)
                 };
             }
             Instruction::SelectPair {
@@ -3177,6 +3197,9 @@ impl Lane {
                 }
             }
             Instruction::ReadClock(dst) => set_pair(registers, dst, gpu_time_ns())?,
+            Instruction::ReadClockLow(dst) => {
+                registers[usize::from(dst)] = gpu_time_ns() as u32;
+            }
             Instruction::ReadUniformClockLow(dst) => {
                 uniform[usize::from(dst)] = gpu_time_ns() as u32;
             }
@@ -4539,6 +4562,49 @@ impl Lane {
                 };
                 operation.execute_shared(bytes);
             }
+            Instruction::AtomicSharedIncrement {
+                address,
+                uniform_offset,
+                offset,
+            } => {
+                let range = local_shared_range(
+                    registers[usize::from(address)],
+                    uniform[usize::from(uniform_offset)],
+                    offset,
+                    4,
+                    inputs.cluster_rank,
+                )?;
+                if !range.start.is_multiple_of(4) {
+                    return Err(invalid("Unaligned shared atomic increment"));
+                }
+                let bytes = shared
+                    .get_mut(range)
+                    .ok_or_else(|| invalid("CTA atomic exceeds shared allocation"))?;
+                AtomicOperation::Add32(1).execute_shared(bytes);
+            }
+            Instruction::AtomicSharedAdd {
+                dst,
+                address,
+                offset,
+                value,
+            } => {
+                let range = local_shared_range(
+                    registers[usize::from(address)],
+                    0,
+                    offset,
+                    4,
+                    inputs.cluster_rank,
+                )?;
+                if !range.start.is_multiple_of(4) {
+                    return Err(invalid("Unaligned shared atomic add"));
+                }
+                let value = registers[usize::from(value)];
+                let bytes = shared
+                    .get_mut(range)
+                    .ok_or_else(|| invalid("CTA atomic exceeds shared allocation"))?;
+                let previous = AtomicOperation::Add32(value).execute_shared(bytes);
+                registers[usize::from(dst)] = previous as u32;
+            }
         }
         registers[usize::from(ZERO_REGISTER)] = 0;
         uniform[UNIFORM_ZERO_REGISTER] = 0;
@@ -5620,6 +5686,23 @@ mod tests {
             Instruction::decode(0x0000_0404_0200_7980, 0x000e_a800_0c10_f900).unwrap();
         assert!(!strong_grid.step(&memory, &mut 1).unwrap());
         assert_eq!(strong_grid.ctas[0].lanes[0].registers[0], 2);
+
+        // The released block-reduce example uses a high uniform descriptor.
+        memory.write(0x3340, &0x1234_5678u32.to_le_bytes()).unwrap();
+        let mut high_descriptor_grid = pending_load(&[0x3340], 4);
+        set_pair(
+            &mut high_descriptor_grid.ctas[0].lanes[0].registers,
+            36,
+            0x3000,
+        )
+        .unwrap();
+        high_descriptor_grid.dispatch.as_mut().unwrap().1 =
+            Instruction::decode(0x0003_404c_2437_7981, 0x000f_6200_0c1e_1900).unwrap();
+        assert!(!high_descriptor_grid.step(&memory, &mut 1).unwrap());
+        assert_eq!(
+            high_descriptor_grid.ctas[0].lanes[0].registers[55],
+            0x1234_5678
+        );
 
         // CCCL mdspan uses the U8 constant-cache policy with a descriptor.
         let mut byte_grid = pending_load(&[0x3004], 1);

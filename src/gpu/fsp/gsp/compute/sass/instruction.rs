@@ -20,6 +20,7 @@ pub(super) struct Decoded {
 pub(super) enum ShuffleMode {
     Up,
     Down,
+    Butterfly,
     Index,
 }
 
@@ -74,6 +75,7 @@ pub(super) enum Instruction {
     },
     ReadLaneId(u8),
     ReadLowerLaneMask(u8),
+    ReadLowerEqualLaneMask(u8),
     ReadGreaterEqualLaneMask(u8),
     ReadVirtualWarpId(u8),
     ReadReturnPcLow(u8),
@@ -102,6 +104,10 @@ pub(super) enum Instruction {
         axis: u8,
     },
     Move(u8, u8),
+    RegisterToPredicates {
+        src: u8,
+        mask: u8,
+    },
     MovePair(u8, u8),
     MoveUniformToPair(u8, u8),
     MoveUniform(u8, u8),
@@ -242,6 +248,17 @@ pub(super) enum Instruction {
         offset: i32,
         value: u8,
         minimum: bool,
+    },
+    AtomicSharedIncrement {
+        address: u8,
+        uniform_offset: u8,
+        offset: i32,
+    },
+    AtomicSharedAdd {
+        dst: u8,
+        address: u8,
+        offset: i32,
+        value: u8,
     },
     UniformMultiplyAdd {
         dst: u8,
@@ -451,7 +468,7 @@ pub(super) enum Instruction {
         high: ScalarOperand,
         base: u8,
         shift: u32,
-        carry: usize,
+        carry: Option<usize>,
     },
     Logic {
         dst: u8,
@@ -570,6 +587,7 @@ pub(super) enum Instruction {
         signed: bool,
     },
     ReadClock(u8),
+    ReadClockLow(u8),
     ReadUniformClockLow(u8),
     ClearPair(u8),
     Select {
@@ -578,6 +596,7 @@ pub(super) enum Instruction {
         right: ScalarOperand,
         condition: u8,
         uniform_right: bool,
+        negate_right: bool,
     },
     SelectPair {
         dst: u8,
@@ -1012,6 +1031,9 @@ impl Instruction {
             }
             0x7919 if mode == 0 && src == 0 && operand == 0 => Self::ReadLaneId(dst),
             0x7919 if mode == 0x3900 && src == 0 && operand == 0 => Self::ReadLowerLaneMask(dst),
+            0x7919 if mode == 0x3a00 && src == 0 && operand == 0 => {
+                Self::ReadLowerEqualLaneMask(dst)
+            }
             0x7919 if mode == 0x3c00 && src == 0 && operand == 0 => {
                 Self::ReadGreaterEqualLaneMask(dst)
             }
@@ -1090,6 +1112,16 @@ impl Instruction {
                     clamp: ScalarOperand::Immediate((operand >> 8) & 0x1fff),
                     predicate: ((mode >> 17) & 7) as usize,
                     mode: ShuffleMode::Up,
+                }
+            }
+            0x7f89 if mode & !0x000e_0000 == 0 && operand & !0x03ff_ff00 == 0x0c00_0000 => {
+                Self::Shuffle {
+                    dst,
+                    src,
+                    lane: ScalarOperand::Immediate((operand >> 21) & 31),
+                    clamp: ScalarOperand::Immediate((operand >> 8) & 0x1fff),
+                    predicate: ((mode >> 17) & 7) as usize,
+                    mode: ShuffleMode::Butterfly,
                 }
             }
             0x7389 if mode & !0x000e_00ff == 0 && operand & !0xff == 0x0800_0000 => Self::Shuffle {
@@ -1634,7 +1666,10 @@ impl Instruction {
                     generic: false,
                 }
             }
-            0x7981 | 0x7980 if (operand as u8) < 64 => {
+            0x7981 | 0x7980
+                if (operand as u8) < 64
+                    || (opcode == 0x7981 && (operand as u8) < super::UNIFORM_REGISTERS as u8) =>
+            {
                 let width = match (opcode, mode) {
                     (0x7980, 0x0c10_1100)
                     | (0x7981, 0x0c1e_1300 | 0x0c1e_1100 | 0x0c1e_9100 | 0x0c1e_f100) => 1,
@@ -1705,15 +1740,17 @@ impl Instruction {
                     offset: (operand as i32) >> 8,
                 }
             }
-            0x798e if dst == 0 && operand < 256 && mode & !0x3f == 0x0c12_e100 => Self::Atomic {
-                system: false,
-                dst: ZERO_REGISTER,
-                predicate: TRUE_PREDICATE,
-                address: src,
-                descriptor: (mode & 0x3f) as u8,
-                offset: 0,
-                operands: AtomicOperands::Add32(operand as u8),
-            },
+            0x798e if dst == 0 && (operand as u8) < 64 && mode & !0x3f == 0x0c12_e100 => {
+                Self::Atomic {
+                    system: false,
+                    dst: ZERO_REGISTER,
+                    predicate: TRUE_PREDICATE,
+                    address: src,
+                    descriptor: (mode & 0x3f) as u8,
+                    offset: (operand as i32) >> 8,
+                    operands: AtomicOperands::Add32(operand as u8),
+                }
+            }
             0x798e
                 if dst == 0
                     && matches!(mode & !0x3f, 0x0c92_e100 | 0x0c92_e500)
@@ -1787,6 +1824,34 @@ impl Instruction {
                     minimum: mode & 0x0080_0000 != 0,
                 }
             }
+            // Each active lane contributes one to the shared counter. The
+            // released radix-sort kernel discards the previous value.
+            0x7f8c
+                if dst == ZERO_REGISTER
+                    && src < ZERO_REGISTER
+                    && operand as u8 == 0
+                    && mode & !0xff == 0x0d80_0000
+                    && ((mode as u8) < 64 || mode as u8 == 0xff) =>
+            {
+                Self::AtomicSharedIncrement {
+                    address: src,
+                    uniform_offset: mode as u8 & UNIFORM_ZERO_REGISTER as u8,
+                    offset: (operand as i32) >> 8,
+                }
+            }
+            0x738c
+                if dst < ZERO_REGISTER
+                    && src < ZERO_REGISTER
+                    && (operand as u8) < ZERO_REGISTER
+                    && mode == 0 =>
+            {
+                Self::AtomicSharedAdd {
+                    dst,
+                    address: src,
+                    offset: (operand as i32) >> 8,
+                    value: operand as u8,
+                }
+            }
             0x738b | 0x73a9 if mode & !0x000e_00ff == 0x0010_a100 => Self::Atomic {
                 system: false,
                 dst,
@@ -1819,7 +1884,7 @@ impl Instruction {
                     operands,
                 }
             }
-            0x798a
+            0x798a | 0x79a8
                 if matches!(mode & !0x000e_003f, 0x0810_b300 | 0x0810_f100)
                     && operand & 0x8000_0000 != 0 =>
             {
@@ -2325,7 +2390,7 @@ impl Instruction {
             }
             0x791b if mode == 0x0380_0000 && low >> 16 == 0 => Self::EndCollective,
             0x7948 if mode == 0x0380_0000 && low >> 16 == 0 => Self::SynchronizeWarp(None),
-            0x7348 if mode == 0x0380_0000 && dst == 0 && operand == 0 => {
+            0x7348 if matches!(mode, 0x0380_0000 | 0x03a0_0000) && dst == 0 && operand == 0 => {
                 Self::SynchronizeWarp(Some(src))
             }
             0x7b1d if mode == 0x10000 && dst == 0 && src == 0 && operand & !0x03c0_0000 == 0 => {
@@ -2483,7 +2548,19 @@ impl Instruction {
                     high: ScalarOperand::Register((mode as u8) & UNIFORM_ZERO_REGISTER as u8),
                     base: operand as u8,
                     shift: (mode >> 11) & 31,
-                    carry: ((mode >> 23) & 7) as usize,
+                    carry: Some(((mode >> 23) & 7) as usize),
+                }
+            }
+            0x7291 if dst < 64 && src < 64 && operand < 64 && mode & !(31 << 11) == 0x0f8f_00ff => {
+                // This ULEA.HI form omits the carry input and reads URZ as
+                // its high word.
+                Self::UniformAddressAddHigh {
+                    dst,
+                    low: src,
+                    high: ScalarOperand::Register(UNIFORM_ZERO_REGISTER as u8),
+                    base: operand as u8,
+                    shift: (mode >> 11) & 31,
+                    carry: None,
                 }
             }
             0x7891 if dst < 64 && src < 64 && mode & !(31 << 11) == 0x0f8f_00ff => {
@@ -2494,7 +2571,7 @@ impl Instruction {
                     high: ScalarOperand::Immediate(operand),
                     base: UNIFORM_ZERO_REGISTER as u8,
                     shift: (mode >> 11) & 31,
-                    carry: ((mode >> 23) & 7) as usize,
+                    carry: None,
                 }
             }
             0x7291
@@ -2590,7 +2667,7 @@ impl Instruction {
                 if (mode & !0x000e_0200 == 0x0bf0_5070
                     || matches!(
                         mode & !0x000e_0000,
-                        0x0bf0_4070 | 0x0bf1_2070 | 0x0bf1_4070 | 0x0bf1_5070
+                        0x0bf0_4070 | 0x0bf0_4270 | 0x0bf1_2070 | 0x0bf1_4070 | 0x0bf1_5070
                     )
                     || (opcode == 0x728c
                         && matches!(
@@ -2645,6 +2722,10 @@ impl Instruction {
                     wide: mode & 0x1_0000 != 0,
                 }
             }
+            0x7804 if dst == 0 && operand <= 0x7f && mode == 0 => Self::RegisterToPredicates {
+                src,
+                mask: operand as u8,
+            },
             0x7802 if mode == 0xf00 && src == 0 => Self::MoveImmediate(dst, operand),
             0x7202 if mode == 0xf00 && src == 0 && operand < 256 => Self::Move(dst, operand as u8),
             0x7202 if mode == 0x1_0f00 && src == 0 && operand < 256 => {
@@ -2801,7 +2882,13 @@ impl Instruction {
                 Self::AddUniformImmediate(dst, src, operand)
             }
             0x7805 if mode == 0x0001_5200 && src == 0 && operand == 0 => Self::ReadClock(dst),
-            0x78cb if mode == 0x0001_5200 && src == 0 && operand == 0 && dst < 64 => {
+            0x7805 if mode == 0x0001_5000 && src == 0 && operand == 0 => Self::ReadClockLow(dst),
+            0x78cb
+                if matches!(mode, 0x0001_5000 | 0x0001_5200)
+                    && src == 0
+                    && operand == 0
+                    && dst < 64 =>
+            {
                 Self::ReadUniformClockLow(dst)
             }
             0x7805 if mode == 0x0001_ff00 && src == 0 && operand == 0 => Self::ClearPair(dst),
@@ -2997,7 +3084,9 @@ impl Instruction {
             }
             0x7207 | 0x7208 | 0x7807 | 0x7808
                 if mode & !0x0780_0000 == 0
-                    && (matches!(opcode, 0x7807 | 0x7808) || operand < 256) =>
+                    && (matches!(opcode, 0x7807 | 0x7808)
+                        || (opcode == 0x7208 && operand & !0x8000_00ff == 0)
+                        || operand < 256) =>
             {
                 let right = if matches!(opcode, 0x7807 | 0x7808) {
                     ScalarOperand::Immediate(operand)
@@ -3010,6 +3099,7 @@ impl Instruction {
                     right,
                     condition: ((mode >> 23) & 15) as u8,
                     uniform_right: false,
+                    negate_right: opcode == 0x7208 && operand & 0x8000_0000 != 0,
                 }
             }
             0x7c07 if mode & !0x0780_0000 == 0x0800_0000 && operand < 64 => Self::Select {
@@ -3018,6 +3108,7 @@ impl Instruction {
                 right: ScalarOperand::Register(operand as u8),
                 condition: ((mode >> 23) & 15) as u8,
                 uniform_right: true,
+                negate_right: false,
             },
             0x7407 | 0x7607 | 0x7e07 | 0x7487 | 0x7c87
                 if match opcode {
@@ -3056,9 +3147,9 @@ impl Instruction {
                     uniform_destination: matches!(opcode, 0x7487 | 0x7c87),
                 }
             }
-            // Released CCCL CUB emits UIMNMX.S64 with both predicate results
-            // targeting UPT. No register destination or predicate result is retained.
-            0x7885 if low == 0x0000_0800_0404_7885 && mode == 0x0bff_e600 => Self::Nop,
+            // Released CCCL CUB emits UIMNMX.{U,S}64 with both predicate
+            // results targeting UPT. No value or predicate is retained.
+            0x7885 if dst < 64 && src < 64 && mode & !0x200 == 0x0bff_e400 => Self::Nop,
             // IMNMX.64 and UIMNMX.64 with discarded predicate outputs and no second result.
             0x7217 | 0x7817 | 0x7c17 | 0x7285
                 if match opcode {
