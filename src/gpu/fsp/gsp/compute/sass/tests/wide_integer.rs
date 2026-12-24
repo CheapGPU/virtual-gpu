@@ -22,6 +22,117 @@ fn thrust_merge_by_key_wide_uniform_add_reads_zero_pair() {
 }
 
 #[test]
+fn cccl_partition_copy_wide_uniform_add_discards_urz_and_sets_carry() {
+    for (instruction, left_register, predicate) in [
+        // Released UIADD3.64 URZ, UP0, UPT, UR4, UR12, URZ.
+        ((0x0000_000c_04ff_7297, 0x000f_e200_0ff1_e0ff), 4, 0),
+        // Released UIADD3.64 URZ, UP1, UPT, UR10, UR12, URZ.
+        ((0x0000_000c_0aff_7297, 0x010f_e200_0ff3_e0ff), 10, 1),
+    ] {
+        let code = [instruction, EXIT];
+        for (left, right, carry) in [(1, 2, false), (u64::MAX, 1, true)] {
+            let grid = execute(&code, 1, |grid| {
+                let lane = &mut grid.ctas[0].lanes[0];
+                lane.uniform[left_register..left_register + 2].copy_from_slice(&words(left));
+                lane.uniform[12..14].copy_from_slice(&words(right));
+                lane.uniform[64] = 0xdead_beef;
+                lane.uniform_predicates[predicate] = !carry;
+            });
+            let lane = &grid.ctas[0].lanes[0];
+            assert_eq!(lane.uniform_predicates[predicate], carry);
+            assert_eq!(lane.uniform[64], 0xdead_beef);
+        }
+    }
+}
+
+#[test]
+fn cccl_partition_copy_wide_uniform_add_consumes_carry_in() {
+    for (instruction, destination, left, right, predicate) in [
+        // Released UIADD3.64.X UR8, UPT, UPT, URZ, UR14, URZ, UP0, !UPT.
+        (
+            (0x0000_000e_ff08_7297, 0x000f_e200_087f_e4ff),
+            8,
+            0,
+            u64::MAX,
+            0,
+        ),
+        // Released UIADD3.64.X UR14, UPT, UPT, UR16, UR14, URZ, UP1, !UPT.
+        (
+            (0x0000_000e_100e_7297, 0x000f_e200_08ff_e4ff),
+            14,
+            7,
+            u64::MAX - 7,
+            1,
+        ),
+    ] {
+        let code = [instruction, EXIT];
+        for carry in [false, true] {
+            let grid = execute(&code, 1, |grid| {
+                let lane = &mut grid.ctas[0].lanes[0];
+                lane.uniform[16..18].copy_from_slice(&words(left));
+                lane.uniform[14..16].copy_from_slice(&words(right));
+                lane.uniform_predicates[predicate] = carry;
+            });
+            let lane = &grid.ctas[0].lanes[0];
+            assert_eq!(
+                lane.uniform[destination..destination + 2],
+                words(if carry { 0 } else { u64::MAX })
+            );
+        }
+    }
+}
+
+#[test]
+fn cccl_sort_masks_low_bits_with_uniform_width() {
+    // Released BMSK R72, RZ, UR39.
+    let code = [(0x0000_0027_ff48_7c1b, 0x000f_e200_0800_0000), EXIT];
+    for (width, expected) in [(0, 0), (1, 1), (5, 31), (31, 0x7fff_ffff), (32, u32::MAX)] {
+        let grid = execute(&code, 1, |grid| {
+            grid.ctas[0].lanes[0].uniform[39] = width;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].registers[72], expected);
+    }
+}
+
+#[test]
+fn cccl_sort_masks_low_bits_with_lane_width() {
+    // Released BMSK R77, RZ, R81.
+    let code = [(0x0000_0051_ff4d_721b, 0x000f_e400_0000_0000), EXIT];
+    for (width, expected) in [(0, 0), (1, 1), (5, 31), (31, 0x7fff_ffff), (32, u32::MAX)] {
+        let grid = execute(&code, 1, |grid| {
+            grid.ctas[0].lanes[0].registers[81] = width;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].registers[77], expected);
+    }
+}
+
+#[test]
+fn cccl_sort_selects_signed_wide_immediate() {
+    let left = 0x1234_5678_9abc_def0;
+    for (instruction, destination, predicate) in [
+        // Released SEL.64 R4, R38, -0x1, P1.
+        ((0xffff_ffff_2604_7407, 0x000f_e400_0080_0001), 4, 1),
+        // Released SEL.64 R2, R38, -0x1, P0.
+        ((0xffff_ffff_2602_7407, 0x000f_c600_0000_0001), 2, 0),
+    ] {
+        let grid = execute(&[instruction, EXIT], 2, |grid| {
+            for (index, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+                lane.predicates[predicate] = index == 0;
+                lane.registers[38..40].copy_from_slice(&words(left));
+            }
+        });
+        assert_eq!(
+            grid.ctas[0].lanes[0].registers[destination..destination + 2],
+            words(left)
+        );
+        assert_eq!(
+            grid.ctas[0].lanes[1].registers[destination..destination + 2],
+            words(u64::MAX)
+        );
+    }
+}
+
+#[test]
 fn thrust_merge_by_key_compares_signed_wide_uniform_registers() {
     // UISETP.GT.S64.AND UP0, UPT, UR36, UR6, UPT from the released CTest.
     let code = [(0x0000_0006_2400_728c, 0x000f_d200_0bf1_4270), EXIT];

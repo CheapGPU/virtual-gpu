@@ -741,8 +741,91 @@ fn released_pstl_unsigned_wide_to_float_uses_both_words_and_nearest_rounding() {
 }
 
 #[test]
+fn released_cub_uniform_float_subtraction_writes_uniform_destination() {
+    with_memory(|memory| {
+        // UFADD UR8, UR7, -UR6 in the released block adjacent-difference CTest.
+        let instruction =
+            Instruction::decode(0x0000_0000_0708_7254, 0x002f_e200_0800_0806).unwrap();
+        let mut lane = Lane::default();
+        lane.uniform[7] = 7.5f32.to_bits();
+        lane.uniform[6] = 2.25f32.to_bits();
+        lane.execute_for_test(&instruction, memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.uniform[8], 5.25f32.to_bits());
+        assert_eq!(lane.registers[8], 0);
+    });
+}
+
+#[test]
+fn released_cub_block_load_converts_signed_wide_uniform_and_multiplies_double() {
+    with_memory(|memory| {
+        // I2F.S64 R11, UR18 and DMUL R14, R14, UR18 in the released block-load CTest.
+        let convert = Instruction::decode(0x0000_0012_000b_7d12, 0x001f_e200_0830_1400).unwrap();
+        let multiply = Instruction::decode(0x0000_0012_0e0e_7c28, 0x001e_2200_0800_0000).unwrap();
+        let mut lane = Lane::default();
+        set_pair(&mut lane.uniform, 18, (-5i64) as u64).unwrap();
+        lane.execute_for_test(&convert, memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[11], (-5f32).to_bits());
+        set_pair(&mut lane.uniform, 18, 2.5f64.to_bits()).unwrap();
+        set_pair(&mut lane.registers, 14, (-4f64).to_bits()).unwrap();
+        lane.execute_for_test(&multiply, memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 14).unwrap(), (-10f64).to_bits());
+    });
+}
+
+#[test]
+fn released_cub_adjacent_difference_fma_reads_uniform_addend() {
+    with_memory(|memory| {
+        // FFMA R8, R16, R9, UR6 from the released block adjacent-difference CTest.
+        let instruction =
+            Instruction::decode(0x0000_0006_1008_7e23, 0x000f_e200_0800_0009).unwrap();
+        let mut lane = Lane::default();
+        lane.registers[16] = 3f32.to_bits();
+        lane.registers[9] = 4f32.to_bits();
+        lane.uniform[6] = 5f32.to_bits();
+        lane.execute_for_test(&instruction, memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[8], 17f32.to_bits());
+    });
+}
+
+#[test]
 fn released_pstl_packed_half_comparison_reads_lane_right_operand() {
     with_memory(|memory| {
+        // Released sort compares both packed halves against the matching right half.
+        for (mode, one, two, three, four) in [
+            (0x0388_e002, 0x3f80u32, 0x4000u32, 0x4040u32, 0x4080u32),
+            (0x0388_4002, 0x3f80, 0x4000, 0x4040, 0x4080),
+            (0x0388_4000, 0x3c00, 0x4000, 0x4200, 0x4400),
+            (0x0388_e000, 0x3c00, 0x4000, 0x4200, 0x4400),
+        ] {
+            let compare =
+                Instruction::decode(0x0000_0021_1a00_7234, 0x000f_e400_0000_0000 | mode).unwrap();
+            let mut lane = Lane::default();
+            lane.registers[26] = one | three << 16;
+            lane.registers[33] = four | two << 16;
+            lane.execute_for_test(&compare, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert!(!lane.predicates[4], "low half mode {mode:08x}");
+            assert!(lane.predicates[0], "high half mode {mode:08x}");
+        }
+        for (mode, one, two, three, four) in [
+            (0x039a_e002, 0x3f80u32, 0x4000u32, 0x4040u32, 0x4080u32),
+            (0x039a_4000, 0x3c00, 0x4000, 0x4200, 0x4400),
+        ] {
+            // Released sort compares both halves into P5 and P1.
+            let compare =
+                Instruction::decode(0x0000_0025_0c00_7234, 0x000f_e400_0000_0000 | mode).unwrap();
+            let mut lane = Lane::default();
+            lane.registers[12] = one | three << 16;
+            lane.registers[37] = four | two << 16;
+            lane.execute_for_test(&compare, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert!(!lane.predicates[5], "low half mode {mode:08x}");
+            assert!(lane.predicates[1], "high half mode {mode:08x}");
+        }
         // HSETP2.NEU.AND P0, PT, R5.H0_H0, R6.H0_H0, PT.
         let low = 0x2000_0006_0500_7234;
         for (mode, left, right, expected) in [
