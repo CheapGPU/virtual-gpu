@@ -2063,6 +2063,9 @@ impl Lane {
                 let lane = thread % WARP_THREADS as u32;
                 registers[usize::from(dst)] = ((1u64 << (lane + 1)) - 1) as u32;
             }
+            Instruction::ReadEqualLaneMask(dst) => {
+                registers[usize::from(dst)] = 1 << (thread % WARP_THREADS as u32);
+            }
             Instruction::ReadGreaterEqualLaneMask(dst) => {
                 registers[usize::from(dst)] = u32::MAX << (thread % WARP_THREADS as u32);
             }
@@ -2451,14 +2454,17 @@ impl Lane {
                 src,
                 operand,
                 or,
-                or_reg,
+                masked_rhs,
                 predicate,
             } => {
                 let value = uniform[usize::from(src)];
-                let mut result = if or { value | operand } else { value & operand };
-                if let Some(register) = or_reg {
-                    result |= uniform[usize::from(register)];
-                }
+                let result = if let Some(register) = masked_rhs {
+                    value | (operand & uniform[usize::from(register)])
+                } else if or {
+                    value | operand
+                } else {
+                    value & operand
+                };
                 if usize::from(dst) != UNIFORM_ZERO_REGISTER {
                     uniform[usize::from(dst)] = result;
                 }
@@ -2471,14 +2477,15 @@ impl Lane {
                 dst,
                 when_true,
                 when_false,
+                predicate,
                 inverted,
             } => {
-                let src = if uniform_predicates[0] != inverted {
+                let src = if uniform_predicates[predicate] != inverted {
                     when_true
                 } else {
                     when_false
                 };
-                uniform[usize::from(dst)] = uniform[usize::from(src)];
+                uniform[usize::from(dst)] = src.value(uniform);
             }
             Instruction::UniformSelectAllOnes(dst, src) => {
                 uniform[usize::from(dst)] = if uniform_predicates[0] {
