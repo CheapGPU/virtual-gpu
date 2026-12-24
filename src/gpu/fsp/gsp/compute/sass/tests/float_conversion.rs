@@ -743,6 +743,38 @@ fn released_pstl_unsigned_wide_to_float_uses_both_words_and_nearest_rounding() {
 #[test]
 fn released_pstl_packed_half_comparison_reads_lane_right_operand() {
     with_memory(|memory| {
+        // Released sort compares both packed halves against the matching right half.
+        for (mode, one, two, three, four) in [
+            (0x0388_e002, 0x3f80u32, 0x4000u32, 0x4040u32, 0x4080u32),
+            (0x0388_4002, 0x3f80, 0x4000, 0x4040, 0x4080),
+            (0x0388_4000, 0x3c00, 0x4000, 0x4200, 0x4400),
+            (0x0388_e000, 0x3c00, 0x4000, 0x4200, 0x4400),
+        ] {
+            let compare =
+                Instruction::decode(0x0000_0021_1a00_7234, 0x000f_e400_0000_0000 | mode).unwrap();
+            let mut lane = Lane::default();
+            lane.registers[26] = one | three << 16;
+            lane.registers[33] = four | two << 16;
+            lane.execute_for_test(&compare, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert!(!lane.predicates[4], "low half mode {mode:08x}");
+            assert!(lane.predicates[0], "high half mode {mode:08x}");
+        }
+        for (mode, one, two, three, four) in [
+            (0x039a_e002, 0x3f80u32, 0x4000u32, 0x4040u32, 0x4080u32),
+            (0x039a_4000, 0x3c00, 0x4000, 0x4200, 0x4400),
+        ] {
+            // Released sort compares both halves into P5 and P1.
+            let compare =
+                Instruction::decode(0x0000_0025_0c00_7234, 0x000f_e400_0000_0000 | mode).unwrap();
+            let mut lane = Lane::default();
+            lane.registers[12] = one | three << 16;
+            lane.registers[37] = four | two << 16;
+            lane.execute_for_test(&compare, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert!(!lane.predicates[5], "low half mode {mode:08x}");
+            assert!(lane.predicates[1], "high half mode {mode:08x}");
+        }
         // HSETP2.NEU.AND P0, PT, R5.H0_H0, R6.H0_H0, PT.
         let low = 0x2000_0006_0500_7234;
         for (mode, left, right, expected) in [

@@ -140,6 +140,7 @@ pub(super) enum Instruction {
         negate_right: bool,
         negate_third: bool,
         carry_in: Option<usize>,
+        carry_in_second: Option<u8>,
         carry_out: usize,
     },
     AddWide {
@@ -159,6 +160,13 @@ pub(super) enum Instruction {
         third: Option<u8>,
         negate_left: bool,
         negate_right: bool,
+        carry_in: [u8; 2],
+        carry_out: [usize; 2],
+    },
+    MaskLowBits {
+        dst: u8,
+        width: u8,
+        uniform: bool,
     },
     ShiftLeftHigh {
         dst: u8,
@@ -707,6 +715,7 @@ pub(super) enum Instruction {
         left_broadcast: bool,
         left_high: bool,
         right_uniform: bool,
+        right_broadcast: bool,
         comparison: FloatComparison,
     },
     PackedHalfAddUniform {
@@ -868,13 +877,17 @@ impl Instruction {
             0x7000 | (low as u16 & 0x0fff),
             0x7290 | 0x7890            // UIADD3
                 | 0x7297 | 0x7897     // UIADD3.64
+                | 0x7291              // ULEA
                 | 0x73ba              // UBLKCP uses a uniform guard
+                | 0x75b2              // SYNCS.EXCH.64
                 | 0x728c | 0x788c     // UISETP
                 | 0x7285              // UIMNMX
                 | 0x725c              // UF2I
                 | 0x7287 | 0x7487 | 0x7c87 // USEL
                 | 0x7892              // ULOP3
-                | 0x7299              // USHF with register count
+                | 0x7299 | 0x7899     // USHF
+                | 0x7882              // UMOV immediate
+                | 0x79c3              // S2UR
                 | 0x789c              // UPLOP3
                 | 0x7c82 // UMOV
         )
@@ -1262,6 +1275,7 @@ impl Instruction {
                     negate_right: operand & 0x8000_0000 != 0,
                     negate_third: false,
                     carry_in: None,
+                    carry_in_second: None,
                     carry_out: ((mode >> 17) & 7) as usize,
                 }
             }
@@ -1275,6 +1289,22 @@ impl Instruction {
                     negate_right: operand & 0x8000_0000 != 0,
                     negate_third: false,
                     carry_in: Some(((mode >> 23) & 7) as usize),
+                    carry_in_second: Some(((mode >> 13) & 15) as u8),
+                    carry_out: TRUE_PREDICATE,
+                }
+            }
+            // Released PSTL reduce emits IADD3.X with two carry inputs, both PT.
+            0x7c10 if mode & !0x0380_0000 == 0x087e_e4ff && operand & !0x8000_003f == 0 => {
+                Self::AddUniform {
+                    dst,
+                    left: src,
+                    right: (operand & 0x3f) as u8,
+                    third: None,
+                    negate_left: false,
+                    negate_right: operand & 0x8000_0000 != 0,
+                    negate_third: false,
+                    carry_in: Some(((mode >> 23) & 7) as usize),
+                    carry_in_second: Some(((mode >> 13) & 15) as u8),
                     carry_out: TRUE_PREDICATE,
                 }
             }
@@ -1289,6 +1319,7 @@ impl Instruction {
                     negate_right: operand & 0x8000_0000 != 0,
                     negate_third: mode & 0x800 != 0,
                     carry_in: None,
+                    carry_in_second: None,
                     carry_out: TRUE_PREDICATE,
                 }
             }
@@ -1302,6 +1333,7 @@ impl Instruction {
                     negate_right: operand & 0x8000_0000 != 0,
                     negate_third: false,
                     carry_in: None,
+                    carry_in_second: None,
                     carry_out: TRUE_PREDICATE,
                 }
             }
@@ -1372,20 +1404,38 @@ impl Instruction {
                     carry_in: Some(((mode >> 23) & 7) as u8),
                 }
             }
+            // Released PSTL transform-reduce emits 32-bit IADD.X with a uniform source.
+            0x7c35 if mode == 0x0b8e_0400 && operand < 64 => Self::AddUniform {
+                dst,
+                left: src,
+                right: operand as u8,
+                third: None,
+                negate_left: false,
+                negate_right: false,
+                negate_third: false,
+                carry_in: Some(TRUE_PREDICATE),
+                carry_in_second: None,
+                carry_out: TRUE_PREDICATE,
+            },
             0x7297 | 0x7897
-                if mode & !0x1ff == 0x0fff_e000
-                    && dst < 64
-                    && src < 64
+                if (mode & !0x1ff == 0x0fff_e000
+                    || mode & !0x000e_0000 == 0x0ff1_e0ff
+                    || (opcode == 0x7297 && mode & !0x0380_0000 == 0x087f_e4ff))
+                    && (dst < 64 || (opcode == 0x7297 && dst == 255))
+                    && (src < 64
+                        || (opcode == 0x7297
+                            && mode & !0x0380_0000 == 0x087f_e4ff
+                            && src == 255))
                     && (mode as u8 == 0xff
                         || (opcode == 0x7297
                             && (mode as u8) < 64
                             && (mode as u8).is_multiple_of(2)))
                     && (opcode == 0x7897 || operand == 0xff || operand & !0x8000_003f == 0) =>
             {
-                // UIADD3.64 with discarded carry outputs. URZ encodes as 0xff.
+                // The released form can discard the result in URZ while retaining UP0.
                 Self::AddUniformPair {
-                    dst,
-                    left: src,
+                    dst: dst & UNIFORM_ZERO_REGISTER as u8,
+                    left: src & UNIFORM_ZERO_REGISTER as u8,
                     right: if opcode == 0x7897 {
                         ScalarOperand::Immediate(operand)
                     } else {
@@ -1398,6 +1448,24 @@ impl Instruction {
                     third: (mode as u8 != 0xff).then_some(mode as u8),
                     negate_left: mode & 0x100 != 0,
                     negate_right: opcode == 0x7297 && operand & 0x8000_0000 != 0,
+                    carry_in: if mode & 0x400 != 0 {
+                        [((mode >> 23) & 15) as u8, ((mode >> 13) & 15) as u8]
+                    } else {
+                        [15; 2]
+                    },
+                    carry_out: [((mode >> 17) & 7) as usize, ((mode >> 20) & 7) as usize],
+                }
+            }
+            // Released PSTL sort uses BMSK with zero start and register or uniform width.
+            0x721b | 0x7c1b
+                if mode == if opcode == 0x7c1b { 0x0800_0000 } else { 0 }
+                    && src == ZERO_REGISTER
+                    && operand < if opcode == 0x7c1b { 64 } else { 256 } =>
+            {
+                Self::MaskLowBits {
+                    dst,
+                    width: operand as u8,
+                    uniform: opcode == 0x7c1b,
                 }
             }
             0x7819 if matches!(mode & !0xff, 0x0001_0200 | 0x0001_0e00) && operand < 64 => {
@@ -2024,6 +2092,7 @@ impl Instruction {
                 negate_right: operand & 0x8000_0000 != 0,
                 negate_third: false,
                 carry_in: None,
+                carry_in_second: None,
                 carry_out: TRUE_PREDICATE,
             },
             0x7424 | 0x7824 | 0x7e24
@@ -2828,7 +2897,10 @@ impl Instruction {
                                 || operand < 64
                                 || operand == u32::from(ZERO_REGISTER))
                     }
-                    _ => mode & !0x0780_0000 == 0,
+                    _ => {
+                        mode & !0x0780_0000 == 0
+                            || (opcode == 0x7407 && mode & !0x0780_0000 == 1 && operand == u32::MAX)
+                    }
                 } =>
             {
                 Self::SelectPair {
@@ -2881,7 +2953,8 @@ impl Instruction {
             0x7248 | 0x7848 | 0x7c48
                 if match opcode {
                     0x7248 => {
-                        matches!(mode & !0x0780_0000, 0x007e_0000 | 0x007e_0100) && operand < 256
+                        matches!(mode & !0x0780_0000, 0x007e_0000 | 0x007e_0100 | 0x007e_0200)
+                            && operand < 256
                     }
                     0x7848 => matches!(
                         mode & !0x0780_0000,
@@ -2905,7 +2978,7 @@ impl Instruction {
                     packed_u16: mode & 0x200 != 0,
                 }
             }
-            0x784a if dst < 64 && src < 64 && mode == 0x0ffe_0000 => {
+            0x784a if dst < 64 && src < 64 && matches!(mode, 0x0ffe_0000 | 0x0bfe_0100) => {
                 // UVIMNMX.U32 UR4, UR6, 0x1, !UPT selects the unsigned maximum.
                 Self::IntegerMinMax {
                     dst,
@@ -2914,7 +2987,7 @@ impl Instruction {
                     selector: ((mode >> 23) & 15) as u8,
                     uniform_right: false,
                     uniform_destination: true,
-                    signed: false,
+                    signed: mode & 0x100 != 0,
                     packed_u16: false,
                 }
             }
@@ -3119,7 +3192,10 @@ impl Instruction {
             // compare both packed halves into separate predicate destinations.
             0x7e34 | 0x7234
                 if dst == 0
-                    && operand & !0x3f == 0x2000_0000
+                    && (operand & !0x3f == 0x2000_0000
+                        || (opcode == 0x7234
+                            && operand < 256
+                            && matches!(mode & !0x007e_0002, 0x0380_e000 | 0x0380_4000)))
                     && ((opcode == 0x7e34
                         && matches!(mode & !0x007e_0800, 0x0b80_d000 | 0x0b80_d002))
                         || (opcode == 0x7234
@@ -3135,7 +3211,13 @@ impl Instruction {
                                     | 0x03f0_4802
                                     | 0x0470_e800
                                     | 0x0470_e802
-                            ))) =>
+                                    | 0x0380_e000
+                                    | 0x0380_e002
+                                    | 0x0380_4000
+                                    | 0x0380_4002
+                            )
+                            || (opcode == 0x7234
+                                && matches!(mode & !0x007e_0002, 0x0380_e000 | 0x0380_4000)))) =>
             {
                 Self::PackedHalfCompare {
                     left: src,
@@ -3148,12 +3230,17 @@ impl Instruction {
                     left_broadcast: mode & 0x800 != 0,
                     left_high: mode & 0x400 != 0,
                     right_uniform: opcode == 0x7e34,
-                    comparison: match mode & !0x000e_0000 {
-                        0x03f0_e800 | 0x03f0_e802 | 0x0470_e800 | 0x0470_e802 => {
-                            FloatComparison::GreaterOrEqualUnordered
+                    right_broadcast: operand & 0x2000_0000 != 0,
+                    comparison: if matches!(mode & !0x007e_0002, 0x0380_e000 | 0x0380_4000) {
+                        FloatComparison::GreaterOrEqualUnordered
+                    } else {
+                        match mode & !0x000e_0000 {
+                            0x03f0_e800 | 0x03f0_e802 | 0x0470_e800 | 0x0470_e802 => {
+                                FloatComparison::GreaterOrEqualUnordered
+                            }
+                            0x03f0_4800 | 0x03f0_4802 => FloatComparison::Greater,
+                            _ => FloatComparison::NotEqualUnordered,
                         }
-                        0x03f0_4800 | 0x03f0_4802 => FloatComparison::Greater,
-                        _ => FloatComparison::NotEqualUnordered,
                     },
                 }
             }

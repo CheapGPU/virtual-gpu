@@ -260,6 +260,46 @@ fn cccl_cub_redux_min_uses_unsigned_active_lanes() {
 }
 
 #[test]
+fn cccl_sort_signed_uniform_minimum_uses_released_immediates() {
+    let code = [
+        (0x0000_0006_2627_784a, 0x000f_e200_0bfe_0100), // UVIMNMX.S32 UR39, UR38, 6, UPT.
+        (0x0000_0400_0609_784a, 0x000f_e400_0bfe_0100), // UVIMNMX.S32 UR9, UR6, 0x400, UPT.
+        EXIT,
+    ];
+    for (left, second, expected_first, expected_second) in
+        [(-3i32, 0x500i32, -3i32, 0x400i32), (9, -1, 6, -1)]
+    {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[38] = left as u32;
+            lane.uniform[6] = second as u32;
+        });
+        let lane = &grid.ctas[0].lanes[0];
+        assert_eq!(lane.uniform[39], expected_first as u32);
+        assert_eq!(lane.uniform[9], expected_second as u32);
+    }
+}
+
+#[test]
+fn cccl_reduce_mixed_uniform_adds_use_released_carry_forms() {
+    let code = [
+        (0x0000_0004_0707_7c10, 0x007f_ca00_0bfe_e4ff), // IADD3.X R7, PT, PT, R7, UR4, RZ, PT, PT.
+        (0x0000_0005_0004_7c35, 0x001f_c800_0b8e_0400), // IADD.X R4, R0, UR5, PT.
+        EXIT,
+    ];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.registers[7] = 5;
+        lane.uniform[4] = 7;
+        lane.registers[0] = u32::MAX;
+        lane.uniform[5] = 1;
+    });
+    let lane = &grid.ctas[0].lanes[0];
+    assert_eq!(lane.registers[7], 14);
+    assert_eq!(lane.registers[4], 1);
+}
+
+#[test]
 fn cccl_pstl_barrier_or_reduces_predicates_across_warps() {
     let code = [
         (0x0000_0000_0000_7b1d, 0x000f_ec00_0001_4800), // BAR.RED.OR 0, P0.
@@ -401,6 +441,18 @@ fn cccl_reference_and_barrier_use_packed_minmax_uniform_shift_and_clock() {
     assert_eq!(lane.registers[1], 0x8002_0009);
     assert_eq!(lane.registers[2], 0x0020_0090);
     assert_ne!(lane.uniform[38], u32::MAX);
+}
+
+#[test]
+fn cccl_sort_uses_lane_unsigned_packed_minimum() {
+    // Released VIMNMX.U16x2 R3, R36, R14, PT.
+    let code = [(0x0000_000e_2403_7248, 0x018f_e200_03fe_0200), EXIT];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.registers[36] = 0xffff_0002;
+        lane.registers[14] = 0x0001_0003;
+    });
+    assert_eq!(grid.ctas[0].lanes[0].registers[3], 0x0001_0002);
 }
 
 #[test]

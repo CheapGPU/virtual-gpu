@@ -369,7 +369,7 @@ impl Cta {
 
 #[cfg(test)]
 mod tests {
-    use super::super::Instruction;
+    use super::super::{Instruction, Lane};
     use super::*;
     use std::fs::File;
 
@@ -379,6 +379,27 @@ mod tests {
         Model,
     };
     use rustix::fs::{memfd_create, MemfdFlags};
+
+    #[test]
+    fn released_merge_uniform_setup_reads_up0_instead_of_p0() {
+        for (low, high) in [
+            (0x0000_0000_0007_09c3, 0x000e_6200_0000_8800), // @UP0 S2UR UR7
+            (0x0000_0400_0006_0882, 0x000f_e200_0000_0000), // @UP0 UMOV UR6, 0x400
+            (0x0000_000b_0405_0899, 0x000f_e200_0800_06ff), // @UP0 USHF.L.U32 UR5
+            (0x0000_0006_0706_0291, 0x002f_e200_0f8e_c0ff), // @UP0 ULEA UR6
+            (0x0078_4004_06ff_05b2, 0x0022_a200_0800_0100), // @UP0 SYNCS.EXCH.64
+        ] {
+            let decoded = Instruction::decode(low, high).unwrap();
+            assert!(decoded.uniform_predicate, "opcode {:#x}", low as u16);
+            let mut lane = Lane::default();
+            lane.predicates[0] = false;
+            lane.uniform_predicates[0] = true;
+            assert!(lane.enabled(decoded), "opcode {:#x}", low as u16);
+            lane.predicates[0] = true;
+            lane.uniform_predicates[0] = false;
+            assert!(!lane.enabled(decoded), "opcode {:#x}", low as u16);
+        }
+    }
 
     #[test]
     fn tensor_transactions_hold_and_reset_the_barrier_phase() {

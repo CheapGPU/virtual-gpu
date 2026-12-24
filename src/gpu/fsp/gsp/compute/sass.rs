@@ -1857,12 +1857,11 @@ impl Lane {
     }
 
     fn enabled(&self, decoded: Decoded) -> bool {
-        let uniform = decoded.uniform_predicate
-            || matches!(
-                decoded.instruction,
-                Instruction::Tensor(tensor::TensorInstruction::InitializeBarrier { .. })
-            );
-        self.predicate_enabled(decoded.predicate, decoded.inverted, uniform)
+        self.predicate_enabled(
+            decoded.predicate,
+            decoded.inverted,
+            decoded.uniform_predicate,
+        )
     }
 
     fn execute(
@@ -2058,6 +2057,7 @@ impl Lane {
                 negate_right,
                 negate_third,
                 carry_in,
+                carry_in_second,
                 carry_out,
             } => {
                 let extended = carry_in.is_some();
@@ -2066,7 +2066,11 @@ impl Lane {
                     + third.map_or(0, |index| {
                         integer_addend(registers[usize::from(index)], negate_third, extended)
                     })
-                    + u64::from(carry_in.is_some_and(|index| predicates[index]));
+                    // IADD3.X consumes both predicate inputs; PT contributes one.
+                    + u64::from(carry_in.is_some_and(|index| predicates[index]))
+                    + u64::from(
+                        carry_in_second.is_some_and(|encoded| predicate_value(predicates, encoded)),
+                    );
                 registers[usize::from(dst)] = value as u32;
                 predicates[carry_out] = value >> 32 != 0;
             }
@@ -2109,6 +2113,8 @@ impl Lane {
                 third,
                 negate_left,
                 negate_right,
+                carry_in,
+                carry_out,
             } => {
                 let left = pair(uniform, left)?;
                 let right = right.wide_value(uniform, true)?;
@@ -2126,7 +2132,32 @@ impl Lane {
                 } else {
                     right
                 };
-                set_pair(uniform, dst, left.wrapping_add(right).wrapping_add(third))?;
+                let sum = u128::from(left)
+                    + u128::from(right)
+                    + u128::from(third)
+                    + carry_in
+                        .into_iter()
+                        .map(|encoded| u128::from(predicate_value(uniform_predicates, encoded)))
+                        .sum::<u128>();
+                set_pair(uniform, dst, sum as u64)?;
+                for (index, target) in carry_out.into_iter().enumerate() {
+                    if target < TRUE_PREDICATE {
+                        uniform_predicates[target] = (sum >> 64) >= (index + 1) as u128;
+                    }
+                }
+            }
+            Instruction::MaskLowBits {
+                dst,
+                width,
+                uniform: uniform_width,
+            } => {
+                let width = if uniform_width {
+                    uniform[usize::from(width)]
+                } else {
+                    registers[usize::from(width)]
+                }
+                .min(32);
+                registers[usize::from(dst)] = ((1u64 << width) - 1) as u32;
             }
             Instruction::ShiftLeftHigh {
                 dst,
@@ -3356,6 +3387,7 @@ impl Lane {
                 left_broadcast,
                 left_high,
                 right_uniform,
+                right_broadcast,
                 comparison,
             } => {
                 let decode = |bits: u32| {
@@ -3373,9 +3405,9 @@ impl Lane {
                 } else {
                     registers[usize::from(right)]
                 };
-                let right = decode(right & 0xffff);
+                let first_right = decode(right & 0xffff);
                 let first_left = if left_high { left >> 16 } else { left };
-                let compare = |value: f32| match comparison {
+                let compare = |value: f32, right: f32| match comparison {
                     FloatComparison::Greater => value > right,
                     FloatComparison::Less => value < right,
                     FloatComparison::GreaterOrEqualUnordered => {
@@ -3387,14 +3419,20 @@ impl Lane {
                 // Read the incoming predicate before writing the result: the
                 // released GEU form uses !P0 as input and P0 as output.
                 let input = predicates[input_predicate] ^ invert_input_predicate;
-                predicates[target] = compare(decode(first_left & 0xffff)) && input;
+                predicates[target] = compare(decode(first_left & 0xffff), first_right) && input;
                 if second_target != 7 {
                     let second_left = if left_broadcast {
                         first_left
                     } else {
                         left >> 16
                     };
-                    predicates[second_target] = compare(decode(second_left & 0xffff)) && input;
+                    let second_right = if right_broadcast {
+                        first_right
+                    } else {
+                        decode(right >> 16)
+                    };
+                    predicates[second_target] =
+                        compare(decode(second_left & 0xffff), second_right) && input;
                 }
             }
             Instruction::PackedHalfAddUniform {
