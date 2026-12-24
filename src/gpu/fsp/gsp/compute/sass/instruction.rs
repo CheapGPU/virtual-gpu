@@ -175,6 +175,7 @@ pub(super) enum Instruction {
         dst: u8,
         width: u8,
         uniform: bool,
+        uniform_destination: bool,
     },
     ShiftLeftHigh {
         dst: u8,
@@ -943,6 +944,7 @@ impl Instruction {
                 | 0x7287 | 0x7487 | 0x7c87 // USEL
                 | 0x7892              // ULOP3
                 | 0x7299 | 0x7899     // USHF
+                | 0x729b              // UBMSK
                 | 0x7882              // UMOV immediate
                 | 0x79c3              // S2UR
                 | 0x789c              // UPLOP3
@@ -1537,6 +1539,15 @@ impl Instruction {
                     carry_out: [((mode >> 17) & 7) as usize, ((mode >> 20) & 7) as usize],
                 }
             }
+            // Released CUB radix sort uses UBMSK with a zero start and uniform width.
+            0x729b if dst < 64 && src == ZERO_REGISTER && operand < 64 && mode == 0x0800_0000 => {
+                Self::MaskLowBits {
+                    dst,
+                    width: operand as u8,
+                    uniform: true,
+                    uniform_destination: true,
+                }
+            }
             // Released PSTL sort uses BMSK with zero start and register or uniform width.
             0x721b | 0x7c1b
                 if mode == if opcode == 0x7c1b { 0x0800_0000 } else { 0 }
@@ -1547,6 +1558,7 @@ impl Instruction {
                     dst,
                     width: operand as u8,
                     uniform: opcode == 0x7c1b,
+                    uniform_destination: false,
                 }
             }
             0x7819 if matches!(mode & !0xff, 0x0001_0200 | 0x0001_0e00) && operand < 64 => {
@@ -1698,7 +1710,10 @@ impl Instruction {
                     ) => 8,
                     // CONSTANT is a cache policy on the same 128-bit load.
                     (0x7981, 0x0c1e_1d00 | 0x0c1e_9d00 | 0x0c1f_5d00)
-                    | (0x7980, 0x0c10_1d00 | 0x0c10_bd00 | 0x0c10_fd00 | 0x0c11_5d00) => 16,
+                    | (
+                        0x7980,
+                        0x0c00_1d00 | 0x0c10_1d00 | 0x0c10_bd00 | 0x0c10_fd00 | 0x0c11_5d00,
+                    ) => 16,
                     _ => {
                         log::debug!(
                             "Unsupported global load encoding opcode={opcode:#06x}, encoding={low:#018x}/{high:#018x}"

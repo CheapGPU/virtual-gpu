@@ -34,6 +34,7 @@ fn released_warp_load_cache_forms_keep_their_element_width() {
         (0x0c11_5500, 2),
         (0x0c00_1b00, 8),
         (0x0c10_bb00, 8),
+        (0x0c00_1d00, 16),
     ] {
         let decoded = Instruction::decode(0x0000_0004_0202_7980, mode).unwrap();
         assert!(matches!(
@@ -43,6 +44,25 @@ fn released_warp_load_cache_forms_keep_their_element_width() {
                 generic: true,
                 ..
             } if width == expected_width
+        ));
+    }
+
+    // Released warp load uses aligned four-register destinations for LD.E.EF.128.
+    for (low, high, dst) in [
+        (0x0000_0004_0204_8980, 0x000e_a200_0c00_1d00, 4),
+        (0x0000_0004_0208_8980, 0x000e_a800_0c00_1d00, 8),
+    ] {
+        let decoded = Instruction::decode(low, high).unwrap();
+        assert!(matches!(
+            decoded.instruction,
+            Instruction::LoadGlobal {
+                dst: destination,
+                address: 2,
+                descriptor: 4,
+                width: 16,
+                generic: true,
+                ..
+            } if destination == dst
         ));
     }
 

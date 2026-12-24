@@ -2281,6 +2281,7 @@ impl Lane {
                 dst,
                 width,
                 uniform: uniform_width,
+                uniform_destination,
             } => {
                 let width = if uniform_width {
                     uniform[usize::from(width)]
@@ -2288,7 +2289,12 @@ impl Lane {
                     registers[usize::from(width)]
                 }
                 .min(32);
-                registers[usize::from(dst)] = ((1u64 << width) - 1) as u32;
+                let mask = ((1u64 << width) - 1) as u32;
+                if uniform_destination {
+                    uniform[usize::from(dst)] = mask;
+                } else {
+                    registers[usize::from(dst)] = mask;
+                }
             }
             Instruction::ShiftLeftHigh {
                 dst,
