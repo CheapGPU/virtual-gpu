@@ -936,6 +936,14 @@ mod tests {
 
     #[test]
     fn breaking_a_reliable_barrier_releases_waiting_lanes() {
+        // The released warp-exchange kernel uses this reliable BREAK encoding.
+        let released = Instruction::decode(0x0000_0000_0002_1942, 0x000f_ea00_0180_0100).unwrap();
+        assert!(matches!(
+            released.instruction,
+            Instruction::BreakReconvergence(2)
+        ));
+        assert_eq!(released.predicate, 1);
+
         let mut block = Cta::new(2, 0, 0);
         // BSSY.RELIABLE B1, four instructions past the current PC.
         let begin = Instruction::decode(0x0000_0030_0001_7945, 0x0380_0100).unwrap();

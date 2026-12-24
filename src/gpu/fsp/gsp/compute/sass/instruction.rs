@@ -1671,24 +1671,39 @@ impl Instruction {
                     || (opcode == 0x7981 && (operand as u8) < super::UNIFORM_REGISTERS as u8) =>
             {
                 let width = match (opcode, mode) {
-                    (0x7980, 0x0c10_1100)
-                    | (0x7981, 0x0c1e_1300 | 0x0c1e_1100 | 0x0c1e_9100 | 0x0c1e_f100) => 1,
-                    (0x7980, 0x0c10_1500) => 2,
+                    // LD.E cache priority and scope do not change the byte width.
+                    (
+                        0x7980,
+                        0x0c00_1100 | 0x0c10_1100 | 0x0c10_b100 | 0x0c10_f100 | 0x0c11_5100,
+                    )
+                    | (
+                        0x7981,
+                        0x0c1e_1300 | 0x0c1e_1100 | 0x0c1e_9100 | 0x0c1e_f100 | 0x0c1f_5100,
+                    ) => 1,
+                    (
+                        0x7980,
+                        0x0c00_1500 | 0x0c10_1500 | 0x0c10_b500 | 0x0c10_f500 | 0x0c11_5500,
+                    ) => 2,
                     (0x7981, 0x0c1e_1500 | 0x0c1e_9500 | 0x0c1f_5500) => 2,
                     (0x7981, 0x0c1e_1900 | 0x0c1e_9900 | 0x0c1e_f900 | 0x0c1f_5900)
                     | (
                         0x7980,
                         0x0c00_1900 | 0x0c10_1900 | 0x0c10_b900 | 0x0c10_f900 | 0x0c11_5900,
                     ) => 4,
-                    (
-                        0x7981,
-                        0x0c1e_1b00 | 0x0c1e_9b00 | 0x0c1e_fb00 | 0x0c1f_5100 | 0x0c1f_5b00,
-                    )
-                    | (0x7980, 0x0c10_1b00 | 0x0c10_fb00 | 0x0c11_5b00) => 8,
+                    (0x7981, 0x0c1e_1b00 | 0x0c1e_9b00 | 0x0c1e_fb00 | 0x0c1f_5b00)
+                    | (
+                        0x7980,
+                        0x0c00_1b00 | 0x0c10_1b00 | 0x0c10_bb00 | 0x0c10_fb00 | 0x0c11_5b00,
+                    ) => 8,
                     // CONSTANT is a cache policy on the same 128-bit load.
                     (0x7981, 0x0c1e_1d00 | 0x0c1e_9d00 | 0x0c1f_5d00)
                     | (0x7980, 0x0c10_1d00 | 0x0c10_bd00 | 0x0c10_fd00 | 0x0c11_5d00) => 16,
-                    _ => return Err(invalid("Unsupported global load encoding")),
+                    _ => {
+                        log::debug!(
+                            "Unsupported global load encoding opcode={opcode:#06x}, encoding={low:#018x}/{high:#018x}"
+                        );
+                        return Err(invalid("Unsupported global load encoding"));
+                    }
                 };
                 Self::LoadGlobal {
                     dst,
@@ -2379,7 +2394,12 @@ impl Instruction {
             {
                 Self::Reconverge(usize::from(dst))
             }
-            0x7942 if mode == 0x0380_0100 && dst < 16 && src == 0 && operand == 0 => {
+            0x7942
+                if matches!(mode, 0x0180_0100 | 0x0380_0100)
+                    && dst < 16
+                    && src == 0
+                    && operand == 0 =>
+            {
                 Self::BreakReconvergence(usize::from(dst))
             }
             0x7348 if mode == 0x03c0_0000 && dst & 3 == 0 && operand & 3 == 0 => {

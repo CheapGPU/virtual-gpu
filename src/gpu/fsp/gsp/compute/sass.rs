@@ -5687,6 +5687,14 @@ mod tests {
         assert!(!strong_grid.step(&memory, &mut 1).unwrap());
         assert_eq!(strong_grid.ctas[0].lanes[0].registers[0], 2);
 
+        // The released warp-load CTest starts with LD.E.U16.STRONG.GPU.
+        let mut warp_load_grid = pending_load(&[0x3000], 2);
+        set_pair(&mut warp_load_grid.ctas[0].lanes[0].registers, 2, 0x3000).unwrap();
+        warp_load_grid.dispatch.as_mut().unwrap().1 =
+            Instruction::decode(0x0000_0004_0202_7980, 0x004e_a400_0c10_f500).unwrap();
+        assert!(!warp_load_grid.step(&memory, &mut 1).unwrap());
+        assert_eq!(warp_load_grid.ctas[0].lanes[0].registers[2], 1);
+
         // The released block-reduce example uses a high uniform descriptor.
         memory.write(0x3340, &0x1234_5678u32.to_le_bytes()).unwrap();
         let mut high_descriptor_grid = pending_load(&[0x3340], 4);

@@ -5,6 +5,44 @@ use super::control_flow::{execute, EXIT};
 use super::*;
 
 #[test]
+fn released_warp_load_cache_forms_keep_their_element_width() {
+    // All of these LD.E encodings occur in the released warp-load CTest.
+    for (mode, expected_width) in [
+        (0x0c00_1100u64, 1),
+        (0x0c10_b100, 1),
+        (0x0c10_f100, 1),
+        (0x0c11_5100, 1),
+        (0x0c00_1500, 2),
+        (0x0c10_b500, 2),
+        (0x0c10_f500, 2),
+        (0x0c11_5500, 2),
+        (0x0c00_1b00, 8),
+        (0x0c10_bb00, 8),
+    ] {
+        let decoded = Instruction::decode(0x0000_0004_0202_7980, mode).unwrap();
+        assert!(matches!(
+            decoded.instruction,
+            Instruction::LoadGlobal {
+                width,
+                generic: true,
+                ..
+            } if width == expected_width
+        ));
+    }
+
+    // LDG.E.U8.STRONG.SYS has the same one-byte width as other U8 loads.
+    let strong_system = Instruction::decode(0x0000_0004_0200_7981, 0x0c1f_5100).unwrap();
+    assert!(matches!(
+        strong_system.instruction,
+        Instruction::LoadGlobal {
+            width: 1,
+            generic: false,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn released_cub_ef_stores_write_mapped_global_bytes() {
     // The released warp-store CTests use ST.E.EF and ST.E.EF.U8.
     let model = Model::RTX_5090;
