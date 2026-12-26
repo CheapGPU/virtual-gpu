@@ -5,6 +5,80 @@ use super::control_flow::{execute, EXIT};
 use super::*;
 
 #[test]
+fn released_block_radix_sort_shifts_two_words_by_uniform_count() {
+    // SHF.R.U64 R17, R40, UR42, R41 from the released mem_1 radix-sort CTest.
+    let code = [(0x0000_002a_2811_7c19, 0x020f_d000_0800_1229), EXIT];
+    for shift in [4, 36] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.registers[40] = 0x0123_4567;
+            lane.registers[41] = 0x89ab_cdef;
+            lane.uniform[42] = shift;
+        });
+        let expected = (0x89ab_cdef_0123_4567u64 >> shift) as u32;
+        assert_eq!(grid.ctas[0].lanes[0].registers[17], expected);
+    }
+}
+
+#[test]
+fn released_warp_load_cache_forms_keep_their_element_width() {
+    // All of these LD.E encodings occur in the released warp-load CTest.
+    for (mode, expected_width) in [
+        (0x0c00_1100u64, 1),
+        (0x0c10_b100, 1),
+        (0x0c10_f100, 1),
+        (0x0c11_5100, 1),
+        (0x0c00_1500, 2),
+        (0x0c10_b500, 2),
+        (0x0c10_f500, 2),
+        (0x0c11_5500, 2),
+        (0x0c00_1b00, 8),
+        (0x0c10_bb00, 8),
+        (0x0c00_1d00, 16),
+    ] {
+        let decoded = Instruction::decode(0x0000_0004_0202_7980, mode).unwrap();
+        assert!(matches!(
+            decoded.instruction,
+            Instruction::LoadGlobal {
+                width,
+                generic: true,
+                ..
+            } if width == expected_width
+        ));
+    }
+
+    // Released warp load uses aligned four-register destinations for LD.E.EF.128.
+    for (low, high, dst) in [
+        (0x0000_0004_0204_8980, 0x000e_a200_0c00_1d00, 4),
+        (0x0000_0004_0208_8980, 0x000e_a800_0c00_1d00, 8),
+    ] {
+        let decoded = Instruction::decode(low, high).unwrap();
+        assert!(matches!(
+            decoded.instruction,
+            Instruction::LoadGlobal {
+                dst: destination,
+                address: 2,
+                descriptor: 4,
+                width: 16,
+                generic: true,
+                ..
+            } if destination == dst
+        ));
+    }
+
+    // LDG.E.U8.STRONG.SYS has the same one-byte width as other U8 loads.
+    let strong_system = Instruction::decode(0x0000_0004_0200_7981, 0x0c1f_5100).unwrap();
+    assert!(matches!(
+        strong_system.instruction,
+        Instruction::LoadGlobal {
+            width: 1,
+            generic: false,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn released_cub_ef_stores_write_mapped_global_bytes() {
     // The released warp-store CTests use ST.E.EF and ST.E.EF.U8.
     let model = Model::RTX_5090;
@@ -89,6 +163,19 @@ fn released_cub_discarded_uniform_minmax_preserves_inputs() {
     let lane = &grid.ctas[0].lanes[0];
     assert_eq!(lane.uniform[4..6], [0x8000_0000, 0xffff_ffff]);
     assert!(lane.uniform_predicates[0]);
+
+    // Device radix-sort keys also discards both UIMNMX.U64 predicate outputs.
+    let unsigned = [(0x4000_0000_080a_7885, 0x000f_c800_0bff_e400), EXIT];
+    let grid = execute(&unsigned, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.uniform[8] = 9;
+        lane.uniform[10] = 7;
+        lane.uniform_predicates[0] = true;
+    });
+    let lane = &grid.ctas[0].lanes[0];
+    assert_eq!(lane.uniform[8], 9);
+    assert_eq!(lane.uniform[10], 7);
+    assert!(lane.uniform_predicates[0]);
 }
 
 #[test]
@@ -129,6 +216,20 @@ fn cccl_pstl_selects_uniform_operand_with_lane_predicate() {
             lane.predicates[6] = p6;
         });
         assert_eq!(grid.ctas[0].lanes[0].registers[58], expected);
+    }
+}
+
+#[test]
+fn released_block_topk_selects_negated_zero() {
+    // FSEL R25, R9, -RZ, P0 preserves the sign bit of negative zero.
+    let code = [(0x8000_00ff_0919_7208, 0x000f_e200_0000_0000), EXIT];
+    for (predicate, expected) in [(false, 0x8000_0000), (true, 0x3f80_0000)] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.registers[9] = 0x3f80_0000;
+            lane.predicates[0] = predicate;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].registers[25], expected);
     }
 }
 
@@ -256,6 +357,104 @@ fn cccl_cub_redux_min_uses_unsigned_active_lanes() {
     });
     for lane in &grid.ctas[0].lanes {
         assert_eq!(lane.uniform[5], 3);
+    }
+}
+
+#[test]
+fn cccl_cub_redux_max_uses_signed_active_lanes() {
+    let code = [
+        (0x0000_0000_0004_73c4, 0x004e_2400_0001_4200), // REDUX.MAX.S32 UR4, R0.
+        EXIT,
+    ];
+    let grid = execute(&code, 4, |grid| {
+        for (index, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.registers[0] = [u32::MAX, 3, 7, u32::MIN][index];
+        }
+    });
+    for lane in &grid.ctas[0].lanes {
+        assert_eq!(lane.uniform[4], 7);
+    }
+}
+
+#[test]
+fn cccl_cub_redux_signed_min_and_unsigned_max() {
+    let code = [
+        (0x0000_0000_0704_73c4, 0x000e_6200_0001_0200), // REDUX.MIN.S32 UR4, R7.
+        (0x0000_0000_0005_73c4, 0x002e_6200_0001_4000), // REDUX.MAX UR5, R0.
+        EXIT,
+    ];
+    let grid = execute(&code, 4, |grid| {
+        for (index, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.registers[7] = [u32::MAX, 3, 7, i32::MIN as u32][index];
+            lane.registers[0] = [1, 3, u32::MAX, 7][index];
+        }
+    });
+    for lane in &grid.ctas[0].lanes {
+        assert_eq!(lane.uniform[4], i32::MIN as u32);
+        assert_eq!(lane.uniform[5], u32::MAX);
+    }
+}
+
+#[test]
+fn cccl_block_radix_sort_reduces_warp_or() {
+    let code = [
+        (0x0000_0000_0f04_73c4, 0x000e_6200_0000_4000), // REDUX.OR UR4, R15.
+        EXIT,
+    ];
+    let grid = execute(&code, 4, |grid| {
+        for (index, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.registers[15] = [1, 2, 4, 8][index];
+        }
+    });
+    for lane in &grid.ctas[0].lanes {
+        assert_eq!(lane.uniform[4], 15);
+    }
+}
+
+#[test]
+fn cccl_block_radix_sort_match_any_returns_equal_lane_masks() {
+    let code = [
+        (0x0000_0000_0f0c_73a1, 0x000e_3000_000e_8000), // MATCH.ANY R12, R15.
+        EXIT,
+    ];
+    let grid = execute(&code, 4, |grid| {
+        for (index, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.registers[15] = [7, 2, 7, 2][index];
+        }
+    });
+    for (index, lane) in grid.ctas[0].lanes.iter().enumerate() {
+        assert_eq!(lane.registers[12], [0b0101, 0b1010, 0b0101, 0b1010][index]);
+    }
+}
+
+#[test]
+fn cccl_block_radix_sort_shuffle_up_respects_two_lane_segments() {
+    let code = [
+        (0x043e_0000_1e0d_7f89, 0x000e_a200_0000_0000), // SHFL.UP P0, R13, R30, 1, 0x1e00.
+        EXIT,
+    ];
+    let grid = execute(&code, 4, |grid| {
+        for (index, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.registers[30] = [10, 20, 30, 40][index];
+        }
+    });
+    for (index, lane) in grid.ctas[0].lanes.iter().enumerate() {
+        assert_eq!(lane.registers[13], [10, 10, 30, 30][index]);
+        assert_eq!(lane.predicates[0], index % 2 == 1);
+    }
+}
+
+#[test]
+fn released_warp_reduce_butterfly_exchanges_neighboring_lanes() {
+    // SHFL.BFLY PT, R14, R2, 1, 0x1f.
+    let code = [(0x0c20_1f00_020e_7f89, 0x000e_a200_000e_0000), EXIT];
+    let grid = execute(&code, 4, |grid| {
+        for (index, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.registers[2] = [10, 20, 30, 40][index];
+        }
+    });
+    for (index, lane) in grid.ctas[0].lanes.iter().enumerate() {
+        assert_eq!(lane.registers[14], [20, 10, 40, 30][index]);
     }
 }
 
@@ -427,6 +626,10 @@ fn cccl_reference_and_barrier_use_packed_minmax_uniform_shift_and_clock() {
         (0x0000_0004_0102_7c19, 0x000f_c400_0800_06ff),
         // CS2UR UR38, SR_GLOBALTIMERLO from barrier.
         (0x0000_0000_0026_78cb, 0x000f_e200_0001_5200),
+        // CS2UR UR6, SR_CLOCKLO from released CUB examples.
+        (0x0000_0000_0006_78cb, 0x000f_e200_0001_5000),
+        // S2R R6, SR_CLOCKLO from the same examples.
+        (0x0000_0000_0006_7805, 0x000f_e200_0001_5000),
         EXIT,
     ];
     let grid = execute(&code, 1, |grid| {
@@ -435,12 +638,16 @@ fn cccl_reference_and_barrier_use_packed_minmax_uniform_shift_and_clock() {
         lane.registers[1] = 0x8002_0003;
         lane.uniform[4] = 4;
         lane.uniform[38] = u32::MAX;
+        lane.uniform[6] = u32::MAX;
+        lane.registers[6] = u32::MAX;
     });
     let lane = &grid.ctas[0].lanes[0];
     assert_eq!(lane.registers[0], 0x0009_0009);
     assert_eq!(lane.registers[1], 0x8002_0009);
     assert_eq!(lane.registers[2], 0x0020_0090);
     assert_ne!(lane.uniform[38], u32::MAX);
+    assert_ne!(lane.uniform[6], u32::MAX);
+    assert_ne!(lane.registers[6], u32::MAX);
 }
 
 #[test]
@@ -474,6 +681,56 @@ fn cccl_reference_uniform_register_shift_and_barrier_gt_compare() {
         let lane = &grid.ctas[0].lanes[0];
         assert_eq!(lane.uniform[39], 96);
         assert_eq!(lane.uniform_predicates[0], expected);
+    }
+}
+
+#[test]
+fn cccl_radix_sort_compares_signed_uniform_registers() {
+    // UISETP.GT.AND UP0, UPT, UR5, UR4, UPT from the released SM120 radix sort.
+    let code = [(0x0000_0004_0500_728c, 0x002f_d200_0bf0_4270), EXIT];
+    for (left, right, expected) in [
+        (-1i32, -2i32, true),
+        (-2, -1, false),
+        (0, 0, false),
+        (3, 2, true),
+    ] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[5] = left as u32;
+            lane.uniform[4] = right as u32;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].uniform_predicates[0], expected);
+    }
+}
+
+#[test]
+fn cccl_radix_sort_moves_register_bits_to_lane_predicates() {
+    // R2P PR, R36/R67, 0x7f from the released SM120 radix sort.
+    for (instruction, source) in [
+        ((0x0000_007f_2400_7804, 0x000f_ca00_0000_0000), 36),
+        ((0x0000_007f_4300_7804, 0x000f_da00_0000_0000), 67),
+    ] {
+        let code = [instruction, EXIT];
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.registers[source] = 0b101_0101;
+            lane.predicates[..7].fill(true);
+        });
+        let predicates = &grid.ctas[0].lanes[0].predicates;
+        for (index, &predicate) in predicates[..7].iter().enumerate() {
+            assert_eq!(predicate, index.is_multiple_of(2));
+        }
+        assert!(predicates[7]);
+    }
+}
+
+#[test]
+fn cccl_radix_sort_reads_lane_mask_including_the_current_lane() {
+    // S2R R32, SR_LEMASK from the released SM120 radix sort.
+    let code = [(0x0000_0000_0020_7919, 0x000e_a400_0000_3a00), EXIT];
+    let grid = execute(&code, 32, |_| {});
+    for (index, lane) in grid.ctas[0].lanes.iter().enumerate() {
+        assert_eq!(lane.registers[32], ((1u64 << (index + 1)) - 1) as u32);
     }
 }
 
@@ -573,6 +830,41 @@ fn thrust_merge_by_key_uniform_address_high_reads_zero_register() {
         lane.uniform[3] = 42;
     });
     assert_eq!(grid.ctas[0].lanes[0].uniform[1], 42);
+}
+
+#[test]
+fn cccl_device_copy_uniform_address_high_uses_immediate_high_word() {
+    // ULEA.HI UR4, UR4, 0x1, URZ, 0x13 from the released SM120 CTest.
+    let code = [(0x0000_0001_0404_7891, 0x000f_e200_0f8f_98ff), EXIT];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.uniform[4] = 0x1000_0000;
+    });
+    assert_eq!(grid.ctas[0].lanes[0].uniform[4], 0x8_8000);
+}
+
+#[test]
+fn cccl_radix_sort_uniform_address_high_omits_carry_input() {
+    // ULEA.HI UR5, UR5, UR4, URZ, 0x3 from the released SM120 radix sort.
+    let code = [(0x0000_0004_0505_7291, 0x000f_e200_0f8f_18ff), EXIT];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.uniform[5] = 0x4000_0000;
+        lane.uniform[4] = 10;
+    });
+    assert_eq!(grid.ctas[0].lanes[0].uniform[5], 12);
+}
+
+#[test]
+fn cccl_device_copy_uniform_integer_minimum_reads_register_operands() {
+    // UVIMNMX.U32 UR38, UR4, UR39, UPT from the released SM120 CTest.
+    let code = [(0x0000_0027_0426_724a, 0x000f_e200_0bfe_0000), EXIT];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.uniform[4] = 7;
+        lane.uniform[39] = 3;
+    });
+    assert_eq!(grid.ctas[0].lanes[0].uniform[38], 3);
 }
 
 #[test]

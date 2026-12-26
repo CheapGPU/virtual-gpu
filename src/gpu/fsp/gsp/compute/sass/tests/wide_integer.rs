@@ -95,6 +95,20 @@ fn cccl_sort_masks_low_bits_with_uniform_width() {
 }
 
 #[test]
+fn released_block_radix_sort_masks_uniform_low_bits_in_place() {
+    // UBMSK UR4, URZ, UR4 (R580) and UBMSK UR5, URZ, UR4 (R620).
+    for (dst, low) in [(4, 0x0000_0004_ff04_729b), (5, 0x0000_0004_ff05_729b)] {
+        let code = [(low, 0x000f_e200_0800_0000), EXIT];
+        for (width, expected) in [(0, 0), (1, 1), (5, 31), (31, 0x7fff_ffff), (32, u32::MAX)] {
+            let grid = execute(&code, 1, |grid| {
+                grid.ctas[0].lanes[0].uniform[4] = width;
+            });
+            assert_eq!(grid.ctas[0].lanes[0].uniform[dst], expected);
+        }
+    }
+}
+
+#[test]
 fn cccl_sort_masks_low_bits_with_lane_width() {
     // Released BMSK R77, RZ, R81.
     let code = [(0x0000_0051_ff4d_721b, 0x000f_e400_0000_0000), EXIT];
