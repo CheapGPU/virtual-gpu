@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -96,6 +97,35 @@ class TestCcclResults(unittest.TestCase):
                     result = subprocess.run(command, check=False, text=True, capture_output=True)
                     self.assertEqual(result.returncode, expected_status, result.stderr)
                     self.assertIn(f"CCCL_CTEST_CASE\tcub.test.block.scan_api\t{expected_case}", result.stdout)
+
+
+class TestVmToolLoader(unittest.TestCase):
+    def test_ci_uses_pinned_action_checkout_for_cpu_profiles(self):
+        content = b"PROFILE_SOURCE = 'pinned action checkout'\n"
+        path = "vm-cpu-profiles/vm_cpu_profiles.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            actions = root / "actions"
+            detector = actions / "capture-vm-console/systemd_boot_failure.py"
+            detector.parent.mkdir(parents=True)
+            detector.touch()
+            profile = actions / path
+            profile.parent.mkdir()
+            profile.write_bytes(content)
+            work = root / "work"
+            work.mkdir()
+            with (patch.dict(os.environ, {"GITHUB_ACTIONS": "true",
+                                       "VM_BOOT_FAILURE_DETECTOR": str(detector)}),
+                  patch.object(runner, "VM_TOOLS", {
+                      "revision": "pinned", "sha256": {path: hashlib.sha256(content).hexdigest()}
+                  }),
+                  patch.object(runner.urllib.request, "urlopen",
+                               side_effect=AssertionError("CI fetched the tool again"))):
+                self.assertEqual(runner.load_vm_cpu_profiles(work)["PROFILE_SOURCE"],
+                                 "pinned action checkout")
+                profile.write_bytes(b"changed after pinning\n")
+                with self.assertRaisesRegex(RuntimeError, "pinned SHA256"):
+                    runner.load_vm_cpu_profiles(work)
 
 
 class TestQemuTimeout(unittest.TestCase):

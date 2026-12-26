@@ -2063,6 +2063,9 @@ impl Lane {
                 let lane = thread % WARP_THREADS as u32;
                 registers[usize::from(dst)] = ((1u64 << (lane + 1)) - 1) as u32;
             }
+            Instruction::ReadEqualLaneMask(dst) => {
+                registers[usize::from(dst)] = 1 << (thread % WARP_THREADS as u32);
+            }
             Instruction::ReadGreaterEqualLaneMask(dst) => {
                 registers[usize::from(dst)] = u32::MAX << (thread % WARP_THREADS as u32);
             }
@@ -2451,10 +2454,17 @@ impl Lane {
                 src,
                 operand,
                 or,
+                masked_rhs,
                 predicate,
             } => {
                 let value = uniform[usize::from(src)];
-                let result = if or { value | operand } else { value & operand };
+                let result = if let Some(register) = masked_rhs {
+                    value | (operand & uniform[usize::from(register)])
+                } else if or {
+                    value | operand
+                } else {
+                    value & operand
+                };
                 if usize::from(dst) != UNIFORM_ZERO_REGISTER {
                     uniform[usize::from(dst)] = result;
                 }
@@ -2467,14 +2477,15 @@ impl Lane {
                 dst,
                 when_true,
                 when_false,
+                predicate,
                 inverted,
             } => {
-                let src = if uniform_predicates[0] != inverted {
+                let src = if uniform_predicates[predicate] != inverted {
                     when_true
                 } else {
                     when_false
                 };
-                uniform[usize::from(dst)] = uniform[usize::from(src)];
+                uniform[usize::from(dst)] = src.value(uniform);
             }
             Instruction::UniformSelectAllOnes(dst, src) => {
                 uniform[usize::from(dst)] = if uniform_predicates[0] {
@@ -3481,10 +3492,15 @@ impl Lane {
                 dst,
                 left,
                 right,
+                uniform_right,
                 minimum,
             } => {
                 let left = f32::from_bits(registers[usize::from(left)]);
-                let right = f32::from_bits(registers[usize::from(right)]);
+                let right = f32::from_bits(if uniform_right {
+                    uniform[usize::from(right)]
+                } else {
+                    registers[usize::from(right)]
+                });
                 registers[usize::from(dst)] = if minimum {
                     left.min(right)
                 } else {
@@ -5911,6 +5927,35 @@ mod tests {
 
             assert_eq!(&lane.uniform[4..6], &[0x200, 1]);
         }
+
+        // The released sm_120 DeviceScan uses this URZ encoding and a larger
+        // immediate for the same UIMAD.WIDE operation.
+        let instruction =
+            Instruction::decode(0x0000_1f80_0910_78a5, 0x000f_e200_0f8e_02ff).unwrap();
+        let mut lane = Lane::default();
+        lane.uniform[9] = 0x0080_0001;
+        lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+            .unwrap();
+        let expected = 0x0080_0001_u64 * 0x1f80;
+        assert_eq!(
+            &lane.uniform[16..18],
+            &[expected as u32, (expected >> 32) as u32]
+        );
+
+        // The same scan also uses a uniform register pair as its addend.
+        let instruction =
+            Instruction::decode(0x0000_7e00_0912_78a5, 0x004f_e200_0f8e_0216).unwrap();
+        let mut lane = Lane::default();
+        lane.uniform[9] = 0x0080_0001;
+        lane.uniform[22] = 5;
+        lane.uniform[23] = 1;
+        lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+            .unwrap();
+        let expected = 0x0080_0001_u64 * 0x7e00 + 0x1_0000_0005;
+        assert_eq!(
+            &lane.uniform[18..20],
+            &[expected as u32, (expected >> 32) as u32]
+        );
     }
 
     #[test]

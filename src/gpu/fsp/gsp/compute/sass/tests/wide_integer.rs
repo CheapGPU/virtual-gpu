@@ -403,6 +403,65 @@ fn tensor_address_instructions_use_uniform_inputs_and_word_arithmetic() {
     assert_eq!(grid.ctas[0].lanes[0].registers[5], 90);
     assert_eq!(grid.ctas[0].lanes[0].uniform[4], 6);
 
+    // DeviceScan subtracts a uniform tile bound from the shifted index.
+    let subtract = [(0x8000_0016_0247_7c11, 0x000f_c600_0f8f_60ff), EXIT];
+    for (index, bound, expected) in [(0x8000_0000, 0x20, 0x7e0), (0, 0x20, 0xffff_ffe0)] {
+        let grid = execute(&subtract, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.registers[2] = index;
+            lane.uniform[22] = bound;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].registers[71], expected);
+    }
+
+    // DeviceScan combines a tile value with masked bits of a third operand.
+    let masked_or = [(0x0000_000f_0e09_7892, 0x000f_c600_0f8e_f809), EXIT];
+    let grid = execute(&masked_or, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.uniform[14] = 0x10000;
+        lane.uniform[9] = 0x1234;
+    });
+    assert_eq!(grid.ctas[0].lanes[0].uniform[9], 0x10004);
+    let grid = execute(&masked_or, 1, |grid| {
+        grid.ctas[0].lanes[0].uniform[9] = 0x0200_0400;
+    });
+    assert_eq!(grid.ctas[0].lanes[0].uniform[9], 0);
+
+    let and_predicate = [
+        (0x0000_000f_100f_7892, 0x000f_e200_0f80_c0ff),
+        (0x0000_000f_22ff_7892, 0x000f_e200_0f82_c0ff),
+        EXIT,
+    ];
+    let grid = execute(&and_predicate, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.uniform[16] = 0x1234;
+        lane.uniform[34] = 0x1000;
+    });
+    assert_eq!(grid.ctas[0].lanes[0].uniform[15], 4);
+    assert!(grid.ctas[0].lanes[0].uniform_predicates[0]);
+    assert!(!grid.ctas[0].lanes[0].uniform_predicates[1]);
+
+    let select_register = [(0x0000_00ff_091b_7287, 0x000f_e200_0880_0000), EXIT];
+    for (predicate, expected) in [(false, 0), (true, 0x1234)] {
+        let grid = execute(&select_register, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[9] = 0x1234;
+            lane.uniform_predicates[1] = predicate;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].uniform[27], expected);
+    }
+    let select_immediate = [(0x0000_0001_ff0e_7887, 0x000f_e200_0800_0000), EXIT];
+    for (predicate, expected) in [(false, 1), (true, 0)] {
+        let grid = execute(&select_immediate, 1, |grid| {
+            grid.ctas[0].lanes[0].uniform_predicates[0] = predicate;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].uniform[14], expected);
+    }
+    let equal_lane_mask = [(0x0000_0000_0019_7919, 0x000e_6200_0000_3800), EXIT];
+    let grid = execute(&equal_lane_mask, 32, |_| {});
+    assert_eq!(grid.ctas[0].lanes[0].registers[25], 1);
+    assert_eq!(grid.ctas[0].lanes[31].registers[25], 0x8000_0000);
+
     // Released exclusive_scan: LEA.HI.SX32 R7, R7, 0x2a, 0x1f.
     let signed = [(0x0000_002a_0707_7811, 0x000f_ca00_078f_faff), EXIT];
     for (input, expected) in [(1u32, 42u32), (u32::MAX, 41u32)] {

@@ -3,6 +3,26 @@
 use super::*;
 
 #[test]
+fn cccl_histogram_adds_to_shared_memory_with_discarded_old_value() {
+    let code = [
+        (0x0000_000a_09ff_738c, 0x0001_e400_0000_0000), // ATOMS.ADD RZ, [R9], R10.
+        control_flow::EXIT,
+    ];
+    let grid = control_flow::execute(&code, 4, |grid| {
+        grid.ctas[0].shared.resize(4, 0);
+        for lane in &mut grid.ctas[0].lanes {
+            lane.registers[9] = 0;
+            lane.registers[10] = 1;
+        }
+    });
+    assert_eq!(&grid.ctas[0].shared[..4], &4u32.to_le_bytes());
+    assert!(grid.ctas[0]
+        .lanes
+        .iter()
+        .all(|lane| lane.registers[ZERO_REGISTER as usize] == 0));
+}
+
+#[test]
 fn cccl_fabric_reads_the_configured_shared_memory_size() {
     // S2UR UR4, SR_SMEMSZ from the released SM120 fabric.atomic_block case.
     let code = [
