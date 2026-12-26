@@ -200,10 +200,10 @@ def load_vm_tool(work, path):
     ref = VM_TOOLS["revision"]
     checksum = VM_TOOLS["sha256"][path]
     script = work / pathlib.Path(path).name
-    if path.startswith("capture-vm-console/") and os.environ.get("GITHUB_ACTIONS") == "true":
-        # The pinned console action bundles both helpers beside its detector.
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        # The pinned console action checkout also contains the CPU profile tool.
         detector = pathlib.Path(os.environ["VM_BOOT_FAILURE_DETECTOR"])
-        content = detector.with_name(script.name).read_bytes()
+        content = (detector.parent.parent / path).read_bytes()
     else:
         # Keep the CPU profile loader's 30-second network bound for setup
         # outside the VM deadline, including standalone console tool downloads.
