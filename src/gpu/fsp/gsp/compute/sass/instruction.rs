@@ -447,6 +447,7 @@ pub(super) enum Instruction {
     StoreThreadLocal {
         src: u8,
         address: u8,
+        uniform_address: bool,
         offset: i32,
         width: usize,
     },
@@ -2329,6 +2330,20 @@ impl Instruction {
                     dst,
                     when_true: ScalarOperand::Register(UNIFORM_ZERO_REGISTER as u8),
                     when_false: ScalarOperand::Immediate(1),
+                    predicate: ((mode >> 23) & 7) as usize,
+                    inverted: false,
+                }
+            }
+            0x7887
+                if dst < 64
+                    && src < 64
+                    && operand != u32::MAX
+                    && mode & !0x0380_0000 == 0x0800_0000 =>
+            {
+                Self::UniformSelect {
+                    dst,
+                    when_true: ScalarOperand::Register(src),
+                    when_false: ScalarOperand::Immediate(operand),
                     predicate: ((mode >> 23) & 7) as usize,
                     inverted: false,
                 }
@@ -4349,6 +4364,7 @@ impl Instruction {
             0x7387 if dst == 0 && mode & !0xe00 == 0x0010_0000 => Self::StoreThreadLocal {
                 src: operand as u8,
                 address: src,
+                uniform_address: false,
                 offset: (operand as i32) >> 8,
                 // Signed and unsigned narrow stores both truncate the register.
                 width: local_or_shared_width(match mode & 0xe00 {
@@ -4357,6 +4373,21 @@ impl Instruction {
                     kind => kind,
                 })?,
             },
+            0x7987
+                if dst == 0
+                    && src == ZERO_REGISTER
+                    && (mode as u8) < 64
+                    && ((operand as u8) < 64 || operand as u8 == ZERO_REGISTER)
+                    && mode & !0xe3f == 0x0810_0000 =>
+            {
+                Self::StoreThreadLocal {
+                    src: operand as u8,
+                    address: mode as u8,
+                    uniform_address: true,
+                    offset: (operand as i32) >> 8,
+                    width: local_or_shared_width(mode & 0xe00)?,
+                }
+            }
             0x7984 if mode & !0x0800_0000 <= 0xc00 && (operand as u8) < 64 => {
                 let kind = mode & !0x0800_0000;
                 let (width, signed) = match kind {

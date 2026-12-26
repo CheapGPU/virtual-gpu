@@ -216,6 +216,26 @@ fn wide_unsigned_comparison_sign_extends_its_immediate() {
 }
 
 #[test]
+fn cccl_warp_scan_partial_checks_64_bit_pointer_overflow() {
+    let code = [
+        // UISETP.GE.U64.AND UP0, UPT, UR4, -0x18, UPT from the released CTest.
+        (0xffff_ffe8_0400_788c, 0x000f_e200_0bf1_6070),
+        EXIT,
+    ];
+    let grid = execute(&code, 3, |grid| {
+        for (lane, address) in [0x1_0000_0000, u64::MAX - 8, u64::from(u32::MAX - 23)]
+            .into_iter()
+            .enumerate()
+        {
+            set_pair(&mut grid.ctas[0].lanes[lane].uniform, 4, address).unwrap();
+        }
+    });
+    assert!(!grid.ctas[0].lanes[0].uniform_predicates[0]);
+    assert!(grid.ctas[0].lanes[1].uniform_predicates[0]);
+    assert!(!grid.ctas[0].lanes[2].uniform_predicates[0]);
+}
+
+#[test]
 fn memory_fences_order_prior_stores_at_their_scope() {
     for (fence, visible_to_other_workers) in [
         (0x000f_ec00_0000_8000, 0),  // MEMBAR.ALL.CTA from CCCL.

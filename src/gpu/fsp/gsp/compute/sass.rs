@@ -2352,7 +2352,8 @@ impl Lane {
                 greater_or_equal,
             } => {
                 let right = match right {
-                    ScalarOperand::Immediate(value) => u64::from(value),
+                    // The SASS immediate is signed even for a U64 comparison.
+                    ScalarOperand::Immediate(value) => value as i32 as i64 as u64,
                     ScalarOperand::Register(register) => pair(uniform, register)?,
                 };
                 let (left, output) = if both_uniform {
@@ -4179,14 +4180,16 @@ impl Lane {
             Instruction::StoreThreadLocal {
                 src,
                 address,
+                uniform_address,
                 offset,
                 width,
             } => {
-                let range = inputs.thread_local_memory.range(
-                    registers[usize::from(address)],
-                    offset,
-                    width,
-                )?;
+                let base = if uniform_address {
+                    uniform[usize::from(address)]
+                } else {
+                    registers[usize::from(address)]
+                };
+                let range = inputs.thread_local_memory.range(base, offset, width)?;
                 self.local_memory.store(registers, src, range)?;
             }
             Instruction::BranchUniform(delta, condition) => {

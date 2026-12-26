@@ -685,6 +685,20 @@ fn cccl_reference_uniform_register_shift_and_barrier_gt_compare() {
 }
 
 #[test]
+fn cccl_warp_scan_partial_selects_uniform_immediate() {
+    // USEL UR4, UR4, 0x8, UP0 from the released CTest.
+    let code = [(0x0000_0008_0404_7887, 0x000f_e400_0800_0000), EXIT];
+    for (predicate, expected) in [(false, 8), (true, 23)] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[4] = 23;
+            lane.uniform_predicates[0] = predicate;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].uniform[4], expected);
+    }
+}
+
+#[test]
 fn cccl_radix_sort_compares_signed_uniform_registers() {
     // UISETP.GT.AND UP0, UPT, UR5, UR4, UPT from the released SM120 radix sort.
     let code = [(0x0000_0004_0500_728c, 0x002f_d200_0bf0_4270), EXIT];

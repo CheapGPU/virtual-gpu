@@ -12,9 +12,12 @@ fn local_spills_use_each_threads_qmd_allocation() {
     let dma = DmaMappings::default();
     let memory = Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
     let program = 0x3000;
-    let instructions: [(u64, u64); 10] = [
+    let instructions: [(u64, u64); 15] = [
         (0x0000_1802_0100_7387, 0x0003_e800_0010_0a00), // STL.64 [R1+0x18], R2
         (0x0000_0004_ff00_7387, 0x0010_0400),           // STL.U16 [RZ], R4
+        (0x0000_0423_ff00_7987, 0x0005_e800_0810_0804), // STL [UR4+0x4], R35 from CCCL warp scan.
+        (0x0000_1423_ff00_7987, 0x0005_e800_0810_0804), // STL [UR4+0x14], R35.
+        (0x0000_14ff_ff00_7987, 0x000f_e200_0810_0804), // STL [UR4+0x14], RZ from CCCL warp scan.
         (0x0000_1800_011a_7983, 0x0005_6200_0010_0a00), // LDL.64 R26, [R1+0x18]
         (0xffff_d800_ff1c_7983, 0x0010_0a00),           // LDL.64 R28, [RZ-0x28]
         (0x0000_0000_ff06_7983, 0x0010_0600),           // LDL.S16 R6, [RZ]
@@ -22,6 +25,8 @@ fn local_spills_use_each_threads_qmd_allocation() {
         (0x0000_003f_080c_0980, 0x0c10_1b00),           // @P0 LD.E.64 R12, desc[URZ][R8.64]
         (0x0000_0002_0a00_7985, 0x0c10_1b3f),           // ST.E.64 desc[URZ][R10.64], R2
         (0x0000_0800_ff0e_7983, 0x0010_0a00),           // LDL.64 R14, [RZ+0x8]
+        (0x0000_2400_0128_7983, 0x0010_0800),           // LDL R40, [R1+0x24]
+        (0x0000_3400_0129_7983, 0x0010_0800),           // LDL R41, [R1+0x34]
         (0x794d, 0x0380_0000),                          // EXIT
     ];
     let code: Vec<_> = instructions
@@ -52,6 +57,8 @@ fn local_spills_use_each_threads_qmd_allocation() {
         lane.registers[2] = low;
         lane.registers[3] = high;
         lane.registers[4] = signed;
+        lane.registers[35] = low;
+        lane.uniform[4] = stack + 0x20;
         set_pair(&mut lane.registers, 8, window + u64::from(stack) + 0x18).unwrap();
         set_pair(&mut lane.registers, 10, window + 8).unwrap();
     }
@@ -64,6 +71,8 @@ fn local_spills_use_each_threads_qmd_allocation() {
         assert_eq!(lane.registers[6], signed as i16 as i32 as u32);
         assert_eq!(lane.registers[12..14], [low, high]);
         assert_eq!(lane.registers[14..16], [low, high]);
+        assert_eq!(lane.registers[40], low);
+        assert_eq!(lane.registers[41], 0);
     }
 
     for (local, base) in [
