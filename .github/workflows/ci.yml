@@ -81,7 +81,7 @@ jobs:
           # Merge queue refs consume caches without writing their own copies.
           cache-write: ${{ github.event_name != 'merge_group' }}
       - name: Install Rust coverage tools
-        uses: CheapGPU/github-actions/actions/setup-rust-coverage@35cc3b6f633d04083e32c9c79b80785c2101a7b2
+        uses: tonypottera24/github-actions/actions/setup-rust-coverage@24e5ac8bb901aae6aa7cd604e9e6ee582d8afd28
       - name: Run Rust tests and generate coverage
         run: scripts/coverage.sh ci
       - name: Add coverage summary
