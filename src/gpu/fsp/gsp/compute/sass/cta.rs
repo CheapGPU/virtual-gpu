@@ -46,6 +46,7 @@ struct Warp {
     uniform_hold_lane: u32,
     uniform_hold_cooldown: bool,
     shared_pc: bool,
+    exclusive_groups: [u32; WARP_THREADS],
     active_reconvergence: u32,
     reconvergence: [Vec<Reconvergence>; BARRIERS],
     warp_synchronizations: Vec<Reconvergence>,
@@ -220,6 +221,11 @@ impl Cta {
                         selected |= 1 << lane;
                     }
                 }
+                warp.shared_pc = selected == warp.ready;
+            }
+            let exclusive = warp.exclusive_groups[first as usize];
+            if exclusive != 0 {
+                selected &= exclusive;
                 warp.shared_pc = selected == warp.ready;
             }
             return Ok(Dispatch {
@@ -461,6 +467,7 @@ impl Cta {
         lane: u32,
         pc: usize,
         requested: u32,
+        exclusive: bool,
     ) -> io::Result<()> {
         let warp = &mut self.warps[warp_index];
         let participating = warp.live & requested;
@@ -481,6 +488,14 @@ impl Cta {
                 warp.ready |= participating;
                 warp.shared_pc = false;
                 warp.warp_synchronizations.swap_remove(index);
+                if exclusive {
+                    let mut lanes = participating;
+                    while lanes != 0 {
+                        let index = lanes.trailing_zeros() as usize;
+                        lanes &= lanes - 1;
+                        warp.exclusive_groups[index] = participating;
+                    }
+                }
             }
         } else if participating != lane {
             warp.warp_synchronizations
@@ -494,6 +509,8 @@ impl Cta {
                 reconvergent: false,
             });
             warp.ready &= !lane;
+        } else if exclusive {
+            warp.exclusive_groups[lane.trailing_zeros() as usize] = participating;
         }
         Ok(())
     }
@@ -606,6 +623,7 @@ impl Cta {
             return Err(invalid("lane reached an invalid warp reconvergence point"));
         }
         warp.ready &= !bit;
+        warp.exclusive_groups[bit.trailing_zeros() as usize] = 0;
         point.arrived |= bit;
         Self::release_warp(warp, id, index);
         Ok(())
@@ -924,11 +942,11 @@ mod tests {
     #[test]
     fn masked_warp_waits_release_independent_lane_groups() {
         let mut block = Cta::new(4, 0, 0);
-        block.wait_for_warp(0, 1, 5, 0b0011).unwrap();
-        block.wait_for_warp(0, 4, 5, 0b1100).unwrap();
+        block.wait_for_warp(0, 1, 5, 0b0011, false).unwrap();
+        block.wait_for_warp(0, 4, 5, 0b1100, false).unwrap();
         assert_eq!(block.warps[0].ready, 0b1010);
 
-        block.wait_for_warp(0, 2, 5, 0b0011).unwrap();
+        block.wait_for_warp(0, 2, 5, 0b0011, false).unwrap();
         assert_eq!(block.warps[0].ready, 0b1011);
         block.exit(0, 8).unwrap();
         assert_eq!(block.warps[0].ready, 0b0111);

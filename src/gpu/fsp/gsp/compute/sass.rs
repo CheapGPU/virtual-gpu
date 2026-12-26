@@ -27,7 +27,7 @@ use cluster::{local_shared_range, MAX_CTAS_PER_CLUSTER, SHARED_WINDOW_HIGH};
 use cta::{Cta, Dispatch, WARP_THREADS};
 use instruction::{
     AtomicOperands, ConvergenceRegister, Decoded, FloatComparison, Instruction, IntToFloatFormat,
-    OperandSource, ScalarOperand,
+    OperandSource, PredicateCombination, ScalarOperand,
 };
 
 const INSTRUCTION_BYTES: u64 = 16;
@@ -448,6 +448,7 @@ impl Grid {
                         Instruction::ReduceWarpMinSigned(dst, src) => Some((dst, src, 4)),
                         Instruction::ReduceWarpMax(dst, src) => Some((dst, src, 5)),
                         Instruction::ReduceWarpOr(dst, src) => Some((dst, src, 6)),
+                        Instruction::ReduceWarpXor(dst, src) => Some((dst, src, 7)),
                         _ => None,
                     };
                     if let Some((dst, src, operation)) = reduction {
@@ -464,6 +465,7 @@ impl Grid {
                             4 => i32::MAX as u32,
                             5 => 0u32,
                             6 => 0u32,
+                            7 => 0u32,
                             _ => u32::MAX,
                         };
                         while participants != 0 {
@@ -477,6 +479,7 @@ impl Grid {
                                 3 => (value as i32).max(operand as i32) as u32,
                                 4 => (value as i32).min(operand as i32) as u32,
                                 5 => value.max(operand),
+                                7 => value ^ operand,
                                 _ => value | operand,
                             };
                             participants &= participants - 1;
@@ -661,7 +664,7 @@ impl Grid {
                     | Instruction::BreakReconvergence(_)
                     | Instruction::BeginCollective { .. }
                     | Instruction::EndCollective
-                    | Instruction::SynchronizeWarp(_)
+                    | Instruction::SynchronizeWarp(..)
                     | Instruction::Shuffle { .. }
                     | Instruction::MatchAny(..)
                     | Instruction::StoreGlobal { system: true, .. }
@@ -847,11 +850,17 @@ impl Grid {
                     Instruction::EndCollective => {
                         self.ctas[self.rank].end_collective(dispatch.warp, bit, dispatch.pc + 1)?;
                     }
-                    Instruction::SynchronizeWarp(mask) => {
+                    Instruction::SynchronizeWarp(mask, exclusive) => {
                         let requested =
                             mask.map_or(u32::MAX, |src| lane.registers[usize::from(src)]);
                         let requested = requested & !lane.exited_mask;
-                        cta.wait_for_warp(dispatch.warp, bit, dispatch.pc + 1, requested)?;
+                        cta.wait_for_warp(
+                            dispatch.warp,
+                            bit,
+                            dispatch.pc + 1,
+                            requested,
+                            exclusive,
+                        )?;
                     }
                     Instruction::MatchAny(dst, _) => {
                         lane.registers[usize::from(dst)] =
@@ -2068,6 +2077,11 @@ impl Lane {
             }
             Instruction::ReadGreaterEqualLaneMask(dst) => {
                 registers[usize::from(dst)] = u32::MAX << (thread % WARP_THREADS as u32);
+            }
+            Instruction::ReadGreaterLaneMask(dst) => {
+                registers[usize::from(dst)] = u32::MAX
+                    .checked_shl((thread % WARP_THREADS as u32) + 1)
+                    .unwrap_or(0);
             }
             Instruction::ReadVirtualWarpId(dst) => {
                 let warp = thread / WARP_THREADS as u32;
@@ -3360,6 +3374,7 @@ impl Lane {
                 target,
                 input_predicate,
                 invert_input_predicate,
+                predicate_combination,
                 swap_operands,
                 left,
                 right,
@@ -3390,10 +3405,16 @@ impl Lane {
                     FloatComparison::GreaterOrEqual => left >= right,
                     FloatComparison::GreaterOrEqualUnordered => unordered || left >= right,
                     FloatComparison::GreaterUnordered => unordered || left > right,
+                    FloatComparison::NotEqual => !unordered && left != right,
                     FloatComparison::NotEqualUnordered => left != right,
+                    FloatComparison::EqualUnordered => unordered || left == right,
                     FloatComparison::Nan => unordered,
                 };
-                predicates[target] = compared && input;
+                predicates[target] = match predicate_combination {
+                    PredicateCombination::And => compared && input,
+                    PredicateCombination::Or => compared || input,
+                    PredicateCombination::Xor => compared ^ input,
+                };
             }
             Instruction::DoubleCompareImmediate {
                 target,
@@ -3413,7 +3434,9 @@ impl Lane {
                     FloatComparison::GreaterOrEqual => left >= right,
                     FloatComparison::GreaterOrEqualUnordered => unordered || left >= right,
                     FloatComparison::GreaterUnordered => unordered || left > right,
+                    FloatComparison::NotEqual => !unordered && left != right,
                     FloatComparison::NotEqualUnordered => left != right,
+                    FloatComparison::EqualUnordered => unordered || left == right,
                     FloatComparison::Nan => unordered,
                 };
                 predicates[target] =
@@ -3454,7 +3477,11 @@ impl Lane {
                     FloatComparison::GreaterUnordered => {
                         left.is_nan() || right.is_nan() || left > right
                     }
+                    FloatComparison::NotEqual => !left.is_nan() && !right.is_nan() && left != right,
                     FloatComparison::NotEqualUnordered => left != right,
+                    FloatComparison::EqualUnordered => {
+                        left.is_nan() || right.is_nan() || left == right
+                    }
                     FloatComparison::Nan => left.is_nan() || right.is_nan(),
                     FloatComparison::GreaterOrEqualUnordered => {
                         left.is_nan() || right.is_nan() || left >= right
@@ -3660,6 +3687,10 @@ impl Lane {
                         value.is_nan() || right.is_nan() || value >= right
                     }
                     FloatComparison::NotEqualUnordered => value != right,
+                    FloatComparison::EqualUnordered => {
+                        value.is_nan() || right.is_nan() || value == right
+                    }
+                    FloatComparison::Nan => value.is_nan() || right.is_nan(),
                     _ => unreachable!(),
                 };
                 // Read the incoming predicate before writing the result: the
@@ -3680,6 +3711,42 @@ impl Lane {
                     predicates[second_target] =
                         compare(decode(second_left & 0xffff), second_right) && input;
                 }
+            }
+            Instruction::HalfMinMaxBroadcast {
+                dst,
+                left,
+                right,
+                minimum,
+                bfloat,
+            } => {
+                let decode = |bits: u16| {
+                    if bfloat {
+                        f32::from_bits(u32::from(bits) << 16)
+                    } else {
+                        let half = Half::from_bits(u128::from(bits));
+                        let single: Single = half.convert(&mut false).value;
+                        f32::from_bits(single.to_bits() as u32)
+                    }
+                };
+                let left = decode(registers[usize::from(left)] as u16);
+                let right = decode(registers[usize::from(right)] as u16);
+                let result = if minimum {
+                    left.min(right)
+                } else {
+                    left.max(right)
+                };
+                let bits = if bfloat {
+                    let narrow: BFloat = Single::from_bits(u128::from(result.to_bits()))
+                        .convert(&mut false)
+                        .value;
+                    narrow.to_bits() as u32
+                } else {
+                    let narrow: Half = Single::from_bits(u128::from(result.to_bits()))
+                        .convert(&mut false)
+                        .value;
+                    narrow.to_bits() as u32
+                };
+                registers[usize::from(dst)] = bits | (bits << 16);
             }
             Instruction::PackedHalfAddUniform {
                 dst,
@@ -4148,7 +4215,7 @@ impl Lane {
             | Instruction::StoreClusterShared { .. }
             | Instruction::Reconverge(_)
             | Instruction::BreakReconvergence(_)
-            | Instruction::SynchronizeWarp(_)
+            | Instruction::SynchronizeWarp(..)
             | Instruction::Shuffle { .. }
             | Instruction::MatchAny(..)
             | Instruction::BeginCollective { .. }
@@ -4163,6 +4230,7 @@ impl Lane {
             | Instruction::ReduceWarpMinSigned(..)
             | Instruction::ReduceWarpMax(..)
             | Instruction::ReduceWarpOr(..)
+            | Instruction::ReduceWarpXor(..)
             | Instruction::SaveReconvergence { .. }
             | Instruction::RestoreReconvergence { .. }
             | Instruction::VoteUniformMask(..)

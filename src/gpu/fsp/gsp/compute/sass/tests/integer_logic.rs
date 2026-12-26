@@ -735,6 +735,19 @@ fn cccl_radix_sort_reads_lane_mask_including_the_current_lane() {
 }
 
 #[test]
+fn cccl_warp_segmented_reduce_reads_lanes_above_current_lane() {
+    // S2R R15, SR_GTMASK from the released warp segmented-reduce CTest.
+    let code = [(0x0000_0000_000f_7919, 0x000e_2200_0000_3b00), EXIT];
+    let grid = execute(&code, 32, |_| {});
+    for (index, lane) in grid.ctas[0].lanes.iter().enumerate() {
+        assert_eq!(
+            lane.registers[15],
+            u32::MAX.checked_shl(index as u32 + 1).unwrap_or(0)
+        );
+    }
+}
+
+#[test]
 fn cccl_mdspan_uniform_equality_ands_an_inverted_predicate() {
     // UISETP.EQ.U32.AND UP1, UPT, UR4, 0x1, !UP0 from the released SM120 case.
     let code = [(0x0000_0001_0400_788c, 0x002f_c800_0c72_2070), EXIT];
@@ -942,6 +955,75 @@ fn cccl_mdspan_unsigned_minimum_reads_a_uniform_register() {
             lane.uniform[4] = right;
         });
         assert_eq!(grid.ctas[0].lanes[0].registers[10], expected);
+    }
+}
+
+#[test]
+fn cccl_warp_minmax_selects_each_uniform_halfword() {
+    // Released warp merge sort and scan use VIMNMX.U16x2 with a uniform source.
+    for (low, high, left, right, expected) in [
+        (
+            0x0000_0004_060c_7c48,
+            0x001f_ca00_0ffe_0200,
+            0x0003_0002,
+            0x0001_0004,
+            0x0003_0004,
+        ),
+        (
+            0x0000_0006_0000_7c48,
+            0x001f_e200_0bfe_0200,
+            0x0003_0002,
+            0x0001_0004,
+            0x0001_0002,
+        ),
+    ] {
+        let code = [(low, high), EXIT];
+        let grid = execute(&code, 1, |grid| {
+            grid.ctas[0].lanes[0].registers[if low == 0x0000_0004_060c_7c48 { 6 } else { 0 }] =
+                left;
+            grid.ctas[0].lanes[0].uniform[if low == 0x0000_0004_060c_7c48 { 4 } else { 6 }] = right;
+        });
+        assert_eq!(
+            grid.ctas[0].lanes[0].registers[if low == 0x0000_0004_060c_7c48 { 12 } else { 0 }],
+            expected
+        );
+    }
+}
+
+#[test]
+fn cccl_warp_reduce_shifts_with_zero_high_word() {
+    // SHF.R.U32 R7, R16, R5, RZ from the released warp reduce CTest.
+    let code = [(0x0000_0005_1007_7219, 0x080f_e400_0000_16ff), EXIT];
+    let grid = execute(&code, 1, |grid| {
+        grid.ctas[0].lanes[0].registers[16] = 0x8000_0001;
+        grid.ctas[0].lanes[0].registers[5] = 4;
+    });
+    assert_eq!(grid.ctas[0].lanes[0].registers[7], 0x0800_0000);
+}
+
+#[test]
+fn cccl_warp_reduce_xors_participating_lanes() {
+    // REDUX.XOR UR6, R4 from the released warp reduce CTest.
+    let code = [(0x0000_0000_0406_73c4, 0x000e_2200_0000_8000), EXIT];
+    let grid = execute(&code, 32, |grid| {
+        for (index, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.registers[4] = 1u32 << index;
+        }
+    });
+    for lane in &grid.ctas[0].lanes {
+        assert_eq!(lane.uniform[6], u32::MAX);
+    }
+}
+
+#[test]
+fn cccl_warp_scan_partial_selects_uniform_unsigned_minimum() {
+    // UVIMNMX.U32 UR4, UR5, 9, UPT from the released CTest.
+    let code = [(0x0000_0009_0504_784a, 0x000f_c800_0bfe_0000), EXIT];
+    for (left, expected) in [(4, 4), (12, 9)] {
+        let grid = execute(&code, 1, |grid| {
+            grid.ctas[0].lanes[0].uniform[5] = left;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].uniform[4], expected);
     }
 }
 
