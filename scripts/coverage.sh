@@ -22,6 +22,9 @@ if ! flock -n 9; then
 fi
 
 printf 'Rust coverage minimums: %s%% lines, %s%% functions\n' "$line_minimum" "$function_minimum"
+# A cached instrumented binary can keep coverage mappings from an older source
+# revision; workspace-only cleanup leaves that binary in target/debug/deps.
+cargo llvm-cov clean --locked
 cargo llvm-cov --locked --html --output-dir build/coverage
 exec cargo llvm-cov report --summary-only \
     --fail-under-lines "$line_minimum" --fail-under-functions "$function_minimum"
