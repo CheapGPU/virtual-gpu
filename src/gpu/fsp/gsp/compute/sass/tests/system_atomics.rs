@@ -277,6 +277,19 @@ fn cccl_global_atomic_updates() {
     memory.read(add_address, &mut bytes).unwrap();
     assert_eq!(u32::from_le_bytes(bytes), 13);
 
+    // Released DeviceReduce::Min: REDG.E.ADD.F32.FTZ.RN.STRONG.GPU
+    // desc[UR36][R2.64], R17.
+    let float_add = Instruction::decode(0x0000_0011_0200_79a6, 0x002f_e200_0c12_f324).unwrap();
+    let float_address = address + 0x600;
+    memory.write(float_address, &1.5f32.to_le_bytes()).unwrap();
+    set_pair(&mut lane.registers, 2, float_address).unwrap();
+    lane.registers[17] = 0.25f32.to_bits();
+    lane.execute_for_test(&float_add, &memory, &mut writes)
+        .unwrap();
+    memory.read(float_address, &mut bytes).unwrap();
+    assert_eq!(u32::from_le_bytes(bytes), 1.75f32.to_bits());
+    assert_eq!(lane.registers[usize::from(ZERO_REGISTER)], 0);
+
     // Device radix-sort keys uses ATOMG.E.ADD.STRONG.GPU with the destination
     // sharing the address pair's low register.
     let fetch_add = Instruction::decode(0x8000_0007_0404_79a8, 0x002e_a400_081e_f108).unwrap();

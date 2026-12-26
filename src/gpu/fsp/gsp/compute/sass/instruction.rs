@@ -1787,6 +1787,17 @@ impl Instruction {
                     operands: AtomicOperands::Add32(operand as u8),
                 }
             }
+            0x79a6 if dst == 0 && (operand as u8) < 64 && mode & !0x3f == 0x0c12_f300 => {
+                Self::Atomic {
+                    system: false,
+                    dst: ZERO_REGISTER,
+                    predicate: TRUE_PREDICATE,
+                    address: src,
+                    descriptor: (mode & 0x3f) as u8,
+                    offset: (operand as i32) >> 8,
+                    operands: AtomicOperands::AddFloat32(operand as u8),
+                }
+            }
             0x798e
                 if dst == 0
                     && matches!(mode & !0x3f, 0x0c92_e100 | 0x0c92_e500)
