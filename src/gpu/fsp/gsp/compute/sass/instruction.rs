@@ -78,6 +78,7 @@ pub(super) enum Instruction {
     ReadLowerEqualLaneMask(u8),
     ReadEqualLaneMask(u8),
     ReadGreaterEqualLaneMask(u8),
+    ReadGreaterLaneMask(u8),
     ReadVirtualWarpId(u8),
     ReadReturnPcLow(u8),
     WriteReturnPcLow(u8),
@@ -313,6 +314,7 @@ pub(super) enum Instruction {
     ReduceWarpMinSigned(u8, u8),
     ReduceWarpMax(u8, u8),
     ReduceWarpOr(u8, u8),
+    ReduceWarpXor(u8, u8),
     UniformSelect {
         dst: u8,
         when_true: ScalarOperand,
@@ -367,7 +369,7 @@ pub(super) enum Instruction {
     },
     Reconverge(usize),
     BreakReconvergence(usize),
-    SynchronizeWarp(Option<u8>),
+    SynchronizeWarp(Option<u8>, bool),
     Elect {
         target: usize,
         leader: u32,
@@ -445,6 +447,7 @@ pub(super) enum Instruction {
     StoreThreadLocal {
         src: u8,
         address: u8,
+        uniform_address: bool,
         offset: i32,
         width: usize,
     },
@@ -681,6 +684,7 @@ pub(super) enum Instruction {
         target: usize,
         input_predicate: usize,
         invert_input_predicate: bool,
+        predicate_combination: PredicateCombination,
         swap_operands: bool,
         left: u8,
         right: ScalarOperand,
@@ -777,6 +781,13 @@ pub(super) enum Instruction {
         right_uniform: bool,
         right_broadcast: bool,
         comparison: FloatComparison,
+    },
+    HalfMinMaxBroadcast {
+        dst: u8,
+        left: u8,
+        right: u8,
+        minimum: bool,
+        bfloat: bool,
     },
     PackedHalfAddUniform {
         dst: u8,
@@ -926,8 +937,17 @@ pub(super) enum FloatComparison {
     GreaterOrEqual,
     GreaterOrEqualUnordered,
     GreaterUnordered,
+    NotEqual,
     NotEqualUnordered,
+    EqualUnordered,
     Nan,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PredicateCombination {
+    And,
+    Or,
+    Xor,
 }
 
 impl Instruction {
@@ -1045,6 +1065,7 @@ impl Instruction {
             0x7919 if mode == 0x3c00 && src == 0 && operand == 0 => {
                 Self::ReadGreaterEqualLaneMask(dst)
             }
+            0x7919 if mode == 0x3b00 && src == 0 && operand == 0 => Self::ReadGreaterLaneMask(dst),
             0x7919 if mode == 0x0300 && src == 0 && operand == 0 => Self::ReadVirtualWarpId(dst),
             // The interpreter schedules this GPU's work on one virtual SM.
             0x7919 if mode == 0x4300 && src == 0 && operand == 0 => Self::MoveImmediate(dst, 0),
@@ -2226,6 +2247,21 @@ impl Instruction {
             }
             0x73c4 if dst < 64 && operand == 0 && mode == 0x14000 => Self::ReduceWarpMax(dst, src),
             0x73c4 if dst < 64 && operand == 0 && mode == 0x4000 => Self::ReduceWarpOr(dst, src),
+            0x73c4 if dst < 64 && operand == 0 && mode == 0x8000 => Self::ReduceWarpXor(dst, src),
+            // HMNMX2 with both H0 halves broadcast, as emitted by warp reduction.
+            0x7240
+                if matches!(mode, 0x0380_0800 | 0x0780_0800 | 0x03a0_0800 | 0x07a0_0800)
+                    && operand & !0x2000_00ff == 0
+                    && operand & 0x2000_0000 != 0 =>
+            {
+                Self::HalfMinMaxBroadcast {
+                    dst,
+                    left: src,
+                    right: operand as u8,
+                    minimum: mode & 0x0400_0000 == 0,
+                    bfloat: mode & 0x0020_0000 != 0,
+                }
+            }
             0x7892
                 if dst < 64
                     && src < 64
@@ -2294,6 +2330,20 @@ impl Instruction {
                     dst,
                     when_true: ScalarOperand::Register(UNIFORM_ZERO_REGISTER as u8),
                     when_false: ScalarOperand::Immediate(1),
+                    predicate: ((mode >> 23) & 7) as usize,
+                    inverted: false,
+                }
+            }
+            0x7887
+                if dst < 64
+                    && src < 64
+                    && operand != u32::MAX
+                    && mode & !0x0380_0000 == 0x0800_0000 =>
+            {
+                Self::UniformSelect {
+                    dst,
+                    when_true: ScalarOperand::Register(src),
+                    when_false: ScalarOperand::Immediate(operand),
                     predicate: ((mode >> 23) & 7) as usize,
                     inverted: false,
                 }
@@ -2461,7 +2511,7 @@ impl Instruction {
                 Self::Reconverge(usize::from(dst))
             }
             0x7942
-                if matches!(mode, 0x0180_0100 | 0x0380_0100)
+                if matches!(mode, 0x0180_0100 | 0x0380_0000 | 0x0380_0100)
                     && dst < 16
                     && src == 0
                     && operand == 0 =>
@@ -2475,9 +2525,9 @@ impl Instruction {
                 }
             }
             0x791b if mode == 0x0380_0000 && low >> 16 == 0 => Self::EndCollective,
-            0x7948 if mode == 0x0380_0000 && low >> 16 == 0 => Self::SynchronizeWarp(None),
+            0x7948 if mode == 0x0380_0000 && low >> 16 == 0 => Self::SynchronizeWarp(None, false),
             0x7348 if matches!(mode, 0x0380_0000 | 0x03a0_0000) && dst == 0 && operand == 0 => {
-                Self::SynchronizeWarp(Some(src))
+                Self::SynchronizeWarp(Some(src), mode == 0x03a0_0000)
             }
             0x7b1d if mode == 0x10000 && dst == 0 && src == 0 && operand & !0x03c0_0000 == 0 => {
                 Self::BlockBarrier {
@@ -2862,7 +2912,7 @@ impl Instruction {
                 uniform_shift: true,
                 wrap: false,
             },
-            0x7219 if matches!(mode & !0xff, 0x1200 | 0x1e00) && operand < 256 => {
+            0x7219 if matches!(mode & !0xff, 0x1200 | 0x1600 | 0x1e00) && operand < 256 => {
                 Self::ShiftRightLow {
                     dst,
                     low: src,
@@ -3276,7 +3326,12 @@ impl Instruction {
                         mode & !0x0780_0000,
                         0x007e_0000 | 0x007e_0100 | 0x007e_0200 | 0x007e_0300
                     ),
-                    _ => matches!(mode & !0x0780_0000, 0x087e_0000 | 0x087e_0100) && operand < 64,
+                    _ => {
+                        matches!(
+                            mode & !0x0780_0000,
+                            0x087e_0000 | 0x087e_0100 | 0x087e_0200 | 0x087e_0300
+                        ) && operand < 64
+                    }
                 } =>
             {
                 Self::IntegerMinMax {
@@ -3294,7 +3349,11 @@ impl Instruction {
                     packed_u16: mode & 0x200 != 0,
                 }
             }
-            0x784a if dst < 64 && src < 64 && matches!(mode, 0x0ffe_0000 | 0x0bfe_0100) => {
+            0x784a
+                if dst < 64
+                    && src < 64
+                    && matches!(mode, 0x0ffe_0000 | 0x0bfe_0000 | 0x0bfe_0100) =>
+            {
                 // UVIMNMX.U32 UR4, UR6, 0x1, !UPT selects the unsigned maximum.
                 Self::IntegerMinMax {
                     dst,
@@ -3510,16 +3569,25 @@ impl Instruction {
                             && operand & !0x4000_00ff == 0))
                     && (mode & 0x0800_0000 != 0) == (opcode == 0x7c0b)
                     && matches!(
-                        mode & !0x080e_0200,
-                        0x03f0_4000
-                            | 0x03f0_8000
-                            | 0x03f0_c000
-                            | 0x03f0_d000
-                            | 0x03f0_e000
+                        mode & !(0x080e_0200 | 0x0380_0000),
+                        0x0070_1000
+                            | 0x0070_1800
+                            | 0x0070_4000
+                            | 0x0070_5000
+                            | 0x0070_8000
+                            | 0x0070_a400
+                            | 0x0070_c000
+                            | 0x0070_d000
+                            | 0x0070_e000
+                            | 0x0070_e800
                             | 0x0470_b000
                             | 0x0470_e000
-                            | 0x03f1_c000
-                            | 0x03f1_d000
+                            | 0x0470_1000
+                            | 0x0470_1800
+                            | 0x0470_5000
+                            | 0x0470_e800
+                            | 0x0071_c000
+                            | 0x0071_d000
                     ) =>
             {
                 let right = if opcode == 0x780b {
@@ -3531,14 +3599,22 @@ impl Instruction {
                     target: ((mode >> 17) & 7) as usize,
                     input_predicate: ((mode >> 23) & 7) as usize,
                     invert_input_predicate: mode & 0x0400_0000 != 0,
+                    predicate_combination: match mode & 0xc00 {
+                        0x400 => PredicateCombination::Or,
+                        0x800 => PredicateCombination::Xor,
+                        _ => PredicateCombination::And,
+                    },
                     swap_operands: mode & 0xf000 == 0xb000,
                     left: src,
                     right,
                     uniform_right: opcode == 0x7c0b,
                     comparison: match mode & 0xf000 {
+                        0x1000 => FloatComparison::Less,
                         0x4000 => FloatComparison::Greater,
+                        0x5000 => FloatComparison::NotEqual,
                         // Absolute value of the right operand does not change NaN detection.
                         0x8000 => FloatComparison::Nan,
+                        0xa000 => FloatComparison::EqualUnordered,
                         0xb000 | 0xe000 => FloatComparison::GreaterOrEqualUnordered,
                         0xc000 => FloatComparison::GreaterUnordered,
                         _ => FloatComparison::NotEqualUnordered,
@@ -3580,6 +3656,8 @@ impl Instruction {
                                     | 0x03f0_d802
                                     | 0x03f0_dc00
                                     | 0x03f0_dc02
+                                    | 0x03f0_8800
+                                    | 0x03f0_8802
                                     | 0x03f0_e800
                                     | 0x03f0_e802
                                     | 0x03f0_4800
@@ -3614,6 +3692,7 @@ impl Instruction {
                                 FloatComparison::GreaterOrEqualUnordered
                             }
                             0x03f0_4800 | 0x03f0_4802 => FloatComparison::Greater,
+                            0x03f0_8800 | 0x03f0_8802 => FloatComparison::Nan,
                             _ => FloatComparison::NotEqualUnordered,
                         }
                     },
@@ -4285,6 +4364,7 @@ impl Instruction {
             0x7387 if dst == 0 && mode & !0xe00 == 0x0010_0000 => Self::StoreThreadLocal {
                 src: operand as u8,
                 address: src,
+                uniform_address: false,
                 offset: (operand as i32) >> 8,
                 // Signed and unsigned narrow stores both truncate the register.
                 width: local_or_shared_width(match mode & 0xe00 {
@@ -4293,6 +4373,21 @@ impl Instruction {
                     kind => kind,
                 })?,
             },
+            0x7987
+                if dst == 0
+                    && src == ZERO_REGISTER
+                    && (mode as u8) < 64
+                    && ((operand as u8) < 64 || operand as u8 == ZERO_REGISTER)
+                    && mode & !0xe3f == 0x0810_0000 =>
+            {
+                Self::StoreThreadLocal {
+                    src: operand as u8,
+                    address: mode as u8,
+                    uniform_address: true,
+                    offset: (operand as i32) >> 8,
+                    width: local_or_shared_width(mode & 0xe00)?,
+                }
+            }
             0x7984 if mode & !0x0800_0000 <= 0xc00 && (operand as u8) < 64 => {
                 let kind = mode & !0x0800_0000;
                 let (width, signed) = match kind {

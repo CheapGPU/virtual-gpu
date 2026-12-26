@@ -37,6 +37,18 @@ pub(super) fn execute(code: &[(u64, u64)], threads: u32, setup: impl FnOnce(&mut
 }
 
 #[test]
+fn cccl_warp_bitonic_sort_breaks_reconvergence() {
+    // @P0 BREAK B0 from the released warp bitonic-sort CTest.
+    let decoded = Instruction::decode(0x0000_0000_0000_0942, 0x000f_ea00_0380_0000).unwrap();
+    assert!(matches!(
+        decoded.instruction,
+        Instruction::BreakReconvergence(0)
+    ));
+    assert_eq!(decoded.predicate, 0);
+    assert!(!decoded.inverted);
+}
+
+#[test]
 fn cccl_launch_bra_conv_branches_only_for_converged_lanes() {
     let mut code = vec![(0x7918, 0); 16];
     code[0] = (0x0000_0000_0034_7947, 0); // @P0 BRA to instruction 14.
@@ -201,6 +213,26 @@ fn wide_unsigned_comparison_sign_extends_its_immediate() {
     });
     assert!(!grid.ctas[0].lanes[0].predicates[0]);
     assert!(grid.ctas[0].lanes[1].predicates[0]);
+}
+
+#[test]
+fn cccl_warp_scan_partial_checks_64_bit_pointer_overflow() {
+    let code = [
+        // UISETP.GE.U64.AND UP0, UPT, UR4, -0x18, UPT from the released CTest.
+        (0xffff_ffe8_0400_788c, 0x000f_e200_0bf1_6070),
+        EXIT,
+    ];
+    let grid = execute(&code, 3, |grid| {
+        for (lane, address) in [0x1_0000_0000, u64::MAX - 8, u64::from(u32::MAX - 23)]
+            .into_iter()
+            .enumerate()
+        {
+            set_pair(&mut grid.ctas[0].lanes[lane].uniform, 4, address).unwrap();
+        }
+    });
+    assert!(!grid.ctas[0].lanes[0].uniform_predicates[0]);
+    assert!(grid.ctas[0].lanes[1].uniform_predicates[0]);
+    assert!(!grid.ctas[0].lanes[2].uniform_predicates[0]);
 }
 
 #[test]
@@ -396,6 +428,25 @@ fn cccl_radix_sort_exclusive_warp_sync_releases_masked_lanes() {
     });
     for lane in &grid.ctas[0].lanes {
         assert_eq!(lane.registers[5], 42);
+    }
+}
+
+#[test]
+fn cccl_warp_reduce_votes_within_exclusive_logical_warps() {
+    // The released 16-lane bool reduction synchronizes each half-warp before VOTE.ALL.
+    let code = [
+        (0x0000_0000_0400_7348, 0x000f_ea00_03a0_0000), // WARPSYNC.EXCLUSIVE R4.
+        (0x0000_0000_00ff_7806, 0x000f_da00_0002_0000), // VOTE.ALL P1, P0.
+        EXIT,
+    ];
+    let grid = execute(&code, 32, |grid| {
+        for (index, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.registers[4] = if index < 16 { 0xffff } else { 0xffff_0000 };
+            lane.predicates[0] = index < 16;
+        }
+    });
+    for (index, lane) in grid.ctas[0].lanes.iter().enumerate() {
+        assert_eq!(lane.predicates[1], index < 16, "lane {index}");
     }
 }
 

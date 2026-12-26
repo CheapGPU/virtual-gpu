@@ -482,6 +482,161 @@ fn cccl_block_reduce_detects_nan_with_absolute_operands() {
 }
 
 #[test]
+fn cccl_warp_bitonic_sort_ordered_float_not_equal() {
+    with_memory(|memory| {
+        // Released warp bitonic sort: FSETP.NE.AND P1, PT, R12, R15, PT.
+        let compare = Instruction::decode(0x0000_000f_0c00_720b, 0x004f_da00_03f2_5000).unwrap();
+        for (left, right, expected) in [
+            (1.0f32, 2.0f32, true),
+            (1.0, 1.0, false),
+            (f32::NAN, 1.0, false),
+            (1.0, f32::NAN, false),
+        ] {
+            let mut lane = Lane::default();
+            lane.registers[12] = left.to_bits();
+            lane.registers[15] = right.to_bits();
+            lane.execute_for_test(&compare, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.predicates[1], expected);
+        }
+    });
+}
+
+#[test]
+fn cccl_warp_bitonic_sort_xors_float_comparison_with_input_predicate() {
+    with_memory(|memory| {
+        // Released warp bitonic sort: LT.XOR with !P0, GEU.XOR with P0.
+        for (low, high, compare) in [
+            (0x0000_0009_0000_720b, 0x001f_ca00_0474_1800, 0usize),
+            (0x0000_0005_0800_720b, 0x004f_e200_0074_e800, 1usize),
+        ] {
+            let instruction = Instruction::decode(low, high).unwrap();
+            for (left, right) in [(1.0f32, 2.0f32), (2.0, 1.0), (1.0, 1.0), (f32::NAN, 1.0)] {
+                for incoming in [false, true] {
+                    let mut lane = Lane::default();
+                    lane.registers[if compare == 0 { 0 } else { 8 }] = left.to_bits();
+                    lane.registers[if compare == 0 { 9 } else { 5 }] = right.to_bits();
+                    lane.predicates[0] = incoming;
+                    lane.execute_for_test(&instruction, memory, &mut StagedWrites::default())
+                        .unwrap();
+                    let compared = if compare == 0 {
+                        left < right
+                    } else {
+                        left.is_nan() || right.is_nan() || left >= right
+                    };
+                    assert_eq!(lane.predicates[2], compared ^ (incoming ^ (compare == 0)));
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn cccl_warp_bitonic_sort_uses_nonzero_input_predicate() {
+    with_memory(|memory| {
+        // Released group-0 LT.XOR P1, ..., !P1 and group-1 NE.AND P2, ..., !P1.
+        let less_xor = Instruction::decode(0x0000_0015_1900_720b, 0x0c1f_e200_04f2_1800).unwrap();
+        let unequal_and =
+            Instruction::decode(0x0000_000c_1300_720b, 0x000f_c800_04f4_5000).unwrap();
+        for (left, right) in [(1.0f32, 2.0f32), (2.0, 1.0), (1.0, 1.0), (f32::NAN, 1.0)] {
+            for incoming in [false, true] {
+                let mut lane = Lane::default();
+                lane.registers[25] = left.to_bits();
+                lane.registers[21] = right.to_bits();
+                lane.registers[19] = left.to_bits();
+                lane.registers[12] = right.to_bits();
+                lane.predicates[1] = incoming;
+                lane.execute_for_test(&less_xor, memory, &mut StagedWrites::default())
+                    .unwrap();
+                assert_eq!(lane.predicates[1], (left < right) ^ !incoming);
+                lane.predicates[1] = incoming;
+                lane.execute_for_test(&unequal_and, memory, &mut StagedWrites::default())
+                    .unwrap();
+                assert_eq!(
+                    lane.predicates[2],
+                    (!left.is_nan() && !right.is_nan() && left != right) && !incoming
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn cccl_warp_bitonic_sort_ors_unordered_equality_with_predicate() {
+    with_memory(|memory| {
+        // FSETP.EQU.OR P3, PT, R2, R7, P2 from released group-1 bitonic sort.
+        let compare = Instruction::decode(0x0000_0007_0200_720b, 0x001f_da00_0176_a400).unwrap();
+        for (left, right) in [(1.0f32, 1.0f32), (1.0, 2.0), (f32::NAN, 1.0)] {
+            for incoming in [false, true] {
+                let mut lane = Lane::default();
+                lane.registers[2] = left.to_bits();
+                lane.registers[7] = right.to_bits();
+                lane.predicates[2] = incoming;
+                lane.execute_for_test(&compare, memory, &mut StagedWrites::default())
+                    .unwrap();
+                assert_eq!(
+                    lane.predicates[3],
+                    left.is_nan() || right.is_nan() || left == right || incoming
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn cccl_warp_reduce_checks_bfloat_nan() {
+    with_memory(|memory| {
+        // The released warp reduce uses HSETP2.NAN with F16 and BF16 broadcasts.
+        for (mode, values) in [
+            (
+                0x03f0_8802u64,
+                [(0x3f80u32, false), (0x7f80, false), (0x7fc0, true)],
+            ),
+            (
+                0x03f0_8800,
+                [(0x3c00, false), (0x7c00, false), (0x7e00, true)],
+            ),
+        ] {
+            let compare =
+                Instruction::decode(0x2000_0002_0200_7234, 0x000f_e200_0000_0000 | mode).unwrap();
+            for (value, expected) in values {
+                let mut lane = Lane::default();
+                lane.registers[2] = value;
+                lane.execute_for_test(&compare, memory, &mut StagedWrites::default())
+                    .unwrap();
+                assert_eq!(lane.predicates[0], expected);
+            }
+        }
+    });
+}
+
+#[test]
+fn cccl_warp_reduce_selects_broadcast_half_minimum_and_maximum() {
+    with_memory(|memory| {
+        // HMNMX2 F16/BF16_V2 R2, R7.H0_H0, R2.H0_H0, PT/!PT from released warp reduce.
+        let low = 0x2000_0002_0702_1240;
+        for (mode, left, right, expected) in [
+            (0x0380_0800u64, 0x3c00u32, 0x4000u32, 0x3c00u32),
+            (0x0780_0800, 0x3c00, 0x4000, 0x4000),
+            (0x0380_0800, 0x7e00, 0x4000, 0x4000),
+            (0x0780_0800, 0x7e00, 0x4000, 0x4000),
+            (0x03a0_0800, 0x3f80, 0x4000, 0x3f80),
+            (0x07a0_0800, 0x3f80, 0x4000, 0x4000),
+            (0x03a0_0800, 0x7fc0, 0x4000, 0x4000),
+            (0x07a0_0800, 0x7fc0, 0x4000, 0x4000),
+        ] {
+            let instruction = Instruction::decode(low, 0x001f_ca00_0000_0000 | mode).unwrap();
+            let mut lane = Lane::default();
+            lane.registers[7] = left;
+            lane.registers[2] = right;
+            lane.execute_for_test(&instruction, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[2], expected | expected << 16);
+        }
+    });
+}
+
+#[test]
 fn cccl_block_radix_sort_packs_saturated_fp8() {
     with_memory(|memory| {
         // Released radix sort uses E5M2 and E4M3 with RZ as both the upper input and merge source.
