@@ -3497,12 +3497,16 @@ impl Lane {
             Instruction::DoubleMinMaxCompare {
                 left,
                 right,
+                uniform_right,
                 select_left,
                 both_nan,
                 minimum,
             } => {
                 let left = f64::from_bits(pair(registers, left)?);
-                let right = f64::from_bits(pair(registers, right)?);
+                let right = f64::from_bits(pair(
+                    if uniform_right { uniform } else { registers },
+                    right,
+                )?);
                 predicates[select_left] = if right.is_nan() {
                     true
                 } else if left.is_nan() {
@@ -3713,10 +3717,12 @@ impl Lane {
                         compare(decode(second_left & 0xffff), second_right) && input;
                 }
             }
-            Instruction::HalfMinMaxBroadcast {
+            Instruction::HalfMinMax {
                 dst,
                 left,
                 right,
+                broadcast,
+                right_high,
                 minimum,
                 bfloat,
             } => {
@@ -3729,36 +3735,81 @@ impl Lane {
                         f32::from_bits(single.to_bits() as u32)
                     }
                 };
-                let left = decode(registers[usize::from(left)] as u16);
-                let right = decode(registers[usize::from(right)] as u16);
-                let result = if minimum {
-                    left.min(right)
-                } else {
-                    left.max(right)
+                let left = registers[usize::from(left)];
+                let right = registers[usize::from(right)];
+                let lane = |left_shift: u32, right_shift: u32| {
+                    let left = decode((left >> left_shift) as u16);
+                    let right = decode((right >> right_shift) as u16);
+                    let result = if minimum {
+                        left.min(right)
+                    } else {
+                        left.max(right)
+                    };
+                    if bfloat {
+                        let narrow: BFloat = Single::from_bits(u128::from(result.to_bits()))
+                            .convert(&mut false)
+                            .value;
+                        narrow.to_bits() as u32
+                    } else {
+                        let narrow: Half = Single::from_bits(u128::from(result.to_bits()))
+                            .convert(&mut false)
+                            .value;
+                        narrow.to_bits() as u32
+                    }
                 };
-                let bits = if bfloat {
-                    let narrow: BFloat = Single::from_bits(u128::from(result.to_bits()))
-                        .convert(&mut false)
-                        .value;
-                    narrow.to_bits() as u32
-                } else {
-                    let narrow: Half = Single::from_bits(u128::from(result.to_bits()))
-                        .convert(&mut false)
-                        .value;
-                    narrow.to_bits() as u32
-                };
-                registers[usize::from(dst)] = bits | (bits << 16);
+                let low = lane(0, if right_high { 16 } else { 0 });
+                let high = if broadcast { low } else { lane(16, 16) };
+                registers[usize::from(dst)] = low | high << 16;
             }
-            Instruction::PackedHalfAddUniform {
+            Instruction::HalfMultiply {
                 dst,
                 left,
                 right,
+                broadcast,
+                right_high,
+                bfloat,
+            } => {
+                let left = registers[usize::from(left)];
+                let right = registers[usize::from(right)];
+                let multiply = |left_shift: u32, right_shift: u32| {
+                    let left = (left >> left_shift) as u16;
+                    let right = (right >> right_shift) as u16;
+                    if bfloat {
+                        BFloat::from_bits(u128::from(left))
+                            .mul_r(
+                                BFloat::from_bits(u128::from(right)),
+                                Round::NearestTiesToEven,
+                            )
+                            .value
+                            .to_bits() as u32
+                    } else {
+                        Half::from_bits(u128::from(left))
+                            .mul_r(Half::from_bits(u128::from(right)), Round::NearestTiesToEven)
+                            .value
+                            .to_bits() as u32
+                    }
+                };
+                let low = multiply(0, if right_high { 16 } else { 0 });
+                let high = if broadcast { low } else { multiply(16, 16) };
+                registers[usize::from(dst)] = low | high << 16;
+            }
+            Instruction::PackedHalfAdd {
+                dst,
+                left,
+                right,
+                uniform_right,
                 left_broadcast,
+                right_broadcast,
+                right_high,
                 bfloat,
             } => {
                 let source = registers[usize::from(left)];
-                let add = |bits: u16| {
-                    let other = uniform[usize::from(right)] as u16;
+                let add = |bits: u16, shift: u32| {
+                    let other = if uniform_right {
+                        (uniform[usize::from(right)] >> shift) as u16
+                    } else {
+                        (registers[usize::from(right)] >> shift) as u16
+                    };
                     if bfloat {
                         BFloat::from_bits(u128::from(bits))
                             .add_r(
@@ -3774,12 +3825,23 @@ impl Lane {
                             .to_bits() as u32
                     }
                 };
-                let low = add(source as u16);
-                let high = add(if left_broadcast {
-                    source as u16
-                } else {
-                    (source >> 16) as u16
-                });
+                let low = add(source as u16, if right_high { 16 } else { 0 });
+                let high = add(
+                    if left_broadcast {
+                        source as u16
+                    } else {
+                        (source >> 16) as u16
+                    },
+                    if right_broadcast {
+                        if right_high {
+                            16
+                        } else {
+                            0
+                        }
+                    } else {
+                        16
+                    },
+                );
                 registers[usize::from(dst)] = low | (high << 16);
             }
             Instruction::FloatDivideRangeCheck(left, right, target) => {
@@ -5898,6 +5960,30 @@ mod tests {
         for (lane, value) in half.ctas[0].lanes.iter().zip(halfwords) {
             assert_eq!(lane.registers[4], u32::from(value));
         }
+
+        // The released partial thread scan reads signed 16-bit input through LDG.E.S16.
+        memory.write(address, &[1, 0x80, 0xff, 0x7f]).unwrap();
+        let mut signed_half = pending_load(&[address, address + 2], 2);
+        for (lane, offset) in signed_half.ctas[0].lanes.iter_mut().zip([0, 2]) {
+            set_pair(&mut lane.registers, 2, address + offset).unwrap();
+        }
+        signed_half.dispatch.as_mut().unwrap().1 =
+            Instruction::decode(0x0000_0004_0204_7981, 0x001e_ee00_0c1e_1700).unwrap();
+        assert!(!signed_half.step(&memory, &mut 2).unwrap());
+        assert_eq!(signed_half.ctas[0].lanes[0].registers[4], 0xffff_8001);
+        assert_eq!(signed_half.ctas[0].lanes[1].registers[4], 0x7fff);
+
+        // The released thread reduction reads signed bytes with CONSTANT cache policy.
+        memory.write(address, &[0x80, 0x7f]).unwrap();
+        let mut signed_byte = pending_load(&[address, address + 1], 1);
+        for (lane, offset) in signed_byte.ctas[0].lanes.iter_mut().zip([0, 1]) {
+            set_pair(&mut lane.registers, 2, address + offset).unwrap();
+        }
+        signed_byte.dispatch.as_mut().unwrap().1 =
+            Instruction::decode(0x0000_0004_0204_7981, 0x001e_a800_0c1e_9300).unwrap();
+        assert!(!signed_byte.step(&memory, &mut 2).unwrap());
+        assert_eq!(signed_byte.ctas[0].lanes[0].registers[4], 0xffff_ff80);
+        assert_eq!(signed_byte.ctas[0].lanes[1].registers[4], 0x7f);
 
         let words = [1u32, 2, 3, 4, 5, 6, 7, 8];
         let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();

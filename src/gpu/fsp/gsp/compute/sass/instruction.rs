@@ -723,6 +723,7 @@ pub(super) enum Instruction {
     DoubleMinMaxCompare {
         left: u8,
         right: u8,
+        uniform_right: bool,
         select_left: usize,
         both_nan: usize,
         minimum: bool,
@@ -782,18 +783,31 @@ pub(super) enum Instruction {
         right_broadcast: bool,
         comparison: FloatComparison,
     },
-    HalfMinMaxBroadcast {
+    HalfMinMax {
         dst: u8,
         left: u8,
         right: u8,
+        broadcast: bool,
+        right_high: bool,
         minimum: bool,
         bfloat: bool,
     },
-    PackedHalfAddUniform {
+    HalfMultiply {
         dst: u8,
         left: u8,
         right: u8,
+        broadcast: bool,
+        right_high: bool,
+        bfloat: bool,
+    },
+    PackedHalfAdd {
+        dst: u8,
+        left: u8,
+        right: u8,
+        uniform_right: bool,
         left_broadcast: bool,
+        right_broadcast: bool,
+        right_high: bool,
         bfloat: bool,
     },
     FloatDivideRangeCheck(u8, u8, usize),
@@ -1717,13 +1731,14 @@ impl Instruction {
                     )
                     | (
                         0x7981,
-                        0x0c1e_1300 | 0x0c1e_1100 | 0x0c1e_9100 | 0x0c1e_f100 | 0x0c1f_5100,
+                        0x0c1e_1300 | 0x0c1e_1100 | 0x0c1e_9100 | 0x0c1e_9300 | 0x0c1e_f100
+                        | 0x0c1f_5100,
                     ) => 1,
                     (
                         0x7980,
                         0x0c00_1500 | 0x0c10_1500 | 0x0c10_b500 | 0x0c10_f500 | 0x0c11_5500,
                     ) => 2,
-                    (0x7981, 0x0c1e_1500 | 0x0c1e_9500 | 0x0c1f_5500) => 2,
+                    (0x7981, 0x0c1e_1500 | 0x0c1e_1700 | 0x0c1e_9500 | 0x0c1f_5500) => 2,
                     (0x7981, 0x0c1e_1900 | 0x0c1e_9900 | 0x0c1e_f900 | 0x0c1f_5900)
                     | (
                         0x7980,
@@ -1755,7 +1770,7 @@ impl Instruction {
                     offset: (operand as i32) >> 8,
                     width,
                     generic: opcode == 0x7980,
-                    signed: mode == 0x0c1e_1300,
+                    signed: matches!(mode, 0x0c1e_1300 | 0x0c1e_1700 | 0x0c1e_9300),
                 }
             }
             0x7986 | 0x7985 if dst == 0 && (mode as u8) < 127 => {
@@ -2251,14 +2266,78 @@ impl Instruction {
             // HMNMX2 with both H0 halves broadcast, as emitted by warp reduction.
             0x7240
                 if matches!(mode, 0x0380_0800 | 0x0780_0800 | 0x03a0_0800 | 0x07a0_0800)
-                    && operand & !0x2000_00ff == 0
+                    && operand & !0x3000_00ff == 0
                     && operand & 0x2000_0000 != 0 =>
             {
-                Self::HalfMinMaxBroadcast {
+                Self::HalfMinMax {
                     dst,
                     left: src,
                     right: operand as u8,
+                    broadcast: true,
+                    right_high: operand & 0x1000_0000 != 0,
                     minimum: mode & 0x0400_0000 == 0,
+                    bfloat: mode & 0x0020_0000 != 0,
+                }
+            }
+            // Released thread reduction compares both packed BF16 lanes.
+            0x7240
+                if dst < 64
+                    && src < 64
+                    && operand < 64
+                    && matches!(mode, 0x0380_0000 | 0x0780_0000 | 0x03a0_0000 | 0x07a0_0000) =>
+            {
+                Self::HalfMinMax {
+                    dst,
+                    left: src,
+                    right: operand as u8,
+                    broadcast: false,
+                    right_high: false,
+                    minimum: mode & 0x0400_0000 == 0,
+                    bfloat: mode & 0x0020_0000 != 0,
+                }
+            }
+            // Released partial thread scans multiply two low-half broadcasts.
+            0x7232
+                if dst < 64
+                    && src < 64
+                    && operand & !0x3000_00ff == 0
+                    && operand & 0x2000_0000 != 0
+                    && (operand as u8) < 64
+                    && matches!(mode, 0x0000_0800 | 0x0020_0800) =>
+            {
+                Self::HalfMultiply {
+                    dst,
+                    left: src,
+                    right: operand as u8,
+                    broadcast: true,
+                    right_high: operand & 0x1000_0000 != 0,
+                    bfloat: mode & 0x0020_0000 != 0,
+                }
+            }
+            // Released thread reduction multiplies both packed lanes.
+            0x7232 if dst < 64 && src < 64 && operand < 64 && matches!(mode, 0 | 0x0020_0000) => {
+                Self::HalfMultiply {
+                    dst,
+                    left: src,
+                    right: operand as u8,
+                    broadcast: false,
+                    right_high: false,
+                    bfloat: mode & 0x0020_0000 != 0,
+                }
+            }
+            // HFMA2 with -RZ addend multiplies corresponding packed lanes.
+            0x7231
+                if dst < 64
+                    && src < 64
+                    && operand < 64
+                    && matches!(mode, 0x0010_00ff | 0x0030_00ff) =>
+            {
+                Self::HalfMultiply {
+                    dst,
+                    left: src,
+                    right: operand as u8,
+                    broadcast: false,
+                    right_high: false,
                     bfloat: mode & 0x0020_0000 != 0,
                 }
             }
@@ -2808,7 +2887,7 @@ impl Instruction {
                     || (opcode == 0x728c
                         && matches!(
                             mode & !0x078e_0000,
-                            0x0870_2470 | 0x0871_2470 | 0x0871_3470 | 0x0871_5070
+                            0x0870_2470 | 0x0870_5470 | 0x0871_2470 | 0x0871_3470 | 0x0871_5070
                         ))
                     || (opcode == 0x728c && mode & !0x000e_0000 == 0x0c71_5470)
                     || (opcode == 0x728c && mode & !0x000e_0000 == 0x0bf1_4270)
@@ -3243,7 +3322,8 @@ impl Instruction {
                     negate_right: opcode == 0x7208 && operand & 0x8000_0000 != 0,
                 }
             }
-            0x7c07 if mode & !0x0780_0000 == 0x0800_0000 && operand < 64 => Self::Select {
+            // FSEL accepts the same uniform-register source as SEL.
+            0x7c07 | 0x7c08 if mode & !0x0780_0000 == 0x0800_0000 && operand < 64 => Self::Select {
                 dst,
                 left: src,
                 right: ScalarOperand::Register(operand as u8),
@@ -3319,8 +3399,10 @@ impl Instruction {
             0x7248 | 0x7848 | 0x7c48
                 if match opcode {
                     0x7248 => {
-                        matches!(mode & !0x0780_0000, 0x007e_0000 | 0x007e_0100 | 0x007e_0200)
-                            && operand < 256
+                        matches!(
+                            mode & !0x0780_0000,
+                            0x007e_0000 | 0x007e_0100 | 0x007e_0200 | 0x007e_0300
+                        ) && operand < 256
                     }
                     0x7848 => matches!(
                         mode & !0x0780_0000,
@@ -3785,6 +3867,23 @@ impl Instruction {
                 Self::DoubleMinMaxCompare {
                     left: src,
                     right: operand as u8,
+                    uniform_right: false,
+                    select_left: ((mode >> 17) & 7) as usize,
+                    both_nan: ((mode >> 20) & 7) as usize,
+                    minimum: mode & 0xf000 == 0,
+                }
+            }
+            0x7e2a
+                if dst == 0
+                    && src & 1 == 0
+                    && operand < 63
+                    && operand & 1 == 0
+                    && matches!(mode & !0x007e_0000, 0x0b80_0000 | 0x0b80_f000) =>
+            {
+                Self::DoubleMinMaxCompare {
+                    left: src,
+                    right: operand as u8,
+                    uniform_right: true,
                     select_left: ((mode >> 17) & 7) as usize,
                     both_nan: ((mode >> 20) & 7) as usize,
                     minimum: mode & 0xf000 == 0,
@@ -3925,12 +4024,66 @@ impl Instruction {
                 if matches!(mode, 0x0800_0000 | 0x0800_0800 | 0x0820_0000 | 0x0820_0800)
                     && operand & !0x3f == 0x2000_0000 =>
             {
-                Self::PackedHalfAddUniform {
+                Self::PackedHalfAdd {
                     dst,
                     left: src,
                     right: operand as u8,
+                    uniform_right: true,
                     left_broadcast: mode & 0x800 != 0,
+                    right_broadcast: true,
+                    right_high: false,
                     bfloat: mode & 0x20_0000 != 0,
+                }
+            }
+            0x7230
+                if dst < 64
+                    && src < 64
+                    && operand & !0x1000_003f == 0x2000_0000
+                    && matches!(mode, 0x0000_0800 | 0x0020_0800) =>
+            {
+                Self::PackedHalfAdd {
+                    dst,
+                    left: src,
+                    right: operand as u8,
+                    uniform_right: false,
+                    left_broadcast: true,
+                    right_broadcast: true,
+                    right_high: operand & 0x1000_0000 != 0,
+                    bfloat: mode & 0x20_0000 != 0,
+                }
+            }
+            // Released thread reduction adds both packed half/BF16 lanes.
+            0x7230 if dst < 64 && src < 64 && operand < 64 && matches!(mode, 0 | 0x0020_0000) => {
+                Self::PackedHalfAdd {
+                    dst,
+                    left: src,
+                    right: operand as u8,
+                    uniform_right: false,
+                    left_broadcast: false,
+                    right_broadcast: false,
+                    right_high: false,
+                    bfloat: mode & 0x20_0000 != 0,
+                }
+            }
+            // HFMA2 with both literal multipliers equal to one is the
+            // released thread reduction's pairwise half/BF16 addition.
+            0x7831
+                if dst < 64
+                    && src < 64
+                    && matches!(
+                        (operand, mode & !0x3f),
+                        (0x3c00_3c00, 0) | (0x3f80_3f80, 0x0020_0000)
+                    ) =>
+            {
+                Self::PackedHalfAdd {
+                    dst,
+                    left: src,
+                    right: mode as u8,
+                    uniform_right: false,
+                    left_broadcast: false,
+                    right_broadcast: false,
+                    right_high: false,
+                    bfloat: mode & 0x0020_0000 != 0,
                 }
             }
             0x7306 | 0x7d06

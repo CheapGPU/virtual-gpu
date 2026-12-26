@@ -234,6 +234,21 @@ fn released_block_topk_selects_negated_zero() {
 }
 
 #[test]
+fn released_partial_thread_scan_selects_uniform_float_operand() {
+    // FSEL R33, R24, UR6, P0 from the released partial thread scan.
+    let code = [(0x0000_0006_1821_7c08, 0x001f_e400_0800_0000), EXIT];
+    for (predicate, expected) in [(false, 0x4000_0000), (true, 0x3f80_0000)] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.registers[24] = 0x3f80_0000;
+            lane.uniform[6] = 0x4000_0000;
+            lane.predicates[0] = predicate;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].registers[33], expected);
+    }
+}
+
+#[test]
 fn cccl_pstl_wide_multiply_adds_uniform_register_pair() {
     // Released remove_copy_if: IMAD.WIDE.U32 R8, R4, R14, UR10.
     let code = [(0x0000_000a_0408_7e25, 0x008f_c800_0f8e_000e), EXIT];
@@ -651,15 +666,23 @@ fn cccl_reference_and_barrier_use_packed_minmax_uniform_shift_and_clock() {
 }
 
 #[test]
-fn cccl_sort_uses_lane_unsigned_packed_minimum() {
-    // Released VIMNMX.U16x2 R3, R36, R14, PT.
-    let code = [(0x0000_000e_2403_7248, 0x018f_e200_03fe_0200), EXIT];
+fn cccl_sort_and_thread_reduce_use_lane_packed_minimum() {
+    let code = [
+        // Released VIMNMX.U16x2 R3, R36, R14, PT.
+        (0x0000_000e_2403_7248, 0x018f_e200_03fe_0200),
+        // Released VIMNMX.S16x2 R0, R0, R4, PT.
+        (0x0000_0004_0000_7248, 0x004f_c400_03fe_0300),
+        EXIT,
+    ];
     let grid = execute(&code, 1, |grid| {
         let lane = &mut grid.ctas[0].lanes[0];
         lane.registers[36] = 0xffff_0002;
         lane.registers[14] = 0x0001_0003;
+        lane.registers[0] = 0x8001_0003;
+        lane.registers[4] = 0x7fff_ffff;
     });
     assert_eq!(grid.ctas[0].lanes[0].registers[3], 0x0001_0002);
+    assert_eq!(grid.ctas[0].lanes[0].registers[0], 0x8001_ffff);
 }
 
 #[test]
@@ -1354,6 +1377,25 @@ fn released_cub_load_to_shared_compares_both_uniform_words_with_urz() {
     for (value, expected) in [(0u32, true), (5, false)] {
         let grid = execute(&equal, 1, |grid| {
             grid.ctas[0].lanes[0].uniform[7] = value;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].uniform_predicates[0], expected);
+    }
+}
+
+#[test]
+fn released_partial_thread_scan_ors_uniform_inequality() {
+    // UISETP.NE.U32.OR UP0, UPT, UR6, UR7, UP0.
+    let code = [(0x0000_0007_0600_728c, 0x001f_e200_0870_5470), EXIT];
+    for (left, right, input, expected) in [
+        (3u32, 3u32, false, false),
+        (3, 4, false, true),
+        (3, 3, true, true),
+    ] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[6] = left;
+            lane.uniform[7] = right;
+            lane.uniform_predicates[0] = input;
         });
         assert_eq!(grid.ctas[0].lanes[0].uniform_predicates[0], expected);
     }

@@ -54,12 +54,15 @@ fn double_arithmetic_keeps_low_bits_and_compares_unordered_values() {
 #[test]
 fn cccl_block_reduce_selects_double_extremum_and_quiets_two_nans() {
     with_memory(|memory| {
-        for (mode, minimum) in [
-            (0x002e_2200_0390_0000, true),
-            (0x002e_2200_0390_f000, false),
+        for (low, mode, uniform_right, minimum) in [
+            (0x0000_0006_0400_722a, 0x002e_2200_0390_0000, false, true),
+            (0x0000_0006_0400_722a, 0x002e_2200_0390_f000, false, false),
+            (0x0000_0004_0400_7e2a, 0x000e_2800_0b90_0000, true, true),
+            (0x0000_0004_0400_7e2a, 0x000e_2600_0b90_f000, true, false),
+            (0x0000_0004_0200_7e2a, 0x000e_2600_0ba2_0000, true, true),
         ] {
-            // DSETP.MIN/MAX.AND P0, P1, R4, R6, PT from the released CTest.
-            let compare = Instruction::decode(0x0000_0006_0400_722a, mode).unwrap();
+            // DSETP.MIN/MAX.AND with register or uniform source and P0/P1 or P1/P2 outputs.
+            let compare = Instruction::decode(low, mode).unwrap();
             for (left, right, selected, both_nan) in [
                 (2.0, 3.0, minimum, false),
                 (3.0, 2.0, !minimum, false),
@@ -68,12 +71,29 @@ fn cccl_block_reduce_selects_double_extremum_and_quiets_two_nans() {
                 (f64::NAN, f64::NAN, true, true),
             ] {
                 let mut lane = Lane::default();
-                set_pair(&mut lane.registers, 4, left.to_bits()).unwrap();
-                set_pair(&mut lane.registers, 6, right.to_bits()).unwrap();
+                set_pair(
+                    &mut lane.registers,
+                    ((low >> 24) & 0xff) as u8,
+                    left.to_bits(),
+                )
+                .unwrap();
+                if uniform_right {
+                    set_pair(&mut lane.uniform, 4, right.to_bits()).unwrap();
+                } else {
+                    set_pair(&mut lane.registers, 6, right.to_bits()).unwrap();
+                }
                 lane.execute_for_test(&compare, memory, &mut StagedWrites::default())
                     .unwrap();
-                assert_eq!(lane.predicates[0], selected, "mode {mode:016x}");
-                assert_eq!(lane.predicates[1], both_nan, "mode {mode:016x}");
+                assert_eq!(
+                    lane.predicates[((mode >> 17) & 7) as usize],
+                    selected,
+                    "mode {mode:016x}"
+                );
+                assert_eq!(
+                    lane.predicates[((mode >> 20) & 7) as usize],
+                    both_nan,
+                    "mode {mode:016x}"
+                );
             }
         }
     });
@@ -637,6 +657,90 @@ fn cccl_warp_reduce_selects_broadcast_half_minimum_and_maximum() {
 }
 
 #[test]
+fn cccl_thread_reduce_selects_each_packed_bfloat_lane() {
+    with_memory(|memory| {
+        // HMNMX2.BF16_V2 R0, R0, R7, !PT from released thread.reduce.
+        let instruction =
+            Instruction::decode(0x0000_0007_0000_7240, 0x000f_c800_07a0_0000).unwrap();
+        let mut lane = Lane::default();
+        lane.registers[0] = 0x4080_4000;
+        lane.registers[7] = 0x3fc0_4040;
+        lane.execute_for_test(&instruction, memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[0], 0x4080_4040);
+
+        // HMNMX2.BF16_V2 R0, R0.H0_H0, R0.H1_H1, !PT reduces one packed word.
+        let reduce_pair =
+            Instruction::decode(0x3000_0000_0000_7240, 0x000f_ca00_03a0_0800).unwrap();
+        lane.registers[0] = 0x4000_4040;
+        lane.execute_for_test(&reduce_pair, memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[0], 0x4000_4000);
+    });
+}
+
+#[test]
+fn cccl_partial_thread_scans_multiply_broadcast_half_values() {
+    with_memory(|memory| {
+        for (mode, left, right, expected) in [
+            (0x0000_0800u64, 0x3e00u32, 0x4000u32, 0x4200u32),
+            (0x0020_0800, 0x3fc0, 0x4000, 0x4040),
+        ] {
+            // HMUL2[.BF16_V2] R9, R2.H0_H0, R9.H0_H0 from released scans.
+            let instruction =
+                Instruction::decode(0x2000_0009_0209_0232, 0x004f_e200_0000_0000 | mode).unwrap();
+            let mut lane = Lane::default();
+            lane.registers[2] = left | 0xdead_0000;
+            lane.registers[9] = right | 0xbeef_0000;
+            lane.execute_for_test(&instruction, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[9], expected | expected << 16);
+        }
+
+        // HFMA2[.BF16_V2] R0, R0, R7, -RZ from released thread.reduce.
+        for (mode, left, right, expected) in [
+            (
+                0x0010_00ffu64,
+                0x4200_3e00u32,
+                0x3e00_4000u32,
+                0x4480_4200u32,
+            ),
+            (0x0030_00ff, 0x4040_3fc0, 0x3fc0_4000, 0x4090_4040),
+        ] {
+            let instruction = Instruction::decode(0x0000_0007_0000_7231, mode).unwrap();
+            let mut lane = Lane::default();
+            lane.registers[0] = left;
+            lane.registers[7] = right;
+            lane.execute_for_test(&instruction, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[0], expected);
+        }
+        // HMUL2[.BF16_V2] R0, R0, R9 from the released reduction.
+        for (mode, left, right, expected) in [
+            (0u64, 0x4200_3e00u32, 0x3e00_4000u32, 0x4480_4200u32),
+            (0x0020_0000, 0x4040_3fc0, 0x3fc0_4000, 0x4090_4040),
+        ] {
+            let instruction = Instruction::decode(0x0000_0009_0000_7232, mode).unwrap();
+            let mut lane = Lane::default();
+            lane.registers[0] = left;
+            lane.registers[9] = right;
+            lane.execute_for_test(&instruction, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[0], expected);
+        }
+
+        // HMUL2.BF16_V2 R0, R0.H0_H0, R0.H1_H1 from released thread.reduce.
+        let reduce_pair =
+            Instruction::decode(0x3000_0000_0000_7232, 0x000f_ca00_0020_0800).unwrap();
+        let mut lane = Lane::default();
+        lane.registers[0] = 0x4040_4000;
+        lane.execute_for_test(&reduce_pair, memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[0], 0x40c0_40c0);
+    });
+}
+
+#[test]
 fn cccl_block_radix_sort_packs_saturated_fp8() {
     with_memory(|memory| {
         // Released radix sort uses E5M2 and E4M3 with RZ as both the upper input and merge source.
@@ -745,6 +849,59 @@ fn packed_half_conversion_preserves_rounding_and_signed_zero() {
         lane.execute_for_test(&add_broadcast, memory, &mut writes)
             .unwrap();
         assert_eq!(lane.registers[7], 0x3e00_3e00);
+
+        // HADD2.BF16_V2 R0, R0.H0_H0, R5.H0_H0 from released thread.reduce.
+        for (mode, left, right, expected) in [
+            (0x0000_0800u64, 0x3e00u32, 0x4000u32, 0x4300u32),
+            (0x0020_0800, 0x3fc0, 0x4000, 0x4060),
+        ] {
+            let add_register =
+                Instruction::decode(0x2000_0005_0000_7230, 0x004f_c400_0000_0000 | mode).unwrap();
+            let mut lane = Lane::default();
+            lane.registers[0] = 0xdead_0000 | left;
+            lane.registers[5] = 0xbeef_0000 | right;
+            lane.execute_for_test(&add_register, memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.registers[0], expected | expected << 16);
+        }
+
+        // HADD2.BF16_V2 R0, R0.H0_H0, R0.H1_H1 from released thread.reduce.
+        let add_halves = Instruction::decode(0x3000_0000_0000_7230, 0x000f_ca00_0020_0800).unwrap();
+        let mut lane = Lane::default();
+        lane.registers[0] = 0x4040_4000;
+        lane.execute_for_test(&add_halves, memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.registers[0], 0x40a0_40a0);
+
+        // HFMA2.BF16_V2 R0, R0, 1, 1, R7 from released thread.reduce.
+        let add_pair = Instruction::decode(0x3f80_3f80_0000_7831, 0x000f_c800_0020_0007).unwrap();
+        let mut lane = Lane::default();
+        lane.registers[0] = 0x4040_3fc0;
+        lane.registers[7] = 0x3fc0_4000;
+        lane.execute_for_test(&add_pair, memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.registers[0], 0x4090_4060);
+
+        // HFMA2 R0, R0, 1, 1, R7 from the same released CTest's half path.
+        let add_half = Instruction::decode(0x3c00_3c00_0000_7831, 0x000f_c800_0000_0007).unwrap();
+        lane.registers[0] = 0x4200_3e00;
+        lane.registers[7] = 0x3e00_4000;
+        lane.execute_for_test(&add_half, memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.registers[0], 0x4480_4300);
+
+        // HADD2[.BF16_V2] R0, R0, R9 from released thread.reduce.
+        for (mode, left, right, expected) in [
+            (0u64, 0x4200_3e00u32, 0x3e00_4000u32, 0x4480_4300u32),
+            (0x0020_0000, 0x4040_3fc0, 0x3fc0_4000, 0x4090_4060),
+        ] {
+            let add_register = Instruction::decode(0x0000_0009_0000_7230, mode).unwrap();
+            lane.registers[0] = left;
+            lane.registers[9] = right;
+            lane.execute_for_test(&add_register, memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.registers[0], expected);
+        }
     });
 }
 
