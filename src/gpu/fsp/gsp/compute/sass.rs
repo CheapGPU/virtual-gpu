@@ -3492,10 +3492,15 @@ impl Lane {
                 dst,
                 left,
                 right,
+                uniform_right,
                 minimum,
             } => {
                 let left = f32::from_bits(registers[usize::from(left)]);
-                let right = f32::from_bits(registers[usize::from(right)]);
+                let right = f32::from_bits(if uniform_right {
+                    uniform[usize::from(right)]
+                } else {
+                    registers[usize::from(right)]
+                });
                 registers[usize::from(dst)] = if minimum {
                     left.min(right)
                 } else {

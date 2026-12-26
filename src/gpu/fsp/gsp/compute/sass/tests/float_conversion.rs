@@ -3,6 +3,31 @@
 use super::*;
 
 #[test]
+fn cccl_reduce_selects_float_extremum_from_uniform_register() {
+    with_memory(|memory| {
+        for (encoding, minimum) in [
+            (0x003f_ca00_0b80_0000, true),
+            (0x003f_ca00_0f80_0000, false),
+        ] {
+            let select = Instruction::decode(0x0000_0004_0005_7c09, encoding).unwrap();
+            for left in [2.0f32, 4.0, f32::NAN] {
+                let mut lane = Lane::default();
+                lane.registers[0] = left.to_bits();
+                lane.uniform[4] = 3.0f32.to_bits();
+                lane.execute_for_test(&select, memory, &mut StagedWrites::default())
+                    .unwrap();
+                let expected = if minimum {
+                    left.min(3.0)
+                } else {
+                    left.max(3.0)
+                };
+                assert_eq!(lane.registers[5], expected.to_bits());
+            }
+        }
+    });
+}
+
+#[test]
 fn double_arithmetic_keeps_low_bits_and_compares_unordered_values() {
     let code = [
         (0x3ff0_0000_0400_742a, 0x000e_e200_03f0_d000), // DSETP.NEU.AND P0, PT, R4, 1, PT.

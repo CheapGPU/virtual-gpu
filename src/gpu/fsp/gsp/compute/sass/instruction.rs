@@ -727,6 +727,7 @@ pub(super) enum Instruction {
         dst: u8,
         left: u8,
         right: u8,
+        uniform_right: bool,
         minimum: bool,
     },
     DoubleAddImmediate(u8, u8, u64, bool),
@@ -1874,12 +1875,7 @@ impl Instruction {
                     offset: (operand as i32) >> 8,
                 }
             }
-            0x738c
-                if dst < ZERO_REGISTER
-                    && src < ZERO_REGISTER
-                    && (operand as u8) < ZERO_REGISTER
-                    && mode == 0 =>
-            {
+            0x738c if src < ZERO_REGISTER && (operand as u8) < ZERO_REGISTER && mode == 0 => {
                 Self::AtomicSharedAdd {
                     dst,
                     address: src,
@@ -3371,7 +3367,17 @@ impl Instruction {
                     dst,
                     left: src,
                     right: operand as u8,
+                    uniform_right: false,
                     minimum: mode == 0x0380_0000,
+                }
+            }
+            0x7c09 if operand < 64 && matches!(mode, 0x0b80_0000 | 0x0f80_0000) => {
+                Self::FloatMinMax {
+                    dst,
+                    left: src,
+                    right: operand as u8,
+                    uniform_right: true,
+                    minimum: mode == 0x0b80_0000,
                 }
             }
             0x7223 | 0x7423 | 0x7823
