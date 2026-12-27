@@ -4903,6 +4903,7 @@ impl Lane {
             Instruction::StoreGlobal {
                 src,
                 second_source,
+                word_mask,
                 address,
                 descriptor,
                 offset,
@@ -4973,7 +4974,15 @@ impl Lane {
                         let part = address
                             .checked_add((index * 16) as u64)
                             .ok_or_else(|| invalid("Global store address wraps"))?;
-                        writes.stage(part, chunk)?;
+                        if word_mask == 0xff {
+                            writes.stage(part, chunk)?;
+                        } else {
+                            for (word, value) in chunk.iter().enumerate() {
+                                if word_mask & (1 << (index * 4 + word)) != 0 {
+                                    writes.stage(part + (word * 4) as u64, &[*value])?;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -6245,6 +6254,7 @@ mod tests {
                     instruction: Instruction::StoreGlobal {
                         src: 8,
                         second_source: None,
+                        word_mask: 0xff,
                         address: 2,
                         descriptor: 0,
                         offset,
@@ -6277,16 +6287,24 @@ mod tests {
             );
         }
 
-        // Released CUB top-k stores two four-register groups with an ENL2 hint.
+        // Top-k updates k, len, and key bits without replacing previous_len.
         let store = Instruction::decode(0xd800_0008_0c12_997f, 0x0005_e800_0912_180a).unwrap();
         let mut lane = Lane::default();
         set_pair(&mut lane.registers, 12, 0x3020).unwrap();
         lane.registers[8..12].copy_from_slice(&[1, 2, 3, 4]);
         lane.registers[18..22].copy_from_slice(&[5, 6, 7, 8]);
         let mut writes = StagedWrites::default();
+        writes.stage(0x3028, &[10]).unwrap();
         lane.execute_for_test(&store, &memory, &mut writes).unwrap();
         for (index, value) in (1..=8).enumerate() {
-            assert_eq!(writes.read(0x3020 + (index * 4) as u64), Some((value, 0xf)));
+            assert_eq!(
+                writes.read(0x3020 + (index * 4) as u64),
+                if index == 2 {
+                    Some((10, 0xf))
+                } else {
+                    (0x3b & (1 << index) != 0).then_some((value, 0xf))
+                }
+            );
         }
         let store = Instruction::decode(0xd800_0008_0e04_797f, 0x0013_e400_0f12_1808).unwrap();
         set_pair(&mut lane.registers, 14, 0x3120).unwrap();
@@ -6294,7 +6312,10 @@ mod tests {
         let mut writes = StagedWrites::default();
         lane.execute_for_test(&store, &memory, &mut writes).unwrap();
         for (index, value) in (1..=8).enumerate() {
-            assert_eq!(writes.read(0x3120 + (index * 4) as u64), Some((value, 0xf)));
+            assert_eq!(
+                writes.read(0x3120 + (index * 4) as u64),
+                (0xfb & (1 << index) != 0).then_some((value, 0xf))
+            );
         }
     }
 

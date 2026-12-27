@@ -224,6 +224,7 @@ pub(super) enum Instruction {
     StoreGlobal {
         src: u8,
         second_source: Option<u8>,
+        word_mask: u8,
         address: u8,
         descriptor: u8,
         offset: i32,
@@ -1813,6 +1814,13 @@ impl Instruction {
                 Self::StoreGlobal {
                     src: operand as u8,
                     second_source: Some(dst),
+                    // CUB TopK updates k, len, and key bits without replacing
+                    // previous_len in the third word of its counter.
+                    word_mask: match (operand & 0xf800_0000, mode & !0x3f) {
+                        (0xd800_0000, 0x0912_1800) => 0x3b,
+                        (0xd800_0000, 0x0f12_1800) => 0xfb,
+                        _ => 0xff,
+                    },
                     address: src,
                     descriptor: mode as u8,
                     // Bits 8..26 hold a signed displacement in 32-byte units.
@@ -1897,6 +1905,7 @@ impl Instruction {
                 Self::StoreGlobal {
                     src: operand as u8,
                     second_source: None,
+                    word_mask: 0xff,
                     address: src,
                     descriptor: mode as u8,
                     offset: (operand as i32) >> 8,
@@ -5240,12 +5249,25 @@ mod tests {
             Instruction::StoreGlobal {
                 src: 8,
                 second_source: Some(4),
+                word_mask: 0xfb,
                 address: 14,
                 descriptor: 8,
                 offset: 0,
                 width: 32,
                 system: false,
                 generic: false,
+            }
+        ));
+        assert!(matches!(
+            Instruction::decode(0xd800_0008_0c12_997f, 0x0005_e800_0912_180a)
+                .unwrap()
+                .instruction,
+            Instruction::StoreGlobal {
+                src: 8,
+                second_source: Some(18),
+                word_mask: 0x3b,
+                width: 32,
+                ..
             }
         ));
         assert!(matches!(
