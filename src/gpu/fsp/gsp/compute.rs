@@ -16,6 +16,7 @@ mod sass;
 // NVIDIA clcbc0qmd.h and clcdc0qmd.h define the supported 384-byte descriptors.
 pub(super) const QMD_BYTES: usize = 384;
 const GRID_NULL: u64 = 1;
+const GRID_QUEUE: u64 = 0;
 const GRID_CTA: u64 = 2;
 const GRID_GPC_CGA: u64 = 3;
 const GRID_GPU_CGA: u64 = 4;
@@ -237,10 +238,11 @@ impl Qmd {
             if flags & 1 == 0 {
                 continue;
             }
-            // The released CCCL device launch uses a one-word RED_ADD release.
+            // Released CCCL device launches use one-word RED_ADD and RED_OR releases.
             // Previously supported forms remain plain stores with an optional system barrier.
             let add32 = self.layout.version == QMD_5_0.version && flags == 0x0013;
-            if flags & !0x100f != 0 && !add32 {
+            let or32 = self.layout.version == QMD_5_0.version && flags == 0x00d3;
+            if flags & !0x100f != 0 && !add32 && !or32 {
                 return Err(invalid("Unsupported QMD semaphore flags"));
             }
             let size = match (flags >> 1) & 3 {
@@ -255,6 +257,8 @@ impl Qmd {
             memory.check_write(address, size)?;
             *slot = Some(if add32 {
                 Release::Add32(address, self.bits(start + 64, 32) as u32)
+            } else if or32 {
+                Release::Or32(address, self.bits(start + 64, 32) as u32)
             } else {
                 Release::Store(address, self.bits(start + 64, 64), size)
             });
@@ -374,6 +378,7 @@ pub(super) struct TexturePool {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct SharedCompute {
     waiting: HashMap<u64, WaitingGrid>,
+    device_queues: HashSet<u64>,
     completed_latches: HashSet<u32>,
     latch_order: VecDeque<u32>,
 }
@@ -395,6 +400,7 @@ enum Task {
     Schedule(u64),
     Submit(u64, Box<Qmd>),
     Decrement(u64),
+    Finish(Box<Completion>),
 }
 
 struct Completion {
@@ -410,6 +416,7 @@ struct Completion {
 enum Release {
     Store(u64, u64, usize),
     Add32(u64, u32),
+    Or32(u64, u32),
 }
 
 pub(super) struct Execution {
@@ -463,6 +470,35 @@ impl Execution {
         }
     }
 
+    fn queued_child(
+        memory: &Memory,
+        shared: &SharedCompute,
+        queue_address: u64,
+        slot: u64,
+    ) -> io::Result<Option<Qmd>> {
+        let mut data = [0; QMD_BYTES];
+        memory.read(slot, &mut data)?;
+        if data[memory.layout.version_bits / 8] != memory.layout.version {
+            return Ok(None);
+        }
+        let qmd = Qmd::decode(data, memory.layout)?;
+        let flags = qmd.bits(qmd.layout.dependent_control, 5);
+        if flags & 1 == 0 || (flags >> 1) & 7 != 0 {
+            return Ok(None);
+        }
+        let target = qmd.bits(qmd.layout.dependent_address, 32) << 8;
+        if target != queue_address || !shared.device_queues.contains(&queue_address) {
+            return Err(invalid("Device launch references an unscheduled queue"));
+        }
+        if Qmd::read(memory, queue_address)?.grid_type() != GRID_QUEUE {
+            return Err(invalid("Device launch queue changed type"));
+        }
+        if qmd.grid_type() == GRID_QUEUE {
+            return Err(invalid("Invalid device-launched grid type"));
+        }
+        Ok(Some(qmd))
+    }
+
     pub(super) fn step(
         &mut self,
         bar: &Bar2,
@@ -476,6 +512,7 @@ impl Execution {
         let memory = Memory::new(bar, directory, dma, model)?;
         while *budget != 0 {
             if let Some(active) = &mut self.active {
+                let mut child_slots = Vec::new();
                 if let Some(grid) = &mut active.grid {
                     if !active.stores_validated {
                         if !grid.step(&memory, budget)? || !grid.validate_writes(&memory, budget)? {
@@ -486,6 +523,22 @@ impl Execution {
                     if !grid.publish(&memory, budget)? {
                         return Ok(false);
                     }
+                    child_slots = grid.take_launch_slots();
+                }
+                let mut children = Vec::new();
+                for (queue_address, slot) in child_slots {
+                    if let Some(qmd) = Self::queued_child(&memory, shared, queue_address, slot)? {
+                        children.push((slot, qmd));
+                    }
+                }
+                if !children.is_empty() {
+                    // CUDA completes child grids before the parent grid's releases.
+                    let parent = self.active.take().unwrap();
+                    self.tasks.push(Task::Finish(Box::new(parent)));
+                    for (address, qmd) in children.into_iter().rev() {
+                        self.tasks.push(Task::Submit(address, Box::new(qmd)));
+                    }
+                    continue;
                 }
                 self.complete(&memory, shared)?;
                 if *budget == 0 {
@@ -509,6 +562,7 @@ impl Execution {
                 Task::Submit(address, qmd) => {
                     self.schedule(&memory, queue, shared, address, *qmd)?
                 }
+                Task::Finish(parent) => self.finish(&memory, shared, *parent)?,
                 Task::Decrement(address) => {
                     if !shared.waiting.contains_key(&address) {
                         // A dependent can decrement a resident NULL QMD before
@@ -580,6 +634,22 @@ impl Execution {
         if pending != 0 {
             return Err(invalid("Unsupported compute grid dependencies"));
         }
+        if qmd.grid_type() == GRID_QUEUE {
+            let (program_start, program_width, _) = qmd.layout.program;
+            let circular_size = qmd.bits(160, 25);
+            if qmd.layout.version != QMD_5_0.version
+                || qmd.bits(qmd.layout.sass_version, 8) != u64::from(memory.sass_version)
+                || qmd.bits(program_start, program_width) == 0
+                || qmd.bits(qmd.layout.constant_valid + 4, 1) == 0
+                || circular_size == 0
+                || !circular_size.is_power_of_two()
+                || shared.device_queues.len() >= 64 && !shared.device_queues.contains(&address)
+            {
+                return Err(invalid("Unsupported device launch queue"));
+            }
+            shared.device_queues.insert(address);
+            return Ok(());
+        }
         self.begin(memory, queue, shared, &qmd)
     }
 
@@ -612,7 +682,9 @@ impl Execution {
             }
             let action = (flags >> 1) & 7;
             let address = qmd.bits(qmd.layout.dependent_address + index * 32, 32) << 8;
-            if !matches!(action, 1 | 4) || address == 0 {
+            if !matches!(action, 1 | 4) && !(action == 0 && shared.device_queues.contains(&address))
+                || address == 0
+            {
                 return Err(invalid("Unsupported QMD dependent action"));
             }
             *slot = Some((action, address));
@@ -668,6 +740,36 @@ impl Execution {
 
     fn complete(&mut self, memory: &Memory, shared: &mut SharedCompute) -> io::Result<()> {
         let active = self.active.take().unwrap();
+        self.finish(memory, shared, active)
+    }
+
+    fn increment_queue_put(
+        memory: &Memory,
+        shared: &SharedCompute,
+        address: u64,
+    ) -> io::Result<()> {
+        if !shared.device_queues.contains(&address) {
+            return Err(invalid("Device launch queue was not scheduled"));
+        }
+        let qmd = Qmd::read(memory, address)?;
+        if qmd.grid_type() != GRID_QUEUE {
+            return Err(invalid("Device launch queue changed type"));
+        }
+        // QMD v5 stores INNER_PUT in the low 31 bits of word three.
+        let word = u32::from_le_bytes(qmd.data[12..16].try_into().unwrap());
+        let next = (word & 0x7fff_ffff)
+            .checked_add(1)
+            .filter(|&value| value < 1 << 31)
+            .ok_or_else(|| invalid("Device launch queue put overflow"))?;
+        memory.write(address + 12, &((word & 0x8000_0000) | next).to_le_bytes())
+    }
+
+    fn finish(
+        &mut self,
+        memory: &Memory,
+        shared: &mut SharedCompute,
+        active: Completion,
+    ) -> io::Result<()> {
         for release in active.releases.into_iter().flatten() {
             match release {
                 Release::Store(address, value, width) => {
@@ -675,6 +777,9 @@ impl Execution {
                 }
                 Release::Add32(address, value) => {
                     memory.system_atomic(address, AtomicOperation::Add32(value))?;
+                }
+                Release::Or32(address, value) => {
+                    memory.system_atomic(address, AtomicOperation::Or32(value))?;
                 }
             }
         }
@@ -687,6 +792,10 @@ impl Execution {
         }
         // A dependent and its descendants retire before the next dependent.
         for (action, address) in active.dependents.into_iter().rev().flatten() {
+            if action == 0 {
+                Self::increment_queue_put(memory, shared, address)?;
+                continue;
+            }
             // A dependent SCHEDULE and a PCAS in the same command group can
             // request the same launch. The interpreter has already run the PCAS.
             if action == 1 && self.scheduled_by_pcas.contains(&address) {
@@ -1099,7 +1208,7 @@ mod tests {
     }
 
     #[test]
-    fn qmd5_release_reduction_adds_without_accepting_other_operations() {
+    fn qmd5_release_reductions_preserve_add_and_or_without_other_operations() {
         let model = Model::RTX_5090;
         let framebuffer = File::from(
             memfd_create(
@@ -1143,6 +1252,23 @@ mod tests {
             assert_eq!(u32::from_le_bytes(value), expected);
         }
 
+        put_word(&mut qmd, 36, 0xd3); // One-word unsigned RED_OR release.
+        put_word(&mut qmd, 68, 0x20);
+        memory.write(0x3000, &qmd).unwrap();
+        assert!(Execution::scheduled(0x3000)
+            .step(
+                &bar,
+                directory,
+                &dma,
+                model,
+                (&mut queue, &mut shared),
+                &mut 32,
+            )
+            .unwrap());
+        let mut value = [0; 4];
+        memory.read(0x7000, &mut value).unwrap();
+        assert_eq!(u32::from_le_bytes(value), 19 | 0x20);
+
         put_word(&mut qmd, 36, 0x33); // A different reduction operation.
         assert_eq!(
             Qmd::decode(qmd, &QMD_5_0)
@@ -1152,6 +1278,87 @@ mod tests {
                 .to_string(),
             "Unsupported QMD semaphore flags"
         );
+    }
+
+    #[test]
+    fn device_launched_grid_releases_before_incrementing_its_scheduled_queue() {
+        let model = Model::RTX_5090;
+        let framebuffer = File::from(
+            memfd_create(
+                "gpu-device-queue",
+                MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+            )
+            .unwrap(),
+        );
+        framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+        fcntl_add_seals(&framebuffer, SealFlags::SHRINK).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let directory = VirtualDirectory::new(0x1000, false, 21);
+        bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+            .unwrap();
+        let memory = Memory::new(&bar, directory, &dma, model).unwrap();
+
+        let mut device_queue = [0; QMD_BYTES];
+        put_word(&mut device_queue, 20, 1 << 20); // Circular queue size.
+        device_queue[56] = memory.sass_version;
+        device_queue[58] = QMD_5_0.version;
+        put_word(&mut device_queue, 128, 0x5000 >> 4);
+        device_queue[232] = 0x10; // Constant bank one is valid.
+        memory.write(0x3000, &device_queue).unwrap();
+
+        let mut child = [0; QMD_BYTES];
+        put_word(&mut child, 16, (GRID_NULL as u32) << 23);
+        child[58] = QMD_5_0.version;
+        put_word(&mut child, 36, 0xd3); // RED_OR one word.
+        put_word(&mut child, 60, 0x7000);
+        put_word(&mut child, 68, 1);
+        child[42] = 1; // Increment the queue put on completion.
+        put_word(&mut child, 48, 0x3000 >> 8);
+        memory.write(0x3200, &child).unwrap();
+        memory.write(0x7000, &0x10u32.to_le_bytes()).unwrap();
+
+        let mut queue = ComputeQueue::default();
+        let mut shared = SharedCompute::default();
+        assert_eq!(
+            Execution::scheduled(0x3200)
+                .step(
+                    &bar,
+                    directory,
+                    &dma,
+                    model,
+                    (&mut queue, &mut shared),
+                    &mut 32,
+                )
+                .unwrap_err()
+                .to_string(),
+            "Unsupported QMD dependent action"
+        );
+        assert!(Execution::scheduled(0x3000)
+            .step(
+                &bar,
+                directory,
+                &dma,
+                model,
+                (&mut queue, &mut shared),
+                &mut 32,
+            )
+            .unwrap());
+        assert!(Execution::scheduled(0x3200)
+            .step(
+                &bar,
+                directory,
+                &dma,
+                model,
+                (&mut queue, &mut shared),
+                &mut 32,
+            )
+            .unwrap());
+        let mut value = [0; 4];
+        memory.read(0x7000, &mut value).unwrap();
+        assert_eq!(u32::from_le_bytes(value), 0x11);
+        memory.read(0x3000 + 12, &mut value).unwrap();
+        assert_eq!(u32::from_le_bytes(value), 1);
     }
 
     #[test]
