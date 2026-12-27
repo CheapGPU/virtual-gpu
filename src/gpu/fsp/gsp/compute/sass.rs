@@ -792,6 +792,7 @@ impl Grid {
                     | Instruction::Exit(_)
                     | Instruction::BlockBarrier { .. }
                     | Instruction::BlockBarrierRedOr { .. }
+                    | Instruction::BlockBarrierRedAnd { .. }
                     | Instruction::ClusterArrive
                     | Instruction::ClusterWait
                     | Instruction::MemoryFence
@@ -975,6 +976,10 @@ impl Grid {
                     Instruction::BlockBarrierRedOr { id, input } => {
                         let value = predicate_value(&lane.predicates, input);
                         self.ctas[self.rank].reduce_block_or(dispatch.warp, bit, id, value)?;
+                    }
+                    Instruction::BlockBarrierRedAnd { id, input } => {
+                        let value = predicate_value(&lane.predicates, input);
+                        self.ctas[self.rank].reduce_block_and(dispatch.warp, bit, id, value)?;
                     }
                     Instruction::Reconverge(id) => {
                         self.ctas[self.rank].synchronize_warp(
@@ -4691,6 +4696,7 @@ impl Lane {
             | Instruction::Exit(_)
             | Instruction::BlockBarrier { .. }
             | Instruction::BlockBarrierRedOr { .. }
+            | Instruction::BlockBarrierRedAnd { .. }
             | Instruction::ClusterArrive
             | Instruction::ClusterWait
             | Instruction::CancelClusterLaunchControl { .. }
@@ -5772,6 +5778,15 @@ mod tests {
             .unwrap();
         assert!(lane.predicates[4]);
 
+        // IMAD.WIDE R2, R0, R2, UR38 from released CUB run-length encode.
+        let signed = Instruction::decode(0x0000_0026_0002_7e25, 0x000f_e200_0f8e_0202).unwrap();
+        lane.registers[0] = u32::MAX;
+        lane.registers[2] = 3;
+        set_pair(&mut lane.uniform, 38, 100).unwrap();
+        lane.execute_for_test(&signed, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 2).unwrap(), 97);
+
         // Released CCCL PSTL: IMAD.WIDE.U32.X R24, R19, UR5, R26, P4.
         let carry_input =
             Instruction::decode(0x0000_0005_1318_7c25, 0x000f_e200_0a0e_041a).unwrap();
@@ -6650,6 +6665,15 @@ mod tests {
         assert_eq!(lane.registers[34], 0xffff_fffc);
         assert_eq!(lane.registers[19], 7);
         assert_eq!(lane.uniform[5], 3);
+
+        // UIADD3 UR46, UPT, UPT, UR4, -UR38, -UR5 from released CUB merge.
+        let add = Instruction::decode(0x8000_0026_042e_7290, 0x000f_c800_0fff_e805).unwrap();
+        lane.uniform[4] = 20;
+        lane.uniform[38] = 3;
+        lane.uniform[5] = 4;
+        lane.execute_for_test(&add, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.uniform[46], 13);
 
         // IADD R3, -R2, UR4 from the released SM120 CUB run-length decoder.
         let add = Instruction::decode(0x0000_0004_0203_7c35, 0x042f_e200_0f8e_0100).unwrap();

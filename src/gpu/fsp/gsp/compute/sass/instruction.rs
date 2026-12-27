@@ -407,6 +407,10 @@ pub(super) enum Instruction {
         id: usize,
         input: u8,
     },
+    BlockBarrierRedAnd {
+        id: usize,
+        input: u8,
+    },
     BarrierResultPredicate,
     ClusterArrive,
     ClusterWait,
@@ -1407,6 +1411,7 @@ impl Instruction {
                         || mode & !0x000e_0000 == 0x0ff1_e0ff
                         || mode & !0x000e_00ff == 0x0ff1_e000
                         || mode & !0x0380_0000 == 0x087f_e4ff
+                        || (opcode == 0x7290 && mode == 0x0fff_e805)
                         || mode == 0x0fff_e1ff
                         || (opcode == 0x7290 && matches!(mode, 0x0ff1_e1ff | 0x087f_e5ff))) =>
             {
@@ -1433,7 +1438,8 @@ impl Instruction {
                             (operand >> 30) & 2
                         } else {
                             0
-                        }) as u8,
+                        }
+                        | ((mode >> 9) & 4)) as u8,
                     extended,
                     uniform: true,
                     uniform_right: false,
@@ -2276,17 +2282,22 @@ impl Instruction {
                     signed: mode & 0x200 != 0,
                 }
             }
-            0x7e25 if operand < 64 && mode & !0xff == 0x0f8e_0000 => Self::MultiplyWideMixed {
-                dst,
-                left: src,
-                right: mode as u8,
-                right_uniform: false,
-                addend: operand as u8,
-                addend_uniform: true,
-                carry_out: None,
-                carry_in: None,
-                signed: false,
-            },
+            0x7e25
+                if operand < 64
+                    && matches!(mode & !0xff, 0x0f8e_0000 | 0x0f8e_0200) =>
+            {
+                Self::MultiplyWideMixed {
+                    dst,
+                    left: src,
+                    right: mode as u8,
+                    right_uniform: false,
+                    addend: operand as u8,
+                    addend_uniform: true,
+                    carry_out: None,
+                    carry_in: None,
+                    signed: mode & 0x200 != 0,
+                }
+            }
             0x7290
                 if dst < 64
                     && src == ZERO_REGISTER
@@ -2791,6 +2802,17 @@ impl Instruction {
                     && operand & !0x03c0_0000 == 0 =>
             {
                 Self::BlockBarrierRedOr {
+                    id: (operand >> 22) as usize,
+                    input: ((mode >> 23) & 15) as u8,
+                }
+            }
+            0x7b1d
+                if mode & !0x0780_0000 == 0x14400
+                    && dst == 0
+                    && src == 0
+                    && operand & !0x03c0_0000 == 0 =>
+            {
+                Self::BlockBarrierRedAnd {
                     id: (operand >> 22) as usize,
                     input: ((mode >> 23) & 15) as u8,
                 }
@@ -5059,6 +5081,12 @@ mod tests {
                 Instruction::BlockBarrierRedOr { id: 0, input: actual } if actual == input
             ));
         }
+        assert!(matches!(
+            Instruction::decode(0x0000_0000_0000_7b1d, 0x000f_ec00_0001_4400)
+                .unwrap()
+                .instruction,
+            Instruction::BlockBarrierRedAnd { id: 0, input: 0 }
+        ));
         assert!(matches!(
             Instruction::decode(0x0000000402007986, 0x0003e4000c10fb24)
                 .unwrap()

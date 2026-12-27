@@ -77,7 +77,13 @@ struct Barrier {
     count: Option<u32>,
     arrived: u32,
     waiting: [u32; WARP_THREADS],
-    red_or: Option<bool>,
+    reduction: Option<BarrierReduction>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BarrierReduction {
+    Or(bool),
+    And(bool),
 }
 
 pub(super) struct Cta {
@@ -677,7 +683,17 @@ impl Cta {
         id: usize,
         value: bool,
     ) -> io::Result<()> {
-        self.synchronize_block_inner(warp, bit, id, None, Some(value))
+        self.synchronize_block_inner(warp, bit, id, None, Some(BarrierReduction::Or(value)))
+    }
+
+    pub fn reduce_block_and(
+        &mut self,
+        warp: usize,
+        bit: u32,
+        id: usize,
+        value: bool,
+    ) -> io::Result<()> {
+        self.synchronize_block_inner(warp, bit, id, None, Some(BarrierReduction::And(value)))
     }
 
     fn synchronize_block_inner(
@@ -686,7 +702,7 @@ impl Cta {
         bit: u32,
         id: usize,
         count: Option<u32>,
-        red_or: Option<bool>,
+        reduction: Option<BarrierReduction>,
     ) -> io::Result<()> {
         let barrier = &mut self.barriers[id];
         if let Some(count) = count {
@@ -694,16 +710,29 @@ impl Cta {
                 return Err(invalid("invalid thread block barrier count"));
             }
         }
-        if barrier.arrived != 0
-            && (barrier.count != count || barrier.red_or.is_some() != red_or.is_some())
-        {
+        let same_reduction = matches!(
+            (barrier.reduction, reduction),
+            (None, None)
+                | (Some(BarrierReduction::Or(_)), Some(BarrierReduction::Or(_)))
+                | (
+                    Some(BarrierReduction::And(_)),
+                    Some(BarrierReduction::And(_))
+                )
+        );
+        if barrier.arrived != 0 && (barrier.count != count || !same_reduction) {
             return Err(invalid("thread block barrier has inconsistent arrivals"));
         }
         self.active_barriers |= 1 << id;
         barrier.count = count;
-        if let Some(value) = red_or {
-            barrier.red_or = Some(barrier.red_or.unwrap_or(false) || value);
-        }
+        barrier.reduction = match (barrier.reduction, reduction) {
+            (Some(BarrierReduction::Or(previous)), Some(BarrierReduction::Or(value))) => {
+                Some(BarrierReduction::Or(previous || value))
+            }
+            (Some(BarrierReduction::And(previous)), Some(BarrierReduction::And(value))) => {
+                Some(BarrierReduction::And(previous && value))
+            }
+            (_, reduction) => reduction,
+        };
         barrier.arrived += 1;
         barrier.waiting[warp] |= bit;
         self.warps[warp].ready &= !bit;
@@ -772,7 +801,10 @@ impl Cta {
                 if waiting != 0 {
                     warp.ready |= waiting;
                     warp.shared_pc = false;
-                    if let Some(result) = barrier.red_or {
+                    if let Some(reduction) = barrier.reduction {
+                        let result = match reduction {
+                            BarrierReduction::Or(value) | BarrierReduction::And(value) => value,
+                        };
                         let mut lanes = waiting;
                         while lanes != 0 {
                             let lane = lanes.trailing_zeros() as usize;
@@ -868,6 +900,27 @@ mod tests {
         assert_eq!(next.warp, 0);
         assert_eq!(next.lanes, u32::MAX);
         assert_eq!(block.dispatch().unwrap().lanes, 1);
+    }
+
+    #[test]
+    fn block_barrier_reductions_combine_all_arriving_lanes() {
+        let mut block = Cta::new(2, 0, 0);
+        block.reduce_block_or(0, 1, 0, false).unwrap();
+        assert_eq!(block.lanes[0].barrier_result, None);
+        assert!(block.reduce_block_and(0, 2, 0, true).is_err());
+        block.reduce_block_or(0, 2, 0, true).unwrap();
+        assert_eq!(block.lanes[0].barrier_result, Some(true));
+        assert_eq!(block.lanes[1].barrier_result, Some(true));
+
+        block.reduce_block_and(0, 1, 0, true).unwrap();
+        block.reduce_block_and(0, 2, 0, false).unwrap();
+        assert_eq!(block.lanes[0].barrier_result, Some(false));
+        assert_eq!(block.lanes[1].barrier_result, Some(false));
+
+        block.reduce_block_and(0, 1, 0, true).unwrap();
+        block.reduce_block_and(0, 2, 0, true).unwrap();
+        assert_eq!(block.lanes[0].barrier_result, Some(true));
+        assert_eq!(block.lanes[1].barrier_result, Some(true));
     }
 
     #[test]
