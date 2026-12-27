@@ -3835,6 +3835,8 @@ impl Lane {
                 right,
                 uniform_right,
                 minimum,
+                absolute_left,
+                absolute_right,
             } => {
                 let left = f32::from_bits(registers[usize::from(left)]);
                 let right = f32::from_bits(if uniform_right {
@@ -3842,6 +3844,8 @@ impl Lane {
                 } else {
                     registers[usize::from(right)]
                 });
+                let left = if absolute_left { left.abs() } else { left };
+                let right = if absolute_right { right.abs() } else { right };
                 registers[usize::from(dst)] = if minimum {
                     left.min(right)
                 } else {
@@ -4274,6 +4278,11 @@ impl Lane {
                 let input = Single::from_bits(u128::from(registers[usize::from(src)]));
                 let result: Double = input.convert(&mut false).value;
                 set_pair(registers, dst, result.to_bits() as u64)?;
+            }
+            Instruction::DoubleToFloat(dst, src) => {
+                let input = Double::from_bits(u128::from(pair(registers, src)?));
+                let result: Single = input.convert(&mut false).value;
+                registers[usize::from(dst)] = result.to_bits() as u32;
             }
             Instruction::SignedWideToDouble(dst, src) => {
                 let value = i128::from(pair(registers, src)? as i64);
@@ -7251,6 +7260,35 @@ mod tests {
             lane.execute_for_test(&convert_signed, &memory, &mut StagedWrites::default())
                 .unwrap();
             assert_eq!(pair(&lane.registers, 16).unwrap(), (value as f64).to_bits());
+        }
+
+        let narrow = Instruction::decode(0x0000_0006_0006_7310, 0x001e_2400_0030_1000).unwrap();
+        for (input, expected) in [
+            (1.0f64 + 2.0f64.powi(-24), 1.0f32),
+            (
+                1.0f64 + 3.0f64 * 2.0f64.powi(-24),
+                f32::from_bits(0x3f80_0002),
+            ),
+            (-2.5f64, -2.5f32),
+        ] {
+            let mut lane = Lane::default();
+            set_pair(&mut lane.registers, 6, input.to_bits()).unwrap();
+            lane.execute_for_test(&narrow, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[6], expected.to_bits());
+        }
+
+        for (low, high, expected) in [
+            (0x4000_0019_1a0b_7209, 0x000f_c600_0780_0200, 3.0f32),
+            (0x0000_0019_1a0b_7209, 0x000f_c600_0780_0000, -2.0f32),
+        ] {
+            let minmax = Instruction::decode(low, high).unwrap();
+            let mut lane = Lane::default();
+            lane.registers[26] = (-2.0f32).to_bits();
+            lane.registers[25] = (-3.0f32).to_bits();
+            lane.execute_for_test(&minmax, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[11], expected.to_bits());
         }
 
         let reciprocal = Instruction::decode(0x0000_0003_0005_7308, 0x000e_2400_0000_1800).unwrap();

@@ -768,6 +768,8 @@ pub(super) enum Instruction {
         right: u8,
         uniform_right: bool,
         minimum: bool,
+        absolute_left: bool,
+        absolute_right: bool,
     },
     DoubleAddImmediate(u8, u8, u64, bool),
     DoubleAddRegister {
@@ -867,6 +869,7 @@ pub(super) enum Instruction {
         short: bool,
     },
     FloatToDouble(u8, u8),
+    DoubleToFloat(u8, u8),
     SignedWideToDouble(u8, u8),
     UnsignedWideToDouble(u8, u8),
     UnsignedWideToDoubleUniform(u8, u8),
@@ -3753,13 +3756,18 @@ impl Instruction {
             0x7c20 if mode == 0x0840_0000 && operand < 64 => {
                 Self::FloatMultiplyUniform(dst, src, operand as u8)
             }
-            0x7209 if operand < 256 && matches!(mode, 0x0380_0000 | 0x0780_0000) => {
+            0x7209
+                if operand & !0x4000_00ff == 0
+                    && matches!(mode & !0x200, 0x0380_0000 | 0x0780_0000) =>
+            {
                 Self::FloatMinMax {
                     dst,
                     left: src,
                     right: operand as u8,
                     uniform_right: false,
-                    minimum: mode == 0x0380_0000,
+                    minimum: mode & !0x200 == 0x0380_0000,
+                    absolute_left: mode & 0x200 != 0,
+                    absolute_right: operand & 0x4000_0000 != 0,
                 }
             }
             0x7c09 if operand < 64 && matches!(mode, 0x0b80_0000 | 0x0f80_0000) => {
@@ -3769,6 +3777,8 @@ impl Instruction {
                     right: operand as u8,
                     uniform_right: true,
                     minimum: mode == 0x0b80_0000,
+                    absolute_left: false,
+                    absolute_right: false,
                 }
             }
             0x7223 | 0x7423 | 0x7823
@@ -4443,6 +4453,16 @@ impl Instruction {
                     && dst.is_multiple_of(2) =>
             {
                 Self::FloatToDouble(dst, operand as u8)
+            }
+            // Released CUB reduction narrows a lane double to a float.
+            0x7310
+                if mode == 0x0030_1000
+                    && src == 0
+                    && operand < 255
+                    && (operand as u8).is_multiple_of(2)
+                    && dst < 255 =>
+            {
+                Self::DoubleToFloat(dst, operand as u8)
             }
             0x7d12
                 if mode == 0x0830_1800
