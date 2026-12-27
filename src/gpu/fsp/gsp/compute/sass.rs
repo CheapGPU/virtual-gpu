@@ -5645,7 +5645,7 @@ mod tests {
     }
 
     #[test]
-    fn nccl_setup_compares_uniform_words() {
+    fn released_uniform_compares_write_uniform_predicates() {
         let model = Model::Gb100;
         let framebuffer =
             File::from(memfd_create("gpu-nccl-compare", MemfdFlags::CLOEXEC).unwrap());
@@ -5680,6 +5680,24 @@ mod tests {
                 .unwrap();
             assert_eq!(lane.uniform_predicates[0], expected);
             assert_eq!(lane.predicates[0], !expected);
+        }
+
+        // The released CUB histogram uses UISETP.LT.OR on two uniform registers.
+        let less_or_incoming =
+            Instruction::decode(0x0000_0010_0400_728c, 0x000f_c400_0870_1670).unwrap();
+        for (left, right, incoming, expected) in [
+            (3, 5, false, true),
+            (8, 5, false, false),
+            (8, 5, true, true),
+        ] {
+            lane.uniform[4] = left;
+            lane.uniform[16] = right;
+            lane.uniform_predicates[0] = incoming;
+            lane.predicates[0] = !incoming;
+            lane.execute_for_test(&less_or_incoming, &memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.uniform_predicates[0], expected);
+            assert_eq!(lane.predicates[0], !incoming);
         }
     }
 
