@@ -3695,31 +3695,30 @@ impl Instruction {
                     uniform_destination: matches!(opcode, 0x7487 | 0x7c87),
                 }
             }
-            // Released CCCL CUB emits UIMNMX.{U,S}64 with both predicate
-            // results targeting UPT. No value or predicate is retained.
-            0x7885 if dst < 64 && src < 64 && mode & !0x200 == 0x0bff_e400 => Self::Nop,
-            // IMNMX.64 and UIMNMX.64 with discarded predicate outputs and no second result.
-            0x7217 | 0x7817 | 0x7c17 | 0x7285
+            // IMNMX.64 and UIMNMX.64 retain the value result even when both
+            // predicate outputs target PT or UPT.
+            0x7217 | 0x7817 | 0x7c17 | 0x7285 | 0x7885
                 if match opcode {
                     0x7c17 => mode & !0x0780_0200 == 0x087f_e400 && operand < 64,
                     0x7817 => mode & !0x0780_0200 == 0x007f_e400,
                     0x7285 => {
                         mode & !0x0780_0200 == 0x087f_e400 && operand < 64 && src < 64 && dst < 64
                     }
+                    0x7885 => mode & !0x200 == 0x0bff_e400 && src < 64 && dst < 64,
                     _ => mode & !0x0780_0200 == 0x007f_e400 && operand < 256,
                 } =>
             {
                 Self::IntegerPairMinMax {
                     dst,
                     left: src,
-                    right: if opcode == 0x7817 {
+                    right: if matches!(opcode, 0x7817 | 0x7885) {
                         ScalarOperand::Immediate(operand)
                     } else {
                         ScalarOperand::Register(operand as u8)
                     },
                     selector: ((mode >> 23) & 15) as u8,
                     uniform_right: matches!(opcode, 0x7c17 | 0x7285),
-                    uniform_destination: opcode == 0x7285,
+                    uniform_destination: matches!(opcode, 0x7285 | 0x7885),
                     signed: mode & 0x200 != 0,
                 }
             }

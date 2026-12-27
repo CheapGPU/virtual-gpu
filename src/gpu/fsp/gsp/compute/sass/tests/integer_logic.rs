@@ -161,20 +161,20 @@ fn released_cub_ef_stores_write_mapped_global_bytes() {
 }
 
 #[test]
-fn released_cub_discarded_uniform_minmax_preserves_inputs() {
+fn released_cub_uniform_minmax_writes_value_result() {
     // UIMNMX.S64 UPT, UPT, UR4, UR4, 0x800, UPT, !UPT.
     let code = [(0x0000_0800_0404_7885, 0x000f_e200_0bff_e600), EXIT];
     let grid = execute(&code, 1, |grid| {
         let lane = &mut grid.ctas[0].lanes[0];
-        lane.uniform[4] = 0x8000_0000;
-        lane.uniform[5] = 0xffff_ffff;
+        lane.uniform[4] = 0x1000;
+        lane.uniform[5] = 0;
         lane.uniform_predicates[0] = true;
     });
     let lane = &grid.ctas[0].lanes[0];
-    assert_eq!(lane.uniform[4..6], [0x8000_0000, 0xffff_ffff]);
+    assert_eq!(lane.uniform[4..6], [0x800, 0]);
     assert!(lane.uniform_predicates[0]);
 
-    // Device radix-sort keys also discards both UIMNMX.U64 predicate outputs.
+    // Device radix-sort histogram uses the unsigned value to bound a portion.
     let unsigned = [(0x4000_0000_080a_7885, 0x000f_c800_0bff_e400), EXIT];
     let grid = execute(&unsigned, 1, |grid| {
         let lane = &mut grid.ctas[0].lanes[0];
@@ -184,7 +184,7 @@ fn released_cub_discarded_uniform_minmax_preserves_inputs() {
     });
     let lane = &grid.ctas[0].lanes[0];
     assert_eq!(lane.uniform[8], 9);
-    assert_eq!(lane.uniform[10], 7);
+    assert_eq!(lane.uniform[10..12], [9, 0]);
     assert!(lane.uniform_predicates[0]);
 }
 
