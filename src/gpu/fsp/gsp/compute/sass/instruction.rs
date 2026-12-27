@@ -318,6 +318,7 @@ pub(super) enum Instruction {
         masked_rhs: Option<u8>,
         predicate: Option<(usize, u8)>,
     },
+    UniformNot(u8, u8),
     UniformXor(u8, u8, u8),
     UniformXor3(u8, u8, u8, u8),
     UniformOr(u8, u8, u8),
@@ -921,6 +922,12 @@ pub(super) enum Instruction {
         high: u8,
         selectors: ScalarOperand,
         uniform: bool,
+    },
+    PermuteForward4 {
+        dst: u8,
+        low: u8,
+        high: u8,
+        selector: u8,
     },
     ExtractLowBits(u8, u8, ScalarOperand),
     TextureLoad {
@@ -2318,6 +2325,16 @@ impl Instruction {
             {
                 Self::UniformShiftRightSigned(dst, (mode & 0x3f) as u8, operand)
             }
+            // LUT 0x33 with zero first/third operands inverts the middle
+            // operand. Released CUB vectorized memcpy uses this exact form.
+            0x7292
+                if dst < 64
+                    && src == ZERO_REGISTER
+                    && operand < 64
+                    && mode == 0x0f8e_33ff =>
+            {
+                Self::UniformNot(dst, operand as u8)
+            }
             0x7292
                 if dst < 64
                     && src < 64
@@ -3284,6 +3301,16 @@ impl Instruction {
             0x7224 if mode & !0xff == 0x078e_0a00 && src == ZERO_REGISTER && operand == 255 => {
                 Self::Negate(dst, mode as u8)
             }
+            // PRMT.F4E takes four consecutive bytes from the source pair,
+            // starting at the low two bits of its register selector. In this
+            // SASS encoding operand names the selector and mode's low byte
+            // names the second data register.
+            0x7216 if mode & !0xff == 0x100 && operand < 256 => Self::PermuteForward4 {
+                dst,
+                low: src,
+                high: mode as u8,
+                selector: operand as u8,
+            },
             0x7216 | 0x7816
                 if mode < 256 && operand < if opcode == 0x7216 { 256 } else { 65536 } =>
             {
