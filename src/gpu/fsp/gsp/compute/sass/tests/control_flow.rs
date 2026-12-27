@@ -1,13 +1,14 @@
 /* SPDX-License-Identifier: MIT */
 
+use crate::gpu::bar2::allocate_framebuffer;
+
 use super::*;
 
 pub(super) const EXIT: (u64, u64) = (0x794d, 0x0380_0000);
 
 pub(super) fn execute(code: &[(u64, u64)], threads: u32, setup: impl FnOnce(&mut Grid)) -> Grid {
     let model = Model::RTX_5090;
-    let framebuffer = File::from(memfd_create("gpu-control-flow", MemfdFlags::CLOEXEC).unwrap());
-    framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+    let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
     let bar = Bar2::new(framebuffer, model);
     bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
         .unwrap();
@@ -247,8 +248,7 @@ fn memory_fences_order_prior_stores_at_their_scope() {
 
 fn check_fence_store_order(fence: u64, visible_to_other_workers: u32) {
     let model = Model::RTX_5090;
-    let framebuffer = File::from(memfd_create("gpu-cta-fence", MemfdFlags::CLOEXEC).unwrap());
-    framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+    let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
     let bar = Bar2::new(framebuffer, model);
     bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
         .unwrap();
@@ -453,8 +453,7 @@ fn cccl_warp_reduce_votes_within_exclusive_logical_warps() {
 #[test]
 fn global_async_proxy_fence_publishes_generic_stores() {
     let model = Model::RTX_5090;
-    let framebuffer = File::from(memfd_create("gpu-proxy-fence", MemfdFlags::CLOEXEC).unwrap());
-    framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+    let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
     let bar = Bar2::new(framebuffer, model);
     bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
         .unwrap();

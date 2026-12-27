@@ -6,6 +6,8 @@ use std::os::unix::fs::FileExt;
 use rustix::fs::{memfd_create, MemfdFlags};
 use vfio_user::DmaMapFlags;
 
+use crate::gpu::bar2::allocate_framebuffer;
+
 use super::*;
 use crate::gpu::bar2::Bar2;
 use crate::gpu::fsp::gsp::{
@@ -84,9 +86,7 @@ impl RubinGuest {
         memory.write_all_at(&header, COMMAND_HEADER as u64).unwrap();
 
         let model = Model::Gr100;
-        let framebuffer =
-            File::from(memfd_create("gr100-msgq-framebuffer", MemfdFlags::CLOEXEC).unwrap());
-        framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+        let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
         let gsp = Gsp::boot(
             &args,
             &dma,

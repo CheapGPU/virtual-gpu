@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: MIT */
 
+use crate::gpu::bar2::allocate_framebuffer;
+
 use super::*;
 
 #[test]
 fn local_spills_use_each_threads_qmd_allocation() {
     let model = Model::RTX_5090;
-    let framebuffer = File::from(memfd_create("gpu-local-memory", MemfdFlags::CLOEXEC).unwrap());
+    let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
     let bar = Bar2::new(framebuffer, model);
     bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
         .unwrap();

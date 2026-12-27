@@ -1670,6 +1670,8 @@ mod tests {
     use rustix::fs::{memfd_create, MemfdFlags};
     use vfio_user::DmaMapFlags;
 
+    use crate::gpu::bar2::allocate_framebuffer;
+
     use super::*;
 
     #[test]
@@ -1751,8 +1753,7 @@ mod tests {
         let qmd_address = first_qmd + 63 * 0x200;
         let semaphore = 0xc000;
         let model = Model::Gb110;
-        let file = File::from(memfd_create("pcas-decrement", MemfdFlags::CLOEXEC).unwrap());
-        file.set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE).unwrap();
+        let file = allocate_framebuffer(crate::pci::NVIDIA_FRAMEBUFFER_SIZE).unwrap();
         let bar = Bar2::new(file, model);
         let dma = DmaMappings::default();
         let directory = VirtualDirectory::new(0x1000, false, 21);
@@ -1817,8 +1818,7 @@ mod tests {
 
     #[test]
     fn requires_a_writable_guest_mapping_for_framebuffer_copies() {
-        let file = File::from(memfd_create("copy-framebuffer", MemfdFlags::CLOEXEC).unwrap());
-        file.set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE).unwrap();
+        let file = allocate_framebuffer(crate::pci::NVIDIA_FRAMEBUFFER_SIZE).unwrap();
         let bar2 = Bar2::new(file, Model::Gb110);
         bar2.write_framebuffer(0, b"copy").unwrap();
 
@@ -1950,8 +1950,7 @@ mod tests {
             ),
         ];
         for &(model, kind, array_spans) in cases {
-            let file = File::from(memfd_create("array-copy", MemfdFlags::CLOEXEC).unwrap());
-            file.set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE).unwrap();
+            let file = allocate_framebuffer(crate::pci::NVIDIA_FRAMEBUFFER_SIZE).unwrap();
             let bar2 = Bar2::new(file, model);
             bar2.write_framebuffer(root, &(backing | 1u64).to_le_bytes())
                 .unwrap();
@@ -2050,11 +2049,7 @@ mod tests {
         let mut shared = SharedCompute::default();
         let backing = 0x0020_0000u64;
         let system_address = 0x0040_0000u64;
-        let framebuffer =
-            File::from(memfd_create("copy-framebuffer", MemfdFlags::CLOEXEC).unwrap());
-        framebuffer
-            .set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE)
-            .unwrap();
+        let framebuffer = allocate_framebuffer(crate::pci::NVIDIA_FRAMEBUFFER_SIZE).unwrap();
         let bar2 = Bar2::new(framebuffer, Model::Gb110);
         let system = File::from(memfd_create("copy-system", MemfdFlags::CLOEXEC).unwrap());
         system.set_len(PAGE as u64).unwrap();
@@ -2209,8 +2204,7 @@ mod tests {
 
     #[test]
     fn compute_inline_dma_preserves_bytes_after_a_partial_final_word() {
-        let file = File::from(memfd_create("inline-copy", MemfdFlags::CLOEXEC).unwrap());
-        file.set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE).unwrap();
+        let file = allocate_framebuffer(crate::pci::NVIDIA_FRAMEBUFFER_SIZE).unwrap();
         let model = Model::Gb110;
         let bar2 = Bar2::new(file, model);
         let dma = DmaMappings::default();
@@ -2337,8 +2331,7 @@ mod tests {
     fn check_scrub(model: Model) {
         let mut shared = SharedCompute::default();
         let slot = 1u32;
-        let file = File::from(memfd_create("scrub-framebuffer", MemfdFlags::CLOEXEC).unwrap());
-        file.set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE).unwrap();
+        let file = allocate_framebuffer(crate::pci::NVIDIA_FRAMEBUFFER_SIZE).unwrap();
         let bar2 = Bar2::new(file, Model::Gb110);
         let dma = DmaMappings::default();
         let root = 0x1000;

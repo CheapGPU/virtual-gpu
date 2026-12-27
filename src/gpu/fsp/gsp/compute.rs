@@ -885,6 +885,8 @@ mod tests {
     use rustix::fs::{fcntl_add_seals, memfd_create, MemfdFlags, SealFlags};
 
     use super::super::put_word;
+    use crate::gpu::bar2::allocate_framebuffer;
+
     use super::*;
 
     #[test]
@@ -913,9 +915,7 @@ mod tests {
                 .into_iter()
                 .flat_map(|(low, high)| low.to_le_bytes().into_iter().chain(high.to_le_bytes()))
                 .collect();
-            let framebuffer =
-                File::from(memfd_create("gpu-clusters", MemfdFlags::CLOEXEC).unwrap());
-            framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+            let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
             let bar = Bar2::new(framebuffer, model);
             let dma = DmaMappings::default();
             let directory = VirtualDirectory::new(0x1000, false, 21);
@@ -1001,8 +1001,7 @@ mod tests {
     fn self_copy_rearms_a_null_qmd_and_coalesces_its_same_group_launch() {
         let model = Model::Gb110;
         let backing = 0x20_0000;
-        let framebuffer = File::from(memfd_create("gpu-qmd", MemfdFlags::CLOEXEC).unwrap());
-        framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+        let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
         let bar = Bar2::new(framebuffer, model);
         let dma = DmaMappings::default();
         let directory = VirtualDirectory::new(0x1000, false, 21);
@@ -1065,8 +1064,7 @@ mod tests {
     #[test]
     fn qmd5_dependent_wait_requires_a_completed_matching_latch() {
         let model = Model::RTX_5090;
-        let framebuffer = File::from(memfd_create("gpu-qmd-latch", MemfdFlags::CLOEXEC).unwrap());
-        framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+        let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
         let bar = Bar2::new(framebuffer, model);
         let dma = DmaMappings::default();
         let directory = VirtualDirectory::new(0x1000, false, 21);
@@ -1165,9 +1163,7 @@ mod tests {
     #[test]
     fn qmd5_decrements_a_resident_null_dependency_before_explicit_schedule() {
         let model = Model::RTX_5090;
-        let framebuffer =
-            File::from(memfd_create("gpu-qmd-dependency", MemfdFlags::CLOEXEC).unwrap());
-        framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+        let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
         let bar = Bar2::new(framebuffer, model);
         let dma = DmaMappings::default();
         let directory = VirtualDirectory::new(0x1000, false, 21);
@@ -1212,9 +1208,7 @@ mod tests {
     #[test]
     fn qmd5_zero_work_cta_completes_its_dependent_schedule() {
         let model = Model::RTX_5090;
-        let framebuffer =
-            File::from(memfd_create("gpu-qmd-zero-work", MemfdFlags::CLOEXEC).unwrap());
-        framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+        let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
         let bar = Bar2::new(framebuffer, model);
         let dma = DmaMappings::default();
         let directory = VirtualDirectory::new(0x1000, false, 21);
@@ -1498,10 +1492,7 @@ mod tests {
 
     fn check_resumable_shader(model: Model) {
         let backing = 0x20_0000;
-        let framebuffer = File::from(memfd_create("gpu-qmd", MemfdFlags::CLOEXEC).unwrap());
-        framebuffer
-            .set_len(crate::pci::NVIDIA_FRAMEBUFFER_SIZE)
-            .unwrap();
+        let framebuffer = allocate_framebuffer(crate::pci::NVIDIA_FRAMEBUFFER_SIZE).unwrap();
         let bar = Bar2::new(framebuffer, model);
         let dma = DmaMappings::default();
         let directory = VirtualDirectory::new(0x1000, false, 21);

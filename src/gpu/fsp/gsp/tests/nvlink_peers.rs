@@ -18,8 +18,7 @@ const GET_POWER_STATE: u32 = 0x2080_300e;
 fn fabric_guest(source: GpuEndpoint) -> GuestQueue {
     let model = Model::H100_SXM;
     let (args, file, dma) = boot_memory(DmaMapFlags::READ | DmaMapFlags::WRITE);
-    let framebuffer = File::from(memfd_create("nvlink-source", MemfdFlags::CLOEXEC).unwrap());
-    framebuffer.set_len(PAGE as u64).unwrap();
+    let framebuffer = crate::gpu::bar2::allocate_framebuffer(PAGE as u64).unwrap();
     let bar2 = Bar2::new(framebuffer, model);
     let mut gsp = Gsp::boot(&args, &dma, model, model.identity(), bar2).unwrap();
     gsp.connect_fabric(source);

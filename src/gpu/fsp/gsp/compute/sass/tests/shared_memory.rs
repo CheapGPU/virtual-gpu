@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
+use crate::gpu::bar2::allocate_framebuffer;
+
 use super::*;
 
 #[test]
@@ -103,8 +105,7 @@ fn generic_memory_instructions_alias_cta_shared_memory() {
 #[test]
 fn shared_memory_instructions_preserve_width_and_addressing() {
     let model = Model::Gb110;
-    let framebuffer = File::from(memfd_create("gpu-shared-memory", MemfdFlags::CLOEXEC).unwrap());
-    framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+    let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
     let bar = Bar2::new(framebuffer, model);
     bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
         .unwrap();

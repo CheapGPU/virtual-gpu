@@ -2,6 +2,8 @@
 
 use super::super::{pair, set_pair};
 use super::control_flow::{execute, EXIT};
+use crate::gpu::bar2::allocate_framebuffer;
+
 use super::*;
 
 #[test]
@@ -92,8 +94,7 @@ fn released_warp_load_cache_forms_keep_their_element_width() {
 fn released_cub_ef_stores_write_mapped_global_bytes() {
     // The released warp-store CTests use ST.E.EF and ST.E.EF.U8.
     let model = Model::RTX_5090;
-    let framebuffer = File::from(memfd_create("cub-ef-store", MemfdFlags::CLOEXEC).unwrap());
-    framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+    let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
     let bar = Bar2::new(framebuffer, model);
     bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
         .unwrap();
