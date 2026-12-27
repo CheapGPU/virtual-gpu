@@ -791,7 +791,7 @@ impl Grid {
                     | Instruction::Yield
                     | Instruction::Exit(_)
                     | Instruction::BlockBarrier { .. }
-                    | Instruction::BlockBarrierRedOr(..)
+                    | Instruction::BlockBarrierRedOr { .. }
                     | Instruction::ClusterArrive
                     | Instruction::ClusterWait
                     | Instruction::MemoryFence
@@ -972,8 +972,8 @@ impl Grid {
                         let count = count.map(|operand| operand.value(&lane.registers));
                         self.ctas[self.rank].synchronize_block(dispatch.warp, bit, id, count)?;
                     }
-                    Instruction::BlockBarrierRedOr(id) => {
-                        let value = lane.predicates[0];
+                    Instruction::BlockBarrierRedOr { id, input } => {
+                        let value = predicate_value(&lane.predicates, input);
                         self.ctas[self.rank].reduce_block_or(dispatch.warp, bit, id, value)?;
                     }
                     Instruction::Reconverge(id) => {
@@ -2422,7 +2422,9 @@ impl Lane {
                 negated,
                 extended,
                 uniform: use_uniform,
+                uniform_right,
             } => {
+                let uniform_right_value = uniform_right.then(|| right.value(uniform));
                 let (registers, predicates): (&mut [u32], _) = if use_uniform {
                     (&mut uniform[..], &mut *uniform_predicates)
                 } else {
@@ -2430,7 +2432,7 @@ impl Lane {
                 };
                 let operands = [
                     registers[usize::from(left)],
-                    right.value(registers),
+                    uniform_right_value.unwrap_or_else(|| right.value(registers)),
                     registers[usize::from(third)],
                 ];
                 let mut sum = 0u64;
@@ -4688,7 +4690,7 @@ impl Lane {
             | Instruction::Yield
             | Instruction::Exit(_)
             | Instruction::BlockBarrier { .. }
-            | Instruction::BlockBarrierRedOr(..)
+            | Instruction::BlockBarrierRedOr { .. }
             | Instruction::ClusterArrive
             | Instruction::ClusterWait
             | Instruction::CancelClusterLaunchControl { .. }
@@ -6689,6 +6691,40 @@ mod tests {
         lane.execute_for_test(&add, &memory, &mut StagedWrites::default())
             .unwrap();
         assert_eq!(lane.registers[28], 19);
+
+        // The released CUB exclusive scan uses both carry outputs.
+        let add = Instruction::decode(0x0000_0004_0202_6c10, 0x000f_e200_0f91_e003).unwrap();
+        lane.registers[2] = u32::MAX;
+        lane.uniform[4] = 1;
+        lane.registers[3] = 0;
+        lane.execute_for_test(&add, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[2], 0);
+        assert!(lane.predicates[0]);
+        assert!(!lane.predicates[1]);
+
+        lane.registers[2] = u32::MAX;
+        lane.uniform[4] = u32::MAX;
+        lane.registers[3] = u32::MAX;
+        lane.execute_for_test(&add, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[2], u32::MAX - 2);
+        assert!(lane.predicates[0]);
+        assert!(lane.predicates[1]);
+
+        // The same binary consumes both predicates in its next word.
+        let extended = Instruction::decode(0x0000_0004_1303_6c10, 0x000f_c400_087e_241d).unwrap();
+        lane.registers[19] = 4;
+        lane.uniform[4] = 5;
+        lane.registers[29] = 6;
+        lane.execute_for_test(&extended, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[3], 17);
+        lane.predicates[0] = false;
+        lane.predicates[1] = false;
+        lane.execute_for_test(&extended, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[3], 15);
     }
 
     #[test]

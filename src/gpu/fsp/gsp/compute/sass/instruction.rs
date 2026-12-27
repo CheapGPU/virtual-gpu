@@ -143,6 +143,7 @@ pub(super) enum Instruction {
         negated: u8,
         extended: bool,
         uniform: bool,
+        uniform_right: bool,
     },
     AddUniform {
         dst: u8,
@@ -402,7 +403,10 @@ pub(super) enum Instruction {
         id: usize,
         count: Option<ScalarOperand>,
     },
-    BlockBarrierRedOr(usize),
+    BlockBarrierRedOr {
+        id: usize,
+        input: u8,
+    },
     BarrierResultPredicate,
     ClusterArrive,
     ClusterWait,
@@ -1359,6 +1363,7 @@ impl Instruction {
                         })) as u8,
                     extended,
                     uniform: false,
+                    uniform_right: false,
                 }
             }
             0x7210 | 0x7810
@@ -1386,6 +1391,7 @@ impl Instruction {
                         | ((mode >> 9) & 4)) as u8,
                     extended: mode & 0x400 != 0,
                     uniform: false,
+                    uniform_right: false,
                 }
             }
             0x7290 | 0x7890
@@ -1430,6 +1436,27 @@ impl Instruction {
                         }) as u8,
                     extended,
                     uniform: true,
+                    uniform_right: false,
+                }
+            }
+            // Released CUB exclusive scan writes both carry predicates from
+            // a lane + uniform + lane IADD3.
+            0x7c10
+                if mode & !0xff == 0x0f91_e000
+                    && (mode as u8) < 64
+                    && operand < 64 =>
+            {
+                Self::Add3 {
+                    dst,
+                    left: src,
+                    right: ScalarOperand::Register(operand as u8),
+                    third: mode as u8,
+                    carry_in: [15; 2],
+                    carry_out: [((mode >> 17) & 7) as usize, ((mode >> 20) & 7) as usize],
+                    negated: 0,
+                    extended: false,
+                    uniform: false,
+                    uniform_right: true,
                 }
             }
             0x7c10 if mode & !0x000e_0100 == 0x0ff1_e0ff && operand & !0x8000_003f == 0 => {
@@ -1469,6 +1496,22 @@ impl Instruction {
                     third: None,
                     negate_left: false,
                     negate_right: operand & 0x8000_0000 != 0,
+                    negate_third: false,
+                    carry_in: Some(((mode >> 23) & 7) as usize),
+                    carry_in_second: Some(((mode >> 13) & 15) as u8),
+                    carry_out: TRUE_PREDICATE,
+                }
+            }
+            // The released CUB exclusive scan also uses a third lane source
+            // and both predicate inputs with the uniform IADD3.X form.
+            0x7c10 if mode & !0xff == 0x087e_2400 && (mode as u8) < 64 && operand < 64 => {
+                Self::AddUniform {
+                    dst,
+                    left: src,
+                    right: operand as u8,
+                    third: Some(mode as u8),
+                    negate_left: false,
+                    negate_right: false,
                     negate_third: false,
                     carry_in: Some(((mode >> 23) & 7) as usize),
                     carry_in_second: Some(((mode >> 13) & 15) as u8),
@@ -2741,8 +2784,16 @@ impl Instruction {
                     count: Some(ScalarOperand::Immediate((operand >> 10) & 0xfff)),
                 }
             }
-            0x7b1d if mode == 0x14800 && dst == 0 && src == 0 && operand & !0x03c0_0000 == 0 => {
-                Self::BlockBarrierRedOr((operand >> 22) as usize)
+            0x7b1d
+                if mode & !0x0780_0000 == 0x14800
+                    && dst == 0
+                    && src == 0
+                    && operand & !0x03c0_0000 == 0 =>
+            {
+                Self::BlockBarrierRedOr {
+                    id: (operand >> 22) as usize,
+                    input: ((mode >> 23) & 15) as u8,
+                }
             }
             0x731c if mode == 0x4000 && dst == ZERO_REGISTER && src == 0 && operand == 0 => {
                 Self::BarrierResultPredicate
@@ -5000,6 +5051,14 @@ mod tests {
                 count: Some(ScalarOperand::Immediate(128))
             }
         ));
+        for (mode, input) in [(0x0001_4800, 0), (0x0781_4800, 15)] {
+            assert!(matches!(
+                Instruction::decode(0x0000_0000_0000_7b1d, 0x000f_ec00_0000_0000 | mode as u64)
+                    .unwrap()
+                    .instruction,
+                Instruction::BlockBarrierRedOr { id: 0, input: actual } if actual == input
+            ));
+        }
         assert!(matches!(
             Instruction::decode(0x0000000402007986, 0x0003e4000c10fb24)
                 .unwrap()
