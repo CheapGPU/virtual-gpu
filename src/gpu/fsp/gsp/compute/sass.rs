@@ -2639,7 +2639,9 @@ impl Lane {
                 left,
                 right,
                 addend,
+                negate_addend,
                 wide,
+                high,
                 carry_out,
                 carry_in,
             } => {
@@ -2659,7 +2661,16 @@ impl Lane {
                     }
                 } else {
                     let addend_value = addend.value(uniform);
-                    let result = (value as u32).wrapping_add(addend_value);
+                    let product = if high {
+                        (value >> 32) as u32
+                    } else {
+                        value as u32
+                    };
+                    let result = if negate_addend {
+                        product.wrapping_sub(addend_value)
+                    } else {
+                        product.wrapping_add(addend_value)
+                    };
                     uniform[usize::from(dst)] = result;
                 }
             }
@@ -2949,7 +2960,7 @@ impl Lane {
                 let value =
                     u64::from(uniform[usize::from(low)]) | (u64::from(high.value(uniform)) << 32);
                 uniform[usize::from(dst)] = (((value << shift) >> 32) as u32)
-                    .wrapping_add(uniform[usize::from(base)])
+                    .wrapping_add(base.value(uniform))
                     .wrapping_add(u32::from(
                         carry.is_some_and(|index| uniform_predicates[index]),
                     ));
@@ -4364,6 +4375,10 @@ impl Lane {
                 let input = f32::from_bits(uniform[usize::from(src)]);
                 uniform[usize::from(dst)] = signed_float_to_int(input);
             }
+            Instruction::UniformFloatToUnsigned(dst, src) => {
+                let input = f32::from_bits(uniform[usize::from(src)]);
+                uniform[usize::from(dst)] = input as u32;
+            }
             Instruction::SignedDoubleToSignedTruncate {
                 dst,
                 src,
@@ -4888,6 +4903,7 @@ impl Lane {
             Instruction::StoreGlobal {
                 src,
                 second_source,
+                word_mask,
                 address,
                 descriptor,
                 offset,
@@ -4937,7 +4953,7 @@ impl Lane {
                     };
                     let upper = if let Some(second_source) = second_source {
                         let second_start = usize::from(second_source);
-                        if !second_start.is_multiple_of(4) || second_start + 4 > registers.len() {
+                        if second_start + 4 > registers.len() {
                             return Err(invalid("Invalid global store second source registers"));
                         }
                         &registers[second_start..second_start + 4]
@@ -4950,6 +4966,8 @@ impl Lane {
                     } else {
                         &[]
                     };
+                    // Each 128-bit source group packs its enabled words into
+                    // the corresponding half of the masked 256-bit store.
                     for (index, chunk) in [source, upper]
                         .into_iter()
                         .filter(|part| !part.is_empty())
@@ -4958,7 +4976,19 @@ impl Lane {
                         let part = address
                             .checked_add((index * 16) as u64)
                             .ok_or_else(|| invalid("Global store address wraps"))?;
-                        writes.stage(part, chunk)?;
+                        if word_mask == 0xff {
+                            writes.stage(part, chunk)?;
+                        } else {
+                            let mut packed_source = chunk.iter();
+                            for word in 0..chunk.len() {
+                                if word_mask & (1 << (index * 4 + word)) != 0 {
+                                    let value = packed_source.next().ok_or_else(|| {
+                                        invalid("Masked global store source exhausted")
+                                    })?;
+                                    writes.stage(part + (word * 4) as u64, &[*value])?;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -4993,6 +5023,9 @@ impl Lane {
                 let operation = match operands {
                     AtomicOperands::Add32(value) => {
                         AtomicOperation::Add32(registers[usize::from(value)])
+                    }
+                    AtomicOperands::Increment32(limit) => {
+                        AtomicOperation::Increment32(registers[usize::from(limit)])
                     }
                     AtomicOperands::Add64(value) => AtomicOperation::Add64(pair(registers, value)?),
                     AtomicOperands::AddFloat32(value) => {
@@ -5681,6 +5714,73 @@ mod tests {
             assert_eq!(lane.uniform_predicates[0], expected);
             assert_eq!(lane.predicates[0], !expected);
         }
+
+        // UISETP.LT.OR UP0, UPT, UR7, 0x2, UP0 from released CUB top-k.
+        let compare = Instruction::decode(0x0000_0002_0700_788c, 0x000f_c800_0870_1670).unwrap();
+        for (word, input, expected) in [(1, false, true), (3, false, false), (3, true, true)] {
+            lane.uniform[7] = word;
+            lane.uniform_predicates[0] = input;
+            lane.execute_for_test(&compare, &memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.uniform_predicates[0], expected);
+        }
+
+        // UISETP.GT.U32.OR UP0, UPT, UR26, 0x1f, !UP0.
+        let compare = Instruction::decode(0x0000_001f_1a00_788c, 0x008f_e400_0c70_4470).unwrap();
+        for (word, input, expected) in [(32, true, true), (31, true, false), (31, false, true)] {
+            lane.uniform[26] = word;
+            lane.uniform_predicates[0] = input;
+            lane.execute_for_test(&compare, &memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.uniform_predicates[0], expected);
+        }
+
+        // The released top-k custom-key path uses two uniform operands.
+        let compare = Instruction::decode(0x0000_0005_0400_728c, 0x001f_cc00_0c70_4470).unwrap();
+        for (left, right, input, expected) in
+            [(5, 4, true, true), (3, 4, true, false), (3, 4, false, true)]
+        {
+            lane.uniform[4] = left;
+            lane.uniform[5] = right;
+            lane.uniform_predicates[0] = input;
+            lane.execute_for_test(&compare, &memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.uniform_predicates[0], expected);
+        }
+
+        // The same comparison can write UP1 while reading !UP0.
+        let compare = Instruction::decode(0x0000_001f_1500_788c, 0x00af_d600_0c72_4470).unwrap();
+        lane.uniform[21] = 31;
+        lane.uniform_predicates[0] = true;
+        lane.execute_for_test(&compare, &memory, &mut writes)
+            .unwrap();
+        assert!(!lane.uniform_predicates[1]);
+
+        // UISETP.EQ.AND UP1, UPT, UR28, 0x4, UPT.
+        let compare = Instruction::decode(0x0000_0004_1c00_788c, 0x000f_e200_0bf2_2270).unwrap();
+        for (word, expected) in [(4, true), (5, false)] {
+            lane.uniform[28] = word;
+            lane.execute_for_test(&compare, &memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.uniform_predicates[1], expected);
+        }
+
+        // USEL UR16, UR4, 0xffffffff, !UP0 and UP1 selection forms.
+        for (low, high, predicate) in [
+            (0xffff_ffff_0410_7887, 0x000f_e200_0c00_0000, 0),
+            (0xffff_ffff_0411_7887, 0x005f_d800_0c80_0000, 1),
+        ] {
+            let select = Instruction::decode(low, high).unwrap();
+            lane.uniform[4] = 7;
+            lane.uniform_predicates[predicate] = false;
+            lane.execute_for_test(&select, &memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.uniform[(low >> 16) as u8 as usize], 7);
+            lane.uniform_predicates[predicate] = true;
+            lane.execute_for_test(&select, &memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.uniform[(low >> 16) as u8 as usize], u32::MAX);
+        }
     }
 
     #[test]
@@ -6160,6 +6260,7 @@ mod tests {
                     instruction: Instruction::StoreGlobal {
                         src: 8,
                         second_source: None,
+                        word_mask: 0xff,
                         address: 2,
                         descriptor: 0,
                         offset,
@@ -6189,6 +6290,57 @@ mod tests {
             assert_eq!(
                 grid.writes.read(end),
                 mixed_page.then_some((value ^ 1, 0xf))
+            );
+        }
+
+        // Top-k updates k, len, and key bits without replacing previous_len.
+        let store = Instruction::decode(0xd800_0008_0c12_997f, 0x0005_e800_0912_180a).unwrap();
+        let mut lane = Lane::default();
+        set_pair(&mut lane.registers, 12, 0x3020).unwrap();
+        lane.registers[8..12].copy_from_slice(&[1, 2, 3, 4]);
+        lane.registers[18..22].copy_from_slice(&[5, 6, 7, 8]);
+        let mut writes = StagedWrites::default();
+        writes.stage(0x3028, &[10]).unwrap();
+        lane.execute_for_test(&store, &memory, &mut writes).unwrap();
+        for (index, value) in [
+            Some(1),
+            Some(2),
+            Some(10),
+            Some(3),
+            Some(5),
+            Some(6),
+            None,
+            None,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                writes.read(0x3020 + (index * 4) as u64),
+                value.map(|value| (value, 0xf))
+            );
+        }
+        let store = Instruction::decode(0xd800_0008_0e04_797f, 0x0013_e400_0f12_1808).unwrap();
+        set_pair(&mut lane.registers, 14, 0x3120).unwrap();
+        lane.registers[4..8].copy_from_slice(&[5, 6, 7, 8]);
+        let mut writes = StagedWrites::default();
+        lane.execute_for_test(&store, &memory, &mut writes).unwrap();
+        for (index, value) in [
+            Some(1),
+            Some(2),
+            None,
+            Some(3),
+            Some(5),
+            Some(6),
+            Some(7),
+            Some(8),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                writes.read(0x3120 + (index * 4) as u64),
+                value.map(|value| (value, 0xf))
             );
         }
     }
@@ -6577,7 +6729,7 @@ mod tests {
     }
 
     #[test]
-    fn wide_uniform_multiply_immediate_writes_both_result_words() {
+    fn uniform_multiply_add_preserves_product_halves_and_addends() {
         let framebuffer =
             File::from(memfd_create("gpu-uniform-multiply", MemfdFlags::CLOEXEC).unwrap());
         let bar = Bar2::new(framebuffer, Model::H100_SXM);
@@ -6654,6 +6806,36 @@ mod tests {
             lane.uniform[5],
             0xffff_fffe_u32.wrapping_mul(3).wrapping_add(0x2695_f515)
         );
+
+        // UIMAD UR4, UR10, 0xb, -UR4 from released CUB top-k.
+        let instruction =
+            Instruction::decode(0x0000_000b_0a04_78a4, 0x001f_e200_0f8e_0a04).unwrap();
+        lane.uniform[10] = 10;
+        lane.uniform[4] = 4;
+        lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.uniform[4], 106);
+        lane.uniform[10] = 0;
+        lane.uniform[4] = 4;
+        lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.uniform[4], u32::MAX - 3);
+
+        // UIMAD.HI.U32 UR4, UR5, UR15, UR4 from released CUB top-k.
+        let instruction =
+            Instruction::decode(0x0000_000f_0504_72a6, 0x000f_c800_0f8e_0004).unwrap();
+        lane.uniform[5] = u32::MAX - 1;
+        lane.uniform[15] = 3;
+        lane.uniform[4] = 9;
+        lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.uniform[4], 11);
+        lane.uniform[5] = 0x8000_0000;
+        lane.uniform[15] = 4;
+        lane.uniform[4] = u32::MAX - 1;
+        lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.uniform[4], 0);
     }
 
     #[test]
@@ -6913,6 +7095,100 @@ mod tests {
         lane.execute_for_test(&three_way, &memory, &mut StagedWrites::default())
             .unwrap();
         assert_eq!(pair(&lane.uniform, 4).unwrap(), 0x0000_0002_0000_0006);
+    }
+
+    #[test]
+    fn released_topk_shared_cas_sets_the_encoded_predicate() {
+        let model = Model::H100_SXM;
+        let framebuffer =
+            File::from(memfd_create("gpu-topk-shared-cas", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+            .unwrap();
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let decoded = Instruction::decode(0x0040_1004_0300_758d, 0x000e_2400_0184_0406).unwrap();
+        let inputs = DispatchInputs {
+            instruction: &decoded.instruction,
+            constants: &Default::default(),
+            memory: &memory,
+            block_coordinates: [0; 3],
+            block_dimensions: [1; 3],
+            thread_local_memory: ThreadLocalLayout::default(),
+            texture_headers: TexturePool::default(),
+            texture_header_version: 0,
+            cluster_rank: 0,
+            exited_lanes: 0,
+        };
+        let mut lane = Lane::default();
+        lane.registers[3] = 0;
+        set_pair(&mut lane.registers, 4, 5).unwrap();
+        set_pair(&mut lane.registers, 6, 7).unwrap();
+        let mut shared = vec![0; 0x4020];
+        shared[0x4010..0x4018].copy_from_slice(&5u64.to_le_bytes());
+        let mut writes = StagedWrites::default();
+        lane.execute(&inputs, 0, &mut writes, &mut shared).unwrap();
+        assert!(lane.predicates[2]);
+        assert_eq!(
+            u64::from_le_bytes(shared[0x4010..0x4018].try_into().unwrap()),
+            7
+        );
+
+        set_pair(&mut lane.registers, 6, 9).unwrap();
+        lane.execute(&inputs, 0, &mut writes, &mut shared).unwrap();
+        assert!(!lane.predicates[2]);
+        assert_eq!(
+            u64::from_le_bytes(shared[0x4010..0x4018].try_into().unwrap()),
+            7
+        );
+    }
+
+    #[test]
+    fn released_topk_uniform_float_to_unsigned_truncates() {
+        let model = Model::H100_SXM;
+        let framebuffer =
+            File::from(memfd_create("gpu-topk-uniform-float", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let decoded = Instruction::decode(0x0000_0004_0005_725c, 0x000f_c600_0821_f000).unwrap();
+        let mut lane = Lane::default();
+        lane.uniform[4] = 19.75f32.to_bits();
+        lane.execute_for_test(&decoded, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.uniform[5], 19);
+        lane.uniform[4] = 0.75f32.to_bits();
+        lane.execute_for_test(&decoded, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.uniform[5], 0);
+    }
+
+    #[test]
+    fn released_topk_uniform_not_uses_the_uniform_guard() {
+        let model = Model::H100_SXM;
+        let framebuffer =
+            File::from(memfd_create("gpu-topk-uniform-guard", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        // @!UP1 ULOP3.LUT UR6, URZ, UR17, URZ, 0x33, !UPT.
+        let decoded = Instruction::decode(0x0000_0011_ff06_9292, 0x000f_c800_0f8e_33ff).unwrap();
+        let mut lane = Lane::default();
+        lane.uniform[17] = 1;
+        lane.uniform_predicates[1] = true;
+        lane.predicates[1] = false;
+        assert!(!lane.enabled(decoded));
+        assert_eq!(lane.uniform[6], 0);
+
+        lane.uniform_predicates[1] = false;
+        lane.predicates[1] = true;
+        assert!(lane.enabled(decoded));
+        lane.execute_for_test(&decoded, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.uniform[6], !1);
     }
 
     #[test]
@@ -8116,6 +8392,16 @@ mod tests {
             lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
                 .unwrap();
             assert_eq!(lane.registers[dst], expected);
+        }
+
+        // Released CUB top-k selects signed max(0, UR4) with !UPT.
+        let clamp = Instruction::decode(0x0000_0004_ff04_724a, 0x000f_e400_0ffe_0100).unwrap();
+        for (input, expected) in [(-3i32, 0u32), (5, 5)] {
+            let mut lane = Lane::default();
+            lane.uniform[4] = input as u32;
+            lane.execute_for_test(&clamp, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.uniform[4], expected);
         }
     }
 

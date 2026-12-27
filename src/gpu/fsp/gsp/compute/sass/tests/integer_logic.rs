@@ -893,14 +893,23 @@ fn thrust_merge_by_key_uniform_address_high_reads_zero_register() {
 }
 
 #[test]
-fn cccl_device_copy_uniform_address_high_uses_immediate_high_word() {
+fn cccl_uniform_address_high_adds_immediate_after_shift() {
     // ULEA.HI UR4, UR4, 0x1, URZ, 0x13 from the released SM120 CTest.
     let code = [(0x0000_0001_0404_7891, 0x000f_e200_0f8f_98ff), EXIT];
     let grid = execute(&code, 1, |grid| {
         let lane = &mut grid.ctas[0].lanes[0];
         lane.uniform[4] = 0x1000_0000;
     });
-    assert_eq!(grid.ctas[0].lanes[0].uniform[4], 0x8_8000);
+    assert_eq!(grid.ctas[0].lanes[0].uniform[4], 0x8001);
+
+    // CUB top-k uses the same form to calculate the number of 1024-item tiles.
+    let code = [(0x0000_0001_0505_7891, 0x000f_c800_0f8f_b0ff), EXIT];
+    for (items_minus_one, expected_tiles) in [(9, 1), (1023, 1), (1024, 2)] {
+        let grid = execute(&code, 1, |grid| {
+            grid.ctas[0].lanes[0].uniform[5] = items_minus_one;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].uniform[5], expected_tiles);
+    }
 }
 
 #[test]

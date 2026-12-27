@@ -16,6 +16,7 @@ use vm_memory::{FileOffset, MmapRegion, VolatileMemory};
 #[derive(Clone, Copy)]
 pub(crate) enum AtomicOperation {
     Add32(u32),
+    Increment32(u32),
     Add64(u64),
     AddFloat32(u32),
     AddFloat64(u64),
@@ -51,6 +52,7 @@ impl AtomicOperation {
     pub(crate) fn width(self) -> usize {
         match self {
             Self::Add32(_)
+            | Self::Increment32(_)
             | Self::AddFloat32(_)
             | Self::And32(_)
             | Self::Or32(_)
@@ -72,6 +74,11 @@ impl AtomicOperation {
     fn update(self, previous: u64) -> u64 {
         match self {
             Self::Add32(value) => u64::from((previous as u32).wrapping_add(value)),
+            Self::Increment32(limit) => u64::from(if previous as u32 >= limit {
+                0
+            } else {
+                previous as u32 + 1
+            }),
             Self::Add64(value) => previous.wrapping_add(value),
             Self::And32(value) => u64::from(previous as u32 & value),
             Self::And64(value) => previous & value,
@@ -114,6 +121,7 @@ impl AtomicOperation {
     pub(crate) fn replacement(self, previous: u64) -> Option<u64> {
         let replacement = match self {
             Self::Add32(_)
+            | Self::Increment32(_)
             | Self::Add64(_)
             | Self::AddFloat32(_)
             | Self::AddFloat64(_)
@@ -183,6 +191,7 @@ impl AtomicOperation {
         let mapping = MmapRegion::<()>::from_file(file_offset, length).map_err(io::Error::other)?;
         let previous = match self {
             Self::Add32(_)
+            | Self::Increment32(_)
             | Self::AddFloat32(_)
             | Self::And32(_)
             | Self::Or32(_)
@@ -360,6 +369,24 @@ mod tests {
         let mut results = [cpu_previous, gpu_previous, word32.load(Ordering::SeqCst)];
         results.sort_unstable();
         assert_eq!(results, [0, 1, 2]);
+
+        for (old, next) in [(6u32, 7u32), (7, 0), (8, 0), (u32::MAX, 0)] {
+            word32.store(old.to_le(), Ordering::SeqCst);
+            assert_eq!(
+                AtomicOperation::Increment32(7)
+                    .execute(&file, page + 4)
+                    .unwrap(),
+                u64::from(old)
+            );
+            assert_eq!(u32::from_le(word32.load(Ordering::SeqCst)), next);
+
+            let mut shared = old.to_le_bytes();
+            assert_eq!(
+                AtomicOperation::Increment32(7).execute_shared(&mut shared),
+                u64::from(old)
+            );
+            assert_eq!(u32::from_le_bytes(shared), next);
+        }
 
         cpu.store(u64::MAX.to_le(), Ordering::SeqCst);
         assert_eq!(
