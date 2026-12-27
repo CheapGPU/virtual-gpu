@@ -3079,6 +3079,13 @@ impl Lane {
                 uniform[usize::from(dst)] =
                     uniform[usize::from(left)] ^ uniform[usize::from(right)];
             }
+            Instruction::UniformXorImmediate(dst, src, immediate) => {
+                uniform[usize::from(dst)] = uniform[usize::from(src)] ^ immediate;
+            }
+            Instruction::UniformAndXorImmediate(dst, src, immediate, rhs) => {
+                uniform[usize::from(dst)] =
+                    uniform[usize::from(src)] & (immediate ^ uniform[usize::from(rhs)]);
+            }
             Instruction::UniformXor3(dst, left, right, third) => {
                 uniform[usize::from(dst)] = uniform[usize::from(left)]
                     ^ uniform[usize::from(right)]
@@ -5220,7 +5227,11 @@ impl Lane {
                 offset,
             } => {
                 let range = local_shared_range(
-                    registers[usize::from(address)],
+                    if address == ZERO_REGISTER {
+                        0
+                    } else {
+                        registers[usize::from(address)]
+                    },
                     uniform[usize::from(uniform_offset)],
                     offset,
                     4,
@@ -7229,7 +7240,7 @@ mod tests {
     }
 
     #[test]
-    fn released_topk_shared_cas_sets_the_encoded_predicate() {
+    fn released_topk_shared_atomics_handle_cas_and_uniform_increment() {
         let model = Model::H100_SXM;
         let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
         let bar = Bar2::new(framebuffer, model);
@@ -7272,6 +7283,25 @@ mod tests {
             u64::from_le_bytes(shared[0x4010..0x4018].try_into().unwrap()),
             7
         );
+
+        // ATOMS.POPC.INC.32 RZ, [UR4+0x410] discards the previous value.
+        let increment = Instruction::decode(0x0004_1000_ffff_7f8c, 0x000f_f400_0d80_0004).unwrap();
+        let increment_inputs = DispatchInputs {
+            instruction: &increment.instruction,
+            ..inputs
+        };
+        lane.uniform[4] = 0x1000;
+        lane.registers[usize::from(ZERO_REGISTER)] = 0x2000;
+        shared[0x1410..0x1414].copy_from_slice(&7u32.to_le_bytes());
+        lane.execute(&increment_inputs, 0, &mut writes, &mut shared)
+            .unwrap();
+        lane.execute(&increment_inputs, 0, &mut writes, &mut shared)
+            .unwrap();
+        assert_eq!(
+            u32::from_le_bytes(shared[0x1410..0x1414].try_into().unwrap()),
+            9
+        );
+        assert_eq!(lane.registers[usize::from(ZERO_REGISTER)], 0);
     }
 
     #[test]
@@ -7295,7 +7325,7 @@ mod tests {
     }
 
     #[test]
-    fn released_topk_uniform_not_uses_the_uniform_guard() {
+    fn released_topk_uniform_logic_uses_the_uniform_bank() {
         let model = Model::H100_SXM;
         let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
         let bar = Bar2::new(framebuffer, model);
@@ -7317,6 +7347,32 @@ mod tests {
         lane.execute_for_test(&decoded, &memory, &mut StagedWrites::default())
             .unwrap();
         assert_eq!(lane.uniform[6], !1);
+
+        // ULOP3.LUT UR4, UR4, 0x80000000, URZ, 0x3c, !UPT.
+        let xor = Instruction::decode(0x8000_0000_0404_7892, 0x004f_c800_0f8e_3cff).unwrap();
+        lane.uniform[4] = 0x1234_5678;
+        lane.execute_for_test(&xor, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.uniform[4], 0x9234_5678);
+        lane.execute_for_test(&xor, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.uniform[4], 0x1234_5678);
+
+        // ULOP3.LUT UR4, UR4, UR9, URZ, 0xc0, !UPT.
+        let and = Instruction::decode(0x0000_0009_0404_7292, 0x000f_e200_0f8e_c0ff).unwrap();
+        lane.uniform[4] = 0xf0f0;
+        lane.uniform[9] = 0x0ff0;
+        lane.execute_for_test(&and, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.uniform[4], 0x00f0);
+
+        // ULOP3.LUT UR4, UR4, 0x80000000, UR5, 0x60, !UPT.
+        let and_xor = Instruction::decode(0x8000_0000_0404_7892, 0x004f_e200_0f8e_6005).unwrap();
+        lane.uniform[4] = 0xf0f0_1234;
+        lane.uniform[5] = 0x0f0f_ffff;
+        lane.execute_for_test(&and_xor, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.uniform[4], 0x8000_1234);
     }
 
     #[test]
