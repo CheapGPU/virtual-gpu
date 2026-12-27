@@ -84,6 +84,7 @@ pub(super) enum Instruction {
     WriteReturnPcLow(u8),
     ReadConvergenceRegister(u8, ConvergenceRegister),
     WriteConvergenceRegister(ConvergenceRegister, u8),
+    WriteActiveMask(u8),
     SaveReconvergence {
         dst: u8,
         id: usize,
@@ -184,6 +185,12 @@ pub(super) enum Instruction {
         low: u8,
         high: u8,
         shift: u32,
+    },
+    ShiftLeftHighUniform {
+        dst: u8,
+        low: u8,
+        high: u8,
+        shift: u8,
     },
     CompareUnsigned {
         left: u8,
@@ -295,6 +302,13 @@ pub(super) enum Instruction {
         shift: u32,
         high_result: bool,
     },
+    UniformFunnelShiftRightRegister {
+        dst: u8,
+        low: u8,
+        high: u8,
+        shift: u8,
+    },
+    UniformAndNotImmediate(u8, u8, u32),
     UniformBitwiseImmediate {
         dst: u8,
         src: u8,
@@ -352,6 +366,7 @@ pub(super) enum Instruction {
     Branch(isize, u8),
     JumpImmediate(u64),
     JumpRegister(u8),
+    JumpUniformRegister(u8),
     ReturnRelative(u8, isize),
     LoadEffectivePc(u8, isize),
     BranchIfDivergent {
@@ -510,6 +525,7 @@ pub(super) enum Instruction {
     MoveImmediate(u8, u32),
     MoveFromUniform(u8, u8),
     MoveToUniform(u8, u8),
+    CheckSingleLaneUniformTransfer(u8),
     VoteUniformAll {
         dst: usize,
         predicate: u8,
@@ -557,6 +573,7 @@ pub(super) enum Instruction {
     },
     ShiftRightHighRegister(u8, u8, u8),
     ShiftLeftHighImmediate(u8, u8, u8, u32),
+    ShiftRightLowImmediateHigh(u8, u8, u8, u32),
     ShiftRightImmediate(u8, u8, u32),
     UniformFunnelShiftLeft {
         dst: u8,
@@ -566,6 +583,7 @@ pub(super) enum Instruction {
         high_result: bool,
     },
     UniformShiftRightSigned(u8, u8, u32),
+    UniformExtractUnsigned(u8, u8, u8),
     AddUniformRegisters {
         dst: u8,
         left: u8,
@@ -1097,6 +1115,9 @@ impl Instruction {
                     src: operand as u8,
                 }
             }
+            0x7356 if matches!(mode, 0 | 0x0010_0000) && dst == 0 && src == 26 && operand < 256 => {
+                Self::WriteActiveMask(operand as u8)
+            }
             0x7355 if mode == 0 && operand == 0 => {
                 let register = ConvergenceRegister::decode(src)
                     .ok_or_else(|| invalid("Unsupported convergence state register"))?;
@@ -1503,7 +1524,7 @@ impl Instruction {
                     carry_in: Some(((mode >> 23) & 7) as u8),
                 }
             }
-            0x7c35 if mode & !0x000e_0100 == 0x0f80_0200 && operand & !0x8000_003f == 0 => {
+            0x7c35 if mode & !0x000e_0100 == 0x0f80_0200 && operand & !0x8000_007f == 0 => {
                 Self::AddWide {
                     dst,
                     left: src,
@@ -1963,7 +1984,8 @@ impl Instruction {
                 }
             }
             0x798a | 0x79a8
-                if matches!(mode & !0x000e_003f, 0x0810_b300 | 0x0810_f100)
+                // Signed and unsigned 32-bit add have the same wrapped result.
+                if matches!(mode & !0x000e_003f, 0x0810_b300 | 0x0810_f100 | 0x0810_f300)
                     && operand & 0x8000_0000 != 0 =>
             {
                 Self::Atomic {
@@ -2006,6 +2028,29 @@ impl Instruction {
                 offset: ((operand << 1) as i32) >> 9,
                 operands: AtomicOperands::And32(operand as u8),
             },
+            0x79a8
+                if matches!(
+                    mode & !0x000e_003f,
+                    0x0a90_f100 | 0x0a90_f500 | 0x0b10_f100 | 0x0c10_f500
+                ) && operand & 0x8000_0000 != 0 =>
+            {
+                let operands = match mode & !0x000e_003f {
+                    0x0a90_f100 => AtomicOperands::And32(operand as u8),
+                    0x0a90_f500 => AtomicOperands::And64(operand as u8),
+                    0x0b10_f100 => AtomicOperands::Or32(operand as u8),
+                    0x0c10_f500 => AtomicOperands::Exchange64(operand as u8),
+                    _ => unreachable!(),
+                };
+                Self::Atomic {
+                    system: false,
+                    dst,
+                    predicate: TRUE_PREDICATE,
+                    address: src,
+                    descriptor: (mode & 0x3f) as u8,
+                    offset: ((operand << 1) as i32) >> 9,
+                    operands,
+                }
+            }
             0x79a8
                 if matches!(
                     mode & !0x000e_003f,
@@ -2099,6 +2144,22 @@ impl Instruction {
                     operands,
                 }
             }
+            0x74a4
+                if dst < 64
+                    && src < 64
+                    && operand <= u16::MAX.into()
+                    && mode & !0x3f == 0x0f8e_0200 =>
+            {
+                Self::UniformMultiplyAdd {
+                    dst,
+                    left: src,
+                    right: ScalarOperand::Immediate(operand),
+                    addend: (mode & 0x3f) as u8,
+                    wide: false,
+                    carry_out: TRUE_PREDICATE,
+                    carry_in: None,
+                }
+            }
             0x72a4 | 0x78a4 | 0x72a5 | 0x78a5
                 if dst < 64
                     && src < 64
@@ -2180,6 +2241,16 @@ impl Instruction {
             }
             0x7299 if dst < 64 && src < 64 && operand < 64 && mode == 0x0800_06ff => {
                 Self::UniformShiftLeftRegister(dst, src, operand as u8)
+            }
+            // CUDA's device-launch runtime shifts a 64-bit uniform pair by
+            // another uniform register when packing a queue entry.
+            0x7299 if dst < 64 && src < 64 && operand < 64 && mode & !0x3f == 0x0800_1200 => {
+                Self::UniformFunnelShiftRightRegister {
+                    dst,
+                    low: src,
+                    high: (mode & 0x3f) as u8,
+                    shift: operand as u8,
+                }
             }
             0x7299
                 if dst < 64
@@ -2355,6 +2426,11 @@ impl Instruction {
                     predicate: None,
                 }
             }
+            // LUT 0x0c selects !A & B; the released device-launch runtime
+            // uses URZ for C and discards the predicate result.
+            0x7892 if dst < 64 && src < 64 && mode == 0x0f8e_0cff => {
+                Self::UniformAndNotImmediate(dst, src, operand)
+            }
             // LUT 0xf8 is A | (B & C). DeviceScan combines a tile value
             // with the masked bits of a third uniform register.
             0x7892 if dst < 64 && src < 64 && mode & !0x3f == 0x0f8e_f800 => {
@@ -2403,14 +2479,14 @@ impl Instruction {
                 if dst < 64
                     && src == ZERO_REGISTER
                     && operand == 1
-                    && mode & !0x0380_0000 == 0x0800_0000 =>
+                    && mode & !0x0780_0000 == 0x0800_0000 =>
             {
                 Self::UniformSelect {
                     dst,
                     when_true: ScalarOperand::Register(UNIFORM_ZERO_REGISTER as u8),
                     when_false: ScalarOperand::Immediate(1),
                     predicate: ((mode >> 23) & 7) as usize,
-                    inverted: false,
+                    inverted: mode & 0x0400_0000 != 0,
                 }
             }
             0x7887
@@ -2550,6 +2626,9 @@ impl Instruction {
             }
             0x7343 if mode == 0x03c0_0000 && operand == 0 && dst == 0 => Self::JumpRegister(src),
             0x7950 if mode == 0x03e0_0000 && operand == 0 && dst == 0 => Self::JumpRegister(src),
+            0x7959 if mode == 0x0b80_0000 && operand == 0 && dst == 0 && src < 63 => {
+                Self::JumpUniformRegister(src)
+            }
             // These forms use an explicit return address and leave the call stack alone.
             0x7944
                 if mode & !0x3ffff == 0x03c0_0000
@@ -2879,7 +2958,7 @@ impl Instruction {
                 }
             }
             0x728c | 0x788c
-                if (mode & !0x000e_0200 == 0x0bf0_5070
+                if (matches!(mode & !0x000e_0200, 0x0bf0_5070 | 0x0bf1_5070)
                     || matches!(
                         mode & !0x000e_0000,
                         0x0bf0_4070 | 0x0bf0_4270 | 0x0bf1_2070 | 0x0bf1_4070 | 0x0bf1_5070
@@ -2980,6 +3059,20 @@ impl Instruction {
             0x7c19 if mode == 0x0800_06ff && operand < 64 => {
                 Self::ShiftLeftUniform(dst, src, operand as u8)
             }
+            0x7c19
+                if dst < 64
+                    && src < 64
+                    && mode & !0xff == 0x0801_0200
+                    && operand < 64
+                    && (mode as u8) < 64 =>
+            {
+                Self::ShiftLeftHighUniform {
+                    dst,
+                    low: src,
+                    high: mode as u8,
+                    shift: operand as u8,
+                }
+            }
             0x7c19 if mode & !0xff == 0x0801_1600 && src == ZERO_REGISTER && operand < 64 => {
                 Self::ShiftRightHighUniform(dst, mode as u8, operand as u8)
             }
@@ -3003,6 +3096,9 @@ impl Instruction {
             }
             0x7419 if mode & !0xff == 0x0001_0200 => {
                 Self::ShiftLeftHighImmediate(dst, src, mode as u8, operand)
+            }
+            0x7419 if mode & !0xff == 0x0000_1200 => {
+                Self::ShiftRightLowImmediateHigh(dst, src, mode as u8, operand)
             }
             0x7819 if mode & !0xff == 0x0001_1600 && src == ZERO_REGISTER && operand < 32 => {
                 Self::ShiftRightImmediate(dst, mode as u8, operand)
@@ -3102,13 +3198,19 @@ impl Instruction {
             0x72ca if matches!(mode, 0x000e_0000 | 0x008e_0000) && operand == 0 && dst < 128 => {
                 Self::MoveToUniform(dst, src)
             }
+            0x72ca if mode == 0 && dst == ZERO_REGISTER && operand == 0 => {
+                Self::CheckSingleLaneUniformTransfer(src)
+            }
+            0x789a if mode == 0x0800_0000 && dst < 64 && src < 64 && operand < 32 => {
+                Self::UniformExtractUnsigned(dst, src, operand as u8)
+            }
             0x7890 if mode == 0x0fff_e0ff && dst < 64 && src < 64 => {
                 Self::AddUniformImmediate(dst, src, operand)
             }
             0x7805 if mode == 0x0001_5200 && src == 0 && operand == 0 => Self::ReadClock(dst),
             0x7805 if mode == 0x0001_5000 && src == 0 && operand == 0 => Self::ReadClockLow(dst),
             0x78cb
-                if matches!(mode, 0x0001_5000 | 0x0001_5200)
+                if matches!(mode, 0x0000_5000 | 0x0001_5000 | 0x0001_5200)
                     && src == 0
                     && operand == 0
                     && dst < 64 =>
@@ -4655,10 +4757,40 @@ mod tests {
             (0x0000006e0900788c, 0x000fc80008f25470),
             (0x80000004020279a8, 0x002ea8000c1f5504),
             (0x000000000000094d, 0x000fea0000800000),
+            (0x00000001ff047887, 0x000fcc000c000000),
+            (0x0000000500007c19, 0x000fe40008010205),
+            (0x0000003f07057892, 0x000fe2000f8e0cff),
+            (0x0000000b060a7299, 0x008fe20008001207),
+            (0x000000011a007356, 0x0033ea0000100000),
+            (0x000000001a007356, 0x0033ea0000000000),
+            (0x0000000000007959, 0x003fea000b800000),
+            (0x80000009040409a8, 0x000ea200081ef306),
+            (0x00000000000478cb, 0x000fe20000005000),
+            (0x0000001b0404789a, 0x000fe20008000000),
+            (0xffffffff05057419, 0x080fe40000001206),
+            (0x80028804060479a8, 0x000ea2000a9ef504),
+            (0x800290ff041279a8, 0x000ea4000c1ef504),
+            (0x8000000b040679a8, 0x000ea4000a9ef104),
+            (0x000000000fff72ca, 0x000fe40000000000),
+            (0x0000004004047c35, 0x000fc4000f8e0200),
+            (0x00005d1f040474a4, 0x000fc8000f8e0205),
+            (0x000000ff0400728c, 0x001fd2000bf15270),
+            (0x80000003040379a8, 0x000ea4000b1ef104),
         ];
         for (low, high) in encodings {
             assert!(Instruction::decode(low, high).is_ok(), "{low:#x}/{high:#x}");
         }
+        assert!(matches!(
+            Instruction::decode(0x00000001ff047887, 0x000fcc000c000000)
+                .unwrap()
+                .instruction,
+            Instruction::UniformSelect {
+                inverted: true,
+                when_true: ScalarOperand::Register(zero),
+                when_false: ScalarOperand::Immediate(1),
+                ..
+            } if zero == UNIFORM_ZERO_REGISTER as u8
+        ));
         assert!(matches!(
             Instruction::decode(0x000000121600798e, 0x0003e4000c134524)
                 .unwrap()

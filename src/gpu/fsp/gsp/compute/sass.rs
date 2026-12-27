@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, ErrorKind};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::ops::Range;
@@ -68,6 +68,77 @@ const UNIFORM_ZERO_REGISTER: usize = 63;
 // global-store descriptor. Keep that pair in the warp-uniform register bank.
 const UNIFORM_REGISTERS: usize = 128;
 const TRUE_PREDICATE: usize = 7;
+
+#[derive(Clone, Copy)]
+struct DeviceLaunchPool {
+    base: u64,
+    end: u64,
+    stride: u64,
+    queue: u64,
+}
+
+impl DeviceLaunchPool {
+    fn from_constants(constants: &ConstantBanks) -> Option<Self> {
+        // The released CUDA device runtime passes its launch-slot pool and
+        // queue QMD through constant bank one. R580 and R620 place the same
+        // fields eight bytes apart; accept only one validated layout.
+        let bank = &constants[1];
+        let word = |offset: usize| {
+            bank.get(offset..offset + 4)
+                .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+        };
+        let pointer = |offset: usize| {
+            bank.get(offset..offset + 8)
+                .map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap()))
+        };
+        let mut selected = None;
+        for offset in [0x138, 0x140] {
+            let (Some(base), Some(slots), Some(stride), Some(queue)) = (
+                pointer(offset),
+                word(offset + 0x18).map(u64::from),
+                word(offset + 0x1c).map(u64::from),
+                pointer(offset + 0x80),
+            ) else {
+                continue;
+            };
+            if base == 0
+                || queue == 0
+                || slots == 0
+                || slots > 4096
+                || !(0x400..=0x10000).contains(&stride)
+                || !stride.is_power_of_two()
+                || !base.is_multiple_of(stride)
+                || !queue.is_multiple_of(256)
+            {
+                continue;
+            }
+            let Some(end) = slots
+                .checked_mul(stride)
+                .and_then(|size| base.checked_add(size))
+            else {
+                continue;
+            };
+            if selected
+                .replace(Self {
+                    base,
+                    end,
+                    stride,
+                    queue,
+                })
+                .is_some()
+            {
+                return None;
+            }
+        }
+        selected
+    }
+
+    fn slot(self, address: u64) -> Option<u64> {
+        (self.base..self.end)
+            .contains(&address)
+            .then(|| self.base + (address - self.base) / self.stride * self.stride)
+    }
+}
 
 enum StorePublication {
     Validate,
@@ -150,6 +221,7 @@ impl Grid {
             .ok_or_else(|| invalid("grid exceeds the software execution budget"))?;
         let entry = usize::try_from(program / INSTRUCTION_BYTES)
             .map_err(|_| invalid("Shader entry point exceeds the execution address space"))?;
+        let launch_pool = DeviceLaunchPool::from_constants(&constants);
         Ok(Self {
             entry,
             entry_instructions: vec![None; ENTRY_CACHE_INSTRUCTIONS],
@@ -177,7 +249,10 @@ impl Grid {
             shuffle_sources: [0; WARP_THREADS],
             store_publication: None,
             remaining: MAX_INSTRUCTIONS_PER_GRID,
-            writes: StagedWrites::default(),
+            writes: StagedWrites::Local(StagedWriteBuffer {
+                launches: launch_pool.map(|pool| Box::new(DeviceLaunchTracking::new(pool))),
+                ..StagedWriteBuffer::default()
+            }),
             parallel_workers: None,
             parallel_worker: false,
             parallel_publication: None,
@@ -278,6 +353,28 @@ impl Grid {
                         Instruction::ReadConvergenceRegister(dst, ConvergenceRegister::Active) => {
                             decoded.instruction = Instruction::MoveImmediate(dst, dispatch.lanes);
                         }
+                        Instruction::WriteActiveMask(src) => {
+                            let cta = &self.ctas[self.rank];
+                            let enabled = cta.predicated_lanes(
+                                dispatch,
+                                decoded.predicate,
+                                decoded.inverted,
+                                decoded.uniform_predicate,
+                            );
+                            if enabled != dispatch.lanes
+                                || (0..WARP_THREADS).any(|lane| {
+                                    dispatch.lanes & (1u32 << lane) != 0
+                                        && cta.lanes[dispatch.warp * WARP_THREADS + lane].registers
+                                            [usize::from(src)]
+                                            != dispatch.lanes
+                                })
+                            {
+                                return Err(invalid("Unsupported active-mask write"));
+                            }
+                            // The released runtime restores the current mask
+                            // with both PQUAD and plain BMOV writes.
+                            decoded.instruction = Instruction::Nop;
+                        }
                         Instruction::SaveReconvergence { dst, id } => {
                             let cta = &mut self.ctas[self.rank];
                             if dst == ZERO_REGISTER {
@@ -347,6 +444,24 @@ impl Grid {
                             cta.broadcast_uniform(dispatch.warp, dst, value);
                             cta.keep_uniform_path(dispatch);
                         }
+                        decoded.instruction = Instruction::Nop;
+                    }
+                    if let Instruction::CheckSingleLaneUniformTransfer(_src) = decoded.instruction {
+                        let enabled = self.ctas[self.rank].predicated_lanes(
+                            dispatch,
+                            decoded.predicate,
+                            decoded.inverted,
+                            decoded.uniform_predicate,
+                        );
+                        // The transfer predicate is unambiguous with one
+                        // participating lane. Multi-lane agreement requires
+                        // the full R2UR convergence semantics.
+                        if enabled.count_ones() != 1 {
+                            return Err(invalid("Unsupported multi-lane uniform transfer"));
+                        }
+                        let thread =
+                            dispatch.warp * WARP_THREADS + enabled.trailing_zeros() as usize;
+                        self.ctas[self.rank].lanes[thread].predicates[0] = true;
                         decoded.instruction = Instruction::Nop;
                     }
                     let uniform_write = match decoded.instruction {
@@ -580,6 +695,7 @@ impl Grid {
                             | Instruction::Branch(..)
                             | Instruction::JumpImmediate(_)
                             | Instruction::JumpRegister(_)
+                            | Instruction::JumpUniformRegister(_)
                             | Instruction::ReturnRelative(..)
                     ) {
                         self.ctas[self.rank].invalidate_shared_pc(dispatch.warp);
@@ -1234,6 +1350,10 @@ impl Grid {
         self.writes.validate(memory, budget)
     }
 
+    pub(super) fn take_launch_slots(&mut self) -> Vec<(u64, u64)> {
+        self.writes.take_launch_slots()
+    }
+
     // Commit validated stores in bounded batches before publishing completions.
     pub(super) fn publish(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
         self.writes.publish(memory, budget)
@@ -1252,6 +1372,20 @@ impl Default for StagedWrites {
 }
 
 impl StagedWrites {
+    fn record_launch_slot(&mut self, address: u64) {
+        match self {
+            Self::Local(writes) => writes.record_launch_slot(address),
+            Self::Shared(writes) => writes.write().unwrap().record_launch_slot(address),
+        }
+    }
+
+    fn take_launch_slots(&mut self) -> Vec<(u64, u64)> {
+        match self {
+            Self::Local(writes) => writes.take_launch_slots(),
+            Self::Shared(writes) => writes.write().unwrap().take_launch_slots(),
+        }
+    }
+
     fn share(&mut self) -> Self {
         match self {
             Self::Local(writes) => {
@@ -1347,6 +1481,7 @@ impl StagedWrites {
 
 #[derive(Default)]
 struct StagedWriteBuffer {
+    launches: Option<Box<DeviceLaunchTracking>>,
     // Ordered addresses drive validation and publication. Slot indices stay
     // valid as staging storage grows, so consecutive stores can reuse a slot.
     page_slots: BTreeMap<u64, usize>,
@@ -1354,6 +1489,45 @@ struct StagedWriteBuffer {
     last_staged: Option<(u64, usize)>,
     checked_through: Option<(u64, usize)>,
     mixed_pages: usize,
+}
+
+struct DeviceLaunchTracking {
+    pool: DeviceLaunchPool,
+    slots: Vec<u64>,
+    seen: HashSet<u64>,
+}
+
+impl DeviceLaunchTracking {
+    fn new(pool: DeviceLaunchPool) -> Self {
+        Self {
+            pool,
+            slots: Vec::new(),
+            seen: HashSet::new(),
+        }
+    }
+}
+
+impl StagedWriteBuffer {
+    fn record_launch_slot(&mut self, address: u64) {
+        if let Some(launches) = self.launches.as_mut() {
+            if let Some(slot) = launches.pool.slot(address) {
+                if launches.seen.insert(slot) {
+                    launches.slots.push(slot);
+                }
+            }
+        }
+    }
+
+    fn take_launch_slots(&mut self) -> Vec<(u64, u64)> {
+        let Some(launches) = self.launches.as_mut() else {
+            return Vec::new();
+        };
+        launches.seen.clear();
+        std::mem::take(&mut launches.slots)
+            .into_iter()
+            .map(|slot| (launches.pool.queue, slot))
+            .collect()
+    }
 }
 
 enum DirtyWords {
@@ -2323,6 +2497,17 @@ impl Lane {
                     | (u64::from(registers[usize::from(high)]) << 32);
                 registers[usize::from(dst)] = ((value << shift) >> 32) as u32;
             }
+            Instruction::ShiftLeftHighUniform {
+                dst,
+                low,
+                high,
+                shift,
+            } => {
+                let value = u64::from(registers[usize::from(low)])
+                    | (u64::from(registers[usize::from(high)]) << 32);
+                let shift = uniform[usize::from(shift)];
+                registers[usize::from(dst)] = (value.checked_shl(shift).unwrap_or(0) >> 32) as u32;
+            }
             Instruction::CompareUnsigned {
                 left,
                 right,
@@ -2448,6 +2633,20 @@ impl Lane {
                 let shift = if high_result { shift + 32 } else { shift };
                 uniform[usize::from(dst)] = (value >> shift) as u32;
             }
+            Instruction::UniformFunnelShiftRightRegister {
+                dst,
+                low,
+                high,
+                shift,
+            } => {
+                let value = u64::from(uniform[usize::from(low)])
+                    | (u64::from(uniform[usize::from(high)]) << 32);
+                uniform[usize::from(dst)] =
+                    value.checked_shr(uniform[usize::from(shift)]).unwrap_or(0) as u32;
+            }
+            Instruction::UniformAndNotImmediate(dst, src, mask) => {
+                uniform[usize::from(dst)] = !uniform[usize::from(src)] & mask;
+            }
             Instruction::UniformFunnelShiftLeft {
                 dst,
                 low,
@@ -2463,6 +2662,9 @@ impl Lane {
             }
             Instruction::UniformShiftRightSigned(dst, src, shift) => {
                 uniform[usize::from(dst)] = ((uniform[usize::from(src)] as i32) >> shift) as u32;
+            }
+            Instruction::UniformExtractUnsigned(dst, src, width) => {
+                uniform[usize::from(dst)] = uniform[usize::from(src)] & ((1u32 << width) - 1);
             }
             Instruction::UniformBitwiseImmediate {
                 dst,
@@ -2963,6 +3165,12 @@ impl Lane {
                     .checked_shl(registers[usize::from(shift)])
                     .unwrap_or(0)
                     >> 32) as u32;
+            }
+            Instruction::ShiftRightLowImmediateHigh(dst, low, shift, high) => {
+                let value = u64::from(registers[usize::from(low)]) | (u64::from(high) << 32);
+                registers[usize::from(dst)] = value
+                    .checked_shr(registers[usize::from(shift)])
+                    .unwrap_or(0) as u32;
             }
             Instruction::ShiftRightImmediate(dst, src, shift) => {
                 registers[usize::from(dst)] = registers[usize::from(src)] >> shift
@@ -4288,6 +4496,7 @@ impl Lane {
             | Instruction::BranchIfDivergent { .. }
             | Instruction::BranchIfConverged { .. }
             | Instruction::MoveToUniform(..)
+            | Instruction::CheckSingleLaneUniformTransfer(..)
             | Instruction::ReduceWarpAnd(..)
             | Instruction::ReduceWarpMin(..)
             | Instruction::ReduceWarpSum(..)
@@ -4298,6 +4507,7 @@ impl Lane {
             | Instruction::ReduceWarpXor(..)
             | Instruction::SaveReconvergence { .. }
             | Instruction::RestoreReconvergence { .. }
+            | Instruction::WriteActiveMask(..)
             | Instruction::VoteUniformMask(..)
             | Instruction::VoteAny { .. }
             | Instruction::VoteAll { .. }
@@ -4331,6 +4541,9 @@ impl Lane {
             Instruction::JumpImmediate(address) => self.pc = instruction_index(address)?,
             Instruction::JumpRegister(source) => {
                 self.pc = instruction_index(pair(registers, source)?)?
+            }
+            Instruction::JumpUniformRegister(source) => {
+                self.pc = instruction_index(pair(uniform, source)?)?
             }
             Instruction::LoadEffectivePc(dst, delta) => {
                 let target = branch_target(self.pc, delta)? as u64;
@@ -4458,6 +4671,7 @@ impl Lane {
             } => {
                 let address =
                     global_address(registers, uniform, address, descriptor, offset, width)?;
+                writes.record_launch_slot(address);
                 let start = usize::from(src);
                 let local = inputs
                     .thread_local_memory
@@ -4793,6 +5007,55 @@ mod tests {
 
     mod float_conversion;
     mod wide_integer;
+
+    #[test]
+    fn device_launch_pool_accepts_both_stock_driver_layouts() {
+        for offset in [0x138, 0x140] {
+            let mut constants = ConstantBanks::default();
+            constants[1].resize(0x200, 0);
+            let bank = &mut constants[1];
+            bank[offset..offset + 8].copy_from_slice(&0x0002_0380_0000_u64.to_le_bytes());
+            bank[offset + 0x18..offset + 0x1c].copy_from_slice(&2048u32.to_le_bytes());
+            bank[offset + 0x1c..offset + 0x20].copy_from_slice(&2048u32.to_le_bytes());
+            bank[offset + 0x80..offset + 0x88].copy_from_slice(&0x0002_0003_4000_u64.to_le_bytes());
+            let pool = DeviceLaunchPool::from_constants(&constants).unwrap();
+            assert_eq!(pool.base, 0x0002_0380_0000);
+            assert_eq!(pool.slot(pool.base + 0x2800), Some(pool.base + 0x2800));
+            assert_eq!(pool.slot(pool.end), None);
+            assert_eq!(pool.queue, 0x0002_0003_4000);
+        }
+    }
+
+    #[test]
+    fn device_launch_slot_survives_early_store_publication() {
+        let model = Model::RTX_5090;
+        let framebuffer =
+            File::from(memfd_create("gpu-device-launch", MemfdFlags::CLOEXEC).unwrap());
+        framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let directory = VirtualDirectory::new(0x1000, false, 21);
+        bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+            .unwrap();
+        let memory = Memory::new(&bar, directory, &dma, model).unwrap();
+        let mut constants = ConstantBanks::default();
+        constants[1].resize(0x1c8, 0);
+        constants[1][0x140..0x148].copy_from_slice(&0x3000u64.to_le_bytes());
+        constants[1][0x158..0x15c].copy_from_slice(&2u32.to_le_bytes());
+        constants[1][0x15c..0x160].copy_from_slice(&0x800u32.to_le_bytes());
+        constants[1][0x1c0..0x1c8].copy_from_slice(&0x5000u64.to_le_bytes());
+        let mut grid = Grid::new(0, constants, [1; 3], [1; 3], 0, [1; 3]).unwrap();
+
+        grid.writes.record_launch_slot(0x3804);
+        grid.writes.record_launch_slot(0x3ff0);
+        grid.writes.record_launch_slot(0x4000);
+        grid.writes.stage(0x3804, &[0x50]).unwrap();
+        let mut budget = 32;
+        assert!(grid.validate_writes(&memory, &mut budget).unwrap());
+        assert!(grid.publish(&memory, &mut budget).unwrap());
+        assert_eq!(grid.take_launch_slots(), vec![(0x5000, 0x3800)]);
+        assert!(grid.take_launch_slots().is_empty());
+    }
 
     impl Lane {
         fn execute_for_test(
@@ -5317,6 +5580,15 @@ mod tests {
             .unwrap();
         assert_eq!(pair(&lane.registers, 16).unwrap(), 0);
         assert!(lane.predicates[4]);
+
+        // The device runtime also uses the extended uniform pair UR64:UR65.
+        let add_extended =
+            Instruction::decode(0x0000_0040_0404_7c35, 0x000f_c400_0f8e_0200).unwrap();
+        set_pair(&mut lane.registers, 4, 0x1000).unwrap();
+        set_pair(&mut lane.uniform, 64, 0x2000).unwrap();
+        lane.execute_for_test(&add_extended, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 4).unwrap(), 0x3000);
 
         // Released CCCL remove_copy_if: IADD.64 RZ, P1, R22, UR4.
         let discard = Instruction::decode(0x0000_0004_16ff_7c35, 0x040f_e400_0f82_0200).unwrap();
@@ -6113,6 +6385,16 @@ mod tests {
             &lane.uniform[18..20],
             &[expected as u32, (expected >> 32) as u32]
         );
+
+        // The device runtime uses the 16-bit immediate UIMAD form.
+        let instruction =
+            Instruction::decode(0x0000_5d1f_0404_74a4, 0x000f_c800_0f8e_0205).unwrap();
+        let mut lane = Lane::default();
+        lane.uniform[4] = 7;
+        lane.uniform[5] = 9;
+        lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.uniform[4], 7 * 0x5d1f + 9);
     }
 
     #[test]

@@ -5,6 +5,16 @@ use super::control_flow::{execute, EXIT};
 use super::*;
 
 #[test]
+fn released_device_launch_single_lane_r2ur_sets_branch_predicate() {
+    // The device runtime transfers a one-lane vote to the branch predicate.
+    let code = [(0x0000_0000_0fff_72ca, 0x000f_e400_0000_0000), EXIT];
+    let grid = execute(&code, 1, |grid| {
+        grid.ctas[0].lanes[0].registers[15] = 1;
+    });
+    assert!(grid.ctas[0].lanes[0].predicates[0]);
+}
+
+#[test]
 fn released_block_radix_sort_shifts_two_words_by_uniform_count() {
     // SHF.R.U64 R17, R40, UR42, R41 from the released mem_1 radix-sort CTest.
     let code = [(0x0000_002a_2811_7c19, 0x020f_d000_0800_1229), EXIT];
@@ -1369,6 +1379,14 @@ fn released_cub_load_to_shared_compares_both_uniform_words_with_urz() {
             let lane = &mut grid.ctas[0].lanes[0];
             set_pair(&mut lane.uniform, 4, value).unwrap();
             lane.uniform_predicates[0] = true;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].uniform_predicates[0], expected);
+    }
+    // The device runtime uses the signed 64-bit encoding of the same NE check.
+    let signed = [(0x0000_00ff_0400_728c, 0x001f_d200_0bf1_5270), EXIT];
+    for (value, expected) in [(0u64, false), (u64::MAX, true)] {
+        let grid = execute(&signed, 1, |grid| {
+            set_pair(&mut grid.ctas[0].lanes[0].uniform, 4, value).unwrap();
         });
         assert_eq!(grid.ctas[0].lanes[0].uniform_predicates[0], expected);
     }
