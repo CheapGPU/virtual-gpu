@@ -502,7 +502,7 @@ pub(super) enum Instruction {
         dst: u8,
         low: u8,
         high: ScalarOperand,
-        base: u8,
+        base: ScalarOperand,
         shift: u32,
         carry: Option<usize>,
     },
@@ -3030,7 +3030,7 @@ impl Instruction {
                     low: src,
                     // The encoded 0xff operand reads URZ, not register 255.
                     high: ScalarOperand::Register((mode as u8) & UNIFORM_ZERO_REGISTER as u8),
-                    base: operand as u8,
+                    base: ScalarOperand::Register(operand as u8),
                     shift: (mode >> 11) & 31,
                     carry: Some(((mode >> 23) & 7) as usize),
                 }
@@ -3042,18 +3042,19 @@ impl Instruction {
                     dst,
                     low: src,
                     high: ScalarOperand::Register(UNIFORM_ZERO_REGISTER as u8),
-                    base: operand as u8,
+                    base: ScalarOperand::Register(operand as u8),
                     shift: (mode >> 11) & 31,
                     carry: None,
                 }
             }
             0x7891 if dst < 64 && src < 64 && mode & !(31 << 11) == 0x0f8f_00ff => {
-                // The released SM120 DeviceCopy kernel uses the immediate high word.
+                // The immediate is added to the shifted high word. Released
+                // SM120 CUB top-k uses it to compute ceil_div(items, tile_size).
                 Self::UniformAddressAddHigh {
                     dst,
                     low: src,
-                    high: ScalarOperand::Immediate(operand),
-                    base: UNIFORM_ZERO_REGISTER as u8,
+                    high: ScalarOperand::Register(UNIFORM_ZERO_REGISTER as u8),
+                    base: ScalarOperand::Immediate(operand),
                     shift: (mode >> 11) & 31,
                     carry: None,
                 }

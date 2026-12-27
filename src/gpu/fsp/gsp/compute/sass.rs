@@ -2960,7 +2960,7 @@ impl Lane {
                 let value =
                     u64::from(uniform[usize::from(low)]) | (u64::from(high.value(uniform)) << 32);
                 uniform[usize::from(dst)] = (((value << shift) >> 32) as u32)
-                    .wrapping_add(uniform[usize::from(base)])
+                    .wrapping_add(base.value(uniform))
                     .wrapping_add(u32::from(
                         carry.is_some_and(|index| uniform_predicates[index]),
                     ));
@@ -4966,6 +4966,10 @@ impl Lane {
                     } else {
                         &[]
                     };
+                    // In the 256-bit masked form, enabled destination words
+                    // consume source registers consecutively. A disabled word
+                    // does not consume a source register.
+                    let mut packed_source = source.iter().chain(upper.iter());
                     for (index, chunk) in [source, upper]
                         .into_iter()
                         .filter(|part| !part.is_empty())
@@ -4977,8 +4981,11 @@ impl Lane {
                         if word_mask == 0xff {
                             writes.stage(part, chunk)?;
                         } else {
-                            for (word, value) in chunk.iter().enumerate() {
+                            for word in 0..chunk.len() {
                                 if word_mask & (1 << (index * 4 + word)) != 0 {
+                                    let value = packed_source.next().ok_or_else(|| {
+                                        invalid("Masked global store source exhausted")
+                                    })?;
                                     writes.stage(part + (word * 4) as u64, &[*value])?;
                                 }
                             }
@@ -6296,14 +6303,22 @@ mod tests {
         let mut writes = StagedWrites::default();
         writes.stage(0x3028, &[10]).unwrap();
         lane.execute_for_test(&store, &memory, &mut writes).unwrap();
-        for (index, value) in (1..=8).enumerate() {
+        for (index, value) in [
+            Some(1),
+            Some(2),
+            Some(10),
+            Some(3),
+            Some(4),
+            Some(5),
+            None,
+            None,
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert_eq!(
                 writes.read(0x3020 + (index * 4) as u64),
-                if index == 2 {
-                    Some((10, 0xf))
-                } else {
-                    (0x3b & (1 << index) != 0).then_some((value, 0xf))
-                }
+                value.map(|value| (value, 0xf))
             );
         }
         let store = Instruction::decode(0xd800_0008_0e04_797f, 0x0013_e400_0f12_1808).unwrap();
@@ -6311,10 +6326,22 @@ mod tests {
         lane.registers[4..8].copy_from_slice(&[5, 6, 7, 8]);
         let mut writes = StagedWrites::default();
         lane.execute_for_test(&store, &memory, &mut writes).unwrap();
-        for (index, value) in (1..=8).enumerate() {
+        for (index, value) in [
+            Some(1),
+            Some(2),
+            None,
+            Some(3),
+            Some(4),
+            Some(5),
+            Some(6),
+            Some(7),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert_eq!(
                 writes.read(0x3120 + (index * 4) as u64),
-                (0xfb & (1 << index) != 0).then_some((value, 0xf))
+                value.map(|value| (value, 0xf))
             );
         }
     }
