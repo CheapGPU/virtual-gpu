@@ -1038,6 +1038,7 @@ impl Instruction {
                 | 0x75b2              // SYNCS.EXCH.64
                 | 0x728c | 0x788c     // UISETP
                 | 0x7285              // UIMNMX
+                | 0x724a | 0x784a     // UVIMNMX
                 | 0x725c              // UF2I
                 | 0x7287 | 0x7487 | 0x7c87 // USEL
                 | 0x7292 | 0x7892     // ULOP3

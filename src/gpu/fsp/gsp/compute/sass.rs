@@ -8582,6 +8582,22 @@ mod tests {
                 .unwrap();
             assert_eq!(lane.uniform[4], expected);
         }
+
+        // The partial-tile MergeSort path uses @!UP1 UVIMNMX to select its key count.
+        let select_count =
+            Instruction::decode(0x0000_000b_0905_924a, 0x000f_e200_0bfe_0000).unwrap();
+        let mut lane = Lane::default();
+        lane.uniform[9] = 64;
+        lane.uniform[11] = 17;
+        lane.uniform_predicates[1] = true;
+        assert!(!lane.enabled(select_count));
+
+        lane.uniform_predicates[1] = false;
+        lane.predicates[1] = true;
+        assert!(lane.enabled(select_count));
+        lane.execute_for_test(&select_count, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.uniform[5], 17);
     }
 
     #[test]
