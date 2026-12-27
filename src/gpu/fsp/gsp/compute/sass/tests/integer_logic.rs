@@ -634,7 +634,7 @@ fn cccl_barrier_sleep_encodings_yield() {
         assert!(matches!(
             Instruction::decode(low, high),
             Ok(super::super::instruction::Decoded {
-                instruction: Instruction::Yield,
+                instruction: Instruction::NanoSleep,
                 ..
             })
         ));

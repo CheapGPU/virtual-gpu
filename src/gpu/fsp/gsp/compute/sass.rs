@@ -789,6 +789,7 @@ impl Grid {
                 decoded.instruction,
                 Instruction::Tensor(_)
                     | Instruction::Yield
+                    | Instruction::NanoSleep
                     | Instruction::Exit(_)
                     | Instruction::BlockBarrier { .. }
                     | Instruction::BlockBarrierRedOr { .. }
@@ -904,10 +905,12 @@ impl Grid {
                 return Ok(false);
             }
             if yielded {
-                // A peer GPU or guest thread may need to run before a
-                // polling warp can make progress. Resume this job through
-                // the same scheduler path as an acquire waiting on memory.
-                return Err(ErrorKind::WouldBlock.into());
+                if matches!(decoded.instruction, Instruction::NanoSleep) {
+                    return Err(ErrorKind::WouldBlock.into());
+                }
+                // Requeue a cooperative YIELD like the end of a work slice.
+                // Other channels and pending VFIO requests can run before it resumes.
+                return Ok(false);
             }
             if self.ctas[self.rank].is_done() && self.ctas.iter().all(Cta::is_done) {
                 self.finish_cluster();
@@ -941,7 +944,7 @@ impl Grid {
 
             if lane.enabled(decoded) {
                 match decoded.instruction {
-                    Instruction::Yield => yielded = true,
+                    Instruction::Yield | Instruction::NanoSleep => yielded = true,
                     Instruction::Exit(condition) => {
                         if predicate_value(&lane.predicates, condition) {
                             self.exit_cluster_lane(dispatch.warp, bit)?;
@@ -4730,6 +4733,7 @@ impl Lane {
             Instruction::Tensor(_)
             | Instruction::BranchWarpAny(_)
             | Instruction::Yield
+            | Instruction::NanoSleep
             | Instruction::Exit(_)
             | Instruction::BlockBarrier { .. }
             | Instruction::BlockBarrierRedOr { .. }

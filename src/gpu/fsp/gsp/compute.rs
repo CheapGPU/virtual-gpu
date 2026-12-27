@@ -1826,20 +1826,16 @@ mod tests {
                 &mut 3
             )
             .unwrap());
-        assert_eq!(
-            batched
-                .step(
-                    &bar,
-                    directory,
-                    &dma,
-                    model,
-                    (&mut queue, &mut shared),
-                    &mut 128
-                )
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::WouldBlock
-        );
+        assert!(!batched
+            .step(
+                &bar,
+                directory,
+                &dma,
+                model,
+                (&mut queue, &mut shared),
+                &mut 128
+            )
+            .unwrap());
         assert_eq!(read_word(0x7040), u32::MAX);
         assert!(batched
             .step(
