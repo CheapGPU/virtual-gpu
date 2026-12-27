@@ -6685,6 +6685,23 @@ mod tests {
                 signed: false
             }
         ));
+
+        // Released scan alignment: LDG.E.128.STRONG.GPU R48,
+        // desc[UR36][R16.64]. Scope does not change the transferred bytes.
+        let strong_gpu = Instruction::decode(0x0000_0024_1030_7981, 0x000e_a200_0c1e_fd00).unwrap();
+        assert!(matches!(
+            strong_gpu.instruction,
+            Instruction::LoadGlobal {
+                dst: 48,
+                second_destination: None,
+                address: 16,
+                descriptor: 36,
+                offset: 0,
+                width: 16,
+                generic: false,
+                signed: false
+            }
+        ));
     }
 
     #[test]

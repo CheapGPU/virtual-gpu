@@ -1861,8 +1861,8 @@ impl Instruction {
                         0x7980,
                         0x0c00_1b00 | 0x0c10_1b00 | 0x0c10_bb00 | 0x0c10_fb00 | 0x0c11_5b00,
                     ) => 8,
-                    // CONSTANT is a cache policy on the same 128-bit load.
-                    (0x7981, 0x0c1e_1d00 | 0x0c1e_9d00 | 0x0c1f_5d00)
+                    // Cache policy and scope do not change the 128-bit load width.
+                    (0x7981, 0x0c1e_1d00 | 0x0c1e_9d00 | 0x0c1e_fd00 | 0x0c1f_5d00)
                     | (
                         0x7980,
                         0x0c00_1d00 | 0x0c10_1d00 | 0x0c10_bd00 | 0x0c10_fd00 | 0x0c11_5d00,
