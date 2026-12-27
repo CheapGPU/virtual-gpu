@@ -15,7 +15,7 @@ use rustc_apfloat::{
 use crate::atomic_memory::AtomicOperation;
 
 use super::super::{gpu_time_ns, invalid};
-use super::{ConstantBanks, Memory};
+use super::{ConstantBanks, Memory, TexturePool};
 
 mod cluster;
 mod cta;
@@ -99,6 +99,8 @@ pub(super) struct Grid {
     grid_dimensions: [u32; 3],
     block_dimensions: [u32; 3],
     thread_local_memory: ThreadLocalLayout,
+    texture_headers: TexturePool,
+    texture_header_version: u8,
     block: u32,
     next_unlaunched: u32,
     cluster_dimensions: [u32; 3],
@@ -159,6 +161,8 @@ impl Grid {
             grid_dimensions,
             block_dimensions,
             thread_local_memory: ThreadLocalLayout::default(),
+            texture_headers: TexturePool::default(),
+            texture_header_version: 0,
             cluster_dimensions,
             block: 0,
             next_unlaunched: cluster_size,
@@ -195,6 +199,12 @@ impl Grid {
         }
         self.thread_local_memory = ThreadLocalLayout { low, high, window };
         Ok(self)
+    }
+
+    pub(super) fn with_texture_headers(mut self, headers: TexturePool, version: u8) -> Self {
+        self.texture_headers = headers;
+        self.texture_header_version = version;
+        self
     }
 
     pub(super) fn step(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
@@ -678,6 +688,8 @@ impl Grid {
                     block_coordinates: self.ctas[self.rank].coordinates,
                     block_dimensions: self.block_dimensions,
                     thread_local_memory: self.thread_local_memory,
+                    texture_headers: self.texture_headers,
+                    texture_header_version: self.texture_header_version,
                     cluster_rank: self.rank as u32,
                     exited_lanes: self.ctas[self.rank].exited_lanes(dispatch.warp),
                 };
@@ -917,6 +929,8 @@ impl Grid {
                             block_coordinates: cta.coordinates,
                             block_dimensions: self.block_dimensions,
                             thread_local_memory: self.thread_local_memory,
+                            texture_headers: self.texture_headers,
+                            texture_header_version: self.texture_header_version,
                             cluster_rank: self.rank as u32,
                             exited_lanes: 0,
                         };
@@ -1626,6 +1640,8 @@ struct DispatchInputs<'a> {
     block_coordinates: [u32; 3],
     block_dimensions: [u32; 3],
     thread_local_memory: ThreadLocalLayout,
+    texture_headers: TexturePool,
+    texture_header_version: u8,
     cluster_rank: u32,
     exited_lanes: u32,
 }
@@ -3932,6 +3948,7 @@ impl Lane {
                     IntToFloatFormat::S64 => {
                         Single::from_i128_r(i128::from(pair(source, src)? as i64), rounding)
                     }
+                    IntToFloatFormat::S8 => Single::from_i128_r(i128::from(word as i8), rounding),
                     IntToFloatFormat::S16 => Single::from_i128_r(i128::from(word as i16), rounding),
                     IntToFloatFormat::S32 => Single::from_i128_r(i128::from(word as i32), rounding),
                 };
@@ -4264,6 +4281,109 @@ impl Lane {
                     .barrier_result
                     .take()
                     .ok_or_else(|| invalid("barrier reduction result is not ready"))?;
+            }
+            Instruction::TextureLoad {
+                data,
+                coord,
+                handle,
+                components,
+                extra_data,
+            } => {
+                let pool = inputs.texture_headers;
+                if inputs.texture_header_version != 1 || pool.address == 0 {
+                    return Err(invalid("Unsupported texture header pool"));
+                }
+                // The low twenty bits select a 32-byte header in the compute
+                // channel pool. CCCL uses 1D raw typed integer and float data.
+                let header_index = uniform[usize::from(handle)] & 0x000f_ffff;
+                if header_index > pool.maximum_index {
+                    return Err(invalid("Texture header index exceeds the pool"));
+                }
+                let header_address = pool
+                    .address
+                    .checked_add(u64::from(header_index) * 32)
+                    .ok_or_else(|| invalid("Texture header address overflow"))?;
+                let mut header = [0u8; 32];
+                inputs.memory.read(header_address, &mut header)?;
+                let base = u64::from_le_bytes(header[0..8].try_into().unwrap());
+                let width = u32::from_le_bytes(header[8..12].try_into().unwrap());
+                let format = u32::from_le_bytes(header[12..16].try_into().unwrap());
+                // NVIDIA clce97tex.h V2_1DRT component size encodings.
+                let (channel_count, channel_bytes) = match (format >> 16) & 0x3f {
+                    0x1d => (1usize, 1usize), // R8
+                    0x1b => (1, 2),           // R16
+                    0x0f => (1, 4),           // R32
+                    0x18 => (2, 1),           // G8R8
+                    0x0c => (2, 2),           // R16_G16
+                    0x04 => (2, 4),           // R32_G32
+                    0x08 => (4, 1),           // A8B8G8R8
+                    0x03 => (4, 2),           // R16_G16_B16_A16
+                    0x01 => (4, 4),           // R32_G32_B32_A32
+                    _ => return Err(invalid("Unsupported texture component sizes")),
+                };
+                let data_type = (format >> 12) & 0xf;
+                let sources = match channel_count {
+                    1 => 0x002, // X=R
+                    2 => 0x01a, // X=R, Y=G
+                    _ => 0xb1a, // X=R, Y=G, Z=B, W=A
+                };
+                if format >> 28 != 5
+                    || format & 0x0fc0_0fff != sources
+                    || !matches!(data_type, 2 | 6 | 7)
+                    || (data_type == 2 && channel_bytes != 4)
+                    || usize::from(components) > channel_count
+                    || header[16..].iter().any(|&byte| byte != 0)
+                {
+                    return Err(invalid("Unsupported texture header format"));
+                }
+                let index = registers[usize::from(coord)];
+                let mut bytes = [0u8; 16];
+                if index <= width {
+                    let stride = channel_count * channel_bytes;
+                    let address = base
+                        .checked_add(u64::from(index) * stride as u64)
+                        .ok_or_else(|| invalid("Texture data address overflow"))?;
+                    inputs.memory.read(address, &mut bytes[..stride])?;
+                }
+                let mut words = [0u32; 4];
+                for (component, word) in words.iter_mut().enumerate().take(usize::from(components))
+                {
+                    let start = component * channel_bytes;
+                    let raw = match channel_bytes {
+                        1 => u32::from(bytes[start]),
+                        2 => u32::from(u16::from_le_bytes(
+                            bytes[start..start + 2].try_into().unwrap(),
+                        )),
+                        _ => u32::from_le_bytes(bytes[start..start + 4].try_into().unwrap()),
+                    };
+                    *word = if data_type == 7 {
+                        match channel_bytes {
+                            1 => (raw as u8 as i8 as i32) as u32,
+                            2 => (raw as u16 as i16 as i32) as u32,
+                            _ => raw,
+                        }
+                    } else {
+                        raw
+                    };
+                }
+                if components == 1 {
+                    if data != ZERO_REGISTER {
+                        registers[usize::from(data)] = words[0];
+                    }
+                } else {
+                    set_pair(
+                        registers,
+                        data,
+                        u64::from(words[0]) | u64::from(words[1]) << 32,
+                    )?;
+                    if components == 4 {
+                        set_pair(
+                            registers,
+                            extra_data,
+                            u64::from(words[2]) | u64::from(words[3]) << 32,
+                        )?;
+                    }
+                }
             }
             Instruction::BeginReconvergence { .. } | Instruction::Nop => {}
             Instruction::Tensor(_)
@@ -4808,6 +4928,8 @@ mod tests {
                 block_coordinates: [0; 3],
                 block_dimensions: [1; 3],
                 thread_local_memory: ThreadLocalLayout::default(),
+                texture_headers: TexturePool::default(),
+                texture_header_version: 0,
                 cluster_rank: 0,
                 exited_lanes: 0,
             };
@@ -6356,6 +6478,8 @@ mod tests {
             block_coordinates: [0; 3],
             block_dimensions: [1; 3],
             thread_local_memory: ThreadLocalLayout::default(),
+            texture_headers: TexturePool::default(),
+            texture_header_version: 0,
             cluster_rank: 0,
             exited_lanes: 0,
         };
@@ -6400,6 +6524,8 @@ mod tests {
             block_coordinates: [0; 3],
             block_dimensions: [1; 3],
             thread_local_memory: ThreadLocalLayout::default(),
+            texture_headers: TexturePool::default(),
+            texture_header_version: 0,
             cluster_rank: 0,
             exited_lanes: 0,
         };

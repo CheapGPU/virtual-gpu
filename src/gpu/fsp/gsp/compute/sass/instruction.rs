@@ -50,6 +50,7 @@ pub(super) enum IntToFloatFormat {
     U32,
     U64,
     S64,
+    S8,
     S16,
     S32,
 }
@@ -899,6 +900,13 @@ pub(super) enum Instruction {
         uniform: bool,
     },
     ExtractLowBits(u8, u8, ScalarOperand),
+    TextureLoad {
+        data: u8,
+        coord: u8,
+        handle: u8,
+        components: u8,
+        extra_data: u8,
+    },
     Yield,
     Nop,
     Exit(u8),
@@ -3285,6 +3293,9 @@ impl Instruction {
             // shared-proxy and bulk-group operations have no pending input.
             0x73c6 | 0x79b7 if mode == 0 && low >> 16 == 0 => Self::Nop,
             0x791a if mode == 0 && low >> 16 == 0x8000_0000 => Self::Nop,
+            // All texture fetches complete before the next interpreted
+            // instruction, so the released DEPBAR.LE scoreboard wait retires.
+            0x791a if mode == 0 && dst == 0 && src == 0 && operand & !0x7c0 == 0xd000 => Self::Nop,
             0x782f
                 if mode & !0x000e_0000 == 0x0380_0000
                     && src == 0
@@ -4121,8 +4132,16 @@ impl Instruction {
                 destination_uniform: false,
                 rounding: Round::NearestTiesToEven,
             },
+            0x7d06 if mode == 0x0800_1400 && src == 0 && operand < 64 => Self::IntToFloat {
+                dst,
+                src: operand as u8,
+                format: IntToFloatFormat::S8,
+                uniform: true,
+                destination_uniform: false,
+                rounding: Round::NearestTiesToEven,
+            },
             0x725a
-                if matches!(mode, 0x0810_1000 | 0x0810_1400)
+                if matches!(mode, 0x0800_1400 | 0x0810_1000 | 0x0810_1400)
                     && dst < 64
                     && src == 0
                     && operand < 64 =>
@@ -4130,10 +4149,10 @@ impl Instruction {
                 Self::IntToFloat {
                     dst,
                     src: operand as u8,
-                    format: if mode == 0x0810_1400 {
-                        IntToFloatFormat::S16
-                    } else {
-                        IntToFloatFormat::U16
+                    format: match mode {
+                        0x0800_1400 => IntToFloatFormat::S8,
+                        0x0810_1400 => IntToFloatFormat::S16,
+                        _ => IntToFloatFormat::U16,
                     },
                     uniform: true,
                     destination_uniform: true,
@@ -4587,6 +4606,32 @@ impl Instruction {
             // SYNCS.CCTL.IVALL invalidates the hardware cache. This
             // interpreter has no read cache to invalidate.
             0x79b1 if low >> 16 == 0 && mode == 0 => Self::Nop,
+            0x7f66 if operand == 0x00ff_04ff && matches!(mode, 0x081e_01ff | 0x081e_03ff) => {
+                Self::TextureLoad {
+                    data: dst,
+                    coord: src,
+                    handle: (operand >> 8) as u8,
+                    components: if mode == 0x081e_01ff { 1 } else { 2 },
+                    extra_data: 255,
+                }
+            }
+            0x7f66
+                if operand == 0x00ff_04ff
+                    && mode & 0xffff_ff00 == 0x081e_0f00
+                    && dst & 1 == 0
+                    && dst < 254
+                    && (mode as u8) & 1 == 0
+                    && (mode as u8) != dst
+                    && (mode as u8) < 254 =>
+            {
+                Self::TextureLoad {
+                    data: dst,
+                    coord: src,
+                    handle: (operand >> 8) as u8,
+                    components: 4,
+                    extra_data: mode as u8,
+                }
+            }
             _ => {
                 log::debug!(
                     "Unsupported SASS instruction opcode={opcode:#06x}, encoding={low:#018x}/{high:#018x}"
@@ -4626,6 +4671,44 @@ fn local_or_shared_width(mode: u32) -> io::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn released_texture_iterator_fetches_selected_words() {
+        for (low, high, data, coord, components, extra_data) in [
+            (0x00ff04ff00117f66, 0x000f6200081e01ff, 17, 0, 1, 255),
+            (0x00ff04ff00107f66, 0x000f6200081e03ff, 16, 0, 2, 255),
+            (0x00ff04ff1e1c7f66, 0x002f6200081e0f1e, 28, 30, 4, 30),
+            (0x00ff04ff20227f66, 0x000f6200081e0f20, 34, 32, 4, 32),
+            (0x00ff04ff0c0c7f66, 0x000f6200081e0f18, 12, 12, 4, 24),
+        ] {
+            assert!(matches!(
+                Instruction::decode(low, high).unwrap().instruction,
+                Instruction::TextureLoad { data: dst, coord: index, handle: 4, components: count, extra_data: extra }
+                    if dst == data && index == coord && count == components && extra == extra_data
+            ));
+        }
+        assert!(matches!(
+            Instruction::decode(0x0000d1400000791a, 0x000fc80000000000)
+                .unwrap()
+                .instruction,
+            Instruction::Nop
+        ));
+        assert!(matches!(
+            Instruction::decode(0x0000d4800000791a, 0x000fc80000000000)
+                .unwrap()
+                .instruction,
+            Instruction::Nop
+        ));
+        assert!(matches!(
+            Instruction::decode(0x0000000d00107d06, 0x000ea20008001400)
+                .unwrap()
+                .instruction,
+            Instruction::IntToFloat {
+                format: IntToFloatFormat::S8,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn decodes_released_cccl_heterogeneous_sass() {
