@@ -3051,6 +3051,9 @@ impl Lane {
                     }
                 }
             }
+            Instruction::UniformNot(dst, src) => {
+                uniform[usize::from(dst)] = !uniform[usize::from(src)];
+            }
             Instruction::UniformXor(dst, left, right) => {
                 uniform[usize::from(dst)] =
                     uniform[usize::from(left)] ^ uniform[usize::from(right)];
@@ -4456,6 +4459,17 @@ impl Lane {
                     }
                 });
                 registers[usize::from(dst)] = u32::from_le_bytes(bytes);
+            }
+            Instruction::PermuteForward4 {
+                dst,
+                low,
+                high,
+                selector,
+            } => {
+                let pair = u64::from(registers[usize::from(low)])
+                    | (u64::from(registers[usize::from(high)]) << 32);
+                let byte_offset = registers[usize::from(selector)] & 3;
+                registers[usize::from(dst)] = (pair >> (byte_offset * 8)) as u32;
             }
             Instruction::ExtractLowBits(dst, src, width) => {
                 let width = width.value(registers).min(32);
@@ -7557,6 +7571,44 @@ mod tests {
         lane.execute_for_test(&parity, &memory, &mut StagedWrites::default())
             .unwrap();
         assert_eq!(lane.uniform[28], 0xf0f0_0f0f);
+
+        let invert = Instruction::decode(0x0000_000c_ff08_7292, 0x000f_e200_0f8e_33ff).unwrap();
+        for (source, expected) in [(0u32, u32::MAX), (0x1234_5678, 0xedcb_a987)] {
+            let mut lane = Lane::default();
+            lane.uniform[12] = source;
+            lane.execute_for_test(&invert, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.uniform[8], expected);
+        }
+        assert!(Instruction::decode(0x0000_000c_0b08_7292, 0x000f_e200_0f8e_33ff).is_err());
+        assert!(Instruction::decode(0x0000_000c_ff08_7292, 0x000f_e200_0f8e_32ff).is_err());
+
+        let forward = Instruction::decode(0x0000_0018_1711_0216, 0x084f_e200_0000_0100).unwrap();
+        for (selector, expected) in [
+            (0u32, 0x3322_1100),
+            (1, 0x4433_2211),
+            (2, 0x5544_3322),
+            (3, 0x6655_4433),
+            (4, 0x3322_1100),
+            (7, 0x6655_4433),
+        ] {
+            let mut lane = Lane::default();
+            lane.registers[24] = selector;
+            lane.registers[23] = 0x3322_1100;
+            lane.registers[0] = 0x7766_5544;
+            lane.execute_for_test(&forward, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[17], expected);
+        }
+        let in_place = Instruction::decode(0x0000_001c_1b1b_0216, 0x004f_e200_0000_011a).unwrap();
+        let mut lane = Lane::default();
+        lane.registers[28] = 2;
+        lane.registers[27] = 0x3322_1100;
+        lane.registers[26] = 0x7766_5544;
+        lane.execute_for_test(&in_place, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[27], 0x5544_3322);
+        assert!(Instruction::decode(0x0000_0018_1711_0216, 0x084f_e200_0000_0200).is_err());
 
         assert!(matches!(
             Instruction::decode(0xf801_000c_0210_797f, 0x000f_e200_0f12_1806)
