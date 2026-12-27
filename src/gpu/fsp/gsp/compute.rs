@@ -282,7 +282,7 @@ impl Qmd {
         memory: &Memory,
         cluster_dimensions: [u32; 3],
         grid_scale: [u32; 3],
-        channel_local_memory_window: Option<u64>,
+        queue: &ComputeQueue,
     ) -> io::Result<sass::Grid> {
         let layout = self.layout;
         let (program_address, program_width, program_shift) = layout.program;
@@ -335,7 +335,7 @@ impl Qmd {
                 .map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap()))
                 .filter(|&address| address != 0)
         } else {
-            channel_local_memory_window
+            queue.local_memory_window
         };
         let (shared_start, shared_width, shared_shift) = layout.shared_memory;
         let shared = (self.bits(shared_start, shared_width) as usize) << shared_shift;
@@ -344,6 +344,9 @@ impl Qmd {
             local_fields.map(|start| (self.bits(start, local_width) as usize) << local_shift);
         sass::Grid::new(program, constants, grid, block, shared, cluster_dimensions)?
             .with_thread_local_memory(local, local_memory_window)
+            .map(|grid| {
+                grid.with_texture_headers(queue.texture_headers, queue.texture_header_version)
+            })
     }
 }
 
@@ -356,6 +359,14 @@ struct WaitingGrid {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct ComputeQueue {
     pub(super) local_memory_window: Option<u64>,
+    pub(super) texture_headers: TexturePool,
+    pub(super) texture_header_version: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct TexturePool {
+    pub(super) address: u64,
+    pub(super) maximum_index: u32,
 }
 
 // QMD dependencies and latches belong to the address space, so submissions on
@@ -620,26 +631,18 @@ impl Execution {
             {
                 None
             }
-            GRID_CTA => {
-                Some(qmd.prepare_ctas(memory, [1; 3], [1; 3], queue.local_memory_window)?)
+            GRID_CTA => Some(qmd.prepare_ctas(memory, [1; 3], [1; 3], queue)?),
+            GRID_GPC_CGA => {
+                Some(qmd.prepare_ctas(memory, qmd.cluster_dimensions()?, [1; 3], queue)?)
             }
-            GRID_GPC_CGA => Some(qmd.prepare_ctas(
-                memory,
-                qmd.cluster_dimensions()?,
-                [1; 3],
-                queue.local_memory_window,
-            )?),
-            GRID_GPU_CGA => Some(qmd.prepare_ctas(
-                memory,
-                qmd.gpu_cluster_dimensions(),
-                [1; 3],
-                queue.local_memory_window,
-            )?),
+            GRID_GPU_CGA => {
+                Some(qmd.prepare_ctas(memory, qmd.gpu_cluster_dimensions(), [1; 3], queue)?)
+            }
             GRID_GPU_GPC_CGA => Some(qmd.prepare_ctas(
                 memory,
                 qmd.cluster_dimensions()?,
                 qmd.gpu_cluster_dimensions(),
-                queue.local_memory_window,
+                queue,
             )?),
             GRID_NULL => None,
             grid_type => {

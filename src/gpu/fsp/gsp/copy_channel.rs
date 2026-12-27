@@ -7,7 +7,7 @@ use crate::dma::DmaMappings;
 use crate::gpu::bar2::{Bar2, VirtualDirectory};
 use crate::gpu::Model;
 
-use super::compute::{ComputeQueue, Execution, SharedCompute, QMD_BYTES};
+use super::compute::{ComputeQueue, Execution, SharedCompute, TexturePool, QMD_BYTES};
 use super::{
     double_word, gpu_time_ns, word, GMMU_V3_VA_SIZE, NV_ERR_INVALID_ADDRESS,
     NV_ERR_INVALID_ARGUMENT, NV_ERR_NOT_SUPPORTED, PAGE,
@@ -893,12 +893,6 @@ impl CopyState {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct TexturePool {
-    address: u64,
-    maximum_index: u32,
-}
-
 // The channel retains the compute initialization state sent by libcuda.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ComputeState {
@@ -908,7 +902,6 @@ struct ComputeState {
     local_memory: u64,
     shader_local_memory_size: u64,
     spa_version: u16,
-    texture_header_version: u8,
     qmd_version: u32,
     reference_counts: [u16; 64],
     software_method_07: u32,
@@ -916,7 +909,6 @@ struct ComputeState {
     span_overflow_size: u32,
     local_memory_limits: u32,
     macro_program: mme::ProgramRam,
-    texture_headers: TexturePool,
     texture_samplers: TexturePool,
     report: Semaphore,
     trap_handler: u64,
@@ -937,7 +929,6 @@ impl Default for ComputeState {
             local_memory: 0,
             shader_local_memory_size: 0,
             spa_version: 0,
-            texture_header_version: 0,
             qmd_version: 0,
             reference_counts: [0; 64],
             software_method_07: 0,
@@ -945,7 +936,6 @@ impl Default for ComputeState {
             span_overflow_size: 0,
             local_memory_limits: 0,
             macro_program: mme::ProgramRam::default(),
-            texture_headers: TexturePool::default(),
             texture_samplers: TexturePool::default(),
             report: Semaphore::default(),
             trap_handler: 0,
@@ -1070,7 +1060,9 @@ impl ComputeState {
                 self.local_memory = set_high(self.local_memory, value);
             }
             0x0794 => self.local_memory = set_low(self.local_memory, value),
-            0x07ac if value <= 0xff => self.texture_header_version = value as u8,
+            0x07ac if value <= 0xff => {
+                self.queue.texture_header_version = value as u8;
+            }
             0x07b0 if value < (1 << 17) => {
                 let window = self.queue.local_memory_window.get_or_insert(0);
                 *window = set_high(*window, value);
@@ -1088,10 +1080,16 @@ impl ComputeState {
             0x1560 => self.texture_samplers.address = set_low(self.texture_samplers.address, value),
             0x1564 => self.texture_samplers.maximum_index = value,
             0x1574 if value < (1 << 25) => {
-                self.texture_headers.address = set_high(self.texture_headers.address, value)
+                self.queue.texture_headers.address =
+                    set_high(self.queue.texture_headers.address, value);
             }
-            0x1578 => self.texture_headers.address = set_low(self.texture_headers.address, value),
-            0x157c => self.texture_headers.maximum_index = value,
+            0x1578 => {
+                self.queue.texture_headers.address =
+                    set_low(self.queue.texture_headers.address, value);
+            }
+            0x157c => {
+                self.queue.texture_headers.maximum_index = value;
+            }
             // Instruction, global-data, and constant caches are coherent in
             // the software model, so none retain data across this invalidation.
             0x1698 if value & !0x1011 == 0 => {}
