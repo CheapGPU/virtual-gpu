@@ -3278,7 +3278,7 @@ impl Instruction {
                     && src < 64
                     && mode & !0xff == 0x0801_0200
                     && operand < 64
-                    && (mode as u8) < 64 =>
+                    && ((mode as u8) < 64 || mode as u8 == ZERO_REGISTER) =>
             {
                 Self::ShiftLeftHighUniform {
                     dst,

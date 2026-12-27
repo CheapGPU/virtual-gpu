@@ -7351,6 +7351,26 @@ mod tests {
     }
 
     #[test]
+    fn released_reduce_nondeterministic_zero_high_shift() {
+        let model = Model::RTX_5090;
+        let framebuffer = File::from(memfd_create("gpu-shf-rz", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let instruction =
+            Instruction::decode(0x0000_0006_0909_7c19, 0x000f_e400_0801_02ff).unwrap();
+        let mut lane = Lane::default();
+        for (shift, expected) in [(0, 0), (8, 0x12), (32, 0x1234_5679), (63, 0x8000_0000)] {
+            lane.registers[9] = 0x1234_5679;
+            lane.uniform[6] = shift;
+            lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[9], expected);
+        }
+    }
+
+    #[test]
     fn cub_masked_bulk_store_writes_only_selected_bytes() {
         let model = Model::H100_SXM;
         let framebuffer =
