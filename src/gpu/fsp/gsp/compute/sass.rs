@@ -295,6 +295,9 @@ impl Grid {
 
     fn step_serial(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
         while self.block < self.blocks && *budget != 0 {
+            if self.writes.has_sked_qmd() {
+                return Ok(false);
+            }
             // Shared stores can be validated and published only after every
             // parallel cluster has stopped at a service-slice boundary.
             if self.parallel_worker && self.store_publication.is_some() {
@@ -456,22 +459,30 @@ impl Grid {
                         }
                         decoded.instruction = Instruction::Nop;
                     }
-                    if let Instruction::CheckSingleLaneUniformTransfer(_src) = decoded.instruction {
+                    if let Instruction::CheckUniformTransfer { src, target } = decoded.instruction {
                         let enabled = self.ctas[self.rank].predicated_lanes(
                             dispatch,
                             decoded.predicate,
                             decoded.inverted,
                             decoded.uniform_predicate,
                         );
-                        // The transfer predicate is unambiguous with one
-                        // participating lane. Multi-lane agreement requires
-                        // the full R2UR convergence semantics.
-                        if enabled.count_ones() != 1 {
-                            return Err(invalid("Unsupported multi-lane uniform transfer"));
+                        let all_lanes = &mut self.ctas[self.rank].lanes;
+                        let start = dispatch.warp * WARP_THREADS;
+                        let end = (start + WARP_THREADS).min(all_lanes.len());
+                        let lanes = &mut all_lanes[start..end];
+                        let first = enabled.trailing_zeros() as usize;
+                        let uniform = enabled == 0
+                            || (0..WARP_THREADS)
+                                .filter(|&lane| enabled & (1 << lane) != 0)
+                                .all(|lane| {
+                                    lanes[lane].registers[usize::from(src)]
+                                        == lanes[first].registers[usize::from(src)]
+                                });
+                        for (lane, state) in lanes.iter_mut().enumerate() {
+                            if enabled & (1 << lane) != 0 {
+                                state.predicates[target] = uniform;
+                            }
                         }
-                        let thread =
-                            dispatch.warp * WARP_THREADS + enabled.trailing_zeros() as usize;
-                        self.ctas[self.rank].lanes[thread].predicates[0] = true;
                         decoded.instruction = Instruction::Nop;
                     }
                     let uniform_write = match decoded.instruction {
@@ -885,6 +896,11 @@ impl Grid {
             }
             if dispatch.lanes != 0 {
                 self.dispatch = Some((dispatch, decoded));
+            }
+            if self.writes.has_sked_qmd() {
+                // Let the compute scheduler publish the child QMD and execute
+                // it before this parent grid resumes.
+                return Ok(false);
             }
             if yielded {
                 // A peer GPU or guest thread may need to run before a
@@ -1368,6 +1384,14 @@ impl Grid {
         self.writes.take_launch_slots()
     }
 
+    pub(super) fn has_sked_qmd(&self) -> bool {
+        self.writes.has_sked_qmd()
+    }
+
+    pub(super) fn take_sked_qmds(&mut self) -> Vec<u64> {
+        self.writes.take_sked_qmds()
+    }
+
     // Commit validated stores in bounded batches before publishing completions.
     pub(super) fn publish(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
         self.writes.publish(memory, budget)
@@ -1386,6 +1410,27 @@ impl Default for StagedWrites {
 }
 
 impl StagedWrites {
+    fn record_sked_qmd(&mut self, address: u64) -> io::Result<()> {
+        match self {
+            Self::Local(writes) => writes.record_sked_qmd(address),
+            Self::Shared(writes) => writes.write().unwrap().record_sked_qmd(address),
+        }
+    }
+
+    fn has_sked_qmd(&self) -> bool {
+        match self {
+            Self::Local(writes) => !writes.sked_qmds.is_empty(),
+            Self::Shared(writes) => !writes.read().unwrap().sked_qmds.is_empty(),
+        }
+    }
+
+    fn take_sked_qmds(&mut self) -> Vec<u64> {
+        match self {
+            Self::Local(writes) => std::mem::take(&mut writes.sked_qmds),
+            Self::Shared(writes) => std::mem::take(&mut writes.write().unwrap().sked_qmds),
+        }
+    }
+
     fn record_launch_slot(&mut self, address: u64) {
         match self {
             Self::Local(writes) => writes.record_launch_slot(address),
@@ -1496,6 +1541,7 @@ impl StagedWrites {
 #[derive(Default)]
 struct StagedWriteBuffer {
     launches: Option<Box<DeviceLaunchTracking>>,
+    sked_qmds: Vec<u64>,
     // Ordered addresses drive validation and publication. Slot indices stay
     // valid as staging storage grows, so consecutive stores can reuse a slot.
     page_slots: BTreeMap<u64, usize>,
@@ -1522,6 +1568,19 @@ impl DeviceLaunchTracking {
 }
 
 impl StagedWriteBuffer {
+    fn record_sked_qmd(&mut self, address: u64) -> io::Result<()> {
+        let launches = self
+            .launches
+            .as_mut()
+            .ok_or_else(|| invalid("SKED message has no device launch pool"))?;
+        if launches.pool.slot(address) != Some(address) {
+            return Err(invalid("SKED message targets no launch slot"));
+        }
+        launches.slots.retain(|&slot| slot != address);
+        self.sked_qmds.push(address);
+        Ok(())
+    }
+
     fn record_launch_slot(&mut self, address: u64) {
         if let Some(launches) = self.launches.as_mut() {
             if let Some(slot) = launches.pool.slot(address) {
@@ -2579,7 +2638,11 @@ impl Lane {
             } => {
                 let value = u64::from(uniform[usize::from(left)]) * u64::from(right.value(uniform));
                 if wide {
-                    let (value, carry) = value.overflowing_add(pair(uniform, addend)?);
+                    let addend = match addend {
+                        ScalarOperand::Register(register) => pair(uniform, register)?,
+                        ScalarOperand::Immediate(value) => u64::from(value),
+                    };
+                    let (value, carry) = value.overflowing_add(addend);
                     let (value, extra_carry) = value.overflowing_add(u64::from(
                         carry_in.is_some_and(|index| uniform_predicates[index]),
                     ));
@@ -2588,8 +2651,9 @@ impl Lane {
                         uniform_predicates[carry_out] = carry || extra_carry;
                     }
                 } else {
-                    uniform[usize::from(dst)] =
-                        (value as u32).wrapping_add(uniform[usize::from(addend)]);
+                    let addend_value = addend.value(uniform);
+                    let result = (value as u32).wrapping_add(addend_value);
+                    uniform[usize::from(dst)] = result;
                 }
             }
             Instruction::MultiplyWideMixed {
@@ -2811,6 +2875,17 @@ impl Lane {
                 };
                 registers[usize::from(dst)] =
                     31u32.wrapping_sub(source[usize::from(src)].leading_zeros());
+            }
+            Instruction::FindLeadingBitShift(dst, src) => {
+                let value = registers[usize::from(src)];
+                registers[usize::from(dst)] = if value == 0 {
+                    u32::MAX
+                } else {
+                    value.leading_zeros()
+                };
+            }
+            Instruction::ReverseBits(dst, src) => {
+                registers[usize::from(dst)] = registers[usize::from(src)].reverse_bits();
             }
             Instruction::UniformFindLeadingBit(dst, src) => {
                 uniform[usize::from(dst)] =
@@ -4616,7 +4691,7 @@ impl Lane {
             | Instruction::BranchIfDivergent { .. }
             | Instruction::BranchIfConverged { .. }
             | Instruction::MoveToUniform(..)
-            | Instruction::CheckSingleLaneUniformTransfer(..)
+            | Instruction::CheckUniformTransfer { .. }
             | Instruction::ReduceWarpAnd(..)
             | Instruction::ReduceWarpMin(..)
             | Instruction::ReduceWarpSum(..)
@@ -4870,7 +4945,9 @@ impl Lane {
                         .memory
                         .system_atomic(address, AtomicOperation::Add64(value))?;
                 } else {
-                    inputs.memory.add_global_u64(address, value)?;
+                    if let Some(qmd) = inputs.memory.add_global_u64(address, value)? {
+                        writes.record_sked_qmd(qmd)?;
+                    }
                 }
             }
             Instruction::Atomic {
@@ -5174,6 +5251,12 @@ mod tests {
         assert!(grid.validate_writes(&memory, &mut budget).unwrap());
         assert!(grid.publish(&memory, &mut budget).unwrap());
         assert_eq!(grid.take_launch_slots(), vec![(0x5000, 0x3800)]);
+        assert!(grid.take_launch_slots().is_empty());
+        grid.writes.record_launch_slot(0x3804);
+        assert!(grid.writes.record_sked_qmd(0x3804).is_err());
+        grid.writes.record_sked_qmd(0x3800).unwrap();
+        assert!(grid.has_sked_qmd());
+        assert_eq!(grid.take_sked_qmds(), vec![0x3800]);
         assert!(grid.take_launch_slots().is_empty());
     }
 
@@ -6508,7 +6591,7 @@ mod tests {
             &[expected as u32, (expected >> 32) as u32]
         );
 
-        // The device runtime uses the 16-bit immediate UIMAD form.
+        // The released device runtime uses a 16-bit immediate addend.
         let instruction =
             Instruction::decode(0x0000_5d1f_0404_74a4, 0x000f_c800_0f8e_0205).unwrap();
         let mut lane = Lane::default();
@@ -6516,7 +6599,21 @@ mod tests {
         lane.uniform[5] = 9;
         lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
             .unwrap();
-        assert_eq!(lane.uniform[4], 7 * 0x5d1f + 9);
+        assert_eq!(lane.uniform[4], 7 * 9 + 0x5d1f);
+
+        // CCCL launch_wrapper and vsmem use the same UIMAD form with a
+        // 32-bit immediate addend. Check wraparound as well as operand order.
+        let instruction =
+            Instruction::decode(0x2695_f515_0505_74a4, 0x000f_c800_0f8e_0206).unwrap();
+        let mut lane = Lane::default();
+        lane.uniform[5] = 0xffff_fffe;
+        lane.uniform[6] = 3;
+        lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(
+            lane.uniform[5],
+            0xffff_fffe_u32.wrapping_mul(3).wrapping_add(0x2695_f515)
+        );
     }
 
     #[test]

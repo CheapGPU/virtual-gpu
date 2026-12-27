@@ -275,7 +275,7 @@ pub(super) enum Instruction {
         dst: u8,
         left: u8,
         right: ScalarOperand,
-        addend: u8,
+        addend: ScalarOperand,
         wide: bool,
         carry_out: usize,
         carry_in: Option<usize>,
@@ -526,7 +526,10 @@ pub(super) enum Instruction {
     MoveImmediate(u8, u32),
     MoveFromUniform(u8, u8),
     MoveToUniform(u8, u8),
-    CheckSingleLaneUniformTransfer(u8),
+    CheckUniformTransfer {
+        src: u8,
+        target: usize,
+    },
     VoteUniformAll {
         dst: usize,
         predicate: u8,
@@ -553,6 +556,8 @@ pub(super) enum Instruction {
         value: bool,
     },
     FindLeadingBit(u8, u8, bool),
+    FindLeadingBitShift(u8, u8),
+    ReverseBits(u8, u8),
     UniformFindLeadingBit(u8, u8),
     CountBitsFromUniform(u8, u8),
     UniformPopulationCount(u8, u8),
@@ -1107,6 +1112,8 @@ impl Instruction {
             }
             0x7919 if mode == 0x3b00 && src == 0 && operand == 0 => Self::ReadGreaterLaneMask(dst),
             0x7919 if mode == 0x0300 && src == 0 && operand == 0 => Self::ReadVirtualWarpId(dst),
+            // Each device queue worker CTA processes one pending entry.
+            0x7919 if mode == 0x2900 && src == 0 && operand == 0 => Self::MoveImmediate(dst, 0),
             // The interpreter schedules this GPU's work on one virtual SM.
             0x7919 if mode == 0x4300 && src == 0 && operand == 0 => Self::MoveImmediate(dst, 0),
             0x7352 if mode == 0 && dst == 0 && src == 0 && operand < 256 => {
@@ -2039,13 +2046,14 @@ impl Instruction {
             0x79a8
                 if matches!(
                     mode & !0x000e_003f,
-                    0x0a90_f100 | 0x0a90_f500 | 0x0b10_f100 | 0x0c10_f500
+                    0x0a90_f100 | 0x0a90_f500 | 0x0b10_f100 | 0x0b10_f500 | 0x0c10_f500
                 ) && operand & 0x8000_0000 != 0 =>
             {
                 let operands = match mode & !0x000e_003f {
                     0x0a90_f100 => AtomicOperands::And32(operand as u8),
                     0x0a90_f500 => AtomicOperands::And64(operand as u8),
                     0x0b10_f100 => AtomicOperands::Or32(operand as u8),
+                    0x0b10_f500 => AtomicOperands::Or64(operand as u8),
                     0x0c10_f500 => AtomicOperands::Exchange64(operand as u8),
                     _ => unreachable!(),
                 };
@@ -2155,14 +2163,16 @@ impl Instruction {
             0x74a4
                 if dst < 64
                     && src < 64
-                    && operand <= u16::MAX.into()
                     && mode & !0x3f == 0x0f8e_0200 =>
             {
+                // Released sm_120 code uses UIMAD URdst, URsrc, URthird,
+                // imm32. The immediate is the addend even when it fits in
+                // 16 bits (as in the device runtime's 0x5d1f form).
                 Self::UniformMultiplyAdd {
                     dst,
                     left: src,
-                    right: ScalarOperand::Immediate(operand),
-                    addend: (mode & 0x3f) as u8,
+                    right: ScalarOperand::Register((mode & 0x3f) as u8),
+                    addend: ScalarOperand::Immediate(operand),
                     wide: false,
                     carry_out: TRUE_PREDICATE,
                     carry_in: None,
@@ -2191,7 +2201,7 @@ impl Instruction {
                     } else {
                         ScalarOperand::Register(operand as u8)
                     },
-                    addend: (mode & 0x3f) as u8,
+                    addend: ScalarOperand::Register((mode & 0x3f) as u8),
                     wide: matches!(opcode, 0x72a5 | 0x78a5),
                     carry_out: ((mode >> 17) & 7) as usize,
                     carry_in: (mode & 0x400 != 0).then_some(((mode >> 23) & 7) as usize),
@@ -2799,6 +2809,9 @@ impl Instruction {
             // The interpreter completes memory operations in order and has no
             // per-SM caches or deferred hardware errors to drain.
             0x79ab | 0x75ab if mode == 0 && low >> 16 == 0 => Self::Nop,
+            // R580's device runtime invalidates its cache before scanning
+            // the child launch queue. The interpreter has no such cache.
+            0x7391 if low == 0x0000_00ff_0000_7391 && mode == 0x0040_0000 => Self::Nop,
             // CCTL.E.PF1/PF2 only request cache prefetches.
             0x798f if dst == 0 && operand == 0 && matches!(mode, 0x0000_0100 | 0x0080_0100) => {
                 Self::Nop
@@ -3208,8 +3221,8 @@ impl Instruction {
             0x72ca if matches!(mode, 0x000e_0000 | 0x008e_0000) && operand == 0 && dst < 128 => {
                 Self::MoveToUniform(dst, src)
             }
-            0x72ca if mode == 0 && dst == ZERO_REGISTER && operand == 0 => {
-                Self::CheckSingleLaneUniformTransfer(src)
+            0x72ca if dst == ZERO_REGISTER && operand == 0 && src < 64 && mode & !0x000e_0000 == 0 => {
+                Self::CheckUniformTransfer { src, target: ((mode >> 17) & 7) as usize }
             }
             0x789a if mode == 0x0800_0000 && dst < 64 && src < 64 && operand < 32 => {
                 Self::UniformExtractUnsigned(dst, src, operand as u8)
@@ -4103,6 +4116,9 @@ impl Instruction {
             0x7302 if dst == 0 && operand < 256 && mode & !7 == 0 => {
                 Self::FloatDivideRangeCheck(src, operand as u8, mode as usize)
             }
+            0x7302 if dst == 0 && operand < 64 && mode & !0x000e_0000 == 0 => {
+                Self::FloatDivideRangeCheck(src, operand as u8, ((mode >> 17) & 7) as usize)
+            }
             0x723e if mode == 0xff && operand < 256 => {
                 Self::PackFloatToHalf(dst, src, operand as u8)
             }
@@ -4573,6 +4589,12 @@ impl Instruction {
             0x7300 if src == 0 && operand < 256 && mode == 0x000e_0000 => {
                 Self::FindLeadingBit(dst, operand as u8, false)
             }
+            0x7300 if src == 0 && operand < 64 && mode == 0x000e_0400 => {
+                Self::FindLeadingBitShift(dst, operand as u8)
+            }
+            0x7301 if src == 0 && operand < 64 && mode == 0 => {
+                Self::ReverseBits(dst, operand as u8)
+            }
             0x72bd if dst < 64 && src == 0 && operand < 64 && mode == 0x080e_0000 => {
                 Self::UniformFindLeadingBit(dst, operand as u8)
             }
@@ -4859,7 +4881,9 @@ mod tests {
             (0x000000000fff72ca, 0x000fe40000000000),
             (0x0000004004047c35, 0x000fc4000f8e0200),
             (0x00005d1f040474a4, 0x000fc8000f8e0205),
+            (0x2695f515050574a4, 0x000fc8000f8e0206),
             (0x000000000200098f, 0x0003e40005800100),
+            (0x000000ff00007391, 0x000fe60000400000),
             (0x000000ff0400728c, 0x001fd2000bf15270),
             (0x80000003040379a8, 0x000ea4000b1ef104),
         ];
