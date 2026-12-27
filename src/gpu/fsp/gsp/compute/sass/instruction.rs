@@ -325,7 +325,10 @@ pub(super) enum Instruction {
     },
     UniformNot(u8, u8),
     UniformXor(u8, u8, u8),
+    UniformXorImmediate(u8, u8, u32),
+    UniformAndXorImmediate(u8, u8, u32, u8),
     UniformXor3(u8, u8, u8, u8),
+    UniformAnd(u8, u8, u8),
     UniformOr(u8, u8, u8),
     UniformOr3(u8, u8, u8, u8),
     ReduceWarpAnd(u8, u8),
@@ -2030,7 +2033,6 @@ impl Instruction {
             // released radix-sort kernel discards the previous value.
             0x7f8c
                 if dst == ZERO_REGISTER
-                    && src < ZERO_REGISTER
                     && operand as u8 == 0
                     && mode & !0xff == 0x0d80_0000
                     && ((mode as u8) < 64 || mode as u8 == 0xff) =>
@@ -2468,6 +2470,10 @@ impl Instruction {
             0x7292 if dst < 64 && src < 64 && operand < 64 && mode == 0x0f8e_fcff => {
                 Self::UniformOr(dst, src, operand as u8)
             }
+            // LUT 0xc0 ANDs the two uniform registers when the third is URZ.
+            0x7292 if dst < 64 && src < 64 && operand < 64 && mode == 0x0f8e_c0ff => {
+                Self::UniformAnd(dst, src, operand as u8)
+            }
             // LUT 0xfe is the OR of its three uniform register inputs.
             0x7292 if dst < 64 && src < 64 && operand < 64 && mode & !0x3f == 0x0f8e_fe00 => {
                 Self::UniformOr3(dst, src, operand as u8, mode as u8)
@@ -2577,6 +2583,16 @@ impl Instruction {
                     masked_rhs: None,
                     predicate: None,
                 }
+            }
+            // LUT 0x3c XORs a uniform register with a 32-bit immediate.
+            // Released CUB top-k uses this form to toggle the sign bit.
+            0x7892 if dst < 64 && src < 64 && mode == 0x0f8e_3cff => {
+                Self::UniformXorImmediate(dst, src, operand)
+            }
+            // LUT 0x60 computes A & (B ^ C); the top-k kernel uses an
+            // immediate for B and a uniform register for C.
+            0x7892 if dst < 64 && src < 64 && mode & !0x3f == 0x0f8e_6000 => {
+                Self::UniformAndXorImmediate(dst, src, operand, (mode & 0x3f) as u8)
             }
             // LUT 0x0c selects !A & B; the released device-launch runtime
             // uses URZ for C and discards the predicate result.
