@@ -1035,7 +1035,7 @@ impl Instruction {
                 | 0x7285              // UIMNMX
                 | 0x725c              // UF2I
                 | 0x7287 | 0x7487 | 0x7c87 // USEL
-                | 0x7892              // ULOP3
+                | 0x7292 | 0x7892     // ULOP3
                 | 0x7299 | 0x7899     // USHF
                 | 0x729b              // UBMSK
                 | 0x7882              // UMOV immediate

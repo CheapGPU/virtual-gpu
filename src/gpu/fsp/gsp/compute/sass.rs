@@ -7166,6 +7166,32 @@ mod tests {
     }
 
     #[test]
+    fn released_topk_uniform_not_uses_the_uniform_guard() {
+        let model = Model::H100_SXM;
+        let framebuffer =
+            File::from(memfd_create("gpu-topk-uniform-guard", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        // @!UP1 ULOP3.LUT UR6, URZ, UR17, URZ, 0x33, !UPT.
+        let decoded = Instruction::decode(0x0000_0011_ff06_9292, 0x000f_c800_0f8e_33ff).unwrap();
+        let mut lane = Lane::default();
+        lane.uniform[17] = 1;
+        lane.uniform_predicates[1] = true;
+        lane.predicates[1] = false;
+        assert!(!lane.enabled(decoded));
+        assert_eq!(lane.uniform[6], 0);
+
+        lane.uniform_predicates[1] = false;
+        lane.predicates[1] = true;
+        assert!(lane.enabled(decoded));
+        lane.execute_for_test(&decoded, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.uniform[6], !1);
+    }
+
+    #[test]
     fn cub_masked_bulk_store_writes_only_selected_bytes() {
         let model = Model::H100_SXM;
         let framebuffer =
