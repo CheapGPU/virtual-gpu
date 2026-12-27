@@ -326,6 +326,7 @@ pub(super) enum Instruction {
     UniformNot(u8, u8),
     UniformXor(u8, u8, u8),
     UniformXor3(u8, u8, u8, u8),
+    UniformAnd(u8, u8, u8),
     UniformOr(u8, u8, u8),
     UniformOr3(u8, u8, u8, u8),
     ReduceWarpAnd(u8, u8),
@@ -641,6 +642,7 @@ pub(super) enum Instruction {
         right: ScalarOperand,
         condition: u8,
         uniform_right: bool,
+        absolute_right: bool,
         negate_right: bool,
     },
     SelectPair {
@@ -676,6 +678,7 @@ pub(super) enum Instruction {
         dst: u8,
         left: u8,
         right: ScalarOperand,
+        absolute_left: bool,
         negate_left: bool,
         negate_right: bool,
         flush_subnormal: bool,
@@ -688,6 +691,7 @@ pub(super) enum Instruction {
         dst: u8,
         left: u8,
         right: ScalarOperand,
+        absolute_left: bool,
         round_toward_zero: bool,
     },
     FloatMultiplyUniform(u8, u8, u8),
@@ -1003,6 +1007,7 @@ pub(super) enum OperandSource {
 pub(super) enum FloatComparison {
     Less,
     Greater,
+    Equal,
     GreaterOrEqual,
     GreaterOrEqualUnordered,
     GreaterUnordered,
@@ -2464,6 +2469,10 @@ impl Instruction {
             0x7292 if dst < 64 && src < 64 && operand < 64 && mode & !0x3f == 0x0f8e_9600 => {
                 Self::UniformXor3(dst, src, operand as u8, mode as u8)
             }
+            // With URZ as the third input, LUT 0xc0 is the bitwise AND of the first two.
+            0x7292 if dst < 64 && src < 64 && operand < 64 && mode == 0x0f8e_c0ff => {
+                Self::UniformAnd(dst, src, operand as u8)
+            }
             // ULOP3.LUT with URZ as the third input and truth table 0xfc is OR.
             0x7292 if dst < 64 && src < 64 && operand < 64 && mode == 0x0f8e_fcff => {
                 Self::UniformOr(dst, src, operand as u8)
@@ -3269,7 +3278,7 @@ impl Instruction {
                     && src < 64
                     && mode & !0xff == 0x0801_0200
                     && operand < 64
-                    && (mode as u8) < 64 =>
+                    && ((mode as u8) < 64 || mode as u8 == ZERO_REGISTER) =>
             {
                 Self::ShiftLeftHighUniform {
                     dst,
@@ -3632,7 +3641,7 @@ impl Instruction {
             0x7207 | 0x7208 | 0x7807 | 0x7808
                 if mode & !0x0780_0000 == 0
                     && (matches!(opcode, 0x7807 | 0x7808)
-                        || (opcode == 0x7208 && operand & !0x8000_00ff == 0)
+                        || (opcode == 0x7208 && operand & !0xc000_00ff == 0)
                         || operand < 256) =>
             {
                 let right = if matches!(opcode, 0x7807 | 0x7808) {
@@ -3646,6 +3655,7 @@ impl Instruction {
                     right,
                     condition: ((mode >> 23) & 15) as u8,
                     uniform_right: false,
+                    absolute_right: opcode == 0x7208 && operand & 0x4000_0000 != 0,
                     negate_right: opcode == 0x7208 && operand & 0x8000_0000 != 0,
                 }
             }
@@ -3656,6 +3666,7 @@ impl Instruction {
                 right: ScalarOperand::Register(operand as u8),
                 condition: ((mode >> 23) & 15) as u8,
                 uniform_right: true,
+                absolute_right: false,
                 negate_right: false,
             },
             0x7407 | 0x7607 | 0x7e07 | 0x7487 | 0x7c87
@@ -3777,7 +3788,7 @@ impl Instruction {
             0x724a
                 if dst < 64
                     && operand < 64
-                    && ((src < 64 && mode == 0x0bfe_0000)
+                    && ((src < 64 && matches!(mode, 0x0bfe_0000 | 0x0ffe_0000))
                         || (src == ZERO_REGISTER && mode == 0x0ffe_0100)) =>
             {
                 Self::IntegerMinMax {
@@ -3796,7 +3807,7 @@ impl Instruction {
             }
             0x7213 if mode == 0 && src == 0 && operand < 256 => Self::Absolute(dst, operand as u8),
             0x7221 | 0x7421
-                if mode & !0x0001_0100 == 0
+                if mode & !0x0001_0300 == 0
                     && (opcode == 0x7421 || operand & !0x8000_00ff == 0) =>
             {
                 Self::FloatAdd {
@@ -3807,6 +3818,7 @@ impl Instruction {
                     } else {
                         ScalarOperand::Register(operand as u8)
                     },
+                    absolute_left: mode & 0x200 != 0,
                     negate_left: mode & 0x100 != 0,
                     negate_right: opcode == 0x7221 && operand & 0x8000_0000 != 0,
                     flush_subnormal: mode & 0x10000 != 0,
@@ -3833,13 +3845,15 @@ impl Instruction {
                     dst,
                     left: src,
                     right: ScalarOperand::Register(operand as u8),
+                    absolute_left: false,
                     round_toward_zero: mode == 0x0040_c000,
                 }
             }
-            0x7820 if mode == 0x0040_0000 => Self::FloatMultiply {
+            0x7820 if mode & !0x200 == 0x0040_0000 => Self::FloatMultiply {
                 dst,
                 left: src,
                 right: ScalarOperand::Immediate(operand),
+                absolute_left: mode & 0x200 != 0,
                 round_toward_zero: false,
             },
             0x7c20 if mode == 0x0840_0000 && operand < 64 => {
@@ -4006,6 +4020,7 @@ impl Instruction {
                             | 0x0470_e000
                             | 0x0470_1000
                             | 0x0470_1800
+                            | 0x0470_2400
                             | 0x0470_5000
                             | 0x0470_e800
                             | 0x0071_c000
@@ -4032,6 +4047,7 @@ impl Instruction {
                     uniform_right: opcode == 0x7c0b,
                     comparison: match mode & 0xf000 {
                         0x1000 => FloatComparison::Less,
+                        0x2000 => FloatComparison::Equal,
                         0x4000 => FloatComparison::Greater,
                         0x5000 => FloatComparison::NotEqual,
                         // Absolute value of the right operand does not change NaN detection.

@@ -3081,6 +3081,10 @@ impl Lane {
                     ^ uniform[usize::from(right)]
                     ^ uniform[usize::from(third)];
             }
+            Instruction::UniformAnd(dst, left, right) => {
+                uniform[usize::from(dst)] =
+                    uniform[usize::from(left)] & uniform[usize::from(right)];
+            }
             Instruction::UniformOr(dst, left, right) => {
                 uniform[usize::from(dst)] =
                     uniform[usize::from(left)] | uniform[usize::from(right)];
@@ -3357,14 +3361,17 @@ impl Lane {
                 right,
                 condition,
                 uniform_right,
+                absolute_right,
                 negate_right,
             } => {
                 registers[usize::from(dst)] = if predicate_value(predicates, condition) {
                     registers[usize::from(left)]
                 } else if uniform_right {
-                    right.value(uniform) ^ (u32::from(negate_right) << 31)
+                    (right.value(uniform) & !(u32::from(absolute_right) << 31))
+                        ^ (u32::from(negate_right) << 31)
                 } else {
-                    right.value(registers) ^ (u32::from(negate_right) << 31)
+                    (right.value(registers) & !(u32::from(absolute_right) << 31))
+                        ^ (u32::from(negate_right) << 31)
                 };
             }
             Instruction::SelectPair {
@@ -3568,11 +3575,13 @@ impl Lane {
                 dst,
                 left,
                 right,
+                absolute_left,
                 negate_left,
                 negate_right,
                 flush_subnormal: ftz,
             } => {
-                let left = registers[usize::from(left)] ^ (u32::from(negate_left) << 31);
+                let left = (registers[usize::from(left)] & !(u32::from(absolute_left) << 31))
+                    ^ (u32::from(negate_left) << 31);
                 let right = right.value(registers) ^ (u32::from(negate_right) << 31);
                 let sum = flush_subnormal(f32::from_bits(left), ftz)
                     + flush_subnormal(f32::from_bits(right), ftz);
@@ -3602,9 +3611,10 @@ impl Lane {
                 dst,
                 left,
                 right,
+                absolute_left,
                 round_toward_zero,
             } => {
-                let left = registers[usize::from(left)];
+                let left = registers[usize::from(left)] & !(u32::from(absolute_left) << 31);
                 let right = right.value(registers);
                 registers[usize::from(dst)] = if round_toward_zero {
                     // FMUL.RZ needs directed rounding before the result is written.
@@ -3723,6 +3733,7 @@ impl Lane {
                 let compared = match comparison {
                     FloatComparison::Less => left < right,
                     FloatComparison::Greater => left > right,
+                    FloatComparison::Equal => left == right,
                     FloatComparison::GreaterOrEqual => left >= right,
                     FloatComparison::GreaterOrEqualUnordered => unordered || left >= right,
                     FloatComparison::GreaterUnordered => unordered || left > right,
@@ -3752,6 +3763,7 @@ impl Lane {
                 let compared = match comparison {
                     FloatComparison::Less => left < right,
                     FloatComparison::Greater => left > right,
+                    FloatComparison::Equal => left == right,
                     FloatComparison::GreaterOrEqual => left >= right,
                     FloatComparison::GreaterOrEqualUnordered => unordered || left >= right,
                     FloatComparison::GreaterUnordered => unordered || left > right,
@@ -3794,6 +3806,7 @@ impl Lane {
                 let compared = match comparison {
                     FloatComparison::Less => left < right,
                     FloatComparison::Greater => left > right,
+                    FloatComparison::Equal => left == right,
                     FloatComparison::GreaterOrEqual => left >= right,
                     FloatComparison::GreaterUnordered => {
                         left.is_nan() || right.is_nan() || left > right
@@ -6105,6 +6118,79 @@ mod tests {
     }
 
     #[test]
+    fn released_deferred_reduce_absolute_float_operands() {
+        let model = Model::RTX_5090;
+        let framebuffer =
+            File::from(memfd_create("gpu-absolute-fmul", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let absolute = Instruction::decode(0x4b80_0000_0f0a_7820, 0x040f_e200_0040_0200).unwrap();
+        let ordinary = Instruction::decode(0x4b80_0000_0f0a_7820, 0x040f_e200_0040_0000).unwrap();
+        let mut lane = Lane::default();
+        for (input, absolute_result, ordinary_result) in [
+            (-2.0f32, 33_554_432.0f32, -33_554_432.0f32),
+            (2.0f32, 33_554_432.0f32, 33_554_432.0f32),
+            (-0.0f32, 0.0f32, -0.0f32),
+        ] {
+            lane.registers[15] = input.to_bits();
+            lane.execute_for_test(&absolute, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[10], absolute_result.to_bits());
+            lane.execute_for_test(&ordinary, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[10], ordinary_result.to_bits());
+        }
+
+        let absolute_add =
+            Instruction::decode(0x8000_00ff_0f0b_7221, 0x040f_e200_0000_0200).unwrap();
+        let ordinary_add =
+            Instruction::decode(0x8000_00ff_0f0b_7221, 0x040f_e200_0000_0000).unwrap();
+        lane.registers[usize::from(ZERO_REGISTER)] = 0;
+        for (input, absolute_result, ordinary_result) in
+            [(-2.0f32, 2.0f32, -2.0f32), (2.0f32, 2.0f32, 2.0f32)]
+        {
+            lane.registers[15] = input.to_bits();
+            lane.execute_for_test(&absolute_add, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[11], absolute_result.to_bits());
+            lane.execute_for_test(&ordinary_add, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[11], ordinary_result.to_bits());
+        }
+
+        let absolute_select =
+            Instruction::decode(0x4000_000f_0a0a_7208, 0x000f_ca00_0400_0000).unwrap();
+        let ordinary_select =
+            Instruction::decode(0x0000_000f_0a0a_7208, 0x000f_ca00_0400_0000).unwrap();
+        lane.registers[10] = 5.0f32.to_bits();
+        lane.registers[15] = (-3.0f32).to_bits();
+        lane.predicates[0] = true;
+        lane.execute_for_test(&absolute_select, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[10], 3.0f32.to_bits());
+        lane.execute_for_test(&ordinary_select, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[10], (-3.0f32).to_bits());
+        lane.predicates[0] = false;
+        lane.registers[10] = 5.0f32.to_bits();
+        lane.execute_for_test(&absolute_select, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[10], 5.0f32.to_bits());
+
+        let ordered_equal =
+            Instruction::decode(0x0000_00ff_0f00_720b, 0x000f_e400_0470_2600).unwrap();
+        for (input, expected) in [(-0.0f32, true), (1.0f32, false), (f32::NAN, false)] {
+            lane.registers[15] = input.to_bits();
+            lane.predicates[0] = true;
+            lane.execute_for_test(&ordered_equal, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.predicates[0], expected);
+        }
+    }
+
+    #[test]
     fn fused_multiply_add_respects_directed_rounding() {
         let model = Model::H100_SXM;
         let framebuffer = File::from(memfd_create("gpu-fma", MemfdFlags::CLOEXEC).unwrap());
@@ -7229,6 +7315,59 @@ mod tests {
         lane.execute_for_test(&decoded, &memory, &mut StagedWrites::default())
             .unwrap();
         assert_eq!(lane.uniform[6], !1);
+    }
+
+    #[test]
+    fn released_merge_no_unroll_uniform_forms() {
+        let model = Model::RTX_5090;
+        let framebuffer = File::from(memfd_create("gpu-uniform-and", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let decoded = Instruction::decode(0x0000_0009_2806_7292, 0x000f_e200_0f8e_c0ff).unwrap();
+        let mut lane = Lane::default();
+        for (left, right, expected) in [
+            (0xf0f0_u32, 0x0ff0_u32, 0x00f0_u32),
+            (u32::MAX, 0x8000_0001, 0x8000_0001),
+            (0, u32::MAX, 0),
+        ] {
+            lane.uniform[40] = left;
+            lane.uniform[9] = right;
+            lane.execute_for_test(&decoded, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.uniform[6], expected);
+        }
+
+        let max_unsigned =
+            Instruction::decode(0x0000_0007_0c09_724a, 0x000f_e200_0ffe_0000).unwrap();
+        for (left, right, expected) in [(3u32, 7u32, 7u32), (u32::MAX, 1, u32::MAX)] {
+            lane.uniform[12] = left;
+            lane.uniform[7] = right;
+            lane.execute_for_test(&max_unsigned, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.uniform[9], expected);
+        }
+    }
+
+    #[test]
+    fn released_reduce_nondeterministic_zero_high_shift() {
+        let model = Model::RTX_5090;
+        let framebuffer = File::from(memfd_create("gpu-shf-rz", MemfdFlags::CLOEXEC).unwrap());
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let instruction =
+            Instruction::decode(0x0000_0006_0909_7c19, 0x000f_e400_0801_02ff).unwrap();
+        let mut lane = Lane::default();
+        for (shift, expected) in [(0, 0), (8, 0x12), (32, 0x1234_5679), (63, 0x8000_0000)] {
+            lane.registers[9] = 0x1234_5679;
+            lane.uniform[6] = shift;
+            lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[9], expected);
+        }
     }
 
     #[test]
