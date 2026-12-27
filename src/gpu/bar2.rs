@@ -47,6 +47,7 @@ enum Address {
     Peer { id: u8, address: u64 },
     System(u64),
     Register(u64),
+    SkedReflected(u64),
 }
 
 impl Address {
@@ -59,6 +60,7 @@ impl Address {
             },
             Self::System(address) => Self::System(address + bytes),
             Self::Register(address) => Self::Register(address + bytes),
+            Self::SkedReflected(address) => Self::SkedReflected(address + bytes),
         }
     }
 }
@@ -340,7 +342,9 @@ impl Bar2 {
                 Address::Peer { .. } => {}
                 Address::System(base) if !write => dma.check_read(base, length)?,
                 Address::System(_) => {}
-                Address::Register(_) => return Err(invalid("GPU DMA cannot access registers")),
+                Address::Register(_) | Address::SkedReflected(_) => {
+                    return Err(invalid("GPU DMA cannot access message mappings"))
+                }
             }
         }
         Ok(())
@@ -438,6 +442,9 @@ impl Bar2 {
                 Address::Register(_) => {
                     return Err(invalid("Unsupported GPU aperture register read"))
                 }
+                Address::SkedReflected(_) => {
+                    return Err(invalid("SKED reflected mapping has no readable backing"))
+                }
             }
             buffer = remainder;
         }
@@ -461,18 +468,24 @@ impl Bar2 {
         address: u64,
         value: u64,
         dma: &DmaMappings,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<u64>> {
         let accesses = self.accesses(directory, address, 8, true, dma)?;
         // Cluster workers share this GPU-scope reduction gate.
         let _atomic = self.gpu_atomic.lock().unwrap();
         match accesses.as_slice() {
-            [(Address::System(physical), 8)] => dma.add_u64(*physical, value),
+            [(Address::System(physical), 8)] => dma.add_u64(*physical, value).map(|()| None),
             [(Address::Video(physical), 8)] => {
                 let mut bytes = [0; 8];
                 self.framebuffer.read_exact_at(&mut bytes, *physical)?;
                 let result = u64::from_le_bytes(bytes).wrapping_add(value);
                 self.framebuffer
                     .write_all_at(&result.to_le_bytes(), *physical)
+                    .map(|()| None)
+            }
+            // The device queue worker acknowledges an already scheduled QMD.
+            [(Address::SkedReflected(0), 8)] if value >> 32 == 1 && value as u32 != 0 => Ok(None),
+            [(Address::SkedReflected(0), 8)] if value >> 32 == 3 && value as u32 != 0 => {
+                Ok(Some(u64::from(value as u32) << 8))
             }
             _ => Err(invalid(
                 "GPU-scope reduction requires local video or mapped host memory",
@@ -555,7 +568,7 @@ impl Bar2 {
     ) -> io::Result<()> {
         if accesses
             .iter()
-            .any(|(address, _)| matches!(address, Address::Register(_)))
+            .any(|(address, _)| matches!(address, Address::Register(_) | Address::SkedReflected(_)))
         {
             return Err(invalid("Unsupported GPU aperture register write"));
         }
@@ -578,7 +591,7 @@ impl Bar2 {
                         source.module()
                     );
                 }
-                Address::Register(_) => unreachable!(),
+                Address::Register(_) | Address::SkedReflected(_) => unreachable!(),
             }
             buffer = remainder;
         }
@@ -722,7 +735,7 @@ impl Bar2 {
                 }
             }
             Address::System(address) => dma.read_exact(address, &mut bytes)?,
-            Address::Peer { .. } | Address::Register(_) => {
+            Address::Peer { .. } | Address::Register(_) | Address::SkedReflected(_) => {
                 return Err(invalid(
                     "GPU directory must reside in local or system memory",
                 ));
@@ -752,6 +765,11 @@ impl Bar2 {
         let base = match (kind, aperture(entry)) {
             (0 | 6, 0) => Address::Video(address),
             (0 | 6, 2 | 3) => Address::System(address),
+            // UVM's SKED-reflected dynamic-parallelism PTE has exactly this
+            // encoding and no physical backing; BAR register pages differ.
+            (MESSAGE_KIND, 3) if entry == 0xf0f && !directory.register_mappings => {
+                Address::SkedReflected(0)
+            }
             (MESSAGE_KIND, 2 | 3) if directory.register_mappings => Address::Register(address),
             (0 | 6, 1) if directory.peer_mappings => Address::Peer {
                 id: (entry >> 61) as u8,
@@ -788,6 +806,41 @@ mod tests {
 
     use super::*;
     use crate::pci::NVIDIA_FRAMEBUFFER_SIZE;
+
+    #[test]
+    fn sked_reflected_page_accepts_only_page_head_reduction() {
+        let framebuffer = File::from(memfd_create("sked-reflected", MemfdFlags::CLOEXEC).unwrap());
+        framebuffer.set_len(NVIDIA_FRAMEBUFFER_SIZE).unwrap();
+        let bar2 = Bar2::new(framebuffer, Model::RTX_5090);
+        let dma = DmaMappings::default();
+        let directory = VirtualDirectory::new(0x1000, false, 47);
+        for (address, entry) in [
+            (0x1000, 0x2002u64),
+            (0x2000, 0x3002),
+            (0x3000, 0x4002),
+            (0x4008, 0x5002),
+            (0x5000, 0xf0f),
+        ] {
+            bar2.write_framebuffer(address, &entry.to_le_bytes())
+                .unwrap();
+        }
+        assert_eq!(
+            bar2.add_virtual_u64(directory, 0, 0x30203b188, &dma)
+                .unwrap(),
+            Some(0x203b18800)
+        );
+        assert_eq!(
+            bar2.add_virtual_u64(directory, 0, 0x10203b188, &dma)
+                .unwrap(),
+            None
+        );
+        assert!(bar2.add_virtual_u64(directory, 8, 1, &dma).is_err());
+        assert!(bar2.write_virtual(directory, 0, &[0; 8], &dma).is_err());
+        assert!(bar2.read_virtual(directory, 0, &mut [0; 8], &dma).is_err());
+        bar2.write_framebuffer(0x5000, &(0x30000u64 | 0xf0f).to_le_bytes())
+            .unwrap();
+        assert!(bar2.add_virtual_u64(directory, 0, 1, &dma).is_err());
+    }
 
     #[test]
     fn bar1_routes_only_the_mapped_register_and_preserves_framebuffer_contents() {

@@ -614,10 +614,14 @@ impl Cta {
         pc: usize,
     ) -> io::Result<()> {
         let warp = &mut self.warps[warp];
-        let index = warp.reconvergence[id]
+        let Some(index) = warp.reconvergence[id]
             .iter()
             .position(|point| point.participating & bit != 0)
-            .ok_or_else(|| invalid("lane reached an invalid warp reconvergence point"))?;
+        else {
+            // The barrier register is per lane. A lane absent from its saved
+            // mask passes BSYNC even if other lanes have already released it.
+            return Ok(());
+        };
         let point = &mut warp.reconvergence[id][index];
         if point.target != pc || point.participating & bit == 0 || point.arrived & bit != 0 {
             return Err(invalid("lane reached an invalid warp reconvergence point"));
@@ -1050,6 +1054,37 @@ mod tests {
         spilled.synchronize_warp(0, 2, 0, 5).unwrap();
         assert!(spilled.warps[0].reconvergence[0].is_empty());
         assert!(spilled.warps[0].reconvergence[1].is_empty());
+    }
+
+    #[test]
+    fn bsync_does_not_park_lane_outside_matching_barrier_mask() {
+        let mut block = Cta::new(2, 0, 0);
+        let begin = Decoded {
+            instruction: Instruction::BeginReconvergence {
+                id: 0,
+                offset: 3,
+                reconvergent: false,
+            },
+            predicate: super::super::TRUE_PREDICATE,
+            inverted: false,
+            uniform_predicate: false,
+        };
+        let first = Dispatch {
+            warp: 0,
+            pc: 0,
+            lanes: 1,
+            first_lane: 0,
+        };
+        block.open_reconvergence(first, begin).unwrap();
+        block.lanes[0].pc = 4;
+        block.lanes[1].pc = 4;
+        block.synchronize_warp(0, 2, 0, 4).unwrap();
+        assert_eq!(block.warps[0].ready, 3);
+        block.synchronize_warp(0, 1, 0, 4).unwrap();
+        assert_eq!(block.warps[0].ready, 3);
+        assert!(block.warps[0].reconvergence[0].is_empty());
+        block.synchronize_warp(0, 2, 0, 4).unwrap();
+        assert_eq!(block.warps[0].ready, 3);
     }
 
     #[test]

@@ -177,7 +177,7 @@ impl<'a> Memory<'a> {
             .write_virtual(self.directory, address, bytes, self.dma)
     }
 
-    fn add_global_u64(&self, address: u64, value: u64) -> io::Result<()> {
+    fn add_global_u64(&self, address: u64, value: u64) -> io::Result<Option<u64>> {
         self.bar
             .add_virtual_u64(self.directory, address, value, self.dma)
     }
@@ -286,6 +286,7 @@ impl Qmd {
         memory: &Memory,
         cluster_dimensions: [u32; 3],
         grid_scale: [u32; 3],
+        raster_override: Option<[u32; 3]>,
         queue: &ComputeQueue,
     ) -> io::Result<sass::Grid> {
         let layout = self.layout;
@@ -293,11 +294,11 @@ impl Qmd {
         let program = self.bits(program_address, program_width) << program_shift;
         // CGA raster dimensions count clusters. Shader CTA coordinates still
         // span every block in each cluster.
-        let raster = [
+        let raster = raster_override.unwrap_or([
             self.bits(layout.grid_dimensions, 32) as u32,
             self.bits(layout.grid_dimensions + 32, 16) as u32,
             self.bits(layout.grid_dimensions + 64, 16) as u32,
-        ];
+        ]);
         let mut grid = raster;
         for axis in 0..3 {
             grid[axis] = raster[axis]
@@ -399,17 +400,21 @@ impl SharedCompute {
 enum Task {
     Schedule(u64),
     Submit(u64, Box<Qmd>),
+    Queue(u64),
     Decrement(u64),
     Finish(Box<Completion>),
+    Resume(Box<Completion>),
 }
 
 struct Completion {
     grid: Option<sass::Grid>,
     stores_validated: bool,
+    launched_slots: HashSet<u64>,
     releases: [Option<Release>; 3],
     dependents: [Option<(u64, u64)>; 2],
     self_copy: Option<(u64, WaitingGrid)>,
     arrive_latch: Option<u32>,
+    queue_get: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -513,9 +518,16 @@ impl Execution {
         while *budget != 0 {
             if let Some(active) = &mut self.active {
                 let mut child_slots = Vec::new();
+                let mut sked_qmds = Vec::new();
+                let mut grid_done = true;
                 if let Some(grid) = &mut active.grid {
+                    grid_done = !grid.has_sked_qmd();
                     if !active.stores_validated {
-                        if !grid.step(&memory, budget)? || !grid.validate_writes(&memory, budget)? {
+                        grid_done = grid.step(&memory, budget)?;
+                        if !grid_done && !grid.has_sked_qmd() {
+                            return Ok(false);
+                        }
+                        if !grid.validate_writes(&memory, budget)? {
                             return Ok(false);
                         }
                         active.stores_validated = true;
@@ -523,10 +535,31 @@ impl Execution {
                     if !grid.publish(&memory, budget)? {
                         return Ok(false);
                     }
-                    child_slots = grid.take_launch_slots();
+                    sked_qmds = grid.take_sked_qmds();
+                    // Queue workers update launch slots while acknowledging an
+                    // already scheduled child. Their stores are not new launches.
+                    if grid_done && active.queue_get.is_none() {
+                        child_slots = grid.take_launch_slots();
+                    }
+                }
+                if !sked_qmds.is_empty() {
+                    active.launched_slots.extend(sked_qmds.iter().copied());
+                    active.stores_validated = false;
+                    let parent = self.active.take().unwrap();
+                    self.tasks.push(Task::Resume(Box::new(parent)));
+                    for address in sked_qmds.into_iter().rev() {
+                        self.tasks.push(Task::Schedule(address));
+                    }
+                    continue;
+                }
+                if !grid_done {
+                    return Ok(false);
                 }
                 let mut children = Vec::new();
                 for (queue_address, slot) in child_slots {
+                    if active.launched_slots.contains(&slot) {
+                        continue;
+                    }
                     if let Some(qmd) = Self::queued_child(&memory, shared, queue_address, slot)? {
                         children.push((slot, qmd));
                     }
@@ -562,7 +595,27 @@ impl Execution {
                 Task::Submit(address, qmd) => {
                     self.schedule(&memory, queue, shared, address, *qmd)?
                 }
+                Task::Queue(address) => {
+                    let qmd = Qmd::read(&memory, address)?;
+                    if qmd.grid_type() != GRID_QUEUE || !shared.device_queues.contains(&address) {
+                        return Err(invalid("Device queue changed before worker dispatch"));
+                    }
+                    let grid = qmd.prepare_ctas(&memory, [1; 3], [1; 3], Some([1; 3]), queue)?;
+                    self.active = Some(Completion {
+                        grid: Some(grid),
+                        stores_validated: false,
+                        launched_slots: HashSet::new(),
+                        releases: [None; 3],
+                        dependents: [None; 2],
+                        self_copy: None,
+                        arrive_latch: None,
+                        queue_get: Some(address),
+                    });
+                }
                 Task::Finish(parent) => self.finish(&memory, shared, *parent)?,
+                Task::Resume(parent) => {
+                    self.active = Some(*parent);
+                }
                 Task::Decrement(address) => {
                     if !shared.waiting.contains_key(&address) {
                         // A dependent can decrement a resident NULL QMD before
@@ -703,17 +756,18 @@ impl Execution {
             {
                 None
             }
-            GRID_CTA => Some(qmd.prepare_ctas(memory, [1; 3], [1; 3], queue)?),
+            GRID_CTA => Some(qmd.prepare_ctas(memory, [1; 3], [1; 3], None, queue)?),
             GRID_GPC_CGA => {
-                Some(qmd.prepare_ctas(memory, qmd.cluster_dimensions()?, [1; 3], queue)?)
+                Some(qmd.prepare_ctas(memory, qmd.cluster_dimensions()?, [1; 3], None, queue)?)
             }
             GRID_GPU_CGA => {
-                Some(qmd.prepare_ctas(memory, qmd.gpu_cluster_dimensions(), [1; 3], queue)?)
+                Some(qmd.prepare_ctas(memory, qmd.gpu_cluster_dimensions(), [1; 3], None, queue)?)
             }
             GRID_GPU_GPC_CGA => Some(qmd.prepare_ctas(
                 memory,
                 qmd.cluster_dimensions()?,
                 qmd.gpu_cluster_dimensions(),
+                None,
                 queue,
             )?),
             GRID_NULL => None,
@@ -727,6 +781,7 @@ impl Execution {
         self.active = Some(Completion {
             grid,
             stores_validated: false,
+            launched_slots: HashSet::new(),
             releases,
             dependents,
             self_copy: None,
@@ -734,6 +789,7 @@ impl Execution {
             arrive_latch: (qmd.layout.version == QMD_5_0.version
                 && qmd.bits(QMD5_ARRIVE_LATCH_VALID, 1) != 0)
                 .then(|| qmd.bits(QMD5_ARRIVE_LATCH_ID, 32) as u32),
+            queue_get: None,
         });
         Ok(())
     }
@@ -770,6 +826,16 @@ impl Execution {
         shared: &mut SharedCompute,
         active: Completion,
     ) -> io::Result<()> {
+        if let Some(address) = active.queue_get {
+            let qmd = Qmd::read(memory, address)?;
+            let get = qmd.bits(64, 31);
+            let put = qmd.bits(96, 31);
+            if get >= put {
+                return Err(invalid("Device queue worker has no pending entry"));
+            }
+            let next = (get + 1) as u32;
+            memory.write(address + 8, &next.to_le_bytes())?;
+        }
         for release in active.releases.into_iter().flatten() {
             match release {
                 Release::Store(address, value, width) => {
@@ -794,6 +860,7 @@ impl Execution {
         for (action, address) in active.dependents.into_iter().rev().flatten() {
             if action == 0 {
                 Self::increment_queue_put(memory, shared, address)?;
+                self.tasks.push(Task::Queue(address));
                 continue;
             }
             // A dependent SCHEDULE and a PCAS in the same command group can
@@ -1304,8 +1371,31 @@ mod tests {
         device_queue[56] = memory.sass_version;
         device_queue[58] = QMD_5_0.version;
         put_word(&mut device_queue, 128, 0x5000 >> 4);
-        device_queue[232] = 0x10; // Constant bank one is valid.
+        device_queue[136] = 1; // One thread per queue worker CTA.
+        device_queue[138] = 1;
+        device_queue[140] = 1;
+        put_word(&mut device_queue, 168, 0x6000 >> 6);
+        device_queue[174] = 0x08; // Sixteen-byte constant bank zero.
+        let bank_one = (0x8000u64 >> 6) | ((0x1c0u64 >> 4) << 51);
+        device_queue[176..184].copy_from_slice(&bank_one.to_le_bytes());
+        device_queue[232] = 0x11; // Constant banks zero and one are valid.
         memory.write(0x3000, &device_queue).unwrap();
+        let worker: Vec<_> = [
+            (0x0000_0000_ff02_7b82u64, 0x000e_2200_0000_0a00u64), // LDC.64 R2, c[0][0].
+            (0x0000_0002_0200_7986, 0x000f_e200_0c10_193f),       // STG.E [R2], R2.
+            (0x794d, 0x0380_0000),                                // EXIT.
+        ]
+        .into_iter()
+        .flat_map(|(low, high)| low.to_le_bytes().into_iter().chain(high.to_le_bytes()))
+        .collect();
+        memory.write(0x5000, &worker).unwrap();
+        memory.write(0x6000, &0x4440u64.to_le_bytes()).unwrap();
+        let mut bank_one = [0u8; 0x1c0];
+        bank_one[0x138..0x140].copy_from_slice(&0x4000u64.to_le_bytes());
+        bank_one[0x150..0x154].copy_from_slice(&1u32.to_le_bytes());
+        bank_one[0x154..0x158].copy_from_slice(&0x800u32.to_le_bytes());
+        bank_one[0x1b8..0x1c0].copy_from_slice(&0x3000u64.to_le_bytes());
+        memory.write(0x8000, &bank_one).unwrap();
 
         let mut child = [0; QMD_BYTES];
         put_word(&mut child, 16, (GRID_NULL as u32) << 23);
@@ -1317,6 +1407,11 @@ mod tests {
         put_word(&mut child, 48, 0x3000 >> 8);
         memory.write(0x3200, &child).unwrap();
         memory.write(0x7000, &0x10u32.to_le_bytes()).unwrap();
+        // The worker acknowledges an existing slot. Its write must not
+        // resubmit this second child QMD as a new launch.
+        put_word(&mut child, 60, 0x7100);
+        memory.write(0x4000, &child).unwrap();
+        memory.write(0x7100, &0x10u32.to_le_bytes()).unwrap();
 
         let mut queue = ComputeQueue::default();
         let mut shared = SharedCompute::default();
@@ -1359,6 +1454,39 @@ mod tests {
         assert_eq!(u32::from_le_bytes(value), 0x11);
         memory.read(0x3000 + 12, &mut value).unwrap();
         assert_eq!(u32::from_le_bytes(value), 1);
+        memory.read(0x3000 + 8, &mut value).unwrap();
+        assert_eq!(u32::from_le_bytes(value), 1);
+        memory.read(0x7100, &mut value).unwrap();
+        assert_eq!(u32::from_le_bytes(value), 0x10);
+        memory.read(0x4440, &mut value).unwrap();
+        assert_eq!(u32::from_le_bytes(value), 0x4440);
+
+        // A reflected launch pauses its parent until the child has released.
+        memory.write(0x7000, &0x10u32.to_le_bytes()).unwrap();
+        let parent = Completion {
+            grid: None,
+            stores_validated: false,
+            launched_slots: HashSet::new(),
+            releases: [Some(Release::Store(0x7000, 0x20, 4)), None, None],
+            dependents: [None, None],
+            self_copy: None,
+            arrive_latch: None,
+            queue_get: None,
+        };
+        let mut execution =
+            Execution::new(vec![Task::Resume(Box::new(parent)), Task::Schedule(0x3200)]);
+        assert!(execution
+            .step(
+                &bar,
+                directory,
+                &dma,
+                model,
+                (&mut queue, &mut shared),
+                &mut 32,
+            )
+            .unwrap());
+        memory.read(0x7000, &mut value).unwrap();
+        assert_eq!(u32::from_le_bytes(value), 0x20);
     }
 
     #[test]
