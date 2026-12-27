@@ -6761,7 +6761,7 @@ mod tests {
     }
 
     #[test]
-    fn released_cub_lea_high_subtracts_its_register_base() {
+    fn released_cub_lea_handles_high_subtract_and_low_carry() {
         let model = Model::H100_SXM;
         let framebuffer =
             File::from(memfd_create("gpu-cub-lea-high", MemfdFlags::CLOEXEC).unwrap());
@@ -6780,6 +6780,29 @@ mod tests {
 
         assert_eq!(lane.registers[51], 0x11e);
         assert_eq!(lane.registers[45], 5);
+
+        // LEA R30, P0, R4, 0x2600, 0x2 in released segmented radix sort.
+        let low = Instruction::decode(0x0000_2600_041e_7811, 0x000f_c800_0780_10ff).unwrap();
+        lane.registers[4] = 5;
+        lane.predicates[0] = true;
+        lane.execute_for_test(&low, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[30], 0x2614);
+        assert!(!lane.predicates[0]);
+
+        lane.registers[4] = 0x3fff_f800;
+        lane.execute_for_test(&low, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[30], 0x600);
+        assert!(lane.predicates[0]);
+
+        lane.registers[4] = 0x4000_0000;
+        lane.execute_for_test(&low, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[30], 0x2600);
+        // LEA.HI handles the shifted high bits separately; P0 only carries
+        // the low-word addition.
+        assert!(!lane.predicates[0]);
     }
 
     #[test]

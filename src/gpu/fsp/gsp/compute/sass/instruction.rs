@@ -3370,7 +3370,14 @@ impl Instruction {
                     carry_out: ((mode >> 17) & 7) as usize,
                 }
             }
-            0x7811 if matches!(mode & !0xf800, 0x078e_00ff | 0x078f_00ff | 0x078f_02ff) => {
+            // The released segmented radix-sort kernel writes the low LEA
+            // carry to P0; earlier immediate forms discard it through PT.
+            0x7811
+                if matches!(
+                    mode & !0xf800,
+                    0x0780_00ff | 0x078e_00ff | 0x078f_00ff | 0x078f_02ff
+                ) =>
+            {
                 Self::AddressInteger {
                     dst,
                     low: src,
@@ -3382,7 +3389,7 @@ impl Instruction {
                     output_high: mode & 0x10000 != 0,
                     signed: mode & 0x200 != 0,
                     carry_in: 15,
-                    carry_out: TRUE_PREDICATE,
+                    carry_out: ((mode >> 17) & 7) as usize,
                 }
             }
             0x7224 if mode & !0xff == 0x078e_0a00 && src == ZERO_REGISTER && operand == 255 => {
