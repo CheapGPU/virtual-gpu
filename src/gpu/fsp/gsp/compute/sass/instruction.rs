@@ -224,6 +224,7 @@ pub(super) enum Instruction {
     StoreGlobal {
         src: u8,
         second_source: Option<u8>,
+        word_mask: u8,
         address: u8,
         descriptor: u8,
         offset: i32,
@@ -278,7 +279,9 @@ pub(super) enum Instruction {
         left: u8,
         right: ScalarOperand,
         addend: ScalarOperand,
+        negate_addend: bool,
         wide: bool,
+        high: bool,
         carry_out: usize,
         carry_in: Option<usize>,
     },
@@ -323,6 +326,7 @@ pub(super) enum Instruction {
     UniformNot(u8, u8),
     UniformXor(u8, u8, u8),
     UniformXor3(u8, u8, u8, u8),
+    UniformAnd(u8, u8, u8),
     UniformOr(u8, u8, u8),
     UniformOr3(u8, u8, u8, u8),
     ReduceWarpAnd(u8, u8),
@@ -499,7 +503,7 @@ pub(super) enum Instruction {
         dst: u8,
         low: u8,
         high: ScalarOperand,
-        base: u8,
+        base: ScalarOperand,
         shift: u32,
         carry: Option<usize>,
     },
@@ -638,6 +642,7 @@ pub(super) enum Instruction {
         right: ScalarOperand,
         condition: u8,
         uniform_right: bool,
+        absolute_right: bool,
         negate_right: bool,
     },
     SelectPair {
@@ -673,6 +678,7 @@ pub(super) enum Instruction {
         dst: u8,
         left: u8,
         right: ScalarOperand,
+        absolute_left: bool,
         negate_left: bool,
         negate_right: bool,
         flush_subnormal: bool,
@@ -685,6 +691,7 @@ pub(super) enum Instruction {
         dst: u8,
         left: u8,
         right: ScalarOperand,
+        absolute_left: bool,
         round_toward_zero: bool,
     },
     FloatMultiplyUniform(u8, u8, u8),
@@ -891,6 +898,7 @@ pub(super) enum Instruction {
         bfloat: bool,
     },
     UniformFloatToSigned(u8, u8),
+    UniformFloatToUnsigned(u8, u8),
     SignedDoubleToSignedTruncate {
         dst: u8,
         src: u8,
@@ -950,6 +958,7 @@ pub(super) enum Instruction {
         extra_data: u8,
     },
     Yield,
+    NanoSleep,
     Nop,
     Exit(u8),
     MoveImmediatePair(u8, [u32; 2]),
@@ -960,6 +969,7 @@ pub(super) enum Instruction {
 #[derive(Clone, Copy)]
 pub(super) enum AtomicOperands {
     Add32(u8),
+    Increment32(u8),
     Add64(u8),
     AddFloat32(u8),
     AddFloat64(u8),
@@ -998,6 +1008,7 @@ pub(super) enum OperandSource {
 pub(super) enum FloatComparison {
     Less,
     Greater,
+    Equal,
     GreaterOrEqual,
     GreaterOrEqualUnordered,
     GreaterUnordered,
@@ -1028,9 +1039,10 @@ impl Instruction {
                 | 0x75b2              // SYNCS.EXCH.64
                 | 0x728c | 0x788c     // UISETP
                 | 0x7285              // UIMNMX
+                | 0x724a | 0x784a     // UVIMNMX
                 | 0x725c              // UF2I
                 | 0x7287 | 0x7487 | 0x7c87 // USEL
-                | 0x7892              // ULOP3
+                | 0x7292 | 0x7892     // ULOP3
                 | 0x7299 | 0x7899     // USHF
                 | 0x729b              // UBMSK
                 | 0x7882              // UMOV immediate
@@ -1794,17 +1806,28 @@ impl Instruction {
                 }
             }
             0x797f
-                if operand & 0xf800_0000 == 0xf800_0000
+                if matches!(
+                    (operand & 0xf800_0000, mode & !0x3f),
+                    (0xf800_0000, 0x0f12_1800)
+                        | (0xd800_0000, 0x0912_1800)
+                        | (0xd800_0000, 0x0f12_1800)
+                )
                     && (operand as u8) < 252
                     && (operand as u8).is_multiple_of(4)
                     && src.is_multiple_of(2)
-                    && (mode & !0x3f) == 0x0f12_1800
                     && dst < 252
-                    && dst.is_multiple_of(4) =>
+                    && (operand & 0xf800_0000 == 0xd800_0000 || dst.is_multiple_of(4)) =>
             {
                 Self::StoreGlobal {
                     src: operand as u8,
                     second_source: Some(dst),
+                    // CUB TopK updates k, len, and key bits without replacing
+                    // previous_len in the third word of its counter.
+                    word_mask: match (operand & 0xf800_0000, mode & !0x3f) {
+                        (0xd800_0000, 0x0912_1800) => 0x3b,
+                        (0xd800_0000, 0x0f12_1800) => 0xfb,
+                        _ => 0xff,
+                    },
                     address: src,
                     descriptor: mode as u8,
                     // Bits 8..26 hold a signed displacement in 32-byte units.
@@ -1845,8 +1868,8 @@ impl Instruction {
                         0x7980,
                         0x0c00_1b00 | 0x0c10_1b00 | 0x0c10_bb00 | 0x0c10_fb00 | 0x0c11_5b00,
                     ) => 8,
-                    // CONSTANT is a cache policy on the same 128-bit load.
-                    (0x7981, 0x0c1e_1d00 | 0x0c1e_9d00 | 0x0c1f_5d00)
+                    // Cache policy and scope do not change the 128-bit load width.
+                    (0x7981, 0x0c1e_1d00 | 0x0c1e_9d00 | 0x0c1e_fd00 | 0x0c1f_5d00)
                     | (
                         0x7980,
                         0x0c00_1d00 | 0x0c10_1d00 | 0x0c10_bd00 | 0x0c10_fd00 | 0x0c11_5d00,
@@ -1889,6 +1912,7 @@ impl Instruction {
                 Self::StoreGlobal {
                     src: operand as u8,
                     second_source: None,
+                    word_mask: 0xff,
                     address: src,
                     descriptor: mode as u8,
                     offset: (operand as i32) >> 8,
@@ -1966,7 +1990,13 @@ impl Instruction {
             },
             // ATOMS.CAST.SPIN.64 reports whether the shared-memory CAS won;
             // the released kernel branches back to its load when it did not.
-            0x758d if dst == 0 && matches!(mode & !0xff, 0x0180_0000 | 0x0180_0400) => {
+            0x758d
+                if dst == 0
+                    && matches!(
+                        mode & !0x000e_00ff,
+                        0x0180_0000 | 0x0180_0400
+                    ) =>
+            {
                 Self::AtomicSharedCompareSwap {
                     dst: None,
                     address: src,
@@ -2092,6 +2122,18 @@ impl Instruction {
                     descriptor: (mode & 0x3f) as u8,
                     offset: ((operand << 1) as i32) >> 9,
                     operands,
+                }
+            }
+            // Released CUB top-k uses a GPU-scope bounded increment counter.
+            0x79a8 if mode & !0x000e_003f == 0x0990_f100 && operand & 0x8000_0000 != 0 => {
+                Self::Atomic {
+                    system: false,
+                    dst,
+                    predicate: ((mode >> 17) & 7) as usize,
+                    address: src,
+                    descriptor: (mode & 0x3f) as u8,
+                    offset: ((operand << 1) as i32) >> 9,
+                    operands: AtomicOperands::Increment32(operand as u8),
                 }
             }
             0x798a if mode & !0x3f == 0x0a9e_f100 && operand & 0x8000_0000 != 0 => Self::Atomic {
@@ -2233,7 +2275,9 @@ impl Instruction {
                     left: src,
                     right: ScalarOperand::Register((mode & 0x3f) as u8),
                     addend: ScalarOperand::Immediate(operand),
+                    negate_addend: false,
                     wide: false,
+                    high: false,
                     carry_out: TRUE_PREDICATE,
                     carry_in: None,
                 }
@@ -2243,7 +2287,9 @@ impl Instruction {
                     && src < 64
                     && (matches!(opcode, 0x78a4 | 0x78a5) || operand < 64)
                     && (matches!(opcode, 0x72a4 | 0x78a4)
-                        && (mode & !0x3f == 0x0f8e_0200 || mode == 0x0f8e_02ff)
+                        && (mode & !0x3f == 0x0f8e_0200
+                            || mode == 0x0f8e_02ff
+                            || (opcode == 0x78a4 && mode == 0x0f8e_0a04))
                         || matches!(opcode, 0x72a5 | 0x78a5)
                             && (matches!(mode & !0x000e_003f, 0x0f80_0000 | 0x0f80_0200)
                                 || mode & !0x0380_003f == 0x080e_0400
@@ -2262,9 +2308,29 @@ impl Instruction {
                         ScalarOperand::Register(operand as u8)
                     },
                     addend: ScalarOperand::Register((mode & 0x3f) as u8),
+                    negate_addend: mode & 0x800 != 0,
                     wide: matches!(opcode, 0x72a5 | 0x78a5),
+                    high: false,
                     carry_out: ((mode >> 17) & 7) as usize,
                     carry_in: (mode & 0x400 != 0).then_some(((mode >> 23) & 7) as usize),
+                }
+            }
+            0x72a6
+                if dst < 64
+                    && src < 64
+                    && operand < 64
+                    && mode & !0x3f == 0x0f8e_0000 =>
+            {
+                Self::UniformMultiplyAdd {
+                    dst,
+                    left: src,
+                    right: ScalarOperand::Register(operand as u8),
+                    addend: ScalarOperand::Register((mode & 0x3f) as u8),
+                    negate_addend: false,
+                    wide: false,
+                    high: true,
+                    carry_out: TRUE_PREDICATE,
+                    carry_in: None,
                 }
             }
             0x7c25
@@ -2404,6 +2470,10 @@ impl Instruction {
             // LUT 0x96 is the parity of its three register inputs.
             0x7292 if dst < 64 && src < 64 && operand < 64 && mode & !0x3f == 0x0f8e_9600 => {
                 Self::UniformXor3(dst, src, operand as u8, mode as u8)
+            }
+            // With URZ as the third input, LUT 0xc0 is the bitwise AND of the first two.
+            0x7292 if dst < 64 && src < 64 && operand < 64 && mode == 0x0f8e_c0ff => {
+                Self::UniformAnd(dst, src, operand as u8)
             }
             // ULOP3.LUT with URZ as the third input and truth table 0xfc is OR.
             0x7292 if dst < 64 && src < 64 && operand < 64 && mode == 0x0f8e_fcff => {
@@ -2594,6 +2664,20 @@ impl Instruction {
                     when_false: ScalarOperand::Immediate(operand),
                     predicate: ((mode >> 23) & 7) as usize,
                     inverted: false,
+                }
+            }
+            0x7887
+                if dst < 64
+                    && src < 64
+                    && operand == u32::MAX
+                    && mode & !0x0380_0000 == 0x0c00_0000 =>
+            {
+                Self::UniformSelect {
+                    dst,
+                    when_true: ScalarOperand::Register(src),
+                    when_false: ScalarOperand::Immediate(u32::MAX),
+                    predicate: ((mode >> 23) & 7) as usize,
+                    inverted: true,
                 }
             }
             0x7887 if dst < 64 && src < 64 && operand == u32::MAX && mode == 0x0800_0000 => {
@@ -2957,7 +3041,7 @@ impl Instruction {
                     low: src,
                     // The encoded 0xff operand reads URZ, not register 255.
                     high: ScalarOperand::Register((mode as u8) & UNIFORM_ZERO_REGISTER as u8),
-                    base: operand as u8,
+                    base: ScalarOperand::Register(operand as u8),
                     shift: (mode >> 11) & 31,
                     carry: Some(((mode >> 23) & 7) as usize),
                 }
@@ -2969,18 +3053,19 @@ impl Instruction {
                     dst,
                     low: src,
                     high: ScalarOperand::Register(UNIFORM_ZERO_REGISTER as u8),
-                    base: operand as u8,
+                    base: ScalarOperand::Register(operand as u8),
                     shift: (mode >> 11) & 31,
                     carry: None,
                 }
             }
             0x7891 if dst < 64 && src < 64 && mode & !(31 << 11) == 0x0f8f_00ff => {
-                // The released SM120 DeviceCopy kernel uses the immediate high word.
+                // The immediate is added to the shifted high word. Released
+                // SM120 CUB top-k uses it to compute ceil_div(items, tile_size).
                 Self::UniformAddressAddHigh {
                     dst,
                     low: src,
-                    high: ScalarOperand::Immediate(operand),
-                    base: UNIFORM_ZERO_REGISTER as u8,
+                    high: ScalarOperand::Register(UNIFORM_ZERO_REGISTER as u8),
+                    base: ScalarOperand::Immediate(operand),
                     shift: (mode >> 11) & 31,
                     carry: None,
                 }
@@ -3091,6 +3176,7 @@ impl Instruction {
                                 | 0x0871_5070
                         ))
                     || (opcode == 0x728c && mode & !0x000e_0000 == 0x0c71_5470)
+                    || (opcode == 0x728c && mode & !0x000e_0000 == 0x0c70_4470)
                     || (opcode == 0x728c && mode & !0x000e_0000 == 0x0bf1_4270)
                     || (opcode == 0x728c
                         && matches!(
@@ -3105,12 +3191,15 @@ impl Instruction {
                                 | 0x0c70_2070
                                 | 0x08f0_5470
                                 | 0x0bf0_2070
+                                | 0x0bf0_2270
                                 | 0x0bf0_4070
                                 | 0x0bf0_4270
                                 | 0x0bf0_6270
                                 | 0x0bf1_6270
                                 | 0x0bf1_4270
-                        )))
+                        ))
+                    || (opcode == 0x788c && mode == 0x0870_1670)
+                    || (opcode == 0x788c && mode & !0x000e_0000 == 0x0c70_4470))
                     && dst == 0
                     && (src < 64 || src == ZERO_REGISTER)
                     && (opcode == 0x788c
@@ -3196,7 +3285,7 @@ impl Instruction {
                     && src < 64
                     && mode & !0xff == 0x0801_0200
                     && operand < 64
-                    && (mode as u8) < 64 =>
+                    && ((mode as u8) < 64 || mode as u8 == ZERO_REGISTER) =>
             {
                 Self::ShiftLeftHighUniform {
                     dst,
@@ -3375,7 +3464,14 @@ impl Instruction {
                     carry_out: ((mode >> 17) & 7) as usize,
                 }
             }
-            0x7811 if matches!(mode & !0xf800, 0x078e_00ff | 0x078f_00ff | 0x078f_02ff) => {
+            // The released segmented radix-sort kernel writes the low LEA
+            // carry to P0; earlier immediate forms discard it through PT.
+            0x7811
+                if matches!(
+                    mode & !0xf800,
+                    0x0780_00ff | 0x078e_00ff | 0x078f_00ff | 0x078f_02ff
+                ) =>
+            {
                 Self::AddressInteger {
                     dst,
                     low: src,
@@ -3387,7 +3483,7 @@ impl Instruction {
                     output_high: mode & 0x10000 != 0,
                     signed: mode & 0x200 != 0,
                     carry_in: 15,
-                    carry_out: TRUE_PREDICATE,
+                    carry_out: ((mode >> 17) & 7) as usize,
                 }
             }
             0x7224 if mode & !0xff == 0x078e_0a00 && src == ZERO_REGISTER && operand == 255 => {
@@ -3552,7 +3648,7 @@ impl Instruction {
             0x7207 | 0x7208 | 0x7807 | 0x7808
                 if mode & !0x0780_0000 == 0
                     && (matches!(opcode, 0x7807 | 0x7808)
-                        || (opcode == 0x7208 && operand & !0x8000_00ff == 0)
+                        || (opcode == 0x7208 && operand & !0xc000_00ff == 0)
                         || operand < 256) =>
             {
                 let right = if matches!(opcode, 0x7807 | 0x7808) {
@@ -3566,6 +3662,7 @@ impl Instruction {
                     right,
                     condition: ((mode >> 23) & 15) as u8,
                     uniform_right: false,
+                    absolute_right: opcode == 0x7208 && operand & 0x4000_0000 != 0,
                     negate_right: opcode == 0x7208 && operand & 0x8000_0000 != 0,
                 }
             }
@@ -3576,6 +3673,7 @@ impl Instruction {
                 right: ScalarOperand::Register(operand as u8),
                 condition: ((mode >> 23) & 15) as u8,
                 uniform_right: true,
+                absolute_right: false,
                 negate_right: false,
             },
             0x7407 | 0x7607 | 0x7e07 | 0x7487 | 0x7c87
@@ -3615,31 +3713,30 @@ impl Instruction {
                     uniform_destination: matches!(opcode, 0x7487 | 0x7c87),
                 }
             }
-            // Released CCCL CUB emits UIMNMX.{U,S}64 with both predicate
-            // results targeting UPT. No value or predicate is retained.
-            0x7885 if dst < 64 && src < 64 && mode & !0x200 == 0x0bff_e400 => Self::Nop,
-            // IMNMX.64 and UIMNMX.64 with discarded predicate outputs and no second result.
-            0x7217 | 0x7817 | 0x7c17 | 0x7285
+            // IMNMX.64 and UIMNMX.64 retain the value result even when both
+            // predicate outputs target PT or UPT.
+            0x7217 | 0x7817 | 0x7c17 | 0x7285 | 0x7885
                 if match opcode {
                     0x7c17 => mode & !0x0780_0200 == 0x087f_e400 && operand < 64,
                     0x7817 => mode & !0x0780_0200 == 0x007f_e400,
                     0x7285 => {
                         mode & !0x0780_0200 == 0x087f_e400 && operand < 64 && src < 64 && dst < 64
                     }
+                    0x7885 => mode & !0x200 == 0x0bff_e400 && src < 64 && dst < 64,
                     _ => mode & !0x0780_0200 == 0x007f_e400 && operand < 256,
                 } =>
             {
                 Self::IntegerPairMinMax {
                     dst,
                     left: src,
-                    right: if opcode == 0x7817 {
+                    right: if matches!(opcode, 0x7817 | 0x7885) {
                         ScalarOperand::Immediate(operand)
                     } else {
                         ScalarOperand::Register(operand as u8)
                     },
                     selector: ((mode >> 23) & 15) as u8,
                     uniform_right: matches!(opcode, 0x7c17 | 0x7285),
-                    uniform_destination: opcode == 0x7285,
+                    uniform_destination: matches!(opcode, 0x7285 | 0x7885),
                     signed: mode & 0x200 != 0,
                 }
             }
@@ -3695,15 +3792,20 @@ impl Instruction {
                     packed_u16: false,
                 }
             }
-            0x724a if dst < 64 && src < 64 && operand < 64 && mode == 0x0bfe_0000 => {
+            0x724a
+                if dst < 64
+                    && operand < 64
+                    && ((src < 64 && matches!(mode, 0x0bfe_0000 | 0x0ffe_0000))
+                        || (src == ZERO_REGISTER && mode == 0x0ffe_0100)) =>
+            {
                 Self::IntegerMinMax {
                     dst,
-                    left: src,
+                    left: src & UNIFORM_ZERO_REGISTER as u8,
                     right: ScalarOperand::Register(operand as u8),
-                    selector: 7,
+                    selector: ((mode >> 23) & 15) as u8,
                     uniform_right: true,
                     uniform_destination: true,
-                    signed: false,
+                    signed: mode & 0x100 != 0,
                     packed_u16: false,
                 }
             }
@@ -3712,7 +3814,7 @@ impl Instruction {
             }
             0x7213 if mode == 0 && src == 0 && operand < 256 => Self::Absolute(dst, operand as u8),
             0x7221 | 0x7421
-                if mode & !0x0001_0100 == 0
+                if mode & !0x0001_0300 == 0
                     && (opcode == 0x7421 || operand & !0x8000_00ff == 0) =>
             {
                 Self::FloatAdd {
@@ -3723,6 +3825,7 @@ impl Instruction {
                     } else {
                         ScalarOperand::Register(operand as u8)
                     },
+                    absolute_left: mode & 0x200 != 0,
                     negate_left: mode & 0x100 != 0,
                     negate_right: opcode == 0x7221 && operand & 0x8000_0000 != 0,
                     flush_subnormal: mode & 0x10000 != 0,
@@ -3749,13 +3852,15 @@ impl Instruction {
                     dst,
                     left: src,
                     right: ScalarOperand::Register(operand as u8),
+                    absolute_left: false,
                     round_toward_zero: mode == 0x0040_c000,
                 }
             }
-            0x7820 if mode == 0x0040_0000 => Self::FloatMultiply {
+            0x7820 if mode & !0x200 == 0x0040_0000 => Self::FloatMultiply {
                 dst,
                 left: src,
                 right: ScalarOperand::Immediate(operand),
+                absolute_left: mode & 0x200 != 0,
                 round_toward_zero: false,
             },
             0x7c20 if mode == 0x0840_0000 && operand < 64 => {
@@ -3922,6 +4027,7 @@ impl Instruction {
                             | 0x0470_e000
                             | 0x0470_1000
                             | 0x0470_1800
+                            | 0x0470_2400
                             | 0x0470_5000
                             | 0x0470_e800
                             | 0x0071_c000
@@ -3948,6 +4054,7 @@ impl Instruction {
                     uniform_right: opcode == 0x7c0b,
                     comparison: match mode & 0xf000 {
                         0x1000 => FloatComparison::Less,
+                        0x2000 => FloatComparison::Equal,
                         0x4000 => FloatComparison::Greater,
                         0x5000 => FloatComparison::NotEqual,
                         // Absolute value of the right operand does not change NaN detection.
@@ -4591,6 +4698,9 @@ impl Instruction {
             0x725c if mode == 0x0820_f100 && src == 0 && operand < 64 && dst < 64 => {
                 Self::UniformFloatToSigned(dst, operand as u8)
             }
+            0x725c if mode == 0x0821_f000 && src == 0 && operand < 64 && dst < 64 => {
+                Self::UniformFloatToUnsigned(dst, operand as u8)
+            }
             0x7311
                 if mode == 0x0030_d100
                     && src == 0
@@ -4766,8 +4876,10 @@ impl Instruction {
             0x7918 if low >> 16 == 0 && mode == 0 => Self::Nop,
             // NANOSLEEP is a scheduling hint; yield this warp so peers can
             // make progress before it resumes.
-            0x735d if operand < 256 && dst == 0 && src == 0 && mode == 0x0380_0000 => Self::Yield,
-            0x795d if dst == 0 && src == 0 && mode == 0x0380_0000 => Self::Yield,
+            0x735d if operand < 256 && dst == 0 && src == 0 && mode == 0x0380_0000 => {
+                Self::NanoSleep
+            }
+            0x795d if dst == 0 && src == 0 && mode == 0x0380_0000 => Self::NanoSleep,
             0x7946 if low >> 16 == 0 && matches!(mode, 0 | 0x0380_0000) => Self::Yield,
             // LDL.LU adds a last-use cache hint to the same local read.
             0x7983 if operand as u8 == 0 && mode & !0x0020_0e00 == 0x0010_0000 => {
@@ -5024,6 +5136,9 @@ mod tests {
             (0x000000ff00007391, 0x000fe60000400000),
             (0x000000ff0400728c, 0x001fd2000bf15270),
             (0x80000003040379a8, 0x000ea4000b1ef104),
+            (0x000000040005725c, 0x000fc6000821f000),
+            (0x0000000f050472a6, 0x000fc8000f8e0004),
+            (0x000000050400728c, 0x001fcc000c704470),
         ];
         for (low, high) in encodings {
             assert!(Instruction::decode(low, high).is_ok(), "{low:#x}/{high:#x}");
@@ -5033,6 +5148,25 @@ mod tests {
                 .unwrap()
                 .instruction,
             Instruction::Nop
+        ));
+        assert!(matches!(
+            Instruction::decode(0x0000_0004_0005_725c, 0x000f_c600_0821_f000)
+                .unwrap()
+                .instruction,
+            Instruction::UniformFloatToUnsigned(5, 4)
+        ));
+        assert!(matches!(
+            Instruction::decode(0x0000_000f_0504_72a6, 0x000f_c800_0f8e_0004)
+                .unwrap()
+                .instruction,
+            Instruction::UniformMultiplyAdd {
+                dst: 4,
+                left: 5,
+                right: ScalarOperand::Register(15),
+                addend: ScalarOperand::Register(4),
+                high: true,
+                ..
+            }
         ));
         assert!(matches!(
             Instruction::decode(0x00000001ff047887, 0x000fcc000c000000)
@@ -5069,6 +5203,34 @@ mod tests {
                 system: true,
                 operands: AtomicOperands::Exchange64(4),
                 ..
+            }
+        ));
+        assert!(matches!(
+            Instruction::decode(0x80000007040479a8, 0x000f2400099ef10a)
+                .unwrap()
+                .instruction,
+            Instruction::Atomic {
+                system: false,
+                dst: 4,
+                predicate: TRUE_PREDICATE,
+                address: 4,
+                descriptor: 10,
+                offset: 0,
+                operands: AtomicOperands::Increment32(7),
+            }
+        ));
+        assert!(matches!(
+            Instruction::decode(0x004010040300758d, 0x000e240001840406)
+                .unwrap()
+                .instruction,
+            Instruction::AtomicSharedCompareSwap {
+                dst: None,
+                address: 3,
+                offset: 0x4010,
+                compare: 4,
+                value: 6,
+                predicate: Some(2),
+                wide: true,
             }
         ));
         assert!(matches!(
@@ -5111,6 +5273,34 @@ mod tests {
                 .unwrap()
                 .instruction,
             Instruction::BlockBarrierRedAnd { id: 0, input: 0 }
+        ));
+        assert!(matches!(
+            Instruction::decode(0xd800_0008_0e04_797f, 0x0013_e400_0f12_1808)
+                .unwrap()
+                .instruction,
+            Instruction::StoreGlobal {
+                src: 8,
+                second_source: Some(4),
+                word_mask: 0xfb,
+                address: 14,
+                descriptor: 8,
+                offset: 0,
+                width: 32,
+                system: false,
+                generic: false,
+            }
+        ));
+        assert!(matches!(
+            Instruction::decode(0xd800_0008_0c12_997f, 0x0005_e800_0912_180a)
+                .unwrap()
+                .instruction,
+            Instruction::StoreGlobal {
+                src: 8,
+                second_source: Some(18),
+                word_mask: 0x3b,
+                width: 32,
+                ..
+            }
         ));
         assert!(matches!(
             Instruction::decode(0x0000000402007986, 0x0003e4000c10fb24)
