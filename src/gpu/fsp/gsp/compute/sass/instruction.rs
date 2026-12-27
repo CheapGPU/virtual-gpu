@@ -111,6 +111,7 @@ pub(super) enum Instruction {
     RegisterToPredicates {
         src: u8,
         mask: u8,
+        byte: u8,
     },
     MovePair(u8, u8),
     MoveUniformToPair(u8, u8),
@@ -3056,10 +3057,20 @@ impl Instruction {
                     wide: mode & 0x1_0000 != 0,
                 }
             }
-            0x7804 if dst == 0 && operand <= 0x7f && mode == 0 => Self::RegisterToPredicates {
-                src,
-                mask: operand as u8,
-            },
+            // R2P.B0 through B3 move one source byte into the selected
+            // predicate bits. Released CUB set operations uses B1 and B2.
+            0x7804
+                if dst == 0
+                    && operand <= 0x7f
+                    && mode <= 0x3000
+                    && mode & 0xfff == 0 =>
+            {
+                Self::RegisterToPredicates {
+                    src,
+                    mask: operand as u8,
+                    byte: (mode >> 12) as u8,
+                }
+            }
             0x7802 if mode == 0xf00 && src == 0 => Self::MoveImmediate(dst, operand),
             0x7202 if mode == 0xf00 && src == 0 && operand < 256 => Self::Move(dst, operand as u8),
             0x7202 if mode == 0x1_0f00 && src == 0 && operand < 256 => {
@@ -3808,11 +3819,13 @@ impl Instruction {
                     && matches!(
                         mode & !(0x080e_0200 | 0x0380_0000),
                         0x0070_1000
+                            | 0x0070_1400
                             | 0x0070_1800
                             | 0x0070_4000
                             | 0x0070_5000
                             | 0x0070_8000
                             | 0x0070_a400
+                            | 0x0070_b000
                             | 0x0070_c000
                             | 0x0070_d000
                             | 0x0070_e000

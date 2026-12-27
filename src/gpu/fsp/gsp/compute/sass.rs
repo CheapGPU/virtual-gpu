@@ -2356,8 +2356,8 @@ impl Lane {
             Instruction::Move(dst, src) => {
                 registers[usize::from(dst)] = registers[usize::from(src)]
             }
-            Instruction::RegisterToPredicates { src, mask } => {
-                let value = registers[usize::from(src)];
+            Instruction::RegisterToPredicates { src, mask, byte } => {
+                let value = registers[usize::from(src)] >> (u32::from(byte) * 8);
                 for (index, predicate) in predicates[..7].iter_mut().enumerate() {
                     if mask & (1 << index) != 0 {
                         *predicate = value & (1 << index) != 0;
@@ -7055,6 +7055,79 @@ mod tests {
         let dma = DmaMappings::default();
         let memory =
             Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let float_or = Instruction::decode(0x0000_0007_0400_720b, 0x008f_e200_0072_1400).unwrap();
+        for (left, right, incoming, expected) in [
+            (1.0f32, 2.0f32, false, true),
+            (2.0, 1.0, false, false),
+            (2.0, 1.0, true, true),
+            (f32::NAN, 1.0, false, false),
+        ] {
+            let mut lane = Lane::default();
+            lane.registers[4] = left.to_bits();
+            lane.registers[7] = right.to_bits();
+            lane.predicates[0] = incoming;
+            lane.execute_for_test(&float_or, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.predicates[1], expected);
+        }
+        assert!(Instruction::decode(0x0000_0007_0400_720b, 0x008f_e200_0072_1401).is_err());
+
+        let float_le_unordered =
+            Instruction::decode(0x0000_0007_0400_720b, 0x000f_e200_00f2_b000).unwrap();
+        for (left, right, incoming, expected) in [
+            (1.0f32, 2.0f32, true, true),
+            (2.0, 1.0, true, false),
+            (f32::NAN, 1.0, true, true),
+            (1.0, 2.0, false, false),
+        ] {
+            let mut lane = Lane::default();
+            lane.registers[4] = left.to_bits();
+            lane.registers[7] = right.to_bits();
+            lane.predicates[1] = incoming;
+            lane.execute_for_test(&float_le_unordered, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.predicates[1], expected);
+        }
+        assert!(Instruction::decode(0x0000_0007_0400_720b, 0x000f_e200_00f2_b001).is_err());
+
+        let predicates_from_byte =
+            Instruction::decode(0x0000_0006_2700_7804, 0x000f_c600_0000_1000).unwrap();
+        for (byte, first, second) in [(0x02u32, true, false), (0x04, false, true)] {
+            let mut lane = Lane::default();
+            lane.registers[39] = byte << 8;
+            lane.predicates[0] = true;
+            lane.predicates[3] = true;
+            lane.execute_for_test(&predicates_from_byte, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.predicates[1], first);
+            assert_eq!(lane.predicates[2], second);
+            assert!(lane.predicates[0] && lane.predicates[3]);
+        }
+        let predicates_from_low_byte =
+            Instruction::decode(0x0000_0006_2700_7804, 0x000f_c600_0000_0000).unwrap();
+        let mut lane = Lane::default();
+        lane.registers[39] = 0x06;
+        lane.execute_for_test(
+            &predicates_from_low_byte,
+            &memory,
+            &mut StagedWrites::default(),
+        )
+        .unwrap();
+        assert!(lane.predicates[1] && lane.predicates[2]);
+        for (byte, source) in [(2u32, 0x0006_0000), (3, 0x0600_0000)] {
+            let instruction = Instruction::decode(
+                0x0000_0006_0a00_7804,
+                0x000f_e400_0000_0000 | (u64::from(byte) << 12),
+            )
+            .unwrap();
+            let mut lane = Lane::default();
+            lane.registers[10] = source;
+            lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert!(lane.predicates[1] && lane.predicates[2]);
+        }
+        assert!(Instruction::decode(0x0000_0006_2700_7804, 0x000f_c600_0000_4000).is_err());
+
         let compare = (0x0000_00ff_0600_728c, 0x001f_d600_0bf0_6270);
         let minimum = (0x0000_0004_0808_0285, 0x002f_cc00_0bff_e400);
         for (value, enabled) in [(-1i32, false), (0, true), (1, true)] {
