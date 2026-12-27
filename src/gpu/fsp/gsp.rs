@@ -1339,6 +1339,8 @@ mod tests {
     use rustix::fs::{memfd_create, MemfdFlags};
     use vfio_user::DmaMapFlags;
 
+    use crate::gpu::bar2::allocate_framebuffer;
+
     use super::*;
 
     pub(super) mod access_counters;
@@ -1359,8 +1361,7 @@ mod tests {
         dma: &DmaMappings,
         pci_identity: PciIdentity,
     ) -> io::Result<Gsp> {
-        let framebuffer = File::from(memfd_create("test-framebuffer", MemfdFlags::CLOEXEC)?);
-        framebuffer.set_len(Model::RTX_5090.framebuffer_bytes())?;
+        let framebuffer = allocate_framebuffer(Model::RTX_5090.framebuffer_bytes())?;
         Gsp::boot(
             args,
             dma,

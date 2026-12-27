@@ -363,14 +363,13 @@ impl Cta {
 mod tests {
     use super::super::{Instruction, Lane};
     use super::*;
-    use std::fs::File;
 
     use crate::dma::DmaMappings;
+    use crate::gpu::bar2::allocate_framebuffer;
     use crate::gpu::{
         bar2::{Bar2, VirtualDirectory},
         Model,
     };
-    use rustix::fs::{memfd_create, MemfdFlags};
 
     #[test]
     fn released_merge_uniform_setup_reads_up0_instead_of_p0() {
@@ -414,8 +413,7 @@ mod tests {
         // UGETNEXTWORKID writes 16 bytes before the elected lane announces
         // that transaction with SYNCS.ARRIVE.TRANS64 [UR4], R0.
         let model = Model::RTX_5090;
-        let framebuffer =
-            File::from(memfd_create("gpu-cluster-arrival", MemfdFlags::CLOEXEC).unwrap());
+        let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
         let bar = Bar2::new(framebuffer, model);
         let dma = DmaMappings::default();
         let memory =
@@ -448,8 +446,7 @@ mod tests {
             panic!("SYNCS.EXCH.64 did not decode as a tensor instruction");
         };
         let model = Model::RTX_5090;
-        let framebuffer =
-            File::from(memfd_create("gpu-offset-barrier", MemfdFlags::CLOEXEC).unwrap());
+        let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
         let bar = Bar2::new(framebuffer, model);
         let dma = DmaMappings::default();
         let memory =
@@ -480,8 +477,7 @@ mod tests {
             panic!("SYNCS.ARRIVE.TRANS64 did not decode as a tensor instruction");
         };
         let model = Model::RTX_5090;
-        let framebuffer =
-            File::from(memfd_create("gpu-offset-arrival", MemfdFlags::CLOEXEC).unwrap());
+        let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
         let bar = Bar2::new(framebuffer, model);
         let dma = DmaMappings::default();
         let memory =
@@ -515,8 +511,7 @@ mod tests {
             (0x001e_4002_0900_75a7, 9, 2),
         ];
         let model = Model::RTX_5090;
-        let framebuffer =
-            File::from(memfd_create("gpu-offset-phase-check", MemfdFlags::CLOEXEC).unwrap());
+        let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
         let bar = Bar2::new(framebuffer, model);
         let dma = DmaMappings::default();
         let memory =
@@ -551,8 +546,7 @@ mod tests {
     #[test]
     fn synchronous_bulk_copy_retires_expected_barrier_bytes() {
         let model = Model::H100_SXM;
-        let framebuffer =
-            File::from(memfd_create("gpu-bulk-barrier", MemfdFlags::CLOEXEC).unwrap());
+        let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
         let bar = Bar2::new(framebuffer, model);
         let dma = DmaMappings::default();
         let memory =
@@ -628,8 +622,7 @@ mod tests {
     #[test]
     fn stock_tensor_maps_copy_four_and_five_dimensional_tiles() {
         let model = Model::RTX_5090;
-        let framebuffer = File::from(memfd_create("gpu-tensor-map", MemfdFlags::CLOEXEC).unwrap());
-        framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+        let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
         let bar = Bar2::new(framebuffer, model);
         bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
             .unwrap();

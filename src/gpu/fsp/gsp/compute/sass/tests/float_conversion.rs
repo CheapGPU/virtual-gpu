@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
+use crate::gpu::bar2::allocate_framebuffer;
+
 use super::*;
 
 #[test]
@@ -127,8 +129,7 @@ fn cccl_block_reduce_selects_float_minimum_or_maximum() {
 
 fn with_memory(test: impl FnOnce(&Memory<'_>)) {
     let model = Model::H100_SXM;
-    let framebuffer =
-        File::from(memfd_create("gpu-float-conversion", MemfdFlags::CLOEXEC).unwrap());
+    let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
     let bar = Bar2::new(framebuffer, model);
     let dma = DmaMappings::default();
     let memory = Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();

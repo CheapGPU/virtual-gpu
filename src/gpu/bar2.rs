@@ -4,10 +4,13 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::FileExt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use rustix::fs::{fallocate, FallocateFlags};
-use rustix::io::{pread, Errno};
+use rustix::fs::{
+    fallocate, fcntl_add_seals, fcntl_get_seals, memfd_create, FallocateFlags, MemfdFlags,
+    SealFlags,
+};
+use vm_memory::{FileOffset, MmapRegion, VolatileMemory};
 
 use super::Model;
 use crate::atomic_memory::AtomicOperation;
@@ -34,8 +37,20 @@ const APERTURE_MASK: u64 = 3;
 const ADDRESS_MASK: u64 = (1 << 52) - 1;
 const LEAF: u64 = 1;
 
+pub(crate) fn allocate_framebuffer(size: u64) -> io::Result<File> {
+    let file = File::from(memfd_create(
+        "virtual-gpu-bar",
+        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+    )?);
+    file.set_len(size)?;
+    // GPU page walks and system atomics map this shared backing.
+    fcntl_add_seals(&file, SealFlags::SHRINK | SealFlags::SEAL)?;
+    Ok(file)
+}
+
 pub(crate) struct Bar2 {
     framebuffer: Arc<File>,
+    page_table_mapping: OnceLock<MmapRegion<()>>,
     model: Model,
     fabric: Option<GpuEndpoint>,
     gpu_atomic: Mutex<()>,
@@ -145,6 +160,7 @@ impl Bar2 {
     pub(crate) fn new(framebuffer: File, model: Model) -> Self {
         Self {
             framebuffer: Arc::new(framebuffer),
+            page_table_mapping: OnceLock::new(),
             model,
             fabric: None,
             gpu_atomic: Mutex::new(()),
@@ -709,30 +725,38 @@ impl Bar2 {
         Self::page(entry, 1 << 16, directory)
     }
 
+    fn map_page_tables(&self) -> io::Result<&MmapRegion<()>> {
+        // Check the seal before measuring the file so it cannot shrink
+        // between checking the range and accessing the mapping.
+        if !fcntl_get_seals(self.framebuffer.as_ref())?.contains(SealFlags::SHRINK) {
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "GPU page tables require shrink-sealed video memory",
+            ));
+        }
+        let size = usize::try_from(self.framebuffer.metadata()?.len()).map_err(io::Error::other)?;
+        let mapping =
+            MmapRegion::from_file(FileOffset::from_arc(Arc::clone(&self.framebuffer), 0), size)
+                .map_err(io::Error::other)?;
+        Ok(self.page_table_mapping.get_or_init(|| mapping))
+    }
+
     fn read_entry(&self, address: Address, dma: &DmaMappings) -> io::Result<u64> {
         let mut bytes = [0; 8];
         match address {
             Address::Video(address) => {
                 self.check_framebuffer(address, bytes.len())?;
-                // Page walks perform many small reads through an already validated file range.
-                let mut filled = 0;
-                while filled < bytes.len() {
-                    match pread(
-                        self.framebuffer.as_ref(),
-                        &mut bytes[filled..],
-                        address + filled as u64,
-                    ) {
-                        Ok(0) => {
-                            return Err(io::Error::new(
-                                ErrorKind::UnexpectedEof,
-                                "failed to fill whole buffer",
-                            ));
-                        }
-                        Ok(count) => filled += count,
-                        Err(Errno::INTR) => continue,
-                        Err(error) => return Err(error.into()),
-                    }
-                }
+                let mapping = match self.page_table_mapping.get() {
+                    Some(mapping) => mapping,
+                    None => self.map_page_tables()?,
+                };
+                let offset = usize::try_from(address).map_err(io::Error::other)?;
+                // Read the live entry each time. Updates via the framebuffer
+                // file and its other mappings are visible through this view.
+                bytes = mapping
+                    .get_ref::<[u8; 8]>(offset)
+                    .map(|entry| entry.load())
+                    .map_err(|error| io::Error::new(ErrorKind::UnexpectedEof, error))?;
             }
             Address::System(address) => dma.read_exact(address, &mut bytes)?,
             Address::Peer { .. } | Address::Register(_) | Address::SkedReflected(_) => {
@@ -808,9 +832,32 @@ mod tests {
     use crate::pci::NVIDIA_FRAMEBUFFER_SIZE;
 
     #[test]
+    fn page_table_mapping_requires_a_shrink_seal() {
+        let framebuffer = File::from(
+            memfd_create(
+                "bar2-page-table",
+                MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+            )
+            .unwrap(),
+        );
+        framebuffer.set_len(PAGE).unwrap();
+        let bar2 = Bar2::new(framebuffer.try_clone().unwrap(), Model::RTX_5090);
+        let dma = DmaMappings::default();
+        let entry = Address::Video(0);
+        assert_eq!(
+            bar2.read_entry(entry, &dma).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+
+        fcntl_add_seals(&framebuffer, SealFlags::SHRINK).unwrap();
+        assert_eq!(bar2.read_entry(entry, &dma).unwrap(), 0);
+        framebuffer.write_all_at(&1u64.to_le_bytes(), 0).unwrap();
+        assert_eq!(bar2.read_entry(entry, &dma).unwrap(), 1);
+    }
+
+    #[test]
     fn sked_reflected_page_accepts_only_page_head_reduction() {
-        let framebuffer = File::from(memfd_create("sked-reflected", MemfdFlags::CLOEXEC).unwrap());
-        framebuffer.set_len(NVIDIA_FRAMEBUFFER_SIZE).unwrap();
+        let framebuffer = allocate_framebuffer(NVIDIA_FRAMEBUFFER_SIZE).unwrap();
         let bar2 = Bar2::new(framebuffer, Model::RTX_5090);
         let dma = DmaMappings::default();
         let directory = VirtualDirectory::new(0x1000, false, 47);
@@ -844,8 +891,7 @@ mod tests {
 
     #[test]
     fn bar1_routes_only_the_mapped_register_and_preserves_framebuffer_contents() {
-        let framebuffer = File::from(memfd_create("bar1-test", MemfdFlags::CLOEXEC).unwrap());
-        framebuffer.set_len(NVIDIA_FRAMEBUFFER_SIZE).unwrap();
+        let framebuffer = allocate_framebuffer(NVIDIA_FRAMEBUFFER_SIZE).unwrap();
         let bar2 = Bar2::new(framebuffer, Model::RTX_5090);
         let dma = DmaMappings::default();
         for (address, entry) in [
@@ -897,9 +943,7 @@ mod tests {
             Model::H100_SXM,
             Model::Gr100,
         ] {
-            let framebuffer =
-                File::from(memfd_create("bar2-doorbell", MemfdFlags::CLOEXEC).unwrap());
-            framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+            let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
             let aperture = Bar2::new(framebuffer, model);
             let dma = DmaMappings::default();
             aperture.write_root(0x1002).unwrap();
@@ -938,9 +982,8 @@ mod tests {
 
     #[test]
     fn translates_bar2_to_framebuffer_and_guest_dma() {
-        let framebuffer = File::from(memfd_create("bar2-test", MemfdFlags::CLOEXEC).unwrap());
         let model = Model::Gb100;
-        framebuffer.set_len(model.framebuffer_bytes()).unwrap();
+        let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
         let local_address = NVIDIA_FRAMEBUFFER_SIZE + 0x6000;
         let system = File::from(memfd_create("bar2-dma-test", MemfdFlags::CLOEXEC).unwrap());
         system.set_len(PAGE).unwrap();
@@ -997,7 +1040,7 @@ mod tests {
         bar2.write_root(0).unwrap();
         assert!(bar2.read(0, &mut data, &dma).is_err());
 
-        framebuffer.set_len(0x3004).unwrap();
+        let bar2 = Bar2::new(allocate_framebuffer(0x3004).unwrap(), model);
         let truncated_directory = VirtualDirectory::new(0x3000, false, 21);
         assert_eq!(
             bar2.read_virtual(truncated_directory, 0, &mut data, &dma)

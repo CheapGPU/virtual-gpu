@@ -25,8 +25,7 @@ fn nvle_lid_query_tracks_fabric_registration() {
     gpu.enable_links(1);
 
     let (args, file, dma) = boot_memory(DmaMapFlags::READ | DmaMapFlags::WRITE);
-    let framebuffer = File::from(memfd_create("nvle-lid-test", MemfdFlags::CLOEXEC).unwrap());
-    framebuffer.set_len(PAGE as u64).unwrap();
+    let framebuffer = crate::gpu::bar2::allocate_framebuffer(PAGE as u64).unwrap();
     let bar2 = Bar2::new(framebuffer, model);
     let mut gsp = Gsp::boot(&args, &dma, model, model.identity(), bar2).unwrap();
     gsp.connect_fabric(gpu.clone());
