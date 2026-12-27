@@ -791,7 +791,8 @@ impl Grid {
                     | Instruction::Yield
                     | Instruction::Exit(_)
                     | Instruction::BlockBarrier { .. }
-                    | Instruction::BlockBarrierRedOr(..)
+                    | Instruction::BlockBarrierRedOr { .. }
+                    | Instruction::BlockBarrierRedAnd { .. }
                     | Instruction::ClusterArrive
                     | Instruction::ClusterWait
                     | Instruction::MemoryFence
@@ -972,9 +973,13 @@ impl Grid {
                         let count = count.map(|operand| operand.value(&lane.registers));
                         self.ctas[self.rank].synchronize_block(dispatch.warp, bit, id, count)?;
                     }
-                    Instruction::BlockBarrierRedOr(id) => {
-                        let value = lane.predicates[0];
+                    Instruction::BlockBarrierRedOr { id, input } => {
+                        let value = predicate_value(&lane.predicates, input);
                         self.ctas[self.rank].reduce_block_or(dispatch.warp, bit, id, value)?;
+                    }
+                    Instruction::BlockBarrierRedAnd { id, input } => {
+                        let value = predicate_value(&lane.predicates, input);
+                        self.ctas[self.rank].reduce_block_and(dispatch.warp, bit, id, value)?;
                     }
                     Instruction::Reconverge(id) => {
                         self.ctas[self.rank].synchronize_warp(
@@ -2356,8 +2361,8 @@ impl Lane {
             Instruction::Move(dst, src) => {
                 registers[usize::from(dst)] = registers[usize::from(src)]
             }
-            Instruction::RegisterToPredicates { src, mask } => {
-                let value = registers[usize::from(src)];
+            Instruction::RegisterToPredicates { src, mask, byte } => {
+                let value = registers[usize::from(src)] >> (u32::from(byte) * 8);
                 for (index, predicate) in predicates[..7].iter_mut().enumerate() {
                     if mask & (1 << index) != 0 {
                         *predicate = value & (1 << index) != 0;
@@ -2422,7 +2427,9 @@ impl Lane {
                 negated,
                 extended,
                 uniform: use_uniform,
+                uniform_right,
             } => {
+                let uniform_right_value = uniform_right.then(|| right.value(uniform));
                 let (registers, predicates): (&mut [u32], _) = if use_uniform {
                     (&mut uniform[..], &mut *uniform_predicates)
                 } else {
@@ -2430,7 +2437,7 @@ impl Lane {
                 };
                 let operands = [
                     registers[usize::from(left)],
-                    right.value(registers),
+                    uniform_right_value.unwrap_or_else(|| right.value(registers)),
                     registers[usize::from(third)],
                 ];
                 let mut sum = 0u64;
@@ -4688,7 +4695,8 @@ impl Lane {
             | Instruction::Yield
             | Instruction::Exit(_)
             | Instruction::BlockBarrier { .. }
-            | Instruction::BlockBarrierRedOr(..)
+            | Instruction::BlockBarrierRedOr { .. }
+            | Instruction::BlockBarrierRedAnd { .. }
             | Instruction::ClusterArrive
             | Instruction::ClusterWait
             | Instruction::CancelClusterLaunchControl { .. }
@@ -5770,6 +5778,15 @@ mod tests {
             .unwrap();
         assert!(lane.predicates[4]);
 
+        // IMAD.WIDE R2, R0, R2, UR38 from released CUB run-length encode.
+        let signed = Instruction::decode(0x0000_0026_0002_7e25, 0x000f_e200_0f8e_0202).unwrap();
+        lane.registers[0] = u32::MAX;
+        lane.registers[2] = 3;
+        set_pair(&mut lane.uniform, 38, 100).unwrap();
+        lane.execute_for_test(&signed, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 2).unwrap(), 97);
+
         // Released CCCL PSTL: IMAD.WIDE.U32.X R24, R19, UR5, R26, P4.
         let carry_input =
             Instruction::decode(0x0000_0005_1318_7c25, 0x000f_e200_0a0e_041a).unwrap();
@@ -6649,6 +6666,15 @@ mod tests {
         assert_eq!(lane.registers[19], 7);
         assert_eq!(lane.uniform[5], 3);
 
+        // UIADD3 UR46, UPT, UPT, UR4, -UR38, -UR5 from released CUB merge.
+        let add = Instruction::decode(0x8000_0026_042e_7290, 0x000f_c800_0fff_e805).unwrap();
+        lane.uniform[4] = 20;
+        lane.uniform[38] = 3;
+        lane.uniform[5] = 4;
+        lane.execute_for_test(&add, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.uniform[46], 13);
+
         // IADD R3, -R2, UR4 from the released SM120 CUB run-length decoder.
         let add = Instruction::decode(0x0000_0004_0203_7c35, 0x042f_e200_0f8e_0100).unwrap();
         lane.registers[2] = 7;
@@ -6689,6 +6715,40 @@ mod tests {
         lane.execute_for_test(&add, &memory, &mut StagedWrites::default())
             .unwrap();
         assert_eq!(lane.registers[28], 19);
+
+        // The released CUB exclusive scan uses both carry outputs.
+        let add = Instruction::decode(0x0000_0004_0202_6c10, 0x000f_e200_0f91_e003).unwrap();
+        lane.registers[2] = u32::MAX;
+        lane.uniform[4] = 1;
+        lane.registers[3] = 0;
+        lane.execute_for_test(&add, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[2], 0);
+        assert!(lane.predicates[0]);
+        assert!(!lane.predicates[1]);
+
+        lane.registers[2] = u32::MAX;
+        lane.uniform[4] = u32::MAX;
+        lane.registers[3] = u32::MAX;
+        lane.execute_for_test(&add, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[2], u32::MAX - 2);
+        assert!(lane.predicates[0]);
+        assert!(lane.predicates[1]);
+
+        // The same binary consumes both predicates in its next word.
+        let extended = Instruction::decode(0x0000_0004_1303_6c10, 0x000f_c400_087e_241d).unwrap();
+        lane.registers[19] = 4;
+        lane.uniform[4] = 5;
+        lane.registers[29] = 6;
+        lane.execute_for_test(&extended, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[3], 17);
+        lane.predicates[0] = false;
+        lane.predicates[1] = false;
+        lane.execute_for_test(&extended, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[3], 15);
     }
 
     #[test]
@@ -7055,6 +7115,79 @@ mod tests {
         let dma = DmaMappings::default();
         let memory =
             Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let float_or = Instruction::decode(0x0000_0007_0400_720b, 0x008f_e200_0072_1400).unwrap();
+        for (left, right, incoming, expected) in [
+            (1.0f32, 2.0f32, false, true),
+            (2.0, 1.0, false, false),
+            (2.0, 1.0, true, true),
+            (f32::NAN, 1.0, false, false),
+        ] {
+            let mut lane = Lane::default();
+            lane.registers[4] = left.to_bits();
+            lane.registers[7] = right.to_bits();
+            lane.predicates[0] = incoming;
+            lane.execute_for_test(&float_or, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.predicates[1], expected);
+        }
+        assert!(Instruction::decode(0x0000_0007_0400_720b, 0x008f_e200_0072_1401).is_err());
+
+        let float_le_unordered =
+            Instruction::decode(0x0000_0007_0400_720b, 0x000f_e200_00f2_b000).unwrap();
+        for (left, right, incoming, expected) in [
+            (1.0f32, 2.0f32, true, true),
+            (2.0, 1.0, true, false),
+            (f32::NAN, 1.0, true, true),
+            (1.0, 2.0, false, false),
+        ] {
+            let mut lane = Lane::default();
+            lane.registers[4] = left.to_bits();
+            lane.registers[7] = right.to_bits();
+            lane.predicates[1] = incoming;
+            lane.execute_for_test(&float_le_unordered, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.predicates[1], expected);
+        }
+        assert!(Instruction::decode(0x0000_0007_0400_720b, 0x000f_e200_00f2_b001).is_err());
+
+        let predicates_from_byte =
+            Instruction::decode(0x0000_0006_2700_7804, 0x000f_c600_0000_1000).unwrap();
+        for (byte, first, second) in [(0x02u32, true, false), (0x04, false, true)] {
+            let mut lane = Lane::default();
+            lane.registers[39] = byte << 8;
+            lane.predicates[0] = true;
+            lane.predicates[3] = true;
+            lane.execute_for_test(&predicates_from_byte, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.predicates[1], first);
+            assert_eq!(lane.predicates[2], second);
+            assert!(lane.predicates[0] && lane.predicates[3]);
+        }
+        let predicates_from_low_byte =
+            Instruction::decode(0x0000_0006_2700_7804, 0x000f_c600_0000_0000).unwrap();
+        let mut lane = Lane::default();
+        lane.registers[39] = 0x06;
+        lane.execute_for_test(
+            &predicates_from_low_byte,
+            &memory,
+            &mut StagedWrites::default(),
+        )
+        .unwrap();
+        assert!(lane.predicates[1] && lane.predicates[2]);
+        for (byte, source) in [(2u32, 0x0006_0000), (3, 0x0600_0000)] {
+            let instruction = Instruction::decode(
+                0x0000_0006_0a00_7804,
+                0x000f_e400_0000_0000 | (u64::from(byte) << 12),
+            )
+            .unwrap();
+            let mut lane = Lane::default();
+            lane.registers[10] = source;
+            lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert!(lane.predicates[1] && lane.predicates[2]);
+        }
+        assert!(Instruction::decode(0x0000_0006_2700_7804, 0x000f_c600_0000_4000).is_err());
+
         let compare = (0x0000_00ff_0600_728c, 0x001f_d600_0bf0_6270);
         let minimum = (0x0000_0004_0808_0285, 0x002f_cc00_0bff_e400);
         for (value, enabled) in [(-1i32, false), (0, true), (1, true)] {
