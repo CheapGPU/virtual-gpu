@@ -4966,10 +4966,8 @@ impl Lane {
                     } else {
                         &[]
                     };
-                    // In the 256-bit masked form, enabled destination words
-                    // consume source registers consecutively. A disabled word
-                    // does not consume a source register.
-                    let mut packed_source = source.iter().chain(upper.iter());
+                    // Each 128-bit source group packs its enabled words into
+                    // the corresponding half of the masked 256-bit store.
                     for (index, chunk) in [source, upper]
                         .into_iter()
                         .filter(|part| !part.is_empty())
@@ -4981,6 +4979,7 @@ impl Lane {
                         if word_mask == 0xff {
                             writes.stage(part, chunk)?;
                         } else {
+                            let mut packed_source = chunk.iter();
                             for word in 0..chunk.len() {
                                 if word_mask & (1 << (index * 4 + word)) != 0 {
                                     let value = packed_source.next().ok_or_else(|| {
@@ -6308,8 +6307,8 @@ mod tests {
             Some(2),
             Some(10),
             Some(3),
-            Some(4),
             Some(5),
+            Some(6),
             None,
             None,
         ]
@@ -6331,10 +6330,10 @@ mod tests {
             Some(2),
             None,
             Some(3),
-            Some(4),
             Some(5),
             Some(6),
             Some(7),
+            Some(8),
         ]
         .into_iter()
         .enumerate()
