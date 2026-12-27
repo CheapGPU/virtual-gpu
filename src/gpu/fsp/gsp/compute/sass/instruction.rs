@@ -2803,6 +2803,8 @@ impl Instruction {
             0x798f if dst == 0 && operand == 0 && matches!(mode, 0x0000_0100 | 0x0080_0100) => {
                 Self::Nop
             }
+            // CCTL.E.RML2 evicts a cache line. The interpreter has no L2 cache.
+            0x798f if dst == 0 && src < 64 && operand == 0 && mode == 0x0580_0100 => Self::Nop,
             0x798f if mode == 0x0200_0000 && low >> 16 == 0xff00 => Self::Nop,
             0x7919 if mode == 0x2f00 && src == 0 && operand == 0 => Self::ReadSharedWindow(dst),
             0x79c3 if mode == 0x2f00 && src == 0 && operand == 0 && dst < 64 => {
@@ -4857,12 +4859,19 @@ mod tests {
             (0x000000000fff72ca, 0x000fe40000000000),
             (0x0000004004047c35, 0x000fc4000f8e0200),
             (0x00005d1f040474a4, 0x000fc8000f8e0205),
+            (0x000000000200098f, 0x0003e40005800100),
             (0x000000ff0400728c, 0x001fd2000bf15270),
             (0x80000003040379a8, 0x000ea4000b1ef104),
         ];
         for (low, high) in encodings {
             assert!(Instruction::decode(low, high).is_ok(), "{low:#x}/{high:#x}");
         }
+        assert!(matches!(
+            Instruction::decode(0x000000000200098f, 0x0003e40005800100)
+                .unwrap()
+                .instruction,
+            Instruction::Nop
+        ));
         assert!(matches!(
             Instruction::decode(0x00000001ff047887, 0x000fcc000c000000)
                 .unwrap()
