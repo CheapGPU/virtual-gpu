@@ -328,6 +328,7 @@ jobs:
           path: build/qemu-profiles/qemu-profiles-${{ matrix.target.model }}-${{ matrix.driver_branch }}-vfio-passthrough
           digest-mismatch: error
       - name: Install the matching LLVM coverage tools
+        id: coverage-llvm
         env:
           COVERAGE_RUST: ${{ needs.build-virtual-gpu.outputs.coverage-rust }}
         run: |
@@ -336,8 +337,9 @@ jobs:
           rustup toolchain install "$COVERAGE_RUST" --profile minimal --component llvm-tools-preview
           host=$(rustc "+$COVERAGE_RUST" -vV | sed -n 's/^host: //p')
           sysroot=$(rustc "+$COVERAGE_RUST" --print sysroot)
-          printf 'COVERAGE_LLVM=%s/lib/rustlib/%s/bin\n' "$sysroot" "$host" >> "$GITHUB_ENV"
-      - name: Generate QEMU acceptance coverage
+          printf 'bin=%s/lib/rustlib/%s/bin\n' "$sysroot" "$host" >> "$GITHUB_OUTPUT"
+      - name: Select QEMU acceptance coverage inputs
+        id: coverage-inputs
         shell: bash
         env:
           COVERAGE_MODEL: ${{ matrix.target.model }}
@@ -373,10 +375,25 @@ jobs:
           if [[ "$COVERAGE_MODEL" == gb202 ]]; then profiles+=("${compatibility[@]}"); fi
           if [[ "$COVERAGE_NESTED_GPU" == true ]]; then profiles+=("${nested[@]}"); fi
           if [[ "$COVERAGE_NESTED_PCI" == true ]]; then profiles+=("${pci[@]}"); fi
-          profile=build/qemu-profiles/device.profdata
-          "$COVERAGE_LLVM/llvm-profdata" merge -sparse "${profiles[@]}" -o "$profile"
+          python3 -I - "${profiles[@]}" <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import sys
 
-          object=(build/virtual-gpu "-instr-profile=$profile")
+          # The artifact download already authenticated the profile contents.
+          profiles = {}
+          for name in sys.argv[1:]:
+              with Path(name).open("rb") as profile:
+                  profiles[name] = hashlib.file_digest(profile, "sha256").hexdigest()
+          manifest = {
+              "version": 1,
+              "profiles": profiles,
+              "objects": {"build/virtual-gpu": os.environ["COVERAGE_EXECUTABLE_SHA256"]},
+          }
+          Path("build/qemu-profiles/inputs.json").write_text(json.dumps(manifest))
+          PY
           scenarios="$COVERAGE_MODEL stock driver R$DRIVER_BRANCH"
           if [[ "$COVERAGE_MODEL" == gb202 ]]; then
             scenarios+=", $COVERAGE_MODEL CUDA compatibility"
@@ -387,18 +404,31 @@ jobs:
           if [[ "$COVERAGE_NESTED_PCI" == true ]]; then
             scenarios+=", configurable PCI nested VFIO"
           fi
-          "$COVERAGE_LLVM/llvm-cov" show "${object[@]}" -format=html -output-dir=build/qemu-coverage \
-            "-project-title=$scenarios ($GITHUB_SHA)"
-          "$COVERAGE_LLVM/llvm-cov" export "${object[@]}" -summary-only > build/qemu-coverage/summary.json
+          printf 'scenarios=%s\n' "$scenarios" >> "$GITHUB_OUTPUT"
+      - name: Generate QEMU acceptance coverage
+        id: coverage-report
+        uses: tonypottera24/github-actions/actions/merge-llvm-coverage@cbac3e4bee33c96e061283482bfc67d10c3faddf
+        with:
+          manifest: build/qemu-profiles/inputs.json
+          llvm-bin: ${{ steps.coverage-llvm.outputs.bin }}
+          output-directory: build/qemu-coverage
+          title: ${{ steps.coverage-inputs.outputs.scenarios }} (${{ github.sha }})
+      - name: Publish the QEMU acceptance coverage summary
+        env:
+          COVERAGE_SCENARIOS: ${{ steps.coverage-inputs.outputs.scenarios }}
+          COVERAGE_SUMMARY: ${{ steps.coverage-report.outputs.summary }}
+        run: |
+          cp "$COVERAGE_SUMMARY" build/qemu-coverage/html/summary.json
           {
-            printf '### QEMU acceptance coverage\n\n%s at `%s`\n\n```text\n' "$scenarios" "$GITHUB_SHA"
-            "$COVERAGE_LLVM/llvm-cov" report "${object[@]}"
+            printf '### QEMU acceptance coverage\n\n%s at `%s`\n\n```text\n' "$COVERAGE_SCENARIOS" "$GITHUB_SHA"
+            cat build/qemu-coverage/coverage.txt
             printf '```\n'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Enforce QEMU acceptance line coverage
         env:
           COVERAGE_SOURCE: ${{ matrix.target.coverage_source }}
           COVERAGE_LINE_MINIMUM: ${{ matrix.target.coverage_line_minimum }}
+          COVERAGE_SUMMARY: ${{ steps.coverage-report.outputs.summary }}
         run: |
           jq -er --arg source "$COVERAGE_SOURCE" --argjson minimum "$COVERAGE_LINE_MINIMUM" '
             [.data[].files[]
@@ -410,13 +440,13 @@ jobs:
             | "\($source) covered \(.covered)/\(.count) lines (minimum \($minimum)%)" as $measurement
             | if .covered * 100 >= .count * $minimum then $measurement
               else error("QEMU coverage below minimum. \($measurement)") end
-          ' build/qemu-coverage/summary.json
+          ' "$COVERAGE_SUMMARY"
       - name: Upload QEMU acceptance coverage
-        if: ${{ !cancelled() && hashFiles('build/qemu-coverage/index.html') != '' }}
+        if: ${{ !cancelled() && hashFiles('build/qemu-coverage/html/summary.json') != '' }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
           name: qemu-coverage-${{ matrix.target.model }}${{ matrix.driver_branch == '580' && '-r580' || '' }}
-          path: build/qemu-coverage/
+          path: build/qemu-coverage/html/
           if-no-files-found: error
 
   build-upstream-cuda-tests:
