@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
-use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::{fmt, io};
 
 use crate::dma::DmaMappings;
 use crate::gpu::bar2::{Bar2, VirtualDirectory};
@@ -50,6 +50,23 @@ const PBDMA_ERROR: u32 = 32;
 const GRAPHICS_ENGINE: u16 = 1;
 const ADDRESS_SPACE_SYSTEM: u32 = 1;
 const ADDRESS_SPACE_FB: u32 = 2;
+const CLEAR_FAULTED_A: u32 = 0x110;
+const CLEAR_FAULTED_B: u32 = 0x114;
+const CLEAR_ENGINE_FAULTED: u32 = 1 << 2;
+
+#[derive(Debug)]
+pub(super) struct CopyPageFault {
+    pub(super) fault: super::PageFault,
+    pub(super) engine: super::fault_buffer::CopyEngine,
+}
+
+impl fmt::Display for CopyPageFault {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fault.fmt(formatter)
+    }
+}
+
+impl std::error::Error for CopyPageFault {}
 
 // R620 adds hHandleVASpace and alignment padding before the u64 userdOffset array.
 fn channel_descriptor_shift(params: &[u8]) -> usize {
@@ -91,6 +108,7 @@ pub(super) struct GpfifoChannel {
     pub(super) instance: u64,
     pub(super) ve_id: u16,
     fault_replayed: bool,
+    copy_fault_clears: Vec<u64>,
     pub(super) fifo_va: u64,
     pub(super) entries: u32,
     pub(super) userd: u64,
@@ -222,6 +240,7 @@ impl GpfifoChannel {
             instance,
             ve_id: 0,
             fault_replayed: false,
+            copy_fault_clears: Vec::new(),
             fifo_va,
             entries,
             userd,
@@ -247,6 +266,35 @@ impl GpfifoChannel {
 
     pub(super) fn take_fault_replay(&mut self) -> bool {
         std::mem::take(&mut self.fault_replayed)
+    }
+
+    pub(super) fn take_copy_fault_clears(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.copy_fault_clears)
+    }
+
+    fn attribute_fault(&self, command: &CopyCommand, error: io::Error) -> io::Error {
+        if !self.model.is_gb202()
+            || !matches!(
+                command,
+                CopyCommand::Rectangle(_) | CopyCommand::Transfer { .. } | CopyCommand::Fill { .. }
+            )
+        {
+            return error;
+        }
+        let engine = if self.runlist == RUNLIST_ID {
+            super::fault_buffer::CopyEngine::Dedicated
+        } else if self.paired_copy.is_some() {
+            super::fault_buffer::CopyEngine::Paired
+        } else {
+            return error;
+        };
+        match error.get_ref().and_then(|inner| inner.downcast_ref()) {
+            Some(fault) => io::Error::other(CopyPageFault {
+                fault: *fault,
+                engine,
+            }),
+            None => error,
+        }
     }
 
     pub(super) fn report_error(&mut self, dma: &DmaMappings) -> io::Result<()> {
@@ -370,17 +418,22 @@ impl GpfifoChannel {
             if let Some(CopyCommand::Acquire(semaphore)) = push.commands.as_slice().first() {
                 semaphore.wait(bar2, directory, dma)?;
             }
-            if let Some(command) = push.commands.next() {
+            if let Some(command) = push.commands.as_slice().first() {
                 *budget -= 1;
-                let replay_faults = matches!(&command, CopyCommand::ReplayFaults);
-                match &command {
+                push.compute = command
+                    .execute(bar2, directory, dma, self.model, &push.scheduled_by_pcas)
+                    .map_err(|error| self.attribute_fault(command, error))?;
+                match command {
                     CopyCommand::ScheduleQmd(address) => push.scheduled_by_pcas.push(*address),
                     CopyCommand::DecrementQmdDependency(_) => (),
                     _ => push.scheduled_by_pcas.clear(),
                 }
-                push.compute =
-                    command.execute(bar2, directory, dma, self.model, &push.scheduled_by_pcas)?;
-                self.fault_replayed |= replay_faults;
+                match command {
+                    CopyCommand::ReplayFaults => self.fault_replayed = true,
+                    CopyCommand::ClearCopyFault(instance) => self.copy_fault_clears.push(*instance),
+                    _ => (),
+                }
+                push.commands.next();
             } else {
                 let next = (self.get + 1) & (self.entries - 1);
                 bar2.write_framebuffer(self.userd + USERD_GP_GET, &next.to_le_bytes())?;
@@ -448,7 +501,9 @@ impl GpfifoChannel {
         let compute_class = self.model.compute_object_class().filter(|_| compute);
         let commands = state.decode(&methods, copy_class, compute_class)?;
         for command in &commands {
-            command.validate(bar2, directory, dma, self.model)?;
+            command
+                .validate(bar2, directory, dma, self.model)
+                .map_err(|error| self.attribute_fault(command, error))?;
         }
         Ok(PushWork {
             state,
@@ -520,6 +575,7 @@ struct CopyState {
     remap_components: u32,
     compute: ComputeState,
     uvm_allowed: bool,
+    clear_faulted_low: Option<u32>,
     pushbuffer_base: u64,
 }
 
@@ -613,7 +669,8 @@ impl CopyState {
                 | CopyCommand::ReplayFaults
                 | CopyCommand::Release { .. }
                 | CopyCommand::ScheduleQmd(_)
-                | CopyCommand::DecrementQmdDependency(_) => 0,
+                | CopyCommand::DecrementQmdDependency(_)
+                | CopyCommand::ClearCopyFault(_) => 0,
             })
             .sum();
         if length > MAX_COPY_BYTES_PER_PUSHBUFFER as u64 {
@@ -747,6 +804,26 @@ impl CopyState {
                 if self.uvm_allowed && u32::from(self.subchannels[subchannel]) == GP100_UVM_SW =>
             {
                 return Ok(()); // NVC076_NO_OPERATION.
+            }
+            CLEAR_FAULTED_A
+                if self.uvm_allowed
+                    && u32::from(self.subchannels[subchannel]) == GP100_UVM_SW
+                    && value & 0xfff == CLEAR_ENGINE_FAULTED =>
+            {
+                self.clear_faulted_low = Some(value & !0xfff);
+            }
+            CLEAR_FAULTED_B
+                if self.uvm_allowed && u32::from(self.subchannels[subchannel]) == GP100_UVM_SW =>
+            {
+                let low = self
+                    .clear_faulted_low
+                    .take()
+                    .ok_or_else(|| invalid("Copy fault clear has no instance address"))?;
+                let instance = u64::from(value) << 32 | u64::from(low);
+                if instance == 0 {
+                    return Err(invalid("Invalid copy fault clear instance address"));
+                }
+                commands.push(CopyCommand::ClearCopyFault(instance));
             }
             _ => {
                 log::debug!(
@@ -1102,6 +1179,9 @@ impl ComputeState {
             0x1b0c if value & !0x1000_0004 == 0 => {
                 commands.push(self.report.release(value & 0x1000_0000 == 0)?);
             }
+            // NVC7C0 defines operation 3 as TRAP. It does not write the
+            // report semaphore, so there is no memory command to queue.
+            0x1b0c if value == 3 => {}
             0x25f8 if value < (1 << 25) => {
                 self.trap_handler = set_high(self.trap_handler, value);
             }
@@ -1129,6 +1209,7 @@ fn set_high(address: u64, value: u32) -> u64 {
 enum CopyCommand {
     Acquire(Semaphore),
     ReplayFaults,
+    ClearCopyFault(u64),
     ScheduleQmd(u64),
     DecrementQmdDependency(u64),
     Clear {
@@ -1171,7 +1252,7 @@ impl CopyCommand {
         model: Model,
     ) -> io::Result<()> {
         match *self {
-            Self::ReplayFaults => Ok(()),
+            Self::ReplayFaults | Self::ClearCopyFault(_) => Ok(()),
             Self::ScheduleQmd(address) | Self::DecrementQmdDependency(address) => {
                 bar2.check_virtual_read(directory, address, QMD_BYTES, dma)
             }
@@ -1225,25 +1306,28 @@ impl CopyCommand {
     }
 
     fn execute(
-        self,
+        &self,
         bar2: &Bar2,
         directory: VirtualDirectory,
         dma: &DmaMappings,
         model: Model,
         scheduled_by_pcas: &[u64],
     ) -> io::Result<Option<Execution>> {
-        match self {
-            Self::Acquire(_) | Self::ReplayFaults => Ok(()),
+        match *self {
+            Self::Acquire(_) | Self::ReplayFaults | Self::ClearCopyFault(_) => Ok(()),
             Self::ScheduleQmd(address) => return Ok(Some(Execution::scheduled(address))),
             Self::DecrementQmdDependency(address) => {
                 return Ok(Some(Execution::decrementing(address, scheduled_by_pcas)));
             }
-            Self::InlineQmd { destination, bytes } => {
-                return Execution::inline(bar2, directory, dma, destination, &bytes, model)
+            Self::InlineQmd {
+                destination,
+                ref bytes,
+            } => {
+                return Execution::inline(bar2, directory, dma, destination, bytes, model)
                     .map(Some);
             }
             Self::Clear { offset, length } => bar2.clear_framebuffer(offset, length as u64),
-            Self::Rectangle(copy) => copy.execute(bar2, directory, dma),
+            Self::Rectangle(ref copy) => copy.execute(bar2, directory, dma),
             Self::Transfer {
                 source,
                 destination,
@@ -1284,8 +1368,10 @@ impl CopyCommand {
                 Ok(())
             }
             Self::InlineWrite {
-                destination, bytes, ..
-            } => bar2.write_virtual(directory, destination, &bytes, dma),
+                destination,
+                ref bytes,
+                ..
+            } => bar2.write_virtual(directory, destination, bytes, dma),
             Self::Release {
                 semaphore,
                 timestamp,
@@ -1705,6 +1791,20 @@ mod tests {
     }
 
     #[test]
+    fn compute_trap_keeps_preceding_work_without_writing_a_report_semaphore() {
+        let mut compute = ComputeState::default();
+        let mut commands = vec![CopyCommand::ScheduleQmd(0x1000)];
+        // A TRAP has no report address requirement and must not turn into a
+        // RELEASE that overwrites the stream's completion value.
+        compute.method(0x1b0c, 3, &mut commands).unwrap();
+        assert!(matches!(
+            commands.as_slice(),
+            [CopyCommand::ScheduleQmd(0x1000)]
+        ));
+        assert!(compute.method(0x1b0c, 7, &mut commands).is_err());
+    }
+
+    #[test]
     fn uvm_replay_is_ordered_after_prior_push_commands() {
         let mut state = CopyState {
             uvm_allowed: true,
@@ -1721,6 +1821,41 @@ mod tests {
             commands.as_slice(),
             [CopyCommand::ScheduleQmd(0x1000), CopyCommand::ReplayFaults]
         ));
+    }
+
+    #[test]
+    fn uvm_copy_fault_clear_queues_only_a_complete_video_memory_instance() {
+        let mut state = CopyState {
+            uvm_allowed: true,
+            ..Default::default()
+        };
+        let mut commands = vec![CopyCommand::ScheduleQmd(0x1000)];
+        state
+            .method(3, 0, GP100_UVM_SW, None, None, &mut commands)
+            .unwrap();
+        assert!(state
+            .method(3, CLEAR_FAULTED_B, 0x12, None, None, &mut commands)
+            .is_err());
+        state
+            .method(3, CLEAR_FAULTED_A, 0x3456_7004, None, None, &mut commands)
+            .unwrap();
+        assert!(matches!(
+            commands.as_slice(),
+            [CopyCommand::ScheduleQmd(0x1000)]
+        ));
+        state
+            .method(3, CLEAR_FAULTED_B, 0x12, None, None, &mut commands)
+            .unwrap();
+        assert!(matches!(
+            commands.as_slice(),
+            [
+                CopyCommand::ScheduleQmd(0x1000),
+                CopyCommand::ClearCopyFault(0x12_3456_7000)
+            ]
+        ));
+        assert!(state
+            .method(3, CLEAR_FAULTED_B, 0x12, None, None, &mut commands)
+            .is_err());
     }
 
     #[test]
@@ -2077,6 +2212,7 @@ mod tests {
             instance: 0,
             ve_id: 0,
             fault_replayed: false,
+            copy_fault_clears: Vec::new(),
             fifo_va: 0x4000,
             entries: 4,
             userd: 0x8000,
@@ -2347,6 +2483,7 @@ mod tests {
             instance: 0,
             ve_id: 0,
             fault_replayed: false,
+            copy_fault_clears: Vec::new(),
             fifo_va: 0x4000,
             entries: 4,
             userd: 0x8000,

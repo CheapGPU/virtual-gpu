@@ -112,6 +112,12 @@ impl Mailbox {
             .is_some_and(gsp::Gsp::take_replayable_fault_interrupt)
     }
 
+    pub(crate) fn status_interrupt_pending(&self) -> bool {
+        self.gsp
+            .as_ref()
+            .is_some_and(gsp::Gsp::status_interrupt_pending)
+    }
+
     pub(crate) fn bar2(&self) -> io::Result<&Bar2> {
         self.gsp
             .as_ref()
