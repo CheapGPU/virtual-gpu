@@ -6,26 +6,30 @@ use vfio_user::DmaMapFlags;
 use super::*;
 
 #[test]
-fn cccl_pstl_shared_min_uses_uniform_address_and_guard() {
-    // Released none_of: @P0 ATOMS.MIN RZ, [UR6+0x4], R2.
-    let code = [
-        (0x0000_0402_ffff_098c, 0x0001_e200_0880_0006),
-        control_flow::EXIT,
-    ];
-    for (initial, candidate, guard, expected) in [
-        (0x8000_0005u32, 7u32, true, 7u32),
-        (4, 7, true, 4),
-        (10, 2, false, 10),
+fn cccl_shared_min_accepts_uniform_and_register_addresses() {
+    for (instruction, register_address) in [
+        // Released none_of: @P0 ATOMS.MIN RZ, [UR6+0x4], R2.
+        ((0x0000_0402_ffff_098c, 0x0001_e200_0880_0006), false),
+        // Released CDP: @P0 ATOMS.MIN RZ, [R15+0x4], R4.
+        ((0x0000_0404_0fff_038c, 0x0001_e200_0080_0000), true),
     ] {
-        let grid = control_flow::execute(&code, 1, |grid| {
-            grid.ctas[0].shared[24..28].copy_from_slice(&initial.to_le_bytes());
-            let lane = &mut grid.ctas[0].lanes[0];
-            lane.uniform[6] = 20;
-            lane.registers[2] = candidate;
-            lane.predicates[0] = guard;
-        });
-        let value = u32::from_le_bytes(grid.ctas[0].shared[24..28].try_into().unwrap());
-        assert_eq!(value, expected);
+        let code = [instruction, control_flow::EXIT];
+        for (initial, candidate, guard, expected) in [
+            (0x8000_0005u32, 7u32, true, 7u32),
+            (4, 7, true, 4),
+            (10, 2, false, 10),
+        ] {
+            let grid = control_flow::execute(&code, 1, |grid| {
+                grid.ctas[0].shared[24..28].copy_from_slice(&initial.to_le_bytes());
+                let lane = &mut grid.ctas[0].lanes[0];
+                lane.uniform[6] = 20;
+                lane.registers[15] = 20;
+                lane.registers[if register_address { 4 } else { 2 }] = candidate;
+                lane.predicates[0] = guard;
+            });
+            let value = u32::from_le_bytes(grid.ctas[0].shared[24..28].try_into().unwrap());
+            assert_eq!(value, expected);
+        }
     }
 }
 
@@ -251,6 +255,25 @@ fn cccl_global_atomic_updates() {
         lane.execute_for_test(&min32, &memory, &mut writes).unwrap();
         let mut bytes = [0; 4];
         memory.read(address32, &mut bytes).unwrap();
+        assert_eq!(u32::from_le_bytes(bytes), expected);
+        assert_eq!(lane.registers[usize::from(ZERO_REGISTER)], 0);
+    }
+
+    // Released CDP: @P0 ATOMG.E.MIN.STRONG.GPU PT, RZ,
+    // desc[UR6][R2.64], R5. The return value is discarded.
+    let atomic_min = Instruction::decode(0x8000_0005_02ff_09a8, 0x004f_e200_089e_f106).unwrap();
+    let atomic_address = address + 24;
+    memory
+        .write(atomic_address, &(u32::MAX - 1).to_le_bytes())
+        .unwrap();
+    set_pair(&mut lane.registers, 2, atomic_address).unwrap();
+    lane.predicates[0] = true;
+    for (candidate, expected) in [(50, 50u32), (75, 50), (5, 5)] {
+        lane.registers[5] = candidate;
+        lane.execute_for_test(&atomic_min, &memory, &mut writes)
+            .unwrap();
+        let mut bytes = [0; 4];
+        memory.read(atomic_address, &mut bytes).unwrap();
         assert_eq!(u32::from_le_bytes(bytes), expected);
         assert_eq!(lane.registers[usize::from(ZERO_REGISTER)], 0);
     }

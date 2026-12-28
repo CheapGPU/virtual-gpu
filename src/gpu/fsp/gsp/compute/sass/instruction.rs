@@ -258,7 +258,8 @@ pub(super) enum Instruction {
         wide: bool,
     },
     AtomicSharedReduce {
-        address_uniform: u8,
+        address: u8,
+        uniform_address: bool,
         offset: i32,
         value: u8,
         minimum: bool,
@@ -2029,10 +2030,27 @@ impl Instruction {
                     && matches!(mode & !0x3f, 0x0880_0000 | 0x0800_0000) =>
             {
                 Self::AtomicSharedReduce {
-                    address_uniform: (mode & 0x3f) as u8,
+                    address: (mode & 0x3f) as u8,
+                    uniform_address: true,
                     offset: (operand as i32) >> 8,
                     value: operand as u8,
                     minimum: mode & 0x0080_0000 != 0,
+                }
+            }
+            // The released CDP device runtime uses the register-addressed
+            // counterpart of the existing unsigned shared minimum.
+            0x738c
+                if dst == ZERO_REGISTER
+                    && src < 64
+                    && (operand as u8) < 64
+                    && mode == 0x0080_0000 =>
+            {
+                Self::AtomicSharedReduce {
+                    address: src,
+                    uniform_address: false,
+                    offset: (operand as i32) >> 8,
+                    value: operand as u8,
+                    minimum: true,
                 }
             }
             // Each active lane contributes one to the shared counter. The
@@ -2226,7 +2244,12 @@ impl Instruction {
             0x798a | 0x79a8
                 if matches!(
                     mode & !0x000e_063f,
-                    0x0891_5100 | 0x0891_5500 | 0x0911_5100 | 0x0911_5500 | 0x0910_f100
+                    0x0890_f100
+                        | 0x0891_5100
+                        | 0x0891_5500
+                        | 0x0911_5100
+                        | 0x0911_5500
+                        | 0x0910_f100
                 ) && operand & 0x8000_0000 != 0 =>
             {
                 Self::Atomic {
@@ -2416,8 +2439,10 @@ impl Instruction {
                 if dst < 64
                     && (src < 64 || src == 0xff)
                     && operand < 32
-                    && matches!(mode & !0x3f, 0x0800_1200 | 0x0801_1600) =>
+                    && matches!(mode & !0x3f, 0x0800_1000 | 0x0800_1200 | 0x0801_1600) =>
             {
+                // The released CDP USHF.R.S64 low result has the same bits
+                // as this logical shift for the admitted 0..31 count.
                 Self::UniformFunnelShiftRight {
                     dst,
                     low: src & 0x3f,
@@ -3189,10 +3214,12 @@ impl Instruction {
                                 | 0x0871_2470
                                 | 0x0871_3470
                                 | 0x0871_5070
+                                | 0x0871_5470
                         ))
                     || (opcode == 0x728c && mode & !0x000e_0000 == 0x0c71_5470)
                     || (opcode == 0x728c && mode & !0x000e_0000 == 0x0c70_4470)
                     || (opcode == 0x728c && mode & !0x000e_0000 == 0x0bf1_4270)
+                    || (opcode == 0x728c && mode & !0x000e_0000 == 0x0bf0_1270)
                     || (opcode == 0x728c
                         && matches!(
                             mode & !0x000e_0000,
@@ -3212,6 +3239,7 @@ impl Instruction {
                                 | 0x0bf0_6270
                                 | 0x0bf1_6270
                                 | 0x0bf1_4270
+                                | 0x0c71_4670
                         ))
                     || (opcode == 0x788c && mode == 0x0870_1670)
                     || (opcode == 0x788c && mode & !0x000e_0000 == 0x0c70_4470))
