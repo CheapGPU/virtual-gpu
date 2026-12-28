@@ -25,14 +25,20 @@ install_nvidia_driver() {
 install_nvidia_driver_packages() {
     nvidia_install_flavor=$1
     shift
+    # HGX guests use server-open even on R580, whose direct GPU guests use open.
+    case "$nvidia_install_flavor" in
+        open) nvidia_dependency_suffix= ;;
+        server-open) nvidia_dependency_suffix=-server ;;
+        *) printf 'Unsupported NVIDIA module flavor: %s\n' "$nvidia_install_flavor" >&2; return 2 ;;
+    esac
     # The prebuilt kernel module fixes the driver version. Pin its userspace
     # dependencies too: APT may otherwise select newer packages from updates
     # and reject the module's version-constrained kernel-common dependency.
     apt-get install -qy --no-install-recommends \
         "linux-modules-nvidia-$nvidia_driver_branch-$nvidia_install_flavor-$(uname -r)" \
-        "nvidia-firmware-$nvidia_driver_branch$nvidia_utils_suffix-$nvidia_driver_version=$nvidia_package_version" \
-        "nvidia-kernel-common-$nvidia_driver_branch$nvidia_utils_suffix=$nvidia_package_version" \
-        "libnvidia-compute-$nvidia_driver_branch$nvidia_utils_suffix=$nvidia_package_version" \
+        "nvidia-firmware-$nvidia_driver_branch$nvidia_dependency_suffix-$nvidia_driver_version=$nvidia_package_version" \
+        "nvidia-kernel-common-$nvidia_driver_branch$nvidia_dependency_suffix=$nvidia_package_version" \
+        "libnvidia-compute-$nvidia_driver_branch$nvidia_dependency_suffix=$nvidia_package_version" \
         "$@"
 }
 
