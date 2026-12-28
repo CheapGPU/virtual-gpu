@@ -1179,6 +1179,9 @@ impl ComputeState {
             0x1b0c if value & !0x1000_0004 == 0 => {
                 commands.push(self.report.release(value & 0x1000_0000 == 0)?);
             }
+            // NVC7C0 defines operation 3 as TRAP. It does not write the
+            // report semaphore, so there is no memory command to queue.
+            0x1b0c if value == 3 => {}
             0x25f8 if value < (1 << 25) => {
                 self.trap_handler = set_high(self.trap_handler, value);
             }
@@ -1785,6 +1788,20 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    #[test]
+    fn compute_trap_keeps_preceding_work_without_writing_a_report_semaphore() {
+        let mut compute = ComputeState::default();
+        let mut commands = vec![CopyCommand::ScheduleQmd(0x1000)];
+        // A TRAP has no report address requirement and must not turn into a
+        // RELEASE that overwrites the stream's completion value.
+        compute.method(0x1b0c, 3, &mut commands).unwrap();
+        assert!(matches!(
+            commands.as_slice(),
+            [CopyCommand::ScheduleQmd(0x1000)]
+        ));
+        assert!(compute.method(0x1b0c, 7, &mut commands).is_err());
     }
 
     #[test]
