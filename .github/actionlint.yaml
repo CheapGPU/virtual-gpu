@@ -1,0 +1,13 @@
+# actionlint 1.7.11 predates GitHub's hosted ubuntu-26.04 runner label.
+# Its only supported way to add a runner label is this configuration key.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04
+
+paths:
+  .github/workflows/virtual-gpu.yml:
+    ignore:
+      # GitHub documents job.workflow_sha for reusable workflows, but
+      # actionlint 1.7.11 omits it from the job context schema. Match only
+      # this property so misspelled and other invalid properties still fail.
+      - 'property "workflow_sha" is not defined in object type'
