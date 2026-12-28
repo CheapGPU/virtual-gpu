@@ -169,6 +169,24 @@ class TestQemuTimeout(unittest.TestCase):
 
 
 class TestOuterVmWait(unittest.TestCase):
+    def test_cx7_ready_marker_split_across_serial_reads(self):
+        serial = Mock()
+        serial.read.side_effect = [
+            b"[   17.355225] cloud-init[211]: CX7_RDMA_LIST",
+            b"ENING\r\n",
+        ]
+        timer = Mock(deadline=1000)
+        process = Mock()
+        process.poll.return_value = None
+        wait = runner.GuestWait(
+            process, serial, timer, io.StringIO(), markers=("CX7_RDMA_LISTENING",)
+        )
+        with patch.object(runner.time, "monotonic", side_effect=[1, 2]):
+            self.assertFalse(wait.poll())
+            self.assertEqual(wait.seen_markers, set())
+            self.assertFalse(wait.poll())
+            self.assertEqual(wait.seen_markers, {"CX7_RDMA_LISTENING"})
+
     def test_only_complete_outer_markers_change_the_phase(self):
         serial = Mock()
         serial.read.side_effect = [
