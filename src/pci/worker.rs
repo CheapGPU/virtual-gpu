@@ -32,6 +32,13 @@ impl State {
                 && self.device.intx_unmask_event.is_some())
     }
 
+    fn scheduled_job_count(&self) -> usize {
+        self.device
+            .fsp
+            .as_ref()
+            .map_or(0, |fsp| fsp.scheduled_job_count())
+    }
+
     fn step_gpu_work(&mut self) -> bool {
         if let Err(error) = self.device.poll_intx_events() {
             log::warn!("GPU INTx resample failed: {error}");
@@ -64,6 +71,7 @@ impl Endpoint {
     }
 
     fn process_work(&self) {
+        let mut stalled_jobs = 0;
         loop {
             let state = self.state.lock().unwrap();
             let mut state = self
@@ -78,7 +86,16 @@ impl Endpoint {
             }
             // Each bounded slice releases the lock. A pending VFIO request
             // blocks the next slice through the wait predicate above.
-            if !state.step_gpu_work() {
+            if state.step_gpu_work() {
+                stalled_jobs = 0;
+            } else {
+                stalled_jobs += 1;
+                // The GSP rotates scheduled channels. Try each channel once
+                // before sleeping, since another channel may satisfy an acquire.
+                if stalled_jobs < state.scheduled_job_count().max(1) {
+                    continue;
+                }
+                stalled_jobs = 0;
                 // A GPU or an mmap writer on another endpoint may satisfy an
                 // acquire without a request on this endpoint's socket.
                 let (state, _) = self
