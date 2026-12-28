@@ -258,7 +258,8 @@ pub(super) enum Instruction {
         wide: bool,
     },
     AtomicSharedReduce {
-        address_uniform: u8,
+        address: u8,
+        uniform_address: bool,
         offset: i32,
         value: u8,
         minimum: bool,
@@ -2029,10 +2030,27 @@ impl Instruction {
                     && matches!(mode & !0x3f, 0x0880_0000 | 0x0800_0000) =>
             {
                 Self::AtomicSharedReduce {
-                    address_uniform: (mode & 0x3f) as u8,
+                    address: (mode & 0x3f) as u8,
+                    uniform_address: true,
                     offset: (operand as i32) >> 8,
                     value: operand as u8,
                     minimum: mode & 0x0080_0000 != 0,
+                }
+            }
+            // The released CDP device runtime uses the register-addressed
+            // counterpart of the existing unsigned shared minimum.
+            0x738c
+                if dst == ZERO_REGISTER
+                    && src < 64
+                    && (operand as u8) < 64
+                    && mode == 0x0080_0000 =>
+            {
+                Self::AtomicSharedReduce {
+                    address: src,
+                    uniform_address: false,
+                    offset: (operand as i32) >> 8,
+                    value: operand as u8,
+                    minimum: true,
                 }
             }
             // Each active lane contributes one to the shared counter. The
@@ -2226,7 +2244,12 @@ impl Instruction {
             0x798a | 0x79a8
                 if matches!(
                     mode & !0x000e_063f,
-                    0x0891_5100 | 0x0891_5500 | 0x0911_5100 | 0x0911_5500 | 0x0910_f100
+                    0x0890_f100
+                        | 0x0891_5100
+                        | 0x0891_5500
+                        | 0x0911_5100
+                        | 0x0911_5500
+                        | 0x0910_f100
                 ) && operand & 0x8000_0000 != 0 =>
             {
                 Self::Atomic {

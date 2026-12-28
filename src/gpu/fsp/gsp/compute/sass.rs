@@ -5191,13 +5191,18 @@ impl Lane {
                 }
             }
             Instruction::AtomicSharedReduce {
-                address_uniform,
+                address,
+                uniform_address,
                 offset,
                 value,
                 minimum,
             } => {
                 let range = local_shared_range(
-                    uniform[usize::from(address_uniform)],
+                    if uniform_address {
+                        uniform[usize::from(address)]
+                    } else {
+                        registers[usize::from(address)]
+                    },
                     0,
                     offset,
                     4,
