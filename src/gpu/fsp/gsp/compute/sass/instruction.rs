@@ -2416,8 +2416,10 @@ impl Instruction {
                 if dst < 64
                     && (src < 64 || src == 0xff)
                     && operand < 32
-                    && matches!(mode & !0x3f, 0x0800_1200 | 0x0801_1600) =>
+                    && matches!(mode & !0x3f, 0x0800_1000 | 0x0800_1200 | 0x0801_1600) =>
             {
+                // The released CDP USHF.R.S64 low result has the same bits
+                // as this logical shift for the admitted 0..31 count.
                 Self::UniformFunnelShiftRight {
                     dst,
                     low: src & 0x3f,
@@ -3189,10 +3191,12 @@ impl Instruction {
                                 | 0x0871_2470
                                 | 0x0871_3470
                                 | 0x0871_5070
+                                | 0x0871_5470
                         ))
                     || (opcode == 0x728c && mode & !0x000e_0000 == 0x0c71_5470)
                     || (opcode == 0x728c && mode & !0x000e_0000 == 0x0c70_4470)
                     || (opcode == 0x728c && mode & !0x000e_0000 == 0x0bf1_4270)
+                    || (opcode == 0x728c && mode & !0x000e_0000 == 0x0bf0_1270)
                     || (opcode == 0x728c
                         && matches!(
                             mode & !0x000e_0000,
@@ -3212,6 +3216,7 @@ impl Instruction {
                                 | 0x0bf0_6270
                                 | 0x0bf1_6270
                                 | 0x0bf1_4270
+                                | 0x0c71_4670
                         ))
                     || (opcode == 0x788c && mode == 0x0870_1670)
                     || (opcode == 0x788c && mode & !0x000e_0000 == 0x0c70_4470))

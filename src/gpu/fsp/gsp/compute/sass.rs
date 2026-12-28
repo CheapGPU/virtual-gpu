@@ -5760,6 +5760,24 @@ mod tests {
             assert_eq!(lane.uniform_predicates[0], expected);
         }
 
+        // CCCL's device-side is_partitioned uses a signed 64-bit comparison
+        // with a negative immediate and the inverted incoming predicate.
+        // UISETP.GT.S64.OR UP0, UPT, UR4, -0x8, !UP0.
+        let compare = Instruction::decode(0xffff_fff8_0400_788c, 0x000f_d200_0c71_4670).unwrap();
+        for (word, input, expected) in [
+            (-9i64, true, false),
+            (-8, true, false),
+            (-7, true, true),
+            (-9, false, true),
+        ] {
+            lane.uniform[4] = word as u32;
+            lane.uniform[5] = (word >> 32) as u32;
+            lane.uniform_predicates[0] = input;
+            lane.execute_for_test(&compare, &memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.uniform_predicates[0], expected);
+        }
+
         // The released top-k custom-key path uses two uniform operands.
         let compare = Instruction::decode(0x0000_0005_0400_728c, 0x001f_cc00_0c70_4470).unwrap();
         for (left, right, input, expected) in
@@ -5788,6 +5806,33 @@ mod tests {
             lane.execute_for_test(&compare, &memory, &mut writes)
                 .unwrap();
             assert_eq!(lane.uniform_predicates[1], expected);
+        }
+
+        // The released CDP path compares a signed uniform value with URZ.
+        // UISETP.LT.AND UP1, UPT, UR5, URZ, UPT.
+        let compare = Instruction::decode(0x0000_00ff_0500_728c, 0x000f_e200_0bf2_1270).unwrap();
+        for (word, expected) in [(u32::MAX, true), (0, false), (1, false)] {
+            lane.uniform[5] = word;
+            lane.execute_for_test(&compare, &memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.uniform_predicates[1], expected);
+        }
+
+        // UISETP.NE.U64.OR UP0, UPT, UR10, UR16, UP0.
+        let compare = Instruction::decode(0x0000_0010_0a00_728c, 0x000f_e200_0871_5470).unwrap();
+        for (left_high, right_high, input, expected) in [
+            (1, 1, false, false),
+            (1, 2, false, true),
+            (1, 1, true, true),
+        ] {
+            lane.uniform[10] = 0;
+            lane.uniform[11] = left_high;
+            lane.uniform[16] = 0;
+            lane.uniform[17] = right_high;
+            lane.uniform_predicates[0] = input;
+            lane.execute_for_test(&compare, &memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.uniform_predicates[0], expected);
         }
 
         // USEL UR16, UR4, 0xffffffff, !UP0 and UP1 selection forms.
@@ -5823,6 +5868,31 @@ mod tests {
                 .unwrap();
             assert_eq!(lane.uniform_predicates[0], expected);
             assert_eq!(lane.predicates[0], !incoming);
+        }
+    }
+
+    #[test]
+    fn released_cccl_partition_shifts_signed_uniform_pair() {
+        let model = Model::Gb100;
+        let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let mut lane = Lane::default();
+        let mut writes = StagedWrites::default();
+
+        // USHF.R.S64 UR4, UR10, 0x2, UR11 from the released CDP test.
+        // The low result is identical for signed and unsigned 64-bit shifts.
+        let shift = Instruction::decode(0x0000_0002_0a04_7899, 0x000f_e200_0800_100b).unwrap();
+        for (low, high, expected) in [
+            (0x8000_0000, u32::MAX, 0xe000_0000),
+            (u32::MAX, 0, 0x3fff_ffff),
+        ] {
+            lane.uniform[10] = low;
+            lane.uniform[11] = high;
+            lane.execute_for_test(&shift, &memory, &mut writes).unwrap();
+            assert_eq!(lane.uniform[4], expected);
         }
     }
 
