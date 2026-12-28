@@ -48,10 +48,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify shared VM tools and action versions
-        uses: CheapGPU/github-actions/actions/check-tool-versions@5dad24c604365bf15bb9222ca38a97fb99bdcf34
+        uses: CheapGPU/github-actions/actions/check-tool-versions@dca683e48d82ddd7678632a627068a7724ba47d2
       - name: Determine GPU acceptance scope
         id: scope
-        uses: CheapGPU/github-actions/actions/ci-scope@5dad24c604365bf15bb9222ca38a97fb99bdcf34
+        uses: CheapGPU/github-actions/actions/ci-scope@dca683e48d82ddd7678632a627068a7724ba47d2
       - name: Set up Rust and restore quality caches
         uses: tonypottera24/github-actions/actions/setup-rust@fd53035a0c4a60d633e6fb088fdabba173a9facc
         with:
@@ -224,7 +224,7 @@ jobs:
           - *stock_gr100
         exclude:
           - *skip_gr100_580
-    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@5dad24c604365bf15bb9222ca38a97fb99bdcf34
+    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@dca683e48d82ddd7678632a627068a7724ba47d2
     with:
       runner: ubuntu-26.04
       checkpoint: first-pci
