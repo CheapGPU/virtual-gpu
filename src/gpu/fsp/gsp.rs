@@ -96,6 +96,13 @@ const INTERNAL_SUBDEVICE: u32 = 0xabcd_2080;
 // The GB202 HAL uses the GSP Falcon and RISC-V register windows from the
 // published dev_gsp.h, dev_falcon_v4.h and dev_riscv_pri.h.
 const FALCON_OS: u64 = 0x110080;
+const FALCON_IRQSCLR: u64 = 0x110004;
+const FALCON_IRQSTAT: u64 = 0x110008;
+const FALCON_IRQMASK: u64 = 0x110018;
+const FALCON_IRQDEST: u64 = 0x11001c;
+const RISCV_IRQMASK: u64 = 0x111528;
+const RISCV_IRQDEST: u64 = 0x11152c;
+const GSP_SWGEN0: u32 = 1 << 6;
 const FALCON_MAILBOX0: u64 = 0x110040;
 const PROCESSOR_SUSPENDED: u32 = 0x8000_0000;
 const FALCON_HWCFG2: u64 = 0x1100f4;
@@ -431,6 +438,8 @@ struct ScheduledChannel {
     generation: u64,
     work: Option<copy_channel::PushWork>,
     faulted_page: Option<(u64, u64)>,
+    group_generation: Option<u32>,
+    copy_fault_instance: Option<u64>,
 }
 
 pub(super) struct Gsp {
@@ -454,6 +463,8 @@ pub(super) struct Gsp {
     shared_compute: HashMap<(u32, VirtualDirectory), SharedCompute>,
     fault_buffer: fault_buffer::FaultBuffer,
     replay_epoch: u64,
+    pending_copy_fault_event: bool,
+    status_interrupt_pending: bool,
 }
 
 impl Gsp {
@@ -518,6 +529,8 @@ impl Gsp {
             shared_compute: HashMap::new(),
             fault_buffer: fault_buffer::FaultBuffer::default(),
             replay_epoch: 0,
+            pending_copy_fault_event: false,
+            status_interrupt_pending: false,
         })
     }
 
@@ -529,6 +542,11 @@ impl Gsp {
     pub(super) fn read(&self, offset: u64) -> Option<u32> {
         if let Some(value) = self.fault_buffer.read(offset) {
             return Some(value);
+        }
+        if self.model.is_gb202() {
+            if let Some(value) = self.read_chram(offset) {
+                return Some(value);
+            }
         }
         if let Some(registers) = &self.queues.msgq {
             match offset {
@@ -544,6 +562,10 @@ impl Gsp {
                 Some(rm_control::GRAPHICS_COPY_ENGINE_MASK)
             }
             FALCON_OS => Some(self.os_version),
+            FALCON_IRQSTAT => Some(u32::from(self.status_interrupt_pending) * GSP_SWGEN0),
+            FALCON_IRQMASK | FALCON_IRQDEST | RISCV_IRQMASK | RISCV_IRQDEST => {
+                Some(u32::from(self.running) * GSP_SWGEN0)
+            }
             FALCON_HWCFG2 => Some(RISCV_ENABLED),
             RISCV_CPUCTL => Some(if self.running {
                 CPUCTL_ACTIVE
@@ -567,8 +589,16 @@ impl Gsp {
         if self.fault_buffer.write(offset, value) {
             return true;
         }
+        if self.model.is_gb202() && self.clear_chram_fault(offset, value) {
+            return true;
+        }
         match offset {
             FALCON_OS => self.os_version = value,
+            FALCON_IRQSCLR => {
+                if value & GSP_SWGEN0 != 0 {
+                    self.status_interrupt_pending = false;
+                }
+            }
             STATUS_QUEUE_TAIL if self.queues.msgq.is_some() => {
                 self.queues.msgq.as_mut().unwrap().status_tail = value;
             }
@@ -599,10 +629,12 @@ impl Gsp {
     }
 
     pub(super) fn submit_channel(&mut self, token: u32) {
-        let Some((client, generation)) =
+        let Some((client, generation, group_generation)) =
             self.root_clients.iter_mut().find_map(|(&client, root)| {
-                let (channel, _) = root.channel_for_token(token)?;
-                channel.enabled.then_some((client, channel.generation))
+                let (channel, _, group_generation) = root.channel_for_token(token)?;
+                channel
+                    .enabled
+                    .then_some((client, channel.generation, group_generation))
             })
         else {
             return;
@@ -619,30 +651,118 @@ impl Gsp {
             generation,
             work: None,
             faulted_page: None,
+            group_generation,
+            copy_fault_instance: None,
         });
     }
 
     pub(super) fn has_gpu_work(&self) -> bool {
-        !self.scheduled.is_empty()
+        !self.scheduled.is_empty() || self.pending_copy_fault_event
     }
 
     pub(super) fn take_replayable_fault_interrupt(&mut self) -> bool {
         self.fault_buffer.take_interrupt()
     }
 
+    pub(super) fn status_interrupt_pending(&self) -> bool {
+        self.status_interrupt_pending
+    }
+
+    fn chram_channel(&self, offset: u64) -> Option<&copy_channel::GpfifoChannel> {
+        let (base, runlist) = if (u64::from(rm_control::COPY_CHRAM_PRI_BASE)
+            ..u64::from(rm_control::COPY_CHRAM_PRI_BASE) + 2048 * 4)
+            .contains(&offset)
+        {
+            (
+                u64::from(rm_control::COPY_CHRAM_PRI_BASE),
+                copy_channel::RUNLIST_ID,
+            )
+        } else if (u64::from(rm_control::GRAPHICS_CHRAM_PRI_BASE)
+            ..u64::from(rm_control::GRAPHICS_CHRAM_PRI_BASE) + 2048 * 4)
+            .contains(&offset)
+        {
+            (
+                u64::from(rm_control::GRAPHICS_CHRAM_PRI_BASE),
+                rm_alloc::GRAPHICS_RUNLIST_ID,
+            )
+        } else {
+            return None;
+        };
+        if !(offset - base).is_multiple_of(4) {
+            return None;
+        }
+        let id = ((offset - base) / 4) as u32;
+        self.root_clients
+            .values()
+            .flat_map(rm_alloc::RootClient::fifo_channels)
+            .find(|channel| channel.runlist == runlist && channel.id == id)
+    }
+
+    fn read_chram(&self, offset: u64) -> Option<u32> {
+        let channel = self.chram_channel(offset)?;
+        let faulted = self
+            .scheduled
+            .iter()
+            .any(|job| job.copy_fault_instance == Some(channel.instance));
+        Some((u32::from(channel.enabled) << 1) | (u32::from(faulted) << 5))
+    }
+
+    fn clear_chram_fault(&mut self, offset: u64, value: u32) -> bool {
+        if value != 0x21 {
+            return false;
+        }
+        let Some(instance) = self.chram_channel(offset).map(|channel| channel.instance) else {
+            return false;
+        };
+        if let Some(job) = self
+            .scheduled
+            .iter_mut()
+            .find(|job| job.copy_fault_instance == Some(instance))
+        {
+            job.copy_fault_instance = None;
+            log::debug!("Guest cleared copy-engine fault for instance {instance:#x} through CHRAM");
+        }
+        true
+    }
+
     pub(super) fn step_gpu_work(&mut self, dma: &DmaMappings) -> bool {
+        if self.pending_copy_fault_event {
+            match self.publish_copy_fault_event(dma) {
+                Ok(()) => {
+                    self.pending_copy_fault_event = false;
+                    self.status_interrupt_pending = true;
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => (),
+                Err(error) => {
+                    log::debug!("Copy fault event unavailable: {error}");
+                    return false;
+                }
+            }
+        }
         let Some(mut job) = self.scheduled.pop_front() else {
             return false;
         };
-        let Some((channel, directory)) = self
+        let Some((channel, directory, _)) = self
             .root_clients
             .get_mut(&job.client)
             .and_then(|root| root.channel_for_token(job.token))
-            .filter(|(channel, _)| channel.generation == job.generation)
+            .filter(|(channel, _, _)| channel.generation == job.generation)
         else {
             return true;
         };
         if !channel.enabled {
+            self.scheduled.push_back(job);
+            return false;
+        }
+        // A non-replayable fault stalls its TSG until UVM clears the channel.
+        if job.copy_fault_instance.is_some()
+            || job.group_generation.is_some()
+                && self.scheduled.iter().any(|other| {
+                    other.client == job.client
+                        && other.group_generation == job.group_generation
+                        && other.copy_fault_instance.is_some()
+                })
+        {
             self.scheduled.push_back(job);
             return false;
         }
@@ -673,6 +793,16 @@ impl Gsp {
         if channel.take_fault_replay() {
             self.replay_epoch = self.replay_epoch.wrapping_add(1);
         }
+        for instance in channel.take_copy_fault_clears() {
+            if let Some(blocked) = self
+                .scheduled
+                .iter_mut()
+                .find(|blocked| blocked.copy_fault_instance == Some(instance))
+            {
+                blocked.copy_fault_instance = None;
+                log::debug!("Guest cleared copy-engine fault for instance {instance:#x}");
+            }
+        }
         match result {
             Ok(true) => true,
             Ok(false) => {
@@ -681,6 +811,47 @@ impl Gsp {
                 true
             }
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                self.scheduled.push_back(job);
+                false
+            }
+            Err(error)
+                if job.group_generation.is_some()
+                    && self.controls.non_replayable_shadow_queue().is_some()
+                    && error.get_ref().is_some_and(|inner| {
+                        inner
+                            .downcast_ref::<copy_channel::CopyPageFault>()
+                            .is_some()
+                    }) =>
+            {
+                let queue = self.controls.non_replayable_shadow_queue().unwrap();
+                let fault = error
+                    .get_ref()
+                    .unwrap()
+                    .downcast_ref::<copy_channel::CopyPageFault>()
+                    .unwrap();
+                match fault_buffer::emit_copy_fault(
+                    queue,
+                    channel.instance,
+                    fault.fault,
+                    fault.engine,
+                    dma,
+                ) {
+                    Ok(true) => {
+                        job.copy_fault_instance = Some(channel.instance);
+                        self.pending_copy_fault_event = true;
+                        log::debug!(
+                            "Queued copy-engine fault channel={:#x} address={:#x}",
+                            job.token,
+                            fault.fault.address
+                        );
+                    }
+                    Ok(false) => (),
+                    Err(error) => {
+                        log::debug!("Copy fault shadow queue unavailable: {error}");
+                        let _ = channel.report_error(dma);
+                        return true;
+                    }
+                }
                 self.scheduled.push_back(job);
                 false
             }
@@ -1041,6 +1212,8 @@ impl Gsp {
                 self.controls =
                     rm_control::State::with_wire_layout(self.model, self.queues.msgq.is_some());
                 self.fault_buffer.sync_page(None);
+                self.pending_copy_fault_event = false;
+                self.status_interrupt_pending = false;
                 self.running = false;
                 return Ok(());
             }
@@ -1063,6 +1236,8 @@ impl Gsp {
             self.root_clients.clear();
             self.scheduled.clear();
             self.controls = rm_control::State::with_wire_layout(self.model, true);
+            self.pending_copy_fault_event = false;
+            self.status_interrupt_pending = false;
             self.running = false;
             return Ok(());
         }
@@ -1167,6 +1342,21 @@ impl Gsp {
         )?;
         self.status_sequence = self.status_sequence.wrapping_add(1);
         Ok(())
+    }
+
+    fn publish_copy_fault_event(&mut self, dma: &DmaMappings) -> io::Result<()> {
+        if self.queues.msgq.is_some() {
+            self.status_write_index = self.queues.publish_msgq(
+                dma,
+                self.command_read_index as u32,
+                &msgq::mmu_fault_queued(),
+                None,
+            )?;
+            Ok(())
+        } else {
+            // NV_VGPU_MSG_EVENT_MMU_FAULT_QUEUED in the R580 RPC ABI.
+            self.publish_event(dma, 0x1005, &[])
+        }
     }
 
     fn bar2_entry(&self, params: &[u8], dma: &DmaMappings) -> Result<u64, u32> {

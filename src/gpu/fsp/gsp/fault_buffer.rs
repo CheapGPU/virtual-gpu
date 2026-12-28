@@ -16,6 +16,16 @@ const PREFETCH_CONTROL: u64 = 0x00b8_0000 + 0x3070;
 const ENTRY_BYTES: usize = 32;
 const ENTRIES: u32 = (PAGE / ENTRY_BYTES) as u32;
 const PTR_MASK: u32 = (1 << 20) - 1;
+// queue.h aligns the consumer and producer indices to separate 64-byte lines.
+const SHADOW_GET: u64 = 64;
+const SHADOW_PUT: u64 = 128;
+const SHADOW_MESSAGE_SIZE: u64 = 24;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum CopyEngine {
+    Paired,
+    Dedicated,
+}
 
 #[derive(Default)]
 pub(super) struct FaultBuffer {
@@ -84,28 +94,13 @@ impl FaultBuffer {
             return Ok(false);
         }
 
-        // NVC369's 32-byte packet stores 4 KiB page numbers. UVM identifies
-        // the VA space by the graphics channel's instance block in vidmem.
-        let address = fault.address & !0xfff;
-        let mut packet = [0; ENTRY_BYTES];
-        packet[0..4].copy_from_slice(&(instance as u32 & !0xfff).to_le_bytes());
-        packet[4..8].copy_from_slice(&((instance >> 32) as u32).to_le_bytes());
-        packet[8..12].copy_from_slice(&(address as u32 & !0xfff).to_le_bytes());
-        packet[12..16].copy_from_slice(&((address >> 32) as u32).to_le_bytes());
-        packet[16..24].copy_from_slice(&gpu_time_ns().to_le_bytes());
-        // GB100 dev_fault.h: graphics engine 384; GPC T1_0 client 0;
-        // virtual read/write access 0/1; PDE/PTE fault 0/2.
-        let fault_type = match fault.kind {
-            PageFaultKind::Directory => 0,
-            PageFaultKind::Page => 2,
-        };
-        packet[24..28].copy_from_slice(&(384u32 + u32::from(ve_id)).to_le_bytes());
-        let details = fault_type
-            | (1 << 7) // Replayable fault.
-            | (u32::from(fault.write) << 16)
-            | (1 << 30) // Replayable fault enabled.
-            | (1 << 31); // Packet valid; published with PUT below.
-        packet[28..32].copy_from_slice(&details.to_le_bytes());
+        // GB100 dev_fault.h uses graphics engine 384 and GPC T1_0 client 0.
+        let packet = packet(
+            instance,
+            fault,
+            384 + u32::from(ve_id),
+            (1 << 30) | (1 << 7),
+        );
         dma.write_all(page + u64::from(self.put) * ENTRY_BYTES as u64, &packet)?;
         log::debug!(
             "Replayable GPU page fault queued at ring index {} ({:?}, write={})",
@@ -121,6 +116,62 @@ impl FaultBuffer {
     pub(super) fn take_interrupt(&mut self) -> bool {
         std::mem::take(&mut self.interrupt)
     }
+}
+
+pub(super) fn emit_copy_fault(
+    (queue, page): (u64, u64),
+    instance: u64,
+    fault: PageFault,
+    engine: CopyEngine,
+    dma: &DmaMappings,
+) -> io::Result<bool> {
+    let read = |offset| -> io::Result<u64> {
+        let mut bytes = [0; 8];
+        dma.read_exact(queue + offset, &mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    };
+    let capacity = read(0)?;
+    let get = read(SHADOW_GET)?;
+    let put = read(SHADOW_PUT)?;
+    if capacity != u64::from(ENTRIES)
+        || get >= capacity
+        || put >= capacity
+        || read(SHADOW_MESSAGE_SIZE)? != ENTRY_BYTES as u64
+    {
+        return Err(super::invalid("Invalid non-replayable fault shadow queue"));
+    }
+    let next = (put + 1) % capacity;
+    if next == get {
+        return Ok(false);
+    }
+
+    // dev_fault.h and the advertised CE mappings identify LCE0/PCE1 and LCE4/PCE0.
+    let (engine, client) = match engine {
+        CopyEngine::Paired => (65, 2),
+        CopyEngine::Dedicated => (69, 1),
+    };
+    let packet = packet(instance, fault, engine, (1 << 20) | (client << 8));
+    dma.write_all(page + put * ENTRY_BYTES as u64, &packet)?;
+    // As in circularQueuePushNonManaged, PUT publishes the populated entry.
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+    dma.write_all(queue + SHADOW_PUT, &next.to_le_bytes())?;
+    Ok(true)
+}
+
+fn packet(instance: u64, fault: PageFault, engine: u32, source: u32) -> [u8; ENTRY_BYTES] {
+    // NVC369 carries the video-memory instance block and the faulting 4 KiB page.
+    let mut packet = [0; ENTRY_BYTES];
+    packet[0..8].copy_from_slice(&(instance & !0xfff).to_le_bytes());
+    packet[8..16].copy_from_slice(&(fault.address & !0xfff).to_le_bytes());
+    packet[16..24].copy_from_slice(&gpu_time_ns().to_le_bytes());
+    packet[24..28].copy_from_slice(&engine.to_le_bytes());
+    let fault_type = match fault.kind {
+        PageFaultKind::Directory => 0,
+        PageFaultKind::Page => 2,
+    };
+    let details = fault_type | source | (u32::from(fault.write) << 16) | (1 << 31);
+    packet[28..32].copy_from_slice(&details.to_le_bytes());
+    packet
 }
 
 #[cfg(test)]
@@ -185,5 +236,73 @@ mod tests {
         );
         assert!(ring.write(GET, 1));
         assert!(!ring.take_interrupt());
+    }
+
+    #[test]
+    fn copy_fault_waits_for_space_and_publishes_the_wrapped_entry() {
+        let file = File::from(memfd_create("copy-fault-shadow-test", MemfdFlags::CLOEXEC).unwrap());
+        file.set_len((2 * PAGE) as u64).unwrap();
+        let mut dma = DmaMappings::default();
+        let queue = 0x20_0000;
+        let page = queue + PAGE as u64;
+        dma.map(
+            DmaMapFlags::READ | DmaMapFlags::WRITE,
+            0,
+            queue,
+            (2 * PAGE) as u64,
+            Some(file),
+        )
+        .unwrap();
+        let last = u64::from(ENTRIES - 1);
+        dma.write_all(queue, &u64::from(ENTRIES).to_le_bytes())
+            .unwrap();
+        dma.write_all(
+            queue + SHADOW_MESSAGE_SIZE,
+            &(ENTRY_BYTES as u64).to_le_bytes(),
+        )
+        .unwrap();
+        dma.write_all(queue + SHADOW_PUT, &last.to_le_bytes())
+            .unwrap();
+        let fault = PageFault {
+            address: 0x7abc_1234_5678,
+            write: true,
+            kind: PageFaultKind::Page,
+        };
+        let emit = || {
+            emit_copy_fault(
+                (queue, page),
+                0x12_3456_7000,
+                fault,
+                CopyEngine::Dedicated,
+                &dma,
+            )
+        };
+        assert!(!emit().unwrap());
+        let mut entry = [0; ENTRY_BYTES];
+        dma.read_exact(page + last * ENTRY_BYTES as u64, &mut entry)
+            .unwrap();
+        assert_eq!(entry, [0; ENTRY_BYTES]);
+
+        dma.write_all(queue + SHADOW_GET, &1u64.to_le_bytes())
+            .unwrap();
+        assert!(emit().unwrap());
+        let mut put = [0; 8];
+        dma.read_exact(queue + SHADOW_PUT, &mut put).unwrap();
+        assert_eq!(u64::from_le_bytes(put), 0);
+        dma.read_exact(page + last * ENTRY_BYTES as u64, &mut entry)
+            .unwrap();
+        assert_eq!(
+            u64::from_le_bytes(entry[0..8].try_into().unwrap()),
+            0x12_3456_7000
+        );
+        assert_eq!(
+            u64::from_le_bytes(entry[8..16].try_into().unwrap()),
+            0x7abc_1234_5000
+        );
+        assert_eq!(u32::from_le_bytes(entry[24..28].try_into().unwrap()), 69);
+        assert_eq!(
+            u32::from_le_bytes(entry[28..32].try_into().unwrap()),
+            0x8011_0102
+        );
     }
 }

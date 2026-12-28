@@ -59,7 +59,7 @@ const GRAPHICS_COPY_ENGINE_INSTANCE: u32 = 0;
 pub(super) const GRAPHICS_COPY_ENGINE_MASK: u32 = 1 << GRAPHICS_COPY_ENGINE_INSTANCE;
 const GRAPHICS_COPY_PCE_MASK: u32 = 1 << 1;
 const GRAPHICS_RUNLIST_PRI_BASE: u32 = 0x0032_0000;
-const GRAPHICS_CHRAM_PRI_BASE: u32 = 0x0033_0000;
+pub(super) const GRAPHICS_CHRAM_PRI_BASE: u32 = 0x0033_0000;
 const GRAPHICS_PBDMA_FAULT_ID: u32 = COPY_PBDMA_FAULT_ID + 1;
 
 const FB_GET_INFO_V2: u32 = 0x2080_1303;
@@ -313,7 +313,7 @@ const COPY_PBDMA_FAULT_ID: u32 = 85; // NV_PFAULT_MMU_ENG_ID_HOST0
 const COPY_RUNLIST_ID: u32 = copy_channel::RUNLIST_ID;
 // The runlist and channel RAM windows are selected by the virtual PTOP.
 const COPY_RUNLIST_PRI_BASE: u32 = 0x0030_0000;
-const COPY_CHRAM_PRI_BASE: u32 = 0x0031_0000;
+pub(super) const COPY_CHRAM_PRI_BASE: u32 = 0x0031_0000;
 const SCRUB_LCE_TYPE: u32 = 3;
 const NVLINK_PEER_LCE_TYPE: u32 = 4;
 const SCRUB_PCE_MASK: u32 = 1;
@@ -532,6 +532,11 @@ impl State {
 
     pub(super) fn replayable_fault_page(&self) -> Option<u64> {
         self.replayable_fault_page
+    }
+
+    pub(super) fn non_replayable_shadow_queue(&self) -> Option<(u64, u64)> {
+        // NV2080_CTRL_FAULT_BUFFER_NON_REPLAYABLE is slot zero.
+        self.shadow_fault_buffers[0]
     }
 
     #[cfg(test)]
