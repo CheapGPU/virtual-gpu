@@ -25,8 +25,15 @@ install_nvidia_driver() {
 install_nvidia_driver_packages() {
     nvidia_install_flavor=$1
     shift
+    # The prebuilt kernel module fixes the driver version. Pin its userspace
+    # dependencies too: APT may otherwise select newer packages from updates
+    # and reject the module's version-constrained kernel-common dependency.
     apt-get install -qy --no-install-recommends \
-        "linux-modules-nvidia-$nvidia_driver_branch-$nvidia_install_flavor-$(uname -r)" "$@"
+        "linux-modules-nvidia-$nvidia_driver_branch-$nvidia_install_flavor-$(uname -r)" \
+        "nvidia-firmware-$nvidia_driver_branch$nvidia_utils_suffix-$nvidia_driver_version=$nvidia_package_version" \
+        "nvidia-kernel-common-$nvidia_driver_branch$nvidia_utils_suffix=$nvidia_package_version" \
+        "libnvidia-compute-$nvidia_driver_branch$nvidia_utils_suffix=$nvidia_package_version" \
+        "$@"
 }
 
 load_nvidia_driver() {
