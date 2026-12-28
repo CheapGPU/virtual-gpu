@@ -206,6 +206,13 @@ pub(super) fn gmc_reply(request: &[u8], status: u32, body: &[u8]) -> Vec<u8> {
     frame(GMCAPI, &payload)
 }
 
+pub(super) fn mmu_fault_queued() -> Vec<u8> {
+    // GMCAPI MMU_FAULT_QUEUED is a fire-and-forget command with no payload.
+    let mut payload = [0; GMC_HEADER];
+    put_word(&mut payload, 0, 0x0004_0001);
+    frame(GMCAPI, &payload)
+}
+
 pub(super) fn gmc_request(payload: &[u8]) -> io::Result<(u32, &[u8])> {
     if payload.len() < GMC_HEADER
         || word(payload, 0) >> 24 != 0

@@ -51,6 +51,9 @@ const SOFTWARE_VECTOR: u32 = 129;
 const SOFTWARE_LEAF: u64 = (SOFTWARE_VECTOR / 32) as u64 * 4;
 const SOFTWARE_BIT: u32 = 1 << (SOFTWARE_VECTOR % 32);
 const SOFTWARE_SUBTREE: u32 = 1 << (SOFTWARE_VECTOR / 64);
+// Blackwell dev_vm.h places GSP_INTR_0 in the same leaf as SWGEN.
+const GSP_STATUS_BIT: u32 = 1 << (155 % 32);
+const STATUS_LEAF_BITS: u32 = SOFTWARE_BIT | GSP_STATUS_BIT;
 const REPLAYABLE_FAULT_VECTOR: u32 = 64;
 const REPLAYABLE_FAULT_LEAF: u64 = (REPLAYABLE_FAULT_VECTOR / 32) as u64 * 4;
 const REPLAYABLE_FAULT_BIT: u32 = 1 << (REPLAYABLE_FAULT_VECTOR % 32);
@@ -68,9 +71,9 @@ const INTR_LEAF_TRIGGER: u64 = INTR_BASE + 0x1640;
 #[derive(Default)]
 struct SoftwareInterrupt {
     top_enabled: u32,
-    leaf_enabled: bool,
-    pending: bool,
-    delivered: bool,
+    leaf_enabled: u32,
+    pending: u32,
+    delivered: u32,
     fault_leaf_enabled: bool,
     fault_pending: bool,
     fault_delivered: bool,
@@ -79,7 +82,7 @@ struct SoftwareInterrupt {
 
 impl SoftwareInterrupt {
     fn asserted(&self) -> bool {
-        (self.pending && self.leaf_enabled && self.top_enabled & SOFTWARE_SUBTREE != 0)
+        (self.pending & self.leaf_enabled != 0 && self.top_enabled & SOFTWARE_SUBTREE != 0)
             || (self.fault_pending
                 && self.fault_leaf_enabled
                 && self.top_enabled & REPLAYABLE_FAULT_SUBTREE != 0)
@@ -88,14 +91,14 @@ impl SoftwareInterrupt {
     fn read(&self, offset: u64) -> Option<u32> {
         Some(match offset {
             INTR_TOP => {
-                ((u32::from(self.pending && self.leaf_enabled) * SOFTWARE_SUBTREE)
+                ((u32::from(self.pending & self.leaf_enabled != 0) * SOFTWARE_SUBTREE)
                     | (u32::from(self.fault_pending && self.fault_leaf_enabled)
                         * REPLAYABLE_FAULT_SUBTREE))
                     & self.top_enabled
             }
             INTR_TOP_EN_SET | INTR_TOP_EN_CLEAR => self.top_enabled,
-            INTR_LEAF => u32::from(self.pending) * SOFTWARE_BIT,
-            INTR_LEAF_EN_SET | INTR_LEAF_EN_CLEAR => u32::from(self.leaf_enabled) * SOFTWARE_BIT,
+            INTR_LEAF => self.pending,
+            INTR_LEAF_EN_SET | INTR_LEAF_EN_CLEAR => self.leaf_enabled,
             offset if offset == INTR_BASE + 0x1000 + REPLAYABLE_FAULT_LEAF => {
                 u32::from(self.fault_pending) * REPLAYABLE_FAULT_BIT
             }
@@ -113,14 +116,13 @@ impl SoftwareInterrupt {
         match offset {
             INTR_TOP_EN_SET => self.top_enabled |= value,
             INTR_TOP_EN_CLEAR => self.top_enabled &= !value,
-            INTR_LEAF_EN_SET => self.leaf_enabled |= value & SOFTWARE_BIT != 0,
-            INTR_LEAF_EN_CLEAR => self.leaf_enabled &= value & SOFTWARE_BIT == 0,
-            INTR_LEAF if value & SOFTWARE_BIT != 0 => {
-                self.pending = false;
-                self.delivered = false;
+            INTR_LEAF_EN_SET => self.leaf_enabled |= value & STATUS_LEAF_BITS,
+            INTR_LEAF_EN_CLEAR => self.leaf_enabled &= !value,
+            INTR_LEAF => {
+                self.pending &= !value;
+                self.delivered &= !value;
             }
-            INTR_LEAF => {}
-            INTR_LEAF_TRIGGER if value == SOFTWARE_VECTOR => self.pending = true,
+            INTR_LEAF_TRIGGER if value == SOFTWARE_VECTOR => self.pending |= SOFTWARE_BIT,
             offset if offset == INTR_BASE + 0x1200 + REPLAYABLE_FAULT_LEAF => {
                 self.fault_leaf_enabled |= value & REPLAYABLE_FAULT_BIT != 0;
             }
@@ -141,20 +143,21 @@ impl SoftwareInterrupt {
     }
 
     fn signal(&mut self, fd: Option<&File>, intx: bool) -> io::Result<()> {
-        let software =
-            self.pending && self.leaf_enabled && self.top_enabled & SOFTWARE_SUBTREE != 0;
+        let status = if self.top_enabled & SOFTWARE_SUBTREE != 0 {
+            self.pending & self.leaf_enabled & !self.delivered
+        } else {
+            0
+        };
         let fault = self.fault_pending
             && self.fault_leaf_enabled
             && self.top_enabled & REPLAYABLE_FAULT_SUBTREE != 0;
-        if (software && !self.delivered || fault && !self.fault_delivered)
-            && (!intx || !self.masked)
-        {
+        if (status != 0 || fault && !self.fault_delivered) && (!intx || !self.masked) {
             if let Some(mut fd) = fd {
                 fd.write_all(&1u64.to_ne_bytes())?;
                 if fault && !self.fault_delivered {
                     log::debug!("Delivered replayable GPU fault interrupt");
                 }
-                self.delivered |= software;
+                self.delivered |= status;
                 self.fault_delivered |= fault;
                 if intx {
                     self.masked = true;
@@ -173,11 +176,22 @@ impl SoftwareInterrupt {
         );
     }
 
+    fn set_gsp_status(&mut self, pending: bool) -> bool {
+        let changed = (self.pending & GSP_STATUS_BIT != 0) != pending;
+        if pending {
+            self.pending |= GSP_STATUS_BIT;
+        } else {
+            self.pending &= !GSP_STATUS_BIT;
+            self.delivered &= !GSP_STATUS_BIT;
+        }
+        changed
+    }
+
     fn unmask_intx(&mut self) {
         self.masked = false;
         // INTx is level triggered. A pending leaf must be asserted again when
         // QEMU resamples the line after the guest completes an interrupt.
-        self.delivered = false;
+        self.delivered = 0;
         self.fault_delivered = false;
     }
 }
@@ -830,6 +844,12 @@ impl ServerBackend for Device {
                 return self.signal_software_interrupt();
             }
             if fsp.write(offset, value, &self.dma) {
+                if self
+                    .software_interrupt
+                    .set_gsp_status(fsp.status_interrupt_pending())
+                {
+                    return self.signal_software_interrupt();
+                }
                 return Ok(());
             }
         }
@@ -982,6 +1002,24 @@ mod tests {
         assert_eq!(interrupt.read(leaf), Some(REPLAYABLE_FAULT_BIT));
         assert_eq!(interrupt.read(INTR_LEAF), Some(0));
         assert!(interrupt.write(leaf, REPLAYABLE_FAULT_BIT));
+        assert!(!interrupt.asserted());
+    }
+
+    #[test]
+    fn gsp_status_and_software_vectors_can_share_a_leaf() {
+        let mut interrupt = SoftwareInterrupt::default();
+        interrupt.write(INTR_TOP_EN_SET, SOFTWARE_SUBTREE);
+        interrupt.write(INTR_LEAF_EN_SET, SOFTWARE_BIT | GSP_STATUS_BIT);
+        interrupt.write(INTR_LEAF_TRIGGER, SOFTWARE_VECTOR);
+        assert!(interrupt.set_gsp_status(true));
+        assert_eq!(
+            interrupt.read(INTR_LEAF),
+            Some(SOFTWARE_BIT | GSP_STATUS_BIT)
+        );
+        interrupt.write(INTR_LEAF, SOFTWARE_BIT);
+        assert_eq!(interrupt.read(INTR_LEAF), Some(GSP_STATUS_BIT));
+        assert!(interrupt.asserted());
+        assert!(interrupt.set_gsp_status(false));
         assert!(!interrupt.asserted());
     }
 

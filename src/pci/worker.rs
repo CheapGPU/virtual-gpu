@@ -42,6 +42,9 @@ impl State {
             if fsp.take_replayable_fault_interrupt() {
                 self.device.software_interrupt.raise_fault();
             }
+            self.device
+                .software_interrupt
+                .set_gsp_status(fsp.status_interrupt_pending());
         }
         if let Err(error) = self.device.signal_software_interrupt() {
             log::warn!("GPU interrupt delivery failed: {error}");

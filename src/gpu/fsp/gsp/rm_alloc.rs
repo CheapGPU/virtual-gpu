@@ -650,7 +650,7 @@ impl RootClient {
     pub(super) fn channel_for_token(
         &mut self,
         token: u32,
-    ) -> Option<(&mut GpfifoChannel, VirtualDirectory)> {
+    ) -> Option<(&mut GpfifoChannel, VirtualDirectory, Option<u32>)> {
         let device = self.device.as_mut()?;
         if let Some(channel) = device
             .copy_channel
@@ -663,18 +663,20 @@ impl RootClient {
             } else {
                 device.server_directory?.root()?
             };
-            return Some((channel, directory));
+            return Some((channel, directory, None));
         }
-        let channel = device
-            .channel_groups
-            .values_mut()
-            .flat_map(|group| group.channels.values_mut())
-            .find(|channel| channel.fifo.object.is_some() && channel.fifo.token() == token)?;
+        let (channel, group_generation) = device.channel_groups.values_mut().find_map(|group| {
+            let channel = group
+                .channels
+                .values_mut()
+                .find(|channel| channel.fifo.object.is_some() && channel.fifo.token() == token)?;
+            Some((channel, group.generation))
+        })?;
         let space = device.private_vaspaces.get(&channel.address_space)?;
         let directory = space
             .external_directory
             .or_else(|| space.directory?.root())?;
-        Some((&mut channel.fifo, directory))
+        Some((&mut channel.fifo, directory, Some(group_generation)))
     }
 
     pub(super) fn compute_directory_for_vaspace(&self, handle: u32) -> Option<VirtualDirectory> {
