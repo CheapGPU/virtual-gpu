@@ -899,7 +899,9 @@ impl Gsp {
                 false
             }
             Err(error) => {
-                log::debug!("GPU channel {:#x} rejected submission: {error}", job.token);
+                // Recoverable GPU page faults are handled above. Only a
+                // terminal submission failure should be logged as an error.
+                log::error!("GPU channel {:#x} rejected submission: {error}", job.token);
                 if let Err(error) = channel.report_error(dma) {
                     log::debug!(
                         "GPU channel {:#x} error notifier write failed: {error}",

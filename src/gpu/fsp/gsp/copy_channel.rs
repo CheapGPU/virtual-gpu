@@ -391,21 +391,14 @@ impl GpfifoChannel {
             }
             let push = work.as_mut().unwrap();
             if let Some(compute) = &mut push.compute {
-                if !compute
-                    .step(
-                        bar2,
-                        directory,
-                        dma,
-                        self.model,
-                        (&mut push.state.compute.queue, shared),
-                        budget,
-                    )
-                    .inspect_err(|error| {
-                        if error.kind() != io::ErrorKind::WouldBlock {
-                            log::error!("Compute pushbuffer at GET {} failed: {error}", self.get);
-                        }
-                    })?
-                {
+                if !compute.step(
+                    bar2,
+                    directory,
+                    dma,
+                    self.model,
+                    (&mut push.state.compute.queue, shared),
+                    budget,
+                )? {
                     return Ok(false);
                 }
                 push.compute = None;
