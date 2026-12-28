@@ -250,12 +250,14 @@ def record_vm_failure(role, stage, error, **details):
 class GuestWait:
     """Observe the outer guest's own serial lines while QEMU is still running."""
 
-    def __init__(self, process, serial, timer, output):
+    def __init__(self, process, serial, timer, output, *, markers=()):
         self.process = process
         self.serial = serial
         self.timer = timer
         self.output = output
         self.pending = b""
+        self.markers = frozenset(markers)
+        self.seen_markers = set()
 
     def poll(self):
         status = self.process.poll()
@@ -272,6 +274,10 @@ class GuestWait:
             self.pending = partial if len(partial) <= 512 else None
         for line in lines:
             line = line.rstrip(b"\r")
+            if self.markers:
+                message = guest_log_message(line.decode("utf-8", errors="replace"))
+                if message in self.markers:
+                    self.seen_markers.add(message)
             if line == b"VM_TEST_STARTED":
                 self.timer.advance("test", now)
             elif re.fullmatch(rb"GPU_VFIO_TEST_RESULT=[0-9]{1,3}", line):
@@ -296,7 +302,7 @@ class GuestWait:
         return True
 
 
-def launch_guest(stack, work, qemu, stdout, stderr, output, phases, deadline):
+def launch_guest(stack, work, qemu, stdout, stderr, output, phases, deadline, *, markers=()):
     now = time.monotonic()
     if now >= deadline:
         raise subprocess.TimeoutExpired(qemu, 0)
@@ -308,7 +314,7 @@ def launch_guest(stack, work, qemu, stdout, stderr, output, phases, deadline):
     serial = stack.enter_context(console.open("rb"))
     process = subprocess.Popen(qemu, cwd=work, stdout=stdout, stderr=stderr)
     stack.callback(stop, process)
-    return GuestWait(process, serial, timer, output)
+    return GuestWait(process, serial, timer, output, markers=markers)
 
 
 def run_cx7_pair(work, image, gpu_binary, driver_branch, output, deadline, phases, profiles):
@@ -337,15 +343,18 @@ def run_cx7_pair(work, image, gpu_binary, driver_branch, output, deadline, phase
                 ]
                 console = guest / "guest.log"
                 log = stack.enter_context(console.open("w"))
-                waits[endpoint] = launch_guest(stack, guest, qemu, log, log, output, phases, deadline)
+                waits[endpoint] = launch_guest(
+                    stack, guest, qemu, log, log, output, phases, deadline,
+                    markers=("CX7_RDMA_LISTENING",) if endpoint == 1 else (),
+                )
                 if endpoint == 1:
                     # Start the client only after the server's one-shot address exchange is listening.
-                    with console.open(errors="replace") as serial:
-                        while not any(guest_log_message(line.rstrip()) == "CX7_RDMA_LISTENING"
-                                      for line in serial):
-                            if waits[endpoint].poll():
-                                raise RuntimeError("CX7 RC server VM exited before it began listening")
-                            time.sleep(0.25)
+                    while True:
+                        if waits[endpoint].poll():
+                            raise RuntimeError("CX7 RC server VM exited before it began listening")
+                        if "CX7_RDMA_LISTENING" in waits[endpoint].seen_markers:
+                            break
+                        time.sleep(0.25)
             pending = set(endpoints)
             while pending:
                 for endpoint in sorted(pending):
