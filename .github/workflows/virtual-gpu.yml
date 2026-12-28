@@ -91,7 +91,7 @@ jobs:
           build: ${{ toJSON(needs.build.outputs) }}
   nested:
     needs: build
-    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@dca683e48d82ddd7678632a627068a7724ba47d2
+    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@9e35ded7b7c14215f9a5ea7019785dd934cd091c
     with:
       runner: ubuntu-26.04
       timeout-minutes: 80

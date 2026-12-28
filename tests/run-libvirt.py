@@ -52,6 +52,11 @@ GUEST_LOG_PREFIX = re.compile(
     rf"^(?:{re.escape(GUEST_HOSTNAME)} login:[ \t]*)?"
     r"(?:\[\s*\d+\.\d+\]\s+cloud-init\[\d+\]:\s*)+"
 )
+PCI_WAIT_FAILURE = re.compile(
+    r"VFIO_TEST_CARD_WAIT cycle=([12]) outcome=(timed_out|failed) "
+    r"last_phase=(console_unavailable|early_console|kernel_boot|init_started|pci_device_found|poweroff_requested) "
+    r"elapsed_seconds=(\d{1,6}\.\d{2}) shutdown_seconds=(unobserved|\d{1,6}\.\d{2})"
+)
 CUDA_VECTOR_ADD_READY = re.compile(r"\bCUDA_[A-Za-z0-9_]+_VECTOR_ADD_READY$", re.MULTILINE)
 GB202_GUEST_UPTIME = re.compile(
     r"GB202_GUEST_UPTIME (packages-start|driver-start|cuda-start|cuda-end) (\d{1,9}\.\d{2})"
@@ -227,6 +232,21 @@ class GuestPhaseTimeout(subprocess.TimeoutExpired):
         super().__init__(process.args, timer.deadline - timer.starts[self.phase])
 
 
+def record_vm_failure(role, stage, error, **details):
+    path = os.environ.get("VM_FIRST_FAILURE_LOG")
+    if not path:
+        return
+    record = {"role": role, "stage": stage, "error": error, **details}
+    try:
+        with pathlib.Path(path).open("x", encoding="utf-8") as output:
+            output.write(json.dumps(record) + "\n")
+    except FileExistsError:
+        # A later failure must leave the original evidence in place.
+        pass
+    except OSError as failure:
+        print(f"Could not capture the first VM failure (errno={failure.errno}).", file=sys.stderr)
+
+
 class GuestWait:
     """Observe the outer guest's own serial lines while QEMU is still running."""
 
@@ -240,9 +260,16 @@ class GuestWait:
     def poll(self):
         status = self.process.poll()
         now = time.monotonic()
-        lines = (self.pending + self.serial.read()).split(b"\n")
-        # Preserve split writes, but never turn the tail of a long line into a marker.
-        self.pending = lines.pop()[:128]
+        lines = self.serial.read().split(b"\n")
+        if self.pending is None:
+            lines.pop(0)
+        else:
+            lines[0] = self.pending + lines[0]
+        if lines:
+            partial = lines.pop()
+            # Retain a split PCI record and its cloud-init prefix. Discard
+            # oversized fragments without interpreting their suffix as a marker.
+            self.pending = partial if len(partial) <= 512 else None
         for line in lines:
             line = line.rstrip(b"\r")
             if line == b"VM_TEST_STARTED":
@@ -251,12 +278,20 @@ class GuestWait:
                 self.timer.advance("finalize", now)
             elif line == b"VM_POWEROFF_REQUESTED":
                 self.timer.advance("shutdown", now)
+            elif b"VFIO_TEST_CARD_WAIT " in line:
+                message = guest_log_message(line.decode(errors="replace"))
+                if PCI_WAIT_FAILURE.fullmatch(message):
+                    record_vm_failure("inner", "pci_cycle", message)
         if status is None and now < self.timer.deadline:
             return False
         print("VM_PHASE_SECONDS", json.dumps(self.timer.durations(now)), file=self.output, flush=True)
         if now >= self.timer.deadline:
-            raise GuestPhaseTimeout(self.process, self.timer, pathlib.Path(self.serial.name))
+            error = GuestPhaseTimeout(self.process, self.timer, pathlib.Path(self.serial.name))
+            record_vm_failure("outer", error.phase, "QEMU exceeded the guest phase deadline",
+                              timeout_seconds=error.timeout)
+            raise error
         if status:
+            record_vm_failure("outer", self.timer.phase, "QEMU process failed", exit_code=status)
             raise subprocess.CalledProcessError(status, self.process.args)
         return True
 
@@ -839,11 +874,7 @@ def report_failure(console, args, error, *, inner_console=None):
                 if re.match(r"\[\s*\d+\.\d+\] Linux version ", line):
                     stage = "Nested CUDA guest booted Linux"
                     continue
-            elif pci := re.fullmatch(
-                r"VFIO_TEST_CARD_WAIT cycle=([12]) outcome=(timed_out|failed) "
-                r"last_phase=(console_unavailable|early_console|kernel_boot|init_started|pci_device_found|poweroff_requested) "
-                r"elapsed_seconds=(\d{1,6}\.\d{2}) shutdown_seconds=(unobserved|\d{1,6}\.\d{2})", line,
-            ):
+            elif pci := PCI_WAIT_FAILURE.fullmatch(line):
                 pci_failure = pci
                 continue
             elif nested_cuda:

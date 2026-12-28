@@ -187,6 +187,35 @@ class TestOuterVmWait(unittest.TestCase):
             call("test", 1), call("finalize", 10), call("shutdown", 13),
         ])
 
+    def test_first_pci_failure_is_captured_before_a_later_qemu_failure(self):
+        error = ("VFIO_TEST_CARD_WAIT cycle=1 outcome=timed_out last_phase=kernel_boot "
+                 "elapsed_seconds=60.00 shutdown_seconds=unobserved")
+        prefix = b"[ 60.1] cloud-init[12]: [ 16.8] cloud-init[7]: "
+        line = prefix + error.encode()
+        serial = Mock()
+        serial.read.side_effect = [b"x" * 600, error.encode() + b"\n" + line[:140],
+                                   line[140:] + b"\n", b""]
+        process = Mock(args=["qemu"])
+        process.poll.side_effect = [None, None, None, 1]
+        timer = Mock(phase="test", deadline=1000)
+        timer.durations.return_value = {"test": 90}
+        wait = runner.GuestWait(process, serial, timer, io.StringIO())
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = pathlib.Path(directory) / "first-failure.log"
+            with patch.dict(os.environ, {"VM_FIRST_FAILURE_LOG": str(evidence)}), \
+                    patch.object(runner.time, "monotonic", return_value=90):
+                self.assertFalse(wait.poll())
+                self.assertFalse(wait.poll())
+                self.assertFalse(evidence.exists())
+                self.assertFalse(wait.poll())
+                original = evidence.read_text()
+                self.assertEqual(json.loads(original), {
+                    "role": "inner", "stage": "pci_cycle", "error": error,
+                })
+                with self.assertRaises(subprocess.CalledProcessError):
+                    wait.poll()
+                self.assertEqual(evidence.read_text(), original)
+
     def test_passing_script_still_requires_clean_exit_before_deadline(self):
         for status, expected in ((None, runner.GuestPhaseTimeout), (1, subprocess.CalledProcessError)):
             with self.subTest(status=status):
