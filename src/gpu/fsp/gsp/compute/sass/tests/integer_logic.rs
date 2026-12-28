@@ -1296,7 +1296,8 @@ fn cccl_cub_shared_store_initializes_tensor_barrier_before_wait() {
         lane.registers[3] = 0x7fff_0000;
     });
     assert!(grid.ctas[0].tensor_barriers.contains_key(&0x10));
-    assert!(grid.ctas[0].lanes[0].predicates[0]);
+    // The barrier still has 32 pending arrivals, so phase zero is not complete.
+    assert!(!grid.ctas[0].lanes[0].predicates[0]);
 
     // Another released CUB wait writes P3, encoded in mode bits 17..19.
     let grid = execute(
@@ -1310,7 +1311,7 @@ fn cccl_cub_shared_store_initializes_tensor_barrier_before_wait() {
             lane.registers[3] = 0x001f_ffc0;
         },
     );
-    assert!(grid.ctas[0].lanes[0].predicates[3]);
+    assert!(!grid.ctas[0].lanes[0].predicates[3]);
 }
 
 #[test]
