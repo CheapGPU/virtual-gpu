@@ -50,7 +50,7 @@ pub(crate) fn allocate_framebuffer(size: u64) -> io::Result<File> {
 
 pub(crate) struct Bar2 {
     framebuffer: Arc<File>,
-    page_table_mapping: OnceLock<MmapRegion<()>>,
+    framebuffer_mapping: OnceLock<MmapRegion<()>>,
     model: Model,
     fabric: Option<GpuEndpoint>,
     gpu_atomic: Mutex<()>,
@@ -160,7 +160,7 @@ impl Bar2 {
     pub(crate) fn new(framebuffer: File, model: Model) -> Self {
         Self {
             framebuffer: Arc::new(framebuffer),
-            page_table_mapping: OnceLock::new(),
+            framebuffer_mapping: OnceLock::new(),
             model,
             fabric: None,
             gpu_atomic: Mutex::new(()),
@@ -442,7 +442,23 @@ impl Bar2 {
         for (destination, count) in accesses {
             let (segment, remainder) = buffer.split_at_mut(count);
             match destination {
-                Address::Video(address) => self.framebuffer.read_exact_at(segment, address)?,
+                Address::Video(address) => {
+                    let offset = usize::try_from(address).map_err(io::Error::other)?;
+                    // Reuse the shrink-sealed framebuffer mapping for GPU data reads.
+                    let mapping = match self.framebuffer_mapping.get() {
+                        Some(mapping) => mapping,
+                        None => self.map_framebuffer()?,
+                    };
+                    let slice = mapping
+                        .get_slice(offset, segment.len())
+                        .map_err(|error| io::Error::new(ErrorKind::UnexpectedEof, error))?;
+                    if slice.copy_to(segment) != segment.len() {
+                        return Err(io::Error::new(
+                            ErrorKind::UnexpectedEof,
+                            "failed to fill whole buffer",
+                        ));
+                    }
+                }
                 Address::Peer { id, address } => self.peer_endpoint()?.with_peer_framebuffer(
                     id,
                     address,
@@ -725,7 +741,7 @@ impl Bar2 {
         Self::page(entry, 1 << 16, directory)
     }
 
-    fn map_page_tables(&self) -> io::Result<&MmapRegion<()>> {
+    fn map_framebuffer(&self) -> io::Result<&MmapRegion<()>> {
         // Check the seal before measuring the file so it cannot shrink
         // between checking the range and accessing the mapping.
         if !fcntl_get_seals(self.framebuffer.as_ref())?.contains(SealFlags::SHRINK) {
@@ -738,7 +754,7 @@ impl Bar2 {
         let mapping =
             MmapRegion::from_file(FileOffset::from_arc(Arc::clone(&self.framebuffer), 0), size)
                 .map_err(io::Error::other)?;
-        Ok(self.page_table_mapping.get_or_init(|| mapping))
+        Ok(self.framebuffer_mapping.get_or_init(|| mapping))
     }
 
     fn read_entry(&self, address: Address, dma: &DmaMappings) -> io::Result<u64> {
@@ -746,9 +762,9 @@ impl Bar2 {
         match address {
             Address::Video(address) => {
                 self.check_framebuffer(address, bytes.len())?;
-                let mapping = match self.page_table_mapping.get() {
+                let mapping = match self.framebuffer_mapping.get() {
                     Some(mapping) => mapping,
-                    None => self.map_page_tables()?,
+                    None => self.map_framebuffer()?,
                 };
                 let offset = usize::try_from(address).map_err(io::Error::other)?;
                 // Read the live entry each time. Updates via the framebuffer
