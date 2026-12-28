@@ -284,7 +284,8 @@ impl Cta {
                     .get(&offset)
                     .ok_or_else(|| invalid("Blackwell tensor barrier was not initialized"))?;
                 let token_value = lane.registers[usize::from(token)];
-                lane.predicates[dst] = token_value != barrier.phase;
+                // PHASECHK encodes the parity operand in bit 31 of the source register.
+                lane.predicates[dst] = token_value >> 31 != (barrier.phase & 1);
             }
             TensorInstruction::Copy {
                 rank: dimensions,
@@ -525,20 +526,40 @@ mod tests {
             };
             let mut cta = Cta::new(1, 0x2000, 0);
             cta.lanes[0].registers[address] = 0x10;
-            cta.lanes[0].registers[token] = 0;
-            let mut barrier = TransactionBarrier::initialize(state).unwrap();
-            barrier.arrive(0).unwrap();
+            let barrier = TransactionBarrier::initialize(state).unwrap();
             cta.tensor_barriers.insert(0x1e50, barrier);
-            cta.execute_tensor(
-                instruction,
-                0,
-                true,
-                0,
-                &memory,
-                &mut StagedWrites::default(),
-            )
-            .unwrap();
-            assert!(cta.lanes[0].predicates[2]);
+            for (phase, parity, ready) in [
+                (0, 0, false),
+                (0, 0x8000_0000, true),
+                (1, 0, true),
+                (1, 0x8000_0000, false),
+                (2, 0, false),
+                (2, 0x8000_0000, true),
+                (3, 0, true),
+                (3, 0x8000_0000, false),
+            ] {
+                while cta.tensor_barriers[&0x1e50].phase < phase {
+                    cta.tensor_barriers
+                        .get_mut(&0x1e50)
+                        .unwrap()
+                        .arrive(0)
+                        .unwrap();
+                }
+                cta.lanes[0].registers[token] = parity;
+                cta.execute_tensor(
+                    instruction,
+                    0,
+                    true,
+                    0,
+                    &memory,
+                    &mut StagedWrites::default(),
+                )
+                .unwrap();
+                assert_eq!(
+                    cta.lanes[0].predicates[2], ready,
+                    "phase {phase}, parity {parity:#x}"
+                );
+            }
             assert!(!cta.tensor_barriers.contains_key(&0x10));
         }
     }
