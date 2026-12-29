@@ -1,7 +1,7 @@
 {
-  "revision": "9e35ded7b7c14215f9a5ea7019785dd934cd091c",
+  "revision": "970a75da8bfb2def983737545b9ffb65ee5cf297",
   "sha256": {
-    "vm-cpu-profiles/vm_cpu_profiles.py": "d7f7fdd5e8184a1fb084c073ef3e812ea2b1a43a1aa61f8d6285c1c34e49054b",
+    "vm-cpu-profiles/vm_cpu_profiles.py": "32e2e0253ed93552325076541beded09183ae8ef1eccc0a098c7cd8ae14ed822",
     "capture-vm-console/qemu_shutdown.py": "34291256d292338754d6de7ef1511383bf1cab22273808ef06bef9dac5b9c98e",
     "capture-vm-console/systemd_boot_failure.py": "44678a6b9643accae74c677bcaa0863e9afdd91bf9209a2564d3b5cc1662fe3a"
   }
