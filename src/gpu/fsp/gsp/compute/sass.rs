@@ -3639,10 +3639,27 @@ impl Lane {
                     (f32::from_bits(left) * f32::from_bits(right)).to_bits()
                 };
             }
-            Instruction::FloatMultiplyUniform(dst, left, right) => {
-                let product = f32::from_bits(registers[usize::from(left)])
-                    * f32::from_bits(uniform[usize::from(right)]);
-                registers[usize::from(dst)] = product.to_bits();
+            Instruction::FloatMultiplyUniform {
+                dst,
+                left,
+                right,
+                round_toward_zero,
+            } => {
+                let left = registers[usize::from(left)];
+                let right = uniform[usize::from(right)];
+                registers[usize::from(dst)] = if round_toward_zero {
+                    Single::from_bits(u128::from(left))
+                        .mul_r(Single::from_bits(u128::from(right)), Round::TowardZero)
+                        .value
+                        .to_bits() as u32
+                } else {
+                    (f32::from_bits(left) * f32::from_bits(right)).to_bits()
+                };
+            }
+            Instruction::UniformFloatMultiply(dst, left, right) => {
+                uniform[usize::from(dst)] = (f32::from_bits(uniform[usize::from(left)])
+                    * f32::from_bits(uniform[usize::from(right)]))
+                .to_bits();
             }
             Instruction::FloatMultiplyAdd {
                 dst,
@@ -7655,6 +7672,54 @@ mod tests {
                 .unwrap();
             assert_eq!(pair(&lane.uniform, 4).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn released_libcupp_hierarchy_preserves_uniform_conversion_and_multiply_rounding() {
+        let model = Model::RTX_5090;
+        let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let mut lane = Lane::default();
+        let mut writes = StagedWrites::default();
+
+        let unsigned_zero =
+            Instruction::decode(0x0000_0004_0005_725e, 0x004f_e200_0820_d000).unwrap();
+        lane.uniform[4] = 0x8000_0001;
+        lane.execute_for_test(&unsigned_zero, &memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.uniform[5], 2_147_483_648.0f32.to_bits());
+
+        let unsigned_nearest =
+            Instruction::decode(0x0000_0004_0006_725e, 0x002f_c800_0820_1000).unwrap();
+        lane.uniform[4] = 0x0100_0003;
+        lane.execute_for_test(&unsigned_nearest, &memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.uniform[6], 16_777_220.0f32.to_bits());
+
+        let multiply = Instruction::decode(0x0000_0005_0304_7c20, 0x000f_cc00_0840_c000).unwrap();
+        lane.registers[3] = 0x3f80_0001;
+        lane.uniform[5] = 1.5f32.to_bits();
+        lane.execute_for_test(&multiply, &memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.registers[4], 0x3fc0_0001);
+
+        let uniform_multiply =
+            Instruction::decode(0x0000_0006_0505_7256, 0x004f_e200_0840_0000).unwrap();
+        lane.uniform[5] = 1.5f32.to_bits();
+        lane.uniform[6] = 2.0f32.to_bits();
+        lane.execute_for_test(&uniform_multiply, &memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.uniform[5], 3.0f32.to_bits());
+
+        let float_to_unsigned =
+            Instruction::decode(0x0000_0005_0005_725c, 0x000f_e200_0820_f000).unwrap();
+        lane.uniform[5] = 3.75f32.to_bits();
+        lane.execute_for_test(&float_to_unsigned, &memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.uniform[5], 3);
     }
 
     #[test]
