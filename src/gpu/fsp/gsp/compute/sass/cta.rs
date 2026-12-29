@@ -15,7 +15,7 @@ pub(super) struct Dispatch {
     pub first_lane: u32,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Reconvergence {
     source: usize,
     target: usize,
@@ -27,6 +27,7 @@ struct Reconvergence {
 struct SavedReconvergence {
     token: u32,
     point: Reconvergence,
+    restored: bool,
 }
 
 struct WarpCollective {
@@ -295,8 +296,11 @@ impl Cta {
             warp.active_reconvergence &= !(1 << id);
         }
         warp.next_reconvergence_token = token;
-        warp.saved_reconvergence
-            .push(SavedReconvergence { token, point });
+        warp.saved_reconvergence.push(SavedReconvergence {
+            token,
+            point,
+            restored: false,
+        });
         Ok(token)
     }
 
@@ -325,23 +329,60 @@ impl Cta {
             return Err(invalid("warp convergence register is still active"));
         }
         if token != 0 {
-            let index = warp
+            // BMOV writes a per-lane B register from a normal register. The
+            // source can be reused after an earlier restore, so retain the
+            // snapshot for the lifetime of this CTA. Tokens are sequential.
+            let saved = warp
                 .saved_reconvergence
-                .iter()
-                .rposition(|saved| saved.token == token)
+                .get(token as usize - 1)
+                .filter(|saved| saved.token == token)
                 .ok_or_else(|| invalid("warp convergence register has no saved state"))?;
-            if warp.reconvergence[id].iter().any(|point| {
-                point.participating & warp.saved_reconvergence[index].point.participating != 0
-            }) {
+            if saved.point.participating & lanes != lanes {
+                return Err(invalid("warp convergence token does not include lanes"));
+            }
+            // The first BMOV restores the saved warp barrier, including lanes
+            // already waiting at BSYNC. A later use of the same source register
+            // copies that snapshot only to the lanes executing this BMOV.
+            let participating = if saved.restored {
+                lanes
+            } else {
+                saved.point.participating & warp.live
+            };
+            let arrived = if saved.restored {
+                0
+            } else {
+                saved.point.arrived & participating
+            };
+            let point = Reconvergence {
+                participating,
+                arrived,
+                ..saved.point
+            };
+            if warp.reconvergence[id]
+                .iter()
+                .any(|existing| existing.participating & point.participating != 0)
+            {
                 return Err(invalid(
                     "restored warp convergence point overlaps active lanes",
                 ));
             }
-            let saved = warp.saved_reconvergence.remove(index);
-            warp.reconvergence[id].push(saved.point);
+            let index = if let Some(index) = warp.reconvergence[id].iter().position(|existing| {
+                existing.source == point.source && existing.target == point.target
+            }) {
+                let existing = &mut warp.reconvergence[id][index];
+                existing.participating |= point.participating;
+                existing.arrived |= point.arrived;
+                index
+            } else {
+                warp.reconvergence[id]
+                    .try_reserve(1)
+                    .map_err(io::Error::other)?;
+                warp.reconvergence[id].push(point);
+                warp.reconvergence[id].len() - 1
+            };
             warp.active_reconvergence |= 1 << id;
-            let index = warp.reconvergence[id].len() - 1;
             Self::release_warp(warp, id, index);
+            warp.saved_reconvergence[token as usize - 1].restored = true;
         }
         Ok(())
     }
@@ -750,10 +791,6 @@ impl Cta {
         }
         warp.ready &= !bit;
         warp.live &= !bit;
-        for saved in &mut warp.saved_reconvergence {
-            saved.point.participating &= !bit;
-            saved.point.arrived &= !bit;
-        }
         let mut released = 0;
         warp.warp_synchronizations.retain_mut(|point| {
             point.participating &= !bit;
@@ -1107,6 +1144,49 @@ mod tests {
         spilled.synchronize_warp(0, 2, 0, 5).unwrap();
         assert!(spilled.warps[0].reconvergence[0].is_empty());
         assert!(spilled.warps[0].reconvergence[1].is_empty());
+    }
+
+    #[test]
+    fn restored_token_can_be_reused_for_one_lane_beside_a_newer_lane_group() {
+        let mut block = Cta::new(2, 0, 0);
+        let begin = Decoded {
+            instruction: Instruction::BeginReconvergence {
+                id: 0,
+                offset: 3,
+                reconvergent: false,
+            },
+            predicate: super::super::TRUE_PREDICATE,
+            inverted: false,
+            uniform_predicate: false,
+        };
+        let dispatch = block.dispatch().unwrap();
+        block.open_reconvergence(dispatch, begin).unwrap();
+        let old = block.save_reconvergence(0, 0, 0b11).unwrap();
+        block.restore_reconvergence(0, 1, old, 0b01).unwrap();
+        assert_eq!(block.warps[0].reconvergence[1][0].participating, 0b11);
+        block.synchronize_warp(0, 1, 1, 4).unwrap();
+        block.synchronize_warp(0, 2, 1, 4).unwrap();
+        assert!(block.warps[0].reconvergence[1].is_empty());
+
+        block
+            .open_reconvergence(
+                Dispatch {
+                    lanes: 0b10,
+                    first_lane: 1,
+                    ..dispatch
+                },
+                begin,
+            )
+            .unwrap();
+        let new = block.save_reconvergence(0, 0, 0b10).unwrap();
+        assert!(block.restore_reconvergence(0, 1, new, 0b01).is_err());
+        assert!(block.restore_reconvergence(0, 1, new + 1, 0b01).is_err());
+        block.restore_reconvergence(0, 1, old, 0b01).unwrap();
+        block.restore_reconvergence(0, 1, new, 0b10).unwrap();
+        assert_eq!(block.warps[0].reconvergence[1][0].participating, 0b11);
+        block.synchronize_warp(0, 1, 1, 4).unwrap();
+        block.synchronize_warp(0, 2, 1, 4).unwrap();
+        assert!(block.warps[0].reconvergence[1].is_empty());
     }
 
     #[test]
