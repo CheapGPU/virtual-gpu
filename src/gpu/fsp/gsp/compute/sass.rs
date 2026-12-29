@@ -418,12 +418,12 @@ impl Grid {
                                 decoded.inverted,
                                 decoded.uniform_predicate,
                             );
-                            if enabled != 0 {
-                                let thread = dispatch.warp * WARP_THREADS
-                                    + enabled.trailing_zeros() as usize;
-                                let token = cta.lanes[thread].registers[usize::from(src)];
-                                cta.restore_reconvergence(dispatch.warp, id, token, enabled)?;
-                            }
+                            cta.restore_reconvergence_from_register(
+                                dispatch.warp,
+                                id,
+                                src,
+                                enabled,
+                            )?;
                             decoded.instruction = Instruction::Nop;
                         }
                         _ => {}
