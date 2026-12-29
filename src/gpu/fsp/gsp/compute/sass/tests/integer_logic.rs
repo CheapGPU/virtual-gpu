@@ -7,6 +7,20 @@ use crate::gpu::bar2::allocate_framebuffer;
 use super::*;
 
 #[test]
+fn cccl_thrust_pair_scan_sign_extends_sgxt_byte() {
+    // SGXT R4, R4, 0x8 from the released pair_scan CTest.
+    for (input, expected_signed) in [(0x7fu32, 0x7f), (0x80, 0xffff_ff80), (0xff, 0xffff_ffff)] {
+        for (mode, expected) in [(0x0200, expected_signed), (0, input)] {
+            let code = [(0x0000_0008_0404_781a, 0x000f_e400_0000_0000 | mode), EXIT];
+            let grid = execute(&code, 1, |grid| {
+                grid.ctas[0].lanes[0].registers[4] = input;
+            });
+            assert_eq!(grid.ctas[0].lanes[0].registers[4], expected);
+        }
+    }
+}
+
+#[test]
 fn released_device_launch_single_lane_r2ur_sets_branch_predicate() {
     // The device runtime transfers a one-lane vote to the branch predicate.
     let code = [(0x0000_0000_0fff_72ca, 0x000f_e400_0000_0000), EXIT];
