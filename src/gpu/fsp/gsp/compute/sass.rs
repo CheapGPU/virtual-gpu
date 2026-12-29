@@ -4627,8 +4627,8 @@ impl Lane {
                     self.pc = branch_target(self.pc, delta)?;
                 }
             }
-            Instruction::BarrierResultPredicate => {
-                predicates[0] = self
+            Instruction::BarrierResultPredicate { target } => {
+                predicates[target] = self
                     .barrier_result
                     .take()
                     .ok_or_else(|| invalid("barrier reduction result is not ready"))?;
@@ -7032,6 +7032,18 @@ mod tests {
         lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
             .unwrap();
         assert_eq!(lane.uniform[4], 0);
+
+        // CUB DeviceFindBound uses an immediate multiplier for the high half.
+        let instruction =
+            Instruction::decode(0x2492_4925_0707_78a6, 0x000f_c600_0f8e_0004).unwrap();
+        lane.uniform[7] = u32::MAX;
+        lane.uniform[4] = 9;
+        lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(
+            lane.uniform[7],
+            ((u64::from(u32::MAX) * 0x2492_4925) >> 32) as u32 + 9
+        );
     }
 
     #[test]

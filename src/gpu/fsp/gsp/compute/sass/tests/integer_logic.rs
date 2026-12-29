@@ -526,19 +526,27 @@ fn cccl_reduce_mixed_uniform_adds_use_released_carry_forms() {
 
 #[test]
 fn cccl_pstl_barrier_or_reduces_predicates_across_warps() {
-    let code = [
-        (0x0000_0000_0000_7b1d, 0x000f_ec00_0001_4800), // BAR.RED.OR 0, P0.
-        (0x0000_0000_00ff_731c, 0x000e_2200_0000_4000), // B2R.RESULT RZ, P0.
-        EXIT,
-    ];
-    for contributing in [None, Some(35usize)] {
-        let grid = execute(&code, 64, |grid| {
-            if let Some(index) = contributing {
-                grid.ctas[0].lanes[index].predicates[0] = true;
+    for (target, mode) in [(0, 0x4000), (1, 0x2_4000)] {
+        let code = [
+            (0x0000_0000_0000_7b1d, 0x000f_ec00_0001_4800), // BAR.RED.OR 0, P0.
+            (0x0000_0000_00ff_731c, 0x000e_2200_0000_0000 | mode), // B2R.RESULT RZ, P0/P1.
+            EXIT,
+        ];
+        for contributing in [None, Some(35usize)] {
+            let grid = execute(&code, 64, |grid| {
+                for lane in &mut grid.ctas[0].lanes {
+                    lane.predicates[1] = !contributing.is_some();
+                }
+                if let Some(index) = contributing {
+                    grid.ctas[0].lanes[index].predicates[0] = true;
+                }
+            });
+            for (index, lane) in grid.ctas[0].lanes.iter().enumerate() {
+                assert_eq!(lane.predicates[target], contributing.is_some());
+                if target == 1 {
+                    assert_eq!(lane.predicates[0], Some(index) == contributing);
+                }
             }
-        });
-        for lane in &grid.ctas[0].lanes {
-            assert_eq!(lane.predicates[0], contributing.is_some());
         }
     }
 }
