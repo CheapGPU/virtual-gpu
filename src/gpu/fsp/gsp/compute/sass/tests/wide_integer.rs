@@ -83,6 +83,131 @@ fn cccl_partition_copy_wide_uniform_add_consumes_carry_in() {
 }
 
 #[test]
+fn libcupp_wide_uniform_subtraction_keeps_the_carry_when_negating_zero() {
+    let code = [
+        // UIADD3.64 URZ, UP0, UPT, URZ, -UR4, URZ.
+        (0x8000_0004_ffff_7297, 0x000f_c800_0ff1_e0ff),
+        // UIADD3.64.X UR36, UPT, UPT, URZ, -0x1, URZ, UP0, !UPT.
+        (0xffff_ffff_ff24_7897, 0x000f_e200_087f_e4ff),
+        EXIT,
+    ];
+    for subtrahend in [0, 1, u64::MAX] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[4..6].copy_from_slice(&words(subtrahend));
+            lane.uniform_predicates[0] = subtrahend != 0;
+        });
+        let lane = &grid.ctas[0].lanes[0];
+        assert_eq!(lane.uniform_predicates[0], subtrahend == 0);
+        assert_eq!(
+            lane.uniform[36..38],
+            words(if subtrahend == 0 { 0 } else { u64::MAX })
+        );
+    }
+}
+
+#[test]
+fn libcupp_wide_uniform_add_updates_carry_when_discarding_immediate_and_extended_results() {
+    for (instruction, source, incoming, expected) in [
+        // UIADD3.64 URZ, UP0, UPT, UR4, 0x1, URZ.
+        (
+            (0x0000_0001_04ff_7897, 0x000f_c600_0ff1_e0ff),
+            u64::MAX,
+            false,
+            true,
+        ),
+        (
+            (0x0000_0001_04ff_7897, 0x000f_c600_0ff1_e0ff),
+            0,
+            true,
+            false,
+        ),
+        // UIADD3.64.X URZ, UP0, UPT, URZ, URZ, URZ, UP0, !UPT.
+        (
+            (0x0000_00ff_ffff_7297, 0x000f_c800_0871_e4ff),
+            0,
+            true,
+            false,
+        ),
+    ] {
+        let code = [instruction, EXIT];
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[4..6].copy_from_slice(&words(source));
+            lane.uniform[64] = 0xdead_beef;
+            lane.uniform_predicates[0] = incoming;
+        });
+        let lane = &grid.ctas[0].lanes[0];
+        assert_eq!(lane.uniform_predicates[0], expected);
+        assert_eq!(lane.uniform[64], 0xdead_beef);
+    }
+}
+
+#[test]
+fn libcupp_wide_lane_subtraction_passes_carry_to_the_high_pair() {
+    let code = [
+        // IADD.64 RZ, P0, -R2, -0x80.
+        (0xffff_ff80_02ff_7835, 0x000f_cc00_0780_0300),
+        // IADD.64.X R26, P0, R26, -0x1, P0.
+        (0xffff_ffff_1a1a_7835, 0x000f_ca00_0000_0600),
+        // IADD.64.X R24, P0, RZ, UR4, P0.
+        (0x0000_0004_ff18_7c35, 0x000f_cc00_0800_0600),
+        EXIT,
+    ];
+    for (subtrahend, uniform_source) in [(0, 0), (1, u64::MAX), (u64::MAX, 0)] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.registers[2..4].copy_from_slice(&words(subtrahend));
+            lane.registers[26..28].copy_from_slice(&words(u64::MAX));
+            lane.uniform[4..6].copy_from_slice(&words(uniform_source));
+        });
+        let lane = &grid.ctas[0].lanes[0];
+        let (_, borrow) = (-128_i64 as u64).overflowing_sub(subtrahend);
+        assert_eq!(lane.registers[26..28], words(u64::MAX - u64::from(borrow)));
+        let (value, carry) = uniform_source.overflowing_add(1);
+        assert_eq!(lane.registers[24..26], words(value));
+        assert_eq!(lane.predicates[0], carry);
+    }
+}
+
+#[test]
+fn libcupp_mixed_uniform_subtraction_passes_carry_to_the_high_word() {
+    let code = [
+        // IADD RZ, P0, RZ, -UR4.
+        (0x8000_0004_ffff_7c35, 0x000f_ca00_0f80_0000),
+        // IADD.X R34, RZ, -0x1, P0.
+        (0xffff_ffff_ff22_7835, 0x000f_ca00_000e_0400),
+        EXIT,
+    ];
+    for subtrahend in [0, 1, u32::MAX] {
+        let grid = execute(&code, 1, |grid| {
+            grid.ctas[0].lanes[0].uniform[4] = subtrahend;
+        });
+        let lane = &grid.ctas[0].lanes[0];
+        assert_eq!(lane.predicates[0], subtrahend == 0);
+        assert_eq!(
+            lane.registers[34],
+            if subtrahend == 0 { 0 } else { u32::MAX }
+        );
+    }
+}
+
+#[test]
+fn libcupp_subtraction_ors_the_upper_word_with_the_incoming_predicate() {
+    // ULOP3.LUT UP1, URZ, UR37, URZ, URZ, 0xfc, UP0.
+    let code = [(0x0000_00ff_25ff_7292, 0x000f_c800_0802_fcff), EXIT];
+    for (word, incoming) in [(0, false), (0, true), (1, false), (1, true)] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[37] = word;
+            lane.uniform_predicates[0] = incoming;
+        });
+        let lane = &grid.ctas[0].lanes[0];
+        assert_eq!(lane.uniform_predicates[1], word != 0 || incoming);
+    }
+}
+
+#[test]
 fn cccl_sort_masks_low_bits_with_uniform_width() {
     // Released BMSK R72, RZ, UR39.
     let code = [(0x0000_0027_ff48_7c1b, 0x000f_e200_0800_0000), EXIT];
