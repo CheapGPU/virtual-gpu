@@ -476,8 +476,10 @@ jobs:
     runs-on: ubuntu-26.04
     # Allow 50 minutes for the guest plus 10 minutes for runner setup and the build.
     # Four- and eight-rank HGX guests have the same additional window as stock acceptance (#56).
-    # R580 B200 two-rank needs 70 guest minutes after a 45-minute APT download (#206).
-    timeout-minutes: ${{ matrix.target.model == 'hgx-b200' && matrix.target.nccl_ranks == 2 && matrix.driver_branch == '580' && 80 || matrix.target.nccl_ranks > 2 && 70 || 60 }}
+    # R580 B200 four-rank was still fetching its 76 MB firmware package at
+    # the 60-minute VM deadline in job 162390806704 (#206).
+    # Reserve the longer window only for that measured slow-download shard.
+    timeout-minutes: ${{ matrix.target.model == 'hgx-b200' && matrix.target.nccl_ranks == 4 && matrix.driver_branch == '580' && 110 || matrix.target.model == 'hgx-b200' && matrix.target.nccl_ranks == 2 && matrix.driver_branch == '580' && 80 || matrix.target.nccl_ranks > 2 && 70 || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -530,9 +532,10 @@ jobs:
           executable-sha256: ${{ needs.build-virtual-gpu.outputs.executable-sha256 }}
       - name: Run NVIDIA's upstream CUDA tests
         env:
-          # A R580 B200 guest spent about 45 minutes downloading Ubuntu driver
-          # packages in #206, leaving too little of the usual 50-minute VM window.
-          VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES: ${{ matrix.target.model == 'hgx-b200' && matrix.target.nccl_ranks == 2 && matrix.driver_branch == '580' && '70' || '50' }}
+          # R580 B200 two-rank spent 45 minutes downloading driver packages
+          # (#206); the four-rank shard still downloaded at its 60-minute VM
+          # deadline in job 162390806704. Keep other shards' measured budgets.
+          VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES: ${{ matrix.target.model == 'hgx-b200' && matrix.target.nccl_ranks == 4 && matrix.driver_branch == '580' && '90' || matrix.target.model == 'hgx-b200' && matrix.target.nccl_ranks == 2 && matrix.driver_branch == '580' && '70' || '50' }}
           VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.preparation.outputs.redactor }}
           VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
           GPU_MODEL: ${{ matrix.target.model }}
