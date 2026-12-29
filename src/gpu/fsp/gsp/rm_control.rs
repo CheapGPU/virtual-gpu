@@ -161,11 +161,15 @@ const MIG_DELETE_COMPUTE_INSTANCE: u32 = 0xc637_0102;
 const MIG_GET_COMPUTE_INSTANCE: u32 = 0xc637_0103;
 const MIG_GET_COMPUTE_IDS: u32 = 0xc637_0104;
 const MIG_EXPORT_COMPUTE_INSTANCE: u32 = 0xc637_0105;
+// CPU-RM restores persisted instances through these controls after GSP restarts.
+// The wire layouts follow ctrlc637.h and ctrl2080internal.h in NVIDIA 580.196.07.
+const MIG_IMPORT_COMPUTE_INSTANCE: u32 = 0xc637_0106;
 const MIG_COMPUTE_CAPACITY: u32 = 0xc637_01a9;
 const MIG_GET_CAPACITY: u32 = 0x2080_0181;
 const MIG_SET_GPU_INSTANCE: u32 = 0x2080_0aa5;
 const MIG_GET_GPU_INSTANCES: u32 = 0x2080_0aa6;
 const MIG_EXPORT_GPU_INSTANCE: u32 = 0x2080_0aa8;
+const MIG_IMPORT_GPU_INSTANCE: u32 = 0x2080_0aaa;
 const MIG_INSTANCE_SPAN_END: u64 = 7;
 const NV_ERR_STATE_IN_USE: u32 = 0x63;
 const MIG_ENGINES: u32 = (1 << 1) | (1 << 13);
@@ -897,9 +901,11 @@ pub(super) fn reply(
         MIG_GET_COMPUTE_IDS => 364,
         MIG_EXPORT_COMPUTE_INSTANCE if state.r620 => 104,
         MIG_EXPORT_COMPUTE_INSTANCE => 96,
+        MIG_IMPORT_COMPUTE_INSTANCE if state.r620 => 104,
+        MIG_IMPORT_COMPUTE_INSTANCE => 96,
         MIG_SET_GPU_INSTANCE => 392,
         MIG_GET_GPU_INSTANCES => 1864,
-        MIG_EXPORT_GPU_INSTANCE => 80,
+        MIG_EXPORT_GPU_INSTANCE | MIG_IMPORT_GPU_INSTANCE => 80,
         MIG_SET_PARTITIONABLE_MEMORY => 40,
         MIG_GET_PARTITIONABLE_ENGINES => 32,
         MIG_GET_MEMORY_RANGES => 240,
@@ -1088,6 +1094,7 @@ pub(super) fn reply(
             | MIG_GET_COMPUTE_INSTANCE
             | MIG_GET_COMPUTE_IDS
             | MIG_EXPORT_COMPUTE_INSTANCE
+            | MIG_IMPORT_COMPUTE_INSTANCE
             | MIG_COMPUTE_CAPACITY
     ) {
         match root_client
@@ -1141,6 +1148,26 @@ pub(super) fn reply(
                     if word(request_params, 0) != 0 || state.mig.compute_instance.is_none() =>
                 {
                     NV_ERR_INVALID_ARGUMENT
+                }
+                MIG_IMPORT_COMPUTE_INSTANCE => {
+                    let uuid: [u8; 16] = request_params[40..56].try_into().unwrap();
+                    if word(request_params, 0) != 0
+                        || word(request_params, 60) != 1
+                        || word(request_params, 68) != 0
+                        || word(request_params, 72) != MIG_VEID_COUNT
+                        || uuid == [0; 16]
+                        || state.mig.compute_instance.is_some()
+                    {
+                        NV_ERR_INVALID_ARGUMENT
+                    } else {
+                        match state.next_mig_instance_uuid() {
+                            Ok(_) => {
+                                state.mig.compute_instance = Some(uuid);
+                                NV_OK
+                            }
+                            Err(status) => status,
+                        }
+                    }
                 }
                 _ => NV_OK,
             },
@@ -1520,6 +1547,7 @@ pub(super) fn reply(
             MIG_SET_PARTITIONING_MODE
             | MIG_SET_GPU_INSTANCE
             | MIG_EXPORT_GPU_INSTANCE
+            | MIG_IMPORT_GPU_INSTANCE
             | MIG_SET_PARTITIONABLE_MEMORY
             | MIG_GET_PARTITIONABLE_ENGINES
             | MIG_GET_MEMORY_RANGES
@@ -1590,6 +1618,28 @@ pub(super) fn reply(
                     NV_OK
                 } else {
                     NV_ERR_INVALID_ARGUMENT
+                }
+            }
+            MIG_IMPORT_GPU_INSTANCE => {
+                if !state.mig.enabled || state.mig.gpu_instance.is_some() {
+                    NV_ERR_INVALID_STATE
+                } else if word(request_params, 0) != 0
+                    || request_params[4..20] != [0; 16]
+                    || word(request_params, 60) != 1
+                    || word(request_params, 64) != 1
+                    || word(request_params, 68) != 0
+                    || word(request_params, 72) != MIG_VEID_COUNT
+                {
+                    NV_ERR_INVALID_ARGUMENT
+                } else {
+                    match state.next_mig_instance_uuid() {
+                        Ok(uuid) => {
+                            state.mig.gpu_instance = Some(uuid);
+                            mig_response_uuid = Some(uuid);
+                            NV_OK
+                        }
+                        Err(status) => status,
+                    }
                 }
             }
             GPU_GET_VMMU_SEGMENT_SIZE if state.supports_mig() => NV_OK,
@@ -2174,11 +2224,13 @@ pub(super) fn reply(
             | MIG_DELETE_COMPUTE_INSTANCE
             | MIG_GET_COMPUTE_IDS
             | MIG_EXPORT_COMPUTE_INSTANCE
+            | MIG_IMPORT_COMPUTE_INSTANCE
             | MIG_GET_CAPACITY
             | MIG_COMPUTE_CAPACITY
             | MIG_SET_GPU_INSTANCE
             | MIG_GET_GPU_INSTANCES
             | MIG_EXPORT_GPU_INSTANCE
+            | MIG_IMPORT_GPU_INSTANCE
             | MIG_GET_PARTITIONABLE_ENGINES
             | MIG_GET_COMPUTE_PROFILES
             | MIG_GET_GPU_PROFILES => {
@@ -2681,7 +2733,7 @@ mod tests {
     use rustix::fs::{memfd_create, MemfdFlags};
     use vfio_user::DmaMapFlags;
 
-    use super::super::PAGE;
+    use super::super::{PAGE, RPC_HEADER_SIZE};
     use super::*;
 
     fn reply_without_dma(rpc: &Rpc, sequence: u32) -> Option<(Vec<u8>, u32)> {
@@ -2694,6 +2746,53 @@ mod tests {
             &mut State::new(Model::RTX_5090),
             sequence,
         )
+    }
+
+    #[test]
+    fn mig_gpu_import_restores_one_instance_and_rejects_invalid_or_duplicate_imports() {
+        let mut request = Rpc {
+            data: vec![0; PAGE],
+            length: RPC_HEADER_SIZE + HEADER_SIZE + 80,
+        };
+        put_word(&mut request.data, 80, INTERNAL_CLIENT);
+        put_word(&mut request.data, 84, INTERNAL_SUBDEVICE);
+        put_word(&mut request.data, 88, MIG_IMPORT_GPU_INSTANCE);
+        put_word(&mut request.data, 96, 80);
+        put_word(&mut request.data, 120 + 60, 1);
+        put_word(&mut request.data, 120 + 64, 1);
+        put_word(&mut request.data, 120 + 72, MIG_VEID_COUNT);
+
+        let mut state = State::new(Model::H100_PCIE);
+        state.mig.enabled = true;
+        let send = |request: &Rpc, state: &mut State| {
+            reply(
+                request,
+                PciIdentity {
+                    vendor: 0x10de,
+                    device: 0x2331,
+                    class: 0x030200,
+                },
+                [0; 3],
+                &DmaMappings::default(),
+                &mut None,
+                state,
+                1,
+            )
+            .unwrap()
+            .1
+        };
+
+        put_word(&mut request.data, 120 + 64, 2);
+        assert_eq!(send(&request, &mut state), NV_ERR_INVALID_ARGUMENT);
+        assert_eq!(state.mig.gpu_instance, None);
+        assert_eq!(state.mig.generation, 0);
+
+        put_word(&mut request.data, 120 + 64, 1);
+        assert_eq!(send(&request, &mut state), NV_OK);
+        assert!(state.mig.gpu_instance.is_some());
+        assert_eq!(state.mig.generation, 1);
+        assert_eq!(send(&request, &mut state), NV_ERR_INVALID_STATE);
+        assert_eq!(state.mig.generation, 1);
     }
 
     #[test]

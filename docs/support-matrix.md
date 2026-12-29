@@ -7,8 +7,8 @@ run on each model. This page describes the guest environment and CI coverage.
 
 The `driver` profile uses Ubuntu 26.04 guests with pinned NVIDIA packages
 from the Ubuntu archive. Select `driver-branch: '580'` for 580.196.07 or
-`driver-branch: '620'` for 620.70.06. The default is R620 Server Open. R580
-uses the Open packages for standalone GPUs and LS10 and Server Open for HGX.
+`driver-branch: '620'` for 620.70.06. The default is R620. Both branches use
+Server Open packages for standalone GPUs, LS10, and HGX.
 The CX7 Bridge test uses Linux `mlx5` and the selected branch's Fabric Manager
 preflight script in one guest, followed by an InfiniBand RC data-path check
 with a separate two-guest CX7 pair.

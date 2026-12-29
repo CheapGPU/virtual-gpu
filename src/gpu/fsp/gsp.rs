@@ -660,6 +660,10 @@ impl Gsp {
         !self.scheduled.is_empty() || self.pending_copy_fault_event
     }
 
+    pub(super) fn scheduled_job_count(&self) -> usize {
+        self.scheduled.len()
+    }
+
     pub(super) fn take_replayable_fault_interrupt(&mut self) -> bool {
         self.fault_buffer.take_interrupt()
     }

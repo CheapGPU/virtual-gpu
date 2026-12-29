@@ -102,6 +102,10 @@ impl Mailbox {
         self.gsp.as_ref().is_some_and(gsp::Gsp::has_gpu_work)
     }
 
+    pub(crate) fn scheduled_job_count(&self) -> usize {
+        self.gsp.as_ref().map_or(0, gsp::Gsp::scheduled_job_count)
+    }
+
     pub(crate) fn step_gpu_work(&mut self, dma: &DmaMappings) -> bool {
         self.gsp.as_mut().is_some_and(|gsp| gsp.step_gpu_work(dma))
     }

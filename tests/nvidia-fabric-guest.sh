@@ -17,8 +17,7 @@ case "$model" in
         sh /root/install-nvlsm-guest.sh
         ;;
 esac
-install_nvidia_driver server-open \
-    "nvidia-utils-$nvidia_driver_branch-server=$nvidia_package_version" \
+install_nvidia_driver "$nvidia_utils_package" \
     "libnvidia-nscq-$nvidia_driver_branch=$nvidia_package_version"
 
 case "$model" in

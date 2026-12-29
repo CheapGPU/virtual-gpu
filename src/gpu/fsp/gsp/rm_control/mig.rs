@@ -6,9 +6,10 @@ use super::{
     MIG_EXPORT_COMPUTE_INSTANCE, MIG_EXPORT_GPU_INSTANCE, MIG_GET_CAPACITY, MIG_GET_COMPUTE_IDS,
     MIG_GET_COMPUTE_INSTANCE, MIG_GET_COMPUTE_PROFILES, MIG_GET_GPU_INSTANCES,
     MIG_GET_GPU_PROFILES, MIG_GET_MEMORY_CONFIG, MIG_GET_MEMORY_PARTITION_TABLE,
-    MIG_GET_MEMORY_RANGES, MIG_GET_PARTITIONABLE_ENGINES, MIG_INSTANCE_SPAN_END,
-    MIG_SET_GPU_INSTANCE, MIG_SET_PARTITIONABLE_MEMORY, MIG_SET_PARTITIONING_MODE, MIG_VEID_COUNT,
-    MIG_VMMU_SEGMENT_SIZE, SMS_PER_TPC,
+    MIG_GET_MEMORY_RANGES, MIG_GET_PARTITIONABLE_ENGINES, MIG_IMPORT_COMPUTE_INSTANCE,
+    MIG_IMPORT_GPU_INSTANCE, MIG_INSTANCE_SPAN_END, MIG_SET_GPU_INSTANCE,
+    MIG_SET_PARTITIONABLE_MEMORY, MIG_SET_PARTITIONING_MODE, MIG_VEID_COUNT, MIG_VMMU_SEGMENT_SIZE,
+    SMS_PER_TPC,
 };
 
 pub(super) fn encode(
@@ -92,6 +93,7 @@ pub(super) fn encode(
                 put_word(params, offset, value);
             }
         }
+        MIG_IMPORT_COMPUTE_INSTANCE => params.copy_from_slice(request_params),
         MIG_GET_CAPACITY | MIG_COMPUTE_CAPACITY => {
             let flags = word(request_params, 0);
             let static_info = if command == MIG_GET_CAPACITY {
@@ -153,6 +155,10 @@ pub(super) fn encode(
             for (offset, value) in [(24, MIG_ENGINES), (60, 1), (64, 1), (72, MIG_VEID_COUNT)] {
                 put_word(params, offset, value);
             }
+        }
+        MIG_IMPORT_GPU_INSTANCE => {
+            params.copy_from_slice(request_params);
+            params[4..20].copy_from_slice(&mig_response_uuid.unwrap());
         }
         MIG_GET_PARTITIONABLE_ENGINES => put_word(params, 0, MIG_ENGINES),
         MIG_GET_COMPUTE_PROFILES => {

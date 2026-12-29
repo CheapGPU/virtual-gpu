@@ -26,8 +26,7 @@ gb202_guest_uptime() {
 
 gb202_guest_uptime packages-start
 apt-get update -q
-install_nvidia_driver_packages "$nvidia_module_flavor" \
-    "nvidia-utils-$nvidia_driver_branch$nvidia_utils_suffix=$nvidia_package_version"
+install_nvidia_driver_packages "$nvidia_utils_package"
 
 for test_name do
     case "$test_name" in
