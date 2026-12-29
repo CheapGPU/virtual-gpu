@@ -418,7 +418,9 @@ pub(super) enum Instruction {
         id: usize,
         input: u8,
     },
-    BarrierResultPredicate,
+    BarrierResultPredicate {
+        target: usize,
+    },
     ClusterArrive,
     ClusterWait,
     CancelClusterLaunchControl {
@@ -2350,16 +2352,20 @@ impl Instruction {
                     carry_in: (mode & 0x400 != 0).then_some(((mode >> 23) & 7) as usize),
                 }
             }
-            0x72a6
+            0x72a6 | 0x78a6
                 if dst < 64
                     && src < 64
-                    && operand < 64
+                    && (opcode == 0x78a6 || operand < 64)
                     && mode & !0x3f == 0x0f8e_0000 =>
             {
                 Self::UniformMultiplyAdd {
                     dst,
                     left: src,
-                    right: ScalarOperand::Register(operand as u8),
+                    right: if opcode == 0x78a6 {
+                        ScalarOperand::Immediate(operand)
+                    } else {
+                        ScalarOperand::Register(operand as u8)
+                    },
                     addend: ScalarOperand::Register((mode & 0x3f) as u8),
                     negate_addend: false,
                     wide: false,
@@ -2955,8 +2961,15 @@ impl Instruction {
                     input: ((mode >> 23) & 15) as u8,
                 }
             }
-            0x731c if mode == 0x4000 && dst == ZERO_REGISTER && src == 0 && operand == 0 => {
-                Self::BarrierResultPredicate
+            0x731c
+                if mode & !0x000e_0000 == 0x4000
+                    && dst == ZERO_REGISTER
+                    && src == 0
+                    && operand == 0 =>
+            {
+                Self::BarrierResultPredicate {
+                    target: ((mode >> 17) & 7) as usize,
+                }
             }
             0x791d if mode == 0x10000 && dst == 0 && src == 0 && operand & !0x03c0_00ff == 0 => {
                 Self::BlockBarrier {
