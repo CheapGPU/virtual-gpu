@@ -15,7 +15,7 @@ runs:
   using: composite
   steps:
     - name: Install QEMU dependencies
-      uses: CheapGPU/github-actions/actions/setup-libvirt@9e35ded7b7c14215f9a5ea7019785dd934cd091c
+      uses: CheapGPU/github-actions/actions/setup-libvirt@970a75da8bfb2def983737545b9ffb65ee5cf297
       with:
         mode: qemu
         packages: build-essential curl python3
@@ -29,8 +29,8 @@ runs:
         executable-sha256: ${{ inputs.executable-sha256 }}
     - name: Set up VM console redaction
       id: redaction
-      uses: CheapGPU/github-actions/actions/setup-diagnostic-redaction@9e35ded7b7c14215f9a5ea7019785dd934cd091c
+      uses: CheapGPU/github-actions/actions/setup-diagnostic-redaction@970a75da8bfb2def983737545b9ffb65ee5cf297
     - name: Set up VM timing and console capture
-      uses: CheapGPU/github-actions/actions/capture-vm-console@9e35ded7b7c14215f9a5ea7019785dd934cd091c
+      uses: CheapGPU/github-actions/actions/capture-vm-console@970a75da8bfb2def983737545b9ffb65ee5cf297
       with:
         redactor: ${{ steps.redaction.outputs.script }}
