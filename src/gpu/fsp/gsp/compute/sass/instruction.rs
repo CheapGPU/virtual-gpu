@@ -833,6 +833,7 @@ pub(super) enum Instruction {
         left_high: bool,
         right_uniform: bool,
         right_broadcast: bool,
+        right_high: bool,
         comparison: FloatComparison,
     },
     HalfMinMax {
@@ -849,6 +850,8 @@ pub(super) enum Instruction {
         left: u8,
         right: u8,
         broadcast: bool,
+        left_high: bool,
+        right_broadcast: bool,
         right_high: bool,
         bfloat: bool,
     },
@@ -858,6 +861,7 @@ pub(super) enum Instruction {
         right: u8,
         uniform_right: bool,
         left_broadcast: bool,
+        left_high: bool,
         right_broadcast: bool,
         right_high: bool,
         bfloat: bool,
@@ -2578,14 +2582,34 @@ impl Instruction {
                     && operand & !0x3000_00ff == 0
                     && operand & 0x2000_0000 != 0
                     && (operand as u8) < 64
-                    && matches!(mode, 0x0000_0800 | 0x0020_0800) =>
+                    && matches!(mode, 0x0000_0800 | 0x0000_0c00 | 0x0020_0800 | 0x0020_0c00) =>
             {
                 Self::HalfMultiply {
                     dst,
                     left: src,
                     right: operand as u8,
                     broadcast: true,
+                    left_high: mode & 0x400 != 0,
+                    right_broadcast: true,
                     right_high: operand & 0x1000_0000 != 0,
+                    bfloat: mode & 0x0020_0000 != 0,
+                }
+            }
+            // Reduction scales each packed lane by one low-half scalar.
+            0x7232
+                if dst < 64
+                    && src < 64
+                    && operand & !0x3f == 0x2000_0000
+                    && matches!(mode, 0 | 0x0020_0000) =>
+            {
+                Self::HalfMultiply {
+                    dst,
+                    left: src,
+                    right: operand as u8,
+                    broadcast: false,
+                    left_high: false,
+                    right_broadcast: true,
+                    right_high: false,
                     bfloat: mode & 0x0020_0000 != 0,
                 }
             }
@@ -2596,6 +2620,8 @@ impl Instruction {
                     left: src,
                     right: operand as u8,
                     broadcast: false,
+                    left_high: false,
+                    right_broadcast: false,
                     right_high: false,
                     bfloat: mode & 0x0020_0000 != 0,
                 }
@@ -2612,6 +2638,8 @@ impl Instruction {
                     left: src,
                     right: operand as u8,
                     broadcast: false,
+                    left_high: false,
+                    right_broadcast: false,
                     right_high: false,
                     bfloat: mode & 0x0020_0000 != 0,
                 }
@@ -4168,6 +4196,12 @@ impl Instruction {
                 if dst == 0
                     && (operand & !0x3f == 0x2000_0000
                         || (opcode == 0x7234
+                            && operand & !0x3f == 0x3000_0000
+                            && matches!(mode & !0x000e_0000, 0x03f0_d802 | 0x03f0_dc02))
+                        || (opcode == 0x7234
+                            && operand == 0x2000_00ff
+                            && matches!(mode & !0x000e_0000, 0x03f0_d800 | 0x03f0_d802))
+                        || (opcode == 0x7234
                             && operand < 256
                             && matches!(mode & !0x007e_0002, 0x0380_e000 | 0x0380_4000)))
                     && ((opcode == 0x7e34
@@ -4207,6 +4241,7 @@ impl Instruction {
                     left_high: mode & 0x400 != 0,
                     right_uniform: opcode == 0x7e34,
                     right_broadcast: operand & 0x2000_0000 != 0,
+                    right_high: operand & 0x1000_0000 != 0,
                     comparison: if matches!(mode & !0x007e_0002, 0x0380_e000 | 0x0380_4000) {
                         FloatComparison::GreaterOrEqualUnordered
                     } else {
@@ -4478,6 +4513,7 @@ impl Instruction {
                     right: operand as u8,
                     uniform_right: true,
                     left_broadcast: mode & 0x800 != 0,
+                    left_high: false,
                     right_broadcast: true,
                     right_high: false,
                     bfloat: mode & 0x20_0000 != 0,
@@ -4486,8 +4522,9 @@ impl Instruction {
             0x7230
                 if dst < 64
                     && src < 64
-                    && operand & !0x1000_003f == 0x2000_0000
-                    && matches!(mode, 0x0000_0800 | 0x0020_0800) =>
+                    && (operand & !0x1000_003f == 0x2000_0000
+                        || operand == 0x2000_00ff)
+                    && matches!(mode, 0x0000_0800 | 0x0000_0c00 | 0x0020_0800) =>
             {
                 Self::PackedHalfAdd {
                     dst,
@@ -4495,9 +4532,29 @@ impl Instruction {
                     right: operand as u8,
                     uniform_right: false,
                     left_broadcast: true,
+                    left_high: mode & 0x400 != 0,
                     right_broadcast: true,
                     right_high: operand & 0x1000_0000 != 0,
                     bfloat: mode & 0x20_0000 != 0,
+                }
+            }
+            // BF16 reduction adds each packed lane to a broadcast low half.
+            0x7230
+                if dst < 64
+                    && src < 64
+                    && operand & !0x3f == 0x2000_0000
+                    && mode == 0x0020_0000 =>
+            {
+                Self::PackedHalfAdd {
+                    dst,
+                    left: src,
+                    right: operand as u8,
+                    uniform_right: false,
+                    left_broadcast: false,
+                    left_high: false,
+                    right_broadcast: true,
+                    right_high: false,
+                    bfloat: true,
                 }
             }
             // Released thread reduction adds both packed half/BF16 lanes.
@@ -4508,6 +4565,7 @@ impl Instruction {
                     right: operand as u8,
                     uniform_right: false,
                     left_broadcast: false,
+                    left_high: false,
                     right_broadcast: false,
                     right_high: false,
                     bfloat: mode & 0x20_0000 != 0,
@@ -4517,11 +4575,12 @@ impl Instruction {
             // released thread reduction's pairwise half/BF16 addition.
             0x7831
                 if dst < 64
-                    && src < 64
-                    && matches!(
-                        (operand, mode & !0x3f),
-                        (0x3c00_3c00, 0) | (0x3f80_3f80, 0x0020_0000)
-                    ) =>
+                    && ((src < 64
+                        && matches!(
+                            (operand, mode & !0x3f),
+                            (0x3c00_3c00, 0) | (0x3f80_3f80, 0x0020_0000)
+                        ))
+                        || (src == ZERO_REGISTER && operand == 0x3c00_3c00 && mode == 0xff)) =>
             {
                 Self::PackedHalfAdd {
                     dst,
@@ -4529,6 +4588,7 @@ impl Instruction {
                     right: mode as u8,
                     uniform_right: false,
                     left_broadcast: false,
+                    left_high: false,
                     right_broadcast: false,
                     right_high: false,
                     bfloat: mode & 0x0020_0000 != 0,
