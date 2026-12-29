@@ -2214,6 +2214,22 @@ fn flush_subnormal(value: f32, enabled: bool) -> f32 {
     }
 }
 
+fn compare_float(left: f32, right: f32, comparison: FloatComparison) -> bool {
+    let unordered = left.is_nan() || right.is_nan();
+    match comparison {
+        FloatComparison::Less => left < right,
+        FloatComparison::Greater => left > right,
+        FloatComparison::Equal => left == right,
+        FloatComparison::GreaterOrEqual => left >= right,
+        FloatComparison::GreaterOrEqualUnordered => unordered || left >= right,
+        FloatComparison::GreaterUnordered => unordered || left > right,
+        FloatComparison::NotEqual => !unordered && left != right,
+        FloatComparison::NotEqualUnordered => left != right,
+        FloatComparison::EqualUnordered => unordered || left == right,
+        FloatComparison::Nan => unordered,
+    }
+}
+
 impl ScalarOperand {
     fn value(self, registers: &[u32]) -> u32 {
         match self {
@@ -3738,25 +3754,25 @@ impl Lane {
                 if swap_operands {
                     std::mem::swap(&mut left, &mut right);
                 }
-                let unordered = left.is_nan() || right.is_nan();
                 let input = predicates[input_predicate] ^ invert_input_predicate;
-                let compared = match comparison {
-                    FloatComparison::Less => left < right,
-                    FloatComparison::Greater => left > right,
-                    FloatComparison::Equal => left == right,
-                    FloatComparison::GreaterOrEqual => left >= right,
-                    FloatComparison::GreaterOrEqualUnordered => unordered || left >= right,
-                    FloatComparison::GreaterUnordered => unordered || left > right,
-                    FloatComparison::NotEqual => !unordered && left != right,
-                    FloatComparison::NotEqualUnordered => left != right,
-                    FloatComparison::EqualUnordered => unordered || left == right,
-                    FloatComparison::Nan => unordered,
-                };
+                let compared = compare_float(left, right, comparison);
                 predicates[target] = match predicate_combination {
                     PredicateCombination::And => compared && input,
                     PredicateCombination::Or => compared || input,
                     PredicateCombination::Xor => compared ^ input,
                 };
+            }
+            Instruction::FloatSet {
+                dst,
+                left,
+                right,
+                comparison,
+            } => {
+                let left = f32::from_bits(registers[usize::from(left)]);
+                let right = f32::from_bits(registers[usize::from(right)]);
+                // FSET.BF writes the floating-point Boolean 1.0 or 0.0.
+                registers[usize::from(dst)] =
+                    f32::from(compare_float(left, right, comparison)).to_bits();
             }
             Instruction::DoubleCompareImmediate {
                 target,
@@ -3804,7 +3820,7 @@ impl Lane {
                 input_predicate,
                 invert_input_predicate,
                 swap_operands,
-                combine_or,
+                predicate_combination,
                 comparison,
             } => {
                 let mut left = f64::from_bits(pair(registers, left)?);
@@ -3831,10 +3847,10 @@ impl Lane {
                         left.is_nan() || right.is_nan() || left >= right
                     }
                 };
-                predicates[target] = if combine_or {
-                    compared || input
-                } else {
-                    compared && input
+                predicates[target] = match predicate_combination {
+                    PredicateCombination::And => compared && input,
+                    PredicateCombination::Or => compared || input,
+                    PredicateCombination::Xor => compared ^ input,
                 };
             }
             Instruction::DoubleMinMaxCompare {
@@ -4525,10 +4541,20 @@ impl Lane {
                 let byte_offset = registers[usize::from(selector)] & 3;
                 registers[usize::from(dst)] = (pair >> (byte_offset * 8)) as u32;
             }
-            Instruction::ExtractLowBits(dst, src, width) => {
+            Instruction::ExtractLowBits {
+                dst,
+                src,
+                width,
+                signed,
+            } => {
                 let width = width.value(registers).min(32);
                 let mask = ((1u64 << width) - 1) as u32;
-                registers[usize::from(dst)] = registers[usize::from(src)] & mask;
+                let value = registers[usize::from(src)] & mask;
+                registers[usize::from(dst)] = if signed && width != 0 {
+                    ((value << (32 - width)) as i32 >> (32 - width)) as u32
+                } else {
+                    value
+                };
             }
             Instruction::LoadShared {
                 dst,

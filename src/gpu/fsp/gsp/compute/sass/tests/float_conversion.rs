@@ -553,6 +553,71 @@ fn cccl_warp_bitonic_sort_xors_float_comparison_with_input_predicate() {
 }
 
 #[test]
+fn cccl_thrust_functional_writes_float_boolean_comparisons() {
+    with_memory(|memory| {
+        // The R580 and R620 functional CTests emit these FSET.BF forms.
+        let equal_zero = Instruction::decode(0x0000_00ff_0404_720a, 0x002f_e200_0380_2000).unwrap();
+        let unequal_or_nan =
+            Instruction::decode(0x0000_0008_0404_720a, 0x002f_e200_0380_d000).unwrap();
+        for (left, expected_equal, expected_unequal) in [
+            (0.0f32, 1.0f32, 0.0f32),
+            (2.0, 0.0, 1.0),
+            (f32::NAN, 0.0, 1.0),
+        ] {
+            let mut lane = Lane::default();
+            lane.registers[4] = left.to_bits();
+            lane.execute_for_test(&equal_zero, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[4], expected_equal.to_bits());
+
+            lane.registers[4] = left.to_bits();
+            lane.registers[8] = 0.0f32.to_bits();
+            lane.execute_for_test(&unequal_or_nan, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[4], expected_unequal.to_bits());
+        }
+    });
+}
+
+#[test]
+fn cccl_thrust_set_intersection_xors_greater_comparison_with_predicate() {
+    with_memory(|memory| {
+        // FSETP.GT.XOR P4, PT, R0, R13, P0 from set_intersection_descending.
+        let compare = Instruction::decode(0x0000_000d_0000_720b, 0x000f_ca00_0078_4800).unwrap();
+        for (left, right) in [(3.0f32, 2.0f32), (2.0, 3.0), (f32::NAN, 1.0)] {
+            for incoming in [false, true] {
+                let mut lane = Lane::default();
+                lane.registers[0] = left.to_bits();
+                lane.registers[13] = right.to_bits();
+                lane.predicates[0] = incoming;
+                lane.execute_for_test(&compare, memory, &mut StagedWrites::default())
+                    .unwrap();
+                assert_eq!(lane.predicates[4], (left > right) ^ incoming);
+            }
+        }
+
+        // The same CTest uses DSETP.GT.XOR with P2 and P5 as inputs.
+        for (low, high, left_register, input_predicate, target) in [
+            (0x0000_000c_0200_722a, 0x0004_e400_0178_4800, 2, 2, 4),
+            (0x0000_000c_2600_722a, 0x0004_e400_02f2_4800, 38, 5, 1),
+        ] {
+            let compare_double = Instruction::decode(low, high).unwrap();
+            for (left, right) in [(3.0f64, 2.0f64), (2.0, 3.0), (f64::NAN, 1.0)] {
+                for incoming in [false, true] {
+                    let mut lane = Lane::default();
+                    set_pair(&mut lane.registers, left_register, left.to_bits()).unwrap();
+                    set_pair(&mut lane.registers, 12, right.to_bits()).unwrap();
+                    lane.predicates[input_predicate] = incoming;
+                    lane.execute_for_test(&compare_double, memory, &mut StagedWrites::default())
+                        .unwrap();
+                    assert_eq!(lane.predicates[target], (left > right) ^ incoming);
+                }
+            }
+        }
+    });
+}
+
+#[test]
 fn cccl_warp_bitonic_sort_uses_nonzero_input_predicate() {
     with_memory(|memory| {
         // Released group-0 LT.XOR P1, ..., !P1 and group-1 NE.AND P2, ..., !P1.
