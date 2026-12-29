@@ -743,6 +743,12 @@ pub(super) enum Instruction {
         absolute_left: bool,
         flush_subnormal: bool,
     },
+    FloatSet {
+        dst: u8,
+        left: u8,
+        right: u8,
+        comparison: FloatComparison,
+    },
     DoubleCompareImmediate {
         target: usize,
         input_predicate: usize,
@@ -767,7 +773,7 @@ pub(super) enum Instruction {
         input_predicate: usize,
         invert_input_predicate: bool,
         swap_operands: bool,
-        combine_or: bool,
+        predicate_combination: PredicateCombination,
         comparison: FloatComparison,
     },
     DoubleMinMaxCompare {
@@ -958,7 +964,12 @@ pub(super) enum Instruction {
         high: u8,
         selector: u8,
     },
-    ExtractLowBits(u8, u8, ScalarOperand),
+    ExtractLowBits {
+        dst: u8,
+        src: u8,
+        width: ScalarOperand,
+        signed: bool,
+    },
     TextureLoad {
         data: u8,
         coord: u8,
@@ -3688,11 +3699,19 @@ impl Instruction {
                     leader: u32::MAX,
                 }
             }
-            0x721a if mode == 0 && operand < 256 => {
-                Self::ExtractLowBits(dst, src, ScalarOperand::Register(operand as u8))
-            }
-            0x781a if mode == 0 => {
-                Self::ExtractLowBits(dst, src, ScalarOperand::Immediate(operand))
+            0x721a if mode == 0 && operand < 256 => Self::ExtractLowBits {
+                dst,
+                src,
+                width: ScalarOperand::Register(operand as u8),
+                signed: false,
+            },
+            0x781a if mode == 0 || (mode == 0x200 && (1..=32).contains(&operand)) => {
+                Self::ExtractLowBits {
+                    dst,
+                    src,
+                    width: ScalarOperand::Immediate(operand),
+                    signed: mode == 0x200,
+                }
             }
             0x7207 | 0x7208 | 0x7807 | 0x7808
                 if mode & !0x0780_0000 == 0
@@ -4058,6 +4077,21 @@ impl Instruction {
                     addend_uniform: opcode == 0x7e2b,
                 }
             }
+            // The released Thrust functional test uses FSET.BF with a register
+            // result. Keep its validated EQ and unordered-NE forms distinct
+            // from FSETP, which writes a predicate register.
+            0x720a if operand < 256 && matches!(mode, 0x0380_2000 | 0x0380_d000) => {
+                Self::FloatSet {
+                    dst,
+                    left: src,
+                    right: operand as u8,
+                    comparison: if mode == 0x0380_2000 {
+                        FloatComparison::Equal
+                    } else {
+                        FloatComparison::NotEqualUnordered
+                    },
+                }
+            }
             0x720b | 0x780b | 0x7c0b
                 if dst == 0
                     && (opcode == 0x780b
@@ -4072,6 +4106,7 @@ impl Instruction {
                             | 0x0070_1400
                             | 0x0070_1800
                             | 0x0070_4000
+                            | 0x0070_4800
                             | 0x0070_5000
                             | 0x0070_8000
                             | 0x0070_a400
@@ -4317,7 +4352,7 @@ impl Instruction {
                             && operand as u8 != ZERO_REGISTER
                             && operand & 1 == 0
                             && (operand & 0x4000_0000 == 0 || mode & 0xf000 == 0x8000)))
-                    && matches!(
+                    && (matches!(
                         mode & !0x000e_0000,
                         0x03f0_4000
                             | 0x03f0_6000
@@ -4332,7 +4367,7 @@ impl Instruction {
                             | 0x0070_e000
                             | 0x00f0_1400
                             | 0x00f0_e000
-                    ) =>
+                    ) || mode & !0x038e_0000 == 0x0070_4800) =>
             {
                 Self::DoubleCompareRegister {
                     left: src,
@@ -4341,7 +4376,11 @@ impl Instruction {
                     input_predicate: ((mode >> 23) & 7) as usize,
                     invert_input_predicate: mode & 0x0400_0000 != 0,
                     swap_operands: mode & 0xf000 == 0xb000,
-                    combine_or: mode & 0x400 != 0,
+                    predicate_combination: match mode & 0xc00 {
+                        0x400 => PredicateCombination::Or,
+                        0x800 => PredicateCombination::Xor,
+                        _ => PredicateCombination::And,
+                    },
                     comparison: match mode & 0xf000 {
                         0x1000 => FloatComparison::Less,
                         0x4000 => FloatComparison::Greater,
