@@ -16,6 +16,10 @@ pub(super) const SHARED_WINDOW_HIGH: u32 = u32::MAX;
 const SHARED_RANK_SHIFT: u32 = 24;
 const SHARED_OFFSET_MASK: u32 = (1 << SHARED_RANK_SHIFT) - 1;
 
+pub(super) fn is_cluster_shared_address(address: u64, ctas: u32) -> bool {
+    (address >> 32) as u32 == SHARED_WINDOW_HIGH && (address as u32 >> SHARED_RANK_SHIFT) < ctas
+}
+
 impl Grid {
     pub(super) fn finish_cluster(&mut self) {
         let next = if let Some(shared) = &self.next_parallel_cluster {

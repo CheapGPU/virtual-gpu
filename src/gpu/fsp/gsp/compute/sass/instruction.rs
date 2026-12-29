@@ -434,6 +434,14 @@ pub(super) enum Instruction {
         barrier: u8,
     },
     MemoryFence,
+    CopyGlobalToShared {
+        shared: u8,
+        global: u8,
+        descriptor: u8,
+        shared_offset: i32,
+        global_offset: i32,
+        width: usize,
+    },
     BulkCopyGlobalToShared {
         shared: u8,
         global: u8,
@@ -483,7 +491,7 @@ pub(super) enum Instruction {
         address: u8,
         offset: i32,
         predicate: usize,
-        shared: bool,
+        space: QueriedAddressSpace,
     },
     StoreThreadLocal {
         src: u8,
@@ -1018,6 +1026,14 @@ pub(super) enum SharedAtomicOperation {
     Extremum32 { signed: bool, minimum: bool },
     Exchange32,
     And32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum QueriedAddressSpace {
+    Global,
+    Local,
+    Shared,
+    ClusterShared,
 }
 
 #[derive(Clone, Copy)]
@@ -2203,7 +2219,7 @@ impl Instruction {
             0x798a | 0x79a8
                 if matches!(
                     mode & !0x000e_003f,
-                    0x0810_f500 | 0x0811_5100 | 0x0811_5300 | 0x0811_5500
+                    0x0810_b500 | 0x0810_f500 | 0x0811_5100 | 0x0811_5300 | 0x0811_5500
                 ) && operand & 0x8000_0000 != 0 =>
             {
                 let operands = if mode & 0x400 != 0 {
@@ -2518,6 +2534,17 @@ impl Instruction {
                 // USHF.R.U32.HI dst, URZ, shift, high: the third operand
                 // supplies the count, while the fourth supplies the value.
                 Self::UniformShiftRightRegister(dst, (mode & 0x3f) as u8, operand as u8)
+            }
+            // URZ in the fourth operand uses 0xff here; this is the low
+            // result of USHF.R.U32 even though bit 10 is set.
+            0x7899 if dst < 64 && src < 64 && operand < 32 && mode == 0x0800_16ff => {
+                Self::UniformFunnelShiftRight {
+                    dst,
+                    low: src,
+                    high: UNIFORM_ZERO_REGISTER as u8,
+                    shift: operand,
+                    high_result: false,
+                }
             }
             0x7899
                 if dst < 64
@@ -3071,6 +3098,25 @@ impl Instruction {
             // ACQBULK orders completed bulk transfers before subsequent reads.
             // The interpreter executes the transfer synchronously and publishes staged writes here.
             0x782e if low >> 16 == 0 && mode == 0 => Self::MemoryFence,
+            // LDGDEPBAR waits for earlier LDG operations, which have already
+            // completed before the interpreter advances this lane.
+            0x79af if low >> 16 == 0 && mode == 0 => Self::Nop,
+            0x7fae
+                if matches!(mode & !0x3f, 0x0b9a_1000 | 0x0b9a_1400)
+                    && src != ZERO_REGISTER
+                    && src.is_multiple_of(2) =>
+            {
+                // LDGSTS.E uses a 12-bit global displacement and a signed
+                // shared displacement in 16-byte units.
+                Self::CopyGlobalToShared {
+                    shared: dst,
+                    global: src,
+                    descriptor: (mode & 0x3f) as u8,
+                    shared_offset: (operand as i32) >> 12,
+                    global_offset: ((operand << 20) as i32) >> 20,
+                    width: if mode & 0x400 != 0 { 8 } else { 4 },
+                }
+            }
             // UBLKCP.S.G [UR8], [UR4], UR6 copies a byte count from global
             // into CTA shared memory. Keep this form separate from .G.S.
             0x73ba if dst == 0 && src < 63 && operand < 64 && mode & !0x3f == 0x0800_0200 => {
@@ -3691,7 +3737,10 @@ impl Instruction {
                 uniform_address: false,
             }),
             0x79a7
-                if mode == 0x0810_00ff && dst == ZERO_REGISTER && src < 64 && operand == 0xff =>
+                if mode == 0x0810_00ff
+                    && (dst == ZERO_REGISTER || (dst < 64 && dst.is_multiple_of(2)))
+                    && src < 64
+                    && operand == 0xff =>
             {
                 Self::Tensor(TensorInstruction::Arrive {
                     dst,
@@ -3722,6 +3771,26 @@ impl Instruction {
                     offset: 0,
                     bytes: None,
                     uniform_address: true,
+                })
+            }
+            0x79a7
+                if dst == ZERO_REGISTER
+                    && src == ZERO_REGISTER
+                    && operand == 0xff
+                    && mode & !0x3f == 0x0820_0400 =>
+            {
+                Self::Tensor(TensorInstruction::ExpectAsyncCopy {
+                    address: (mode & 0x3f) as u8,
+                })
+            }
+            0x79b0
+                if dst == 0
+                    && src == ZERO_REGISTER
+                    && operand == 0
+                    && mode & !0x3f == 0x0800_2a00 =>
+            {
+                Self::Tensor(TensorInstruction::CompleteAsyncCopy {
+                    address: (mode & 0x3f) as u8,
                 })
             }
             0x75a7 if mode & !0x000e_0000 == 0x0800_11ff && ((mode >> 17) & 7) < 7 && dst < 7 => {
@@ -5055,13 +5124,20 @@ impl Instruction {
             0x73aa
                 if dst == ZERO_REGISTER
                     && operand as u8 == 0
-                    && matches!(mode & !0x000e_0000, 0x300 | 0x500) =>
+                    && matches!(mode & !0x000e_0000, 0x100 | 0x300 | 0x500 | 0x700) =>
             {
+                let space = match mode & !0x000e_0000 {
+                    0x100 => QueriedAddressSpace::Global,
+                    0x300 => QueriedAddressSpace::Local,
+                    0x500 => QueriedAddressSpace::Shared,
+                    0x700 => QueriedAddressSpace::ClusterShared,
+                    _ => unreachable!(),
+                };
                 Self::QueryAddressSpace {
                     address: src,
                     offset: (operand as i32) >> 8,
                     predicate: ((mode >> 17) & 7) as usize,
-                    shared: mode & 0x400 != 0,
+                    space,
                 }
             }
             0x7387 if dst == 0 && mode & !0xe00 == 0x0010_0000 => Self::StoreThreadLocal {
@@ -5447,6 +5523,43 @@ mod tests {
             Instruction::BlockBarrier {
                 id: 1,
                 count: Some(ScalarOperand::Immediate(128))
+            }
+        ));
+        assert!(matches!(
+            Instruction::decode(0x0000_00ff_0304_79a7, 0x000e_6400_0810_00ff)
+                .unwrap()
+                .instruction,
+            Instruction::Tensor(TensorInstruction::Arrive {
+                dst: 4,
+                address: 3,
+                offset: 0,
+                bytes: None,
+                uniform_address: false,
+            })
+        ));
+        for (low, high, address, predicate) in [
+            (0x0000_0000_02ff_73aa, 0x000e_6200_0002_0100, 2, 1),
+            (0x0000_0000_1cff_73aa, 0x000e_e200_0000_0100, 28, 0),
+        ] {
+            assert!(matches!(
+                Instruction::decode(low, high).unwrap().instruction,
+                Instruction::QueryAddressSpace {
+                    address: actual_address,
+                    offset: 0,
+                    predicate: actual_predicate,
+                    space: QueriedAddressSpace::Global,
+                } if actual_address == address && actual_predicate == predicate
+            ));
+        }
+        assert!(matches!(
+            Instruction::decode(0x0000_0000_10ff_73aa, 0x000f_6200_0000_0700)
+                .unwrap()
+                .instruction,
+            Instruction::QueryAddressSpace {
+                address: 16,
+                offset: 0,
+                predicate: 0,
+                space: QueriedAddressSpace::ClusterShared,
             }
         ));
         for (mode, input) in [(0x0001_4800, 0), (0x0781_4800, 15)] {
