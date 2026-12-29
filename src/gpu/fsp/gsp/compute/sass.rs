@@ -418,27 +418,12 @@ impl Grid {
                                 decoded.inverted,
                                 decoded.uniform_predicate,
                             );
-                            let mut pending = enabled;
-                            while pending != 0 {
-                                let first = pending.trailing_zeros() as usize;
-                                let token = cta.lanes[dispatch.warp * WARP_THREADS + first]
-                                    .registers[usize::from(src)];
-                                let mut group = 0;
-                                let mut lanes = pending;
-                                while lanes != 0 {
-                                    let lane = lanes.trailing_zeros() as usize;
-                                    let bit = 1 << lane;
-                                    lanes &= !bit;
-                                    if cta.lanes[dispatch.warp * WARP_THREADS + lane].registers
-                                        [usize::from(src)]
-                                        == token
-                                    {
-                                        group |= bit;
-                                    }
-                                }
-                                cta.restore_reconvergence(dispatch.warp, id, token, group)?;
-                                pending &= !group;
-                            }
+                            cta.restore_reconvergence_from_register(
+                                dispatch.warp,
+                                id,
+                                src,
+                                enabled,
+                            )?;
                             decoded.instruction = Instruction::Nop;
                         }
                         _ => {}

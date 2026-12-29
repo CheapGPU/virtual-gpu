@@ -314,6 +314,33 @@ impl Cta {
         }
     }
 
+    pub fn restore_reconvergence_from_register(
+        &mut self,
+        warp: usize,
+        id: usize,
+        src: u8,
+        enabled: u32,
+    ) -> io::Result<()> {
+        let mut pending = enabled;
+        while pending != 0 {
+            let first = pending.trailing_zeros() as usize;
+            let token = self.lanes[warp * WARP_THREADS + first].registers[usize::from(src)];
+            let mut group = 0;
+            let mut lanes = pending;
+            while lanes != 0 {
+                let lane = lanes.trailing_zeros() as usize;
+                let bit = 1 << lane;
+                lanes &= !bit;
+                if self.lanes[warp * WARP_THREADS + lane].registers[usize::from(src)] == token {
+                    group |= bit;
+                }
+            }
+            self.restore_reconvergence(warp, id, token, group)?;
+            pending &= !group;
+        }
+        Ok(())
+    }
+
     pub fn restore_reconvergence(
         &mut self,
         warp: usize,
@@ -1181,8 +1208,11 @@ mod tests {
         let new = block.save_reconvergence(0, 0, 0b10).unwrap();
         assert!(block.restore_reconvergence(0, 1, new, 0b01).is_err());
         assert!(block.restore_reconvergence(0, 1, new + 1, 0b01).is_err());
-        block.restore_reconvergence(0, 1, old, 0b01).unwrap();
-        block.restore_reconvergence(0, 1, new, 0b10).unwrap();
+        block.lanes[0].registers[5] = old;
+        block.lanes[1].registers[5] = new;
+        block
+            .restore_reconvergence_from_register(0, 1, 5, 0b11)
+            .unwrap();
         assert_eq!(block.warps[0].reconvergence[1][0].participating, 0b11);
         block.synchronize_warp(0, 1, 1, 4).unwrap();
         block.synchronize_warp(0, 2, 1, 4).unwrap();
