@@ -481,8 +481,9 @@ jobs:
     runs-on: ubuntu-26.04
     # Allow 50 minutes for the guest plus 10 minutes for runner setup and the build.
     # Four- and eight-rank HGX guests have the same additional window as stock acceptance (#56).
-    # R580 B200 two-rank needs 70 guest minutes after a 45-minute APT download (#206).
-    timeout-minutes: ${{ matrix.target.model == 'hgx-b200' && matrix.target.nccl_ranks == 2 && matrix.driver_branch == '580' && 80 || matrix.target.nccl_ranks > 2 && 70 || 60 }}
+    # On B200 two-rank runs, R580 spent about 45 minutes acquiring packages
+    # and R620 exhausted the 50-minute guest deadline before CUDA ran (#206).
+    timeout-minutes: ${{ matrix.target.model == 'hgx-b200' && matrix.target.nccl_ranks == 2 && 80 || matrix.target.nccl_ranks > 2 && 70 || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -535,9 +536,9 @@ jobs:
           executable-sha256: ${{ needs.build-virtual-gpu.outputs.executable-sha256 }}
       - name: Run NVIDIA's upstream CUDA tests
         env:
-          # A R580 B200 guest spent about 45 minutes downloading Ubuntu driver
-          # packages in #206, leaving too little of the usual 50-minute VM window.
-          VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES: ${{ matrix.target.model == 'hgx-b200' && matrix.target.nccl_ranks == 2 && matrix.driver_branch == '580' && '70' || '50' }}
+          # Give the measured B200 two-rank package acquisition failures on
+          # both stock drivers the same 70-minute guest window (#206).
+          VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES: ${{ matrix.target.model == 'hgx-b200' && matrix.target.nccl_ranks == 2 && '70' || '50' }}
           VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.preparation.outputs.redactor }}
           VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
           GPU_MODEL: ${{ matrix.target.model }}
