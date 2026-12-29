@@ -3553,6 +3553,60 @@ impl Lane {
                 registers[usize::from(dst)] =
                     ((registers[usize::from(src)] as i32) >> shift) as u32;
             }
+            Instruction::DotProduct {
+                dst,
+                left,
+                right,
+                uniform_right,
+                addend,
+                signed_left,
+                signed_right,
+                half_words,
+                high_bytes,
+            } => {
+                let left = registers[usize::from(left)];
+                let right = if uniform_right {
+                    uniform[usize::from(right)]
+                } else {
+                    registers[usize::from(right)]
+                };
+                let mut result = registers[usize::from(addend)];
+                if half_words {
+                    let byte_offset = usize::from(high_bytes) * 2;
+                    for index in 0..2 {
+                        let half = (left >> (index * 16)) as u16;
+                        let byte = (right >> ((index + byte_offset) * 8)) as u8;
+                        let half = if signed_left {
+                            i32::from(half as i16)
+                        } else {
+                            i32::from(half)
+                        };
+                        let byte = if signed_right {
+                            i32::from(byte as i8)
+                        } else {
+                            i32::from(byte)
+                        };
+                        result = result.wrapping_add((half * byte) as u32);
+                    }
+                } else {
+                    for index in 0..4 {
+                        let left_byte = (left >> (index * 8)) as u8;
+                        let right_byte = (right >> (index * 8)) as u8;
+                        let left_byte = if signed_left {
+                            i32::from(left_byte as i8)
+                        } else {
+                            i32::from(left_byte)
+                        };
+                        let right_byte = if signed_right {
+                            i32::from(right_byte as i8)
+                        } else {
+                            i32::from(right_byte)
+                        };
+                        result = result.wrapping_add((left_byte * right_byte) as u32);
+                    }
+                }
+                registers[usize::from(dst)] = result;
+            }
             Instruction::MultiplyAddRegisters {
                 dst,
                 left,
@@ -8884,6 +8938,203 @@ mod tests {
             .unwrap();
         assert_eq!(pair(&lane.registers, 48).unwrap(), 0x0000_0001_ffff_fffd);
         assert!(lane.predicates[3]);
+    }
+
+    #[test]
+    fn released_simd_dot_accumulates_signed_and_unsigned_byte_products() {
+        let model = Model::RTX_5090;
+        let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let signed = [0xff, 2, 0xfd, 4];
+        let unsigned = [5, 6, 7, 8];
+        let other_unsigned = [1, 255, 2, 3];
+        let other_signed = [0xff, 2, 0xfd, 4];
+        for (
+            low,
+            high,
+            left_register,
+            right_register,
+            uniform_right,
+            addend_register,
+            left,
+            right,
+            addend,
+            expected,
+        ) in [
+            (
+                0x0000_0004_0000_7c26,
+                0x000f_ca00_0800_0603,
+                0,
+                4,
+                true,
+                3,
+                signed,
+                [5, 0xfa, 7, 0xf8],
+                100,
+                30,
+            ),
+            (
+                0x0000_0004_0400_7c26,
+                0x002f_e200_0800_0007,
+                4,
+                4,
+                true,
+                7,
+                other_unsigned,
+                unsigned,
+                10,
+                1_583,
+            ),
+            (
+                0x0000_0003_0200_7226,
+                0x028f_ca00_0000_0000,
+                2,
+                3,
+                false,
+                0,
+                other_unsigned,
+                unsigned,
+                u32::MAX,
+                1_572,
+            ),
+            (
+                0x0000_0004_0200_7c26,
+                0x008f_c800_0800_0205,
+                2,
+                4,
+                true,
+                5,
+                signed,
+                unsigned,
+                100,
+                118,
+            ),
+            (
+                0x0000_0003_2020_7226,
+                0x030f_e400_0000_0400,
+                32,
+                3,
+                false,
+                0,
+                other_unsigned,
+                other_signed,
+                0,
+                515,
+            ),
+            (
+                0x0000_0003_1a1a_7226,
+                0x024f_ce00_0000_0204,
+                26,
+                3,
+                false,
+                4,
+                signed,
+                unsigned,
+                100,
+                118,
+            ),
+            (
+                0x0000_0003_0202_7226,
+                0x024f_d600_0000_02ff,
+                2,
+                3,
+                false,
+                255,
+                signed,
+                unsigned,
+                0,
+                18,
+            ),
+            (
+                0x0000_0004_1212_7c26,
+                0x000f_c400_0800_04ff,
+                18,
+                4,
+                true,
+                255,
+                other_unsigned,
+                other_signed,
+                0,
+                515,
+            ),
+        ] {
+            let decoded = Instruction::decode(low, high).unwrap();
+            let mut lane = Lane::default();
+            lane.registers[left_register] = u32::from_le_bytes(left);
+            if uniform_right {
+                lane.uniform[right_register] = u32::from_le_bytes(right);
+            } else {
+                lane.registers[right_register] = u32::from_le_bytes(right);
+            }
+            lane.registers[addend_register] = addend;
+            lane.execute_for_test(&decoded, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[((low >> 16) & 0xff) as usize], expected);
+        }
+    }
+
+    #[test]
+    fn released_simd_dot_selects_lower_and_upper_byte_pairs() {
+        let model = Model::RTX_5090;
+        let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        for (low, high, left_register, right_register, uniform_right, right, expected) in [
+            (
+                0x0000_0005_0200_7226,
+                0x000f_c800_0000_1600,
+                2,
+                5,
+                false,
+                [4, 0xfb, 6, 0xf9],
+                (-13i32) as u32,
+            ),
+            (
+                0x0000_0002_0700_7226,
+                0x000f_c800_0000_3000,
+                7,
+                2,
+                false,
+                [1, 2, 4, 5],
+                262_161,
+            ),
+            (
+                0x0000_0004_0200_7c26,
+                0x000f_e400_0800_1200,
+                2,
+                4,
+                true,
+                [4, 5, 6, 7],
+                17,
+            ),
+            (
+                0x0000_0004_0700_7c26,
+                0x000f_c600_0800_3400,
+                7,
+                4,
+                true,
+                [1, 2, 0xfc, 5],
+                (-262_111i32) as u32,
+            ),
+        ] {
+            let decoded = Instruction::decode(low, high).unwrap();
+            let mut lane = Lane::default();
+            lane.registers[left_register] = 0x0003_fffe;
+            if uniform_right {
+                lane.uniform[right_register] = u32::from_le_bytes(right);
+            } else {
+                lane.registers[right_register] = u32::from_le_bytes(right);
+            }
+            lane.registers[0] = 10;
+            lane.execute_for_test(&decoded, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[0], expected);
+        }
     }
 
     #[test]
