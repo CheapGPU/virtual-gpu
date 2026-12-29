@@ -110,6 +110,10 @@ jobs:
     runs-on: ubuntu-26.04
     env:
       RUN_GPU_ACCEPTANCE: ${{ needs.rust-quality.outputs.docs-only != 'true' }}
+      # The two-rank R580 B200 guest spent its 50-minute window downloading
+      # Ubuntu firmware in #206 / run 52490074523. Match the upstream CUDA
+      # job's existing 70-minute guest budget for this same target.
+      VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES: ${{ matrix.target.model == 'hgx-b200' && !matrix.target.nccl_ranks && matrix.driver_branch == '580' && '70' || '50' }}
     strategy:
       # Collect the driver result for every model.
       fail-fast: false
@@ -182,11 +186,12 @@ jobs:
             target: *stock_gr100
           - driver_branch: '580'
             target: { model: gr100-nvlink }
-    # Preserve the existing GB202 and larger NCCL job budgets.
+    # Give the two-rank R580 B200 guest 10 minutes around its 70-minute VM
+    # window; preserve the existing GB202 and larger NCCL job budgets (#206).
     timeout-minutes: >-
       ${{ matrix.target.model == 'gb202' && (
         github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough && 92 || 80
-      ) || matrix.target.nccl_ranks && 70 || 60 }}
+      ) || (matrix.target.model == 'hgx-b200' && !matrix.target.nccl_ranks && matrix.driver_branch == '580') && 80 || matrix.target.nccl_ranks && 70 || 60 }}
     # Keep every required matrix check. A job-level condition runs before matrix expansion.
     steps:
       - name: Report documentation-only scope
