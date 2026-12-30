@@ -89,6 +89,18 @@ def scenario(model, branch, profile="driver", *, ranks=None, upstream=(), compat
     return row
 
 
+def required_gb202_cccl():
+    # Reconcile both stock drivers against the checked-in selection independently
+    # of the archive, which could itself be missing a test.
+    directory = pathlib.Path(__file__).parent
+    return {
+        "start": ["direct sm=120 cxx=17"],
+        "ctest": [[name, "passed"] for name in (directory / "cccl-gb202-ctest.txt").read_text().splitlines()],
+        "lit": [[name, "PASS"] for name in (directory / "cccl-gb202-lit.txt").read_text().splitlines()],
+        "result": ["direct ctest=0 lit=0 verification=0"],
+    }
+
+
 def required_scenarios(*, include_vfio=False):
     # These are the supported acceptance combinations. GitHub Actions schedules
     # them independently, so a missing job cannot reduce the expected set.
@@ -98,6 +110,8 @@ def required_scenarios(*, include_vfio=False):
         for branch in driver_branches(model):
             for ranks in rank_counts:
                 yield scenario(model, branch, ranks=ranks, mig=model in MIG_MODELS)
+            if model == "gb202":
+                yield dict(scenario(model, branch), cccl=required_gb202_cccl())
             if include_vfio and model in NESTED_CUDA_PCI_IDS:
                 yield scenario(model, branch, "vfio-passthrough")
             upstream = [name for name, models in UPSTREAM_CUDA_TEST_MODELS.items() if model in models]

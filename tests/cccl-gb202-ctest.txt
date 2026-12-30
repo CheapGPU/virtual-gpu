@@ -1,0 +1,1 @@
+cub.test.block.histogram.bins_32

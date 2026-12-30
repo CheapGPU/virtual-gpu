@@ -565,6 +565,51 @@ jobs:
       # Both B200 drivers exhausted the normal two-rank guest budget during package setup (#206).
       timeout-minutes: ${{ matrix.target.model == 'hgx-b200' && matrix.target.nccl_ranks == 4 && matrix.driver_branch == '580' && 110 || matrix.target.model == 'hgx-b200' && matrix.target.nccl_ranks == 2 && 80 || matrix.target.nccl_ranks > 2 && 70 || 60 }}
 
+  build-cccl-gb202:
+    name: Build upstream CCCL tests (GB202)
+    needs: rust-quality
+    if: (github.event_name != 'workflow_dispatch' || inputs.release_tag != '') && needs.rust-quality.outputs.docs-only != 'true'
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the CUDA toolchain and upstream CCCL build dependencies
+        run: |
+          sudo sh scripts/install-upstream-cuda-toolchain.sh
+          sudo apt-get install -qy --no-install-recommends cmake ninja-build llvm-21-tools python3-psutil \
+            cuda-nvrtc-13-5=13.5.79-1 cuda-nvrtc-dev-13-5=13.5.79-1 libcurand-dev-13-5=10.4.5.76-1
+      - name: Compile the native SM120 C++17 regression cases
+        run: PATH="/usr/local/cuda-13.5/bin:/usr/lib/llvm-21/bin:$PATH" scripts/build-cccl-gb202.sh
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: cccl-gb202
+          path: build/cccl-gb202.tar.gz
+          if-no-files-found: error
+          # The tarball is already compressed.
+          compression-level: 0
+          # Full reruns can replace this workflow run's artifact.
+          overwrite: true
+
+  cccl-gb202:
+    name: Upstream CCCL (GB202, R${{ matrix.driver_branch }})
+    needs: [build-cccl-gb202, build-virtual-gpu]
+    strategy:
+      # Preserve the second driver result when one branch fails.
+      fail-fast: false
+      matrix:
+        suite: [cccl]
+        driver_branch: *stock_drivers
+        target: [{ model: gb202 }]
+    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@088a468d13e1a450dcc7a1c58e5f6eae78ce5d42
+    with:
+      runner: ubuntu-26.04
+      checkpoint: runner-apt
+      scenario: ${{ toJSON(matrix) }}
+      build: ${{ toJSON(needs.build-virtual-gpu.outputs) }}
+      # The standard 60 minutes for setup and boot plus the 20-minute CCCL replay.
+      timeout-minutes: 80
+
   build-ptx-tests:
     name: Build shared ptx_tests
     needs: rust-quality
@@ -747,6 +792,8 @@ jobs:
       - build-virtual-gpu
       - build-upstream-cuda-tests
       - upstream-cuda
+      - build-cccl-gb202
+      - cccl-gb202
       - build-ptx-tests
       - build-cuda-components
       - build-cuda-compatibility
@@ -768,6 +815,8 @@ jobs:
           GPU_BUILD_RESULT: ${{ needs.build-virtual-gpu.result }}
           UPSTREAM_BUILD_RESULT: ${{ needs.build-upstream-cuda-tests.result }}
           UPSTREAM_RESULT: ${{ needs.upstream-cuda.result }}
+          CCCL_BUILD_RESULT: ${{ needs.build-cccl-gb202.result }}
+          CCCL_RESULT: ${{ needs.cccl-gb202.result }}
           PTX_BUILD_RESULT: ${{ needs.build-ptx-tests.result }}
           CUDA_COMPONENTS_RESULT: ${{ needs.build-cuda-components.result }}
           COMPAT_BUILD_RESULT: ${{ needs.build-cuda-compatibility.result }}
@@ -782,6 +831,13 @@ jobs:
             echo 'Required stock checks did not pass.' >&2
             exit 1
           fi
+          case "$DOCS_ONLY/$CCCL_BUILD_RESULT/$CCCL_RESULT" in
+            true/skipped/skipped|false/success/success) ;;
+            *)
+              echo "Unexpected CCCL results (docs-only=$DOCS_ONLY, build=$CCCL_BUILD_RESULT, guests=$CCCL_RESULT)." >&2
+              exit 1
+              ;;
+          esac
           case "$SCOPE_RESULT/$DOCS_ONLY/$STOCK_RESULT/$QEMU_COVERAGE_RESULT/$GPU_BUILD_RESULT/$UPSTREAM_BUILD_RESULT/$UPSTREAM_RESULT/$PTX_BUILD_RESULT/$CUDA_COMPONENTS_RESULT/$COMPAT_BUILD_RESULT/$COMPAT_RESULT/$GB202_RESULT" in
             success/true/skipped/skipped/skipped/skipped/skipped/skipped/skipped/skipped/skipped/skipped)
               if [[ -n "$RELEASE_TAG" ]]; then

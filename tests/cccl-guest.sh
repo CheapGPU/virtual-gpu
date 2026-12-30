@@ -59,7 +59,8 @@ if grep -Fxq 'cub.test.block.run_length_decode' "$root/ctest-tests.txt"; then
 fi
 
 run_suite() {
-    printf 'CCCL_SUITE_START %s sm=%s cxx=%s\n' "$1" "$architecture" "$dialect"
+    # Send the configuration through the same serial path as the result markers.
+    printf 'CCCL_SUITE_START %s sm=%s cxx=%s\n' "$1" "$architecture" "$dialect" > /dev/ttyS0
     ctest_status=0
     lit_status=0
     verification_status=0

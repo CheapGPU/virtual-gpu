@@ -270,6 +270,18 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gr100-nvlink \
 
 ## Run upstream CCCL test artifacts
 
+GPU CI builds a native SM120 C++17 subset once for both stock GB202 drivers.
+Each driver runs the [30 libcu++ tests](../tests/cccl-gb202-lit.txt) and
+[CUB control](../tests/cccl-gb202-ctest.txt) in a direct guest through the
+shared VM workflow. The required check compares the guest reports against
+both lists, including the driver, configuration and every case outcome.
+Missing, duplicate, skipped or unexpected cases fail verification.
+
+With the build tools below installed, run `scripts/build-cccl-gb202.sh` and
+use `build/cccl-gb202.tar.gz` as the suite in the two smoke tests below.
+The CI build uses Ubuntu's `llvm-21-tools` with `/usr/lib/llvm-21/bin` on
+`PATH` and the CUDA 13.5 NVRTC and cuRAND development packages.
+
 Use CUDA Toolkit 13.5.79, CMake, Ninja, and LLVM lit on an Ubuntu 26.04 amd64
 build host. Make `lit` available on `PATH` before configuring. The configure
 script prints the path to the source and native builds for its pinned CCCL
@@ -337,8 +349,7 @@ Set `VM_CONSOLE_DIR` to an existing directory to keep the nested VM's full
 console with the native failure diagnostics. The host prints its per-case
 results in the main log.
 CTest and lit report their own outcomes. Treat absent, skipped, or empty CTest results,
-unsupported lit cases, and execution failures as incomplete qualification. The upstream
-CCCL run is available on demand. See [#323](https://github.com/CheapGPU/virtual-gpu/issues/323)
+unsupported lit cases, and execution failures as incomplete qualification. The full CCCL matrix remains available on demand. See [#323](https://github.com/CheapGPU/virtual-gpu/issues/323)
 for the expanded qualification.
 
 ## Run NCCL AllReduce on HGX

@@ -41,6 +41,10 @@ runs:
             coverage=false
             result="upstream-$MODEL-$ranks-$DRIVER${shard:+-$shard}-driver"
             ;;
+          cccl)
+            coverage=false
+            result="cccl-$MODEL-$DRIVER-driver"
+            ;;
           compatibility)
             shard=$(jq -r '.shard // empty' <<< "$TARGET")
             coverage=false
@@ -77,6 +81,11 @@ runs:
       if: fromJSON(inputs.scenario).suite == 'compatibility'
       with:
         name: cuda-compatibility-suite-${{ (fromJSON(inputs.scenario).target.model == 'gr100' || fromJSON(inputs.scenario).target.model == 'gr100-nvlink') && 'gr100' || 'standard' }}
+        path: build
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      if: fromJSON(inputs.scenario).suite == 'cccl'
+      with:
+        name: cccl-gb202
         path: build
     - name: Enable QEMU acceptance coverage
       if: steps.case.outputs.coverage == 'true'
@@ -163,6 +172,10 @@ runs:
               *) exit 2 ;;
             esac
             options+=("$@")
+            ;;
+          cccl)
+            # Match the documented CCCL replay budget and guest RAM allocation.
+            options+=(--cccl-suite build/cccl-gb202.tar.gz --cccl-minutes 20 --cccl-guest-memory-mib 8192)
             ;;
           compatibility)
             options+=(--cuda-compatibility-suite build/cuda-compatibility.tar.gz)

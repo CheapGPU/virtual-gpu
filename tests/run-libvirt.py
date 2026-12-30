@@ -931,6 +931,21 @@ def report_gb202_timing(console, profile, elapsed):
     publish_summary("\n".join(details))
 
 
+def cccl_evidence(console):
+    # Preserve duplicate reports and non-PASS outcomes for matrix verification.
+    lines = console.read_text(errors="replace").splitlines()
+
+    def reports(prefix):
+        return [line.removeprefix(prefix) for line in lines if line.startswith(prefix)]
+
+    return {
+        "start": reports("CCCL_SUITE_START "),
+        "ctest": sorted(line.split("\t") for line in reports("CCCL_CTEST_CASE\t")),
+        "lit": sorted(line.split("\t") for line in reports("CCCL_LIT_CASE\t")),
+        "result": reports("CCCL_SUITE_RESULT "),
+    }
+
+
 def report_cuda_compatibility(console, model, profile, modules=None):
     try:
         transcript = console.read_text(errors="replace")
@@ -1115,6 +1130,10 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
                 raise RuntimeError("guest VM did not report a passing MIG CUDA compatibility suite")
         upstream = [test.name for test in args.upstream_cuda_test]
         results = []
+        if args.cccl_suite:
+            result = acceptance_scenario(args.model, args.driver_branch, args.profile, mig=args.mig)
+            result["cccl"] = cccl_evidence(cuda_console)
+            return [result]
         if args.model in FABRIC_MODELS and upstream:
             results.extend(
                 acceptance_scenario(args.model, args.driver_branch, args.profile,
