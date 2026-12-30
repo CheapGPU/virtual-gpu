@@ -717,28 +717,35 @@ impl Bar2 {
             return Self::page(big_directory, 1 << 21, directory);
         }
 
+        // GMMU v3 walks the 64 KiB table first. Only an empty big PTE
+        // permits a 4 KiB lookup. UVM can leave stale small entries under
+        // an unmapped big page (NO_VALID_4KB_PAGE in PCF bits 7:3).
+        const NO_VALID_4KB_PAGE: u64 = 3 << 3;
+        let has_big_table = aperture(big_directory) != 0;
+        if has_big_table {
+            let big_table = Self::directory(big_directory, 256)?;
+            let entry = self.read_entry(big_table.offset(((offset >> 16) & 31) * 8), dma)?;
+            if entry == NO_VALID_4KB_PAGE {
+                return Err(fault(PageFaultKind::Page));
+            }
+            if entry != 0 {
+                return Self::page(entry, 1 << 16, directory);
+            }
+        }
         let small_directory = self.read_entry(dual.offset(8), dma)?;
         if aperture(small_directory) != 0 {
             let small_table = Self::directory(small_directory, PAGE)?;
             let entry = self.read_entry(small_table.offset(((offset >> 12) & 511) * 8), dma)?;
-            if entry & LEAF != 0 {
+            if entry != 0 {
                 return Self::page(entry, PAGE, directory);
             }
-            if entry == 0 && big_directory == 0 {
-                return Err(fault(PageFaultKind::Page));
-            }
-        }
-
-        // A dual PDE can also point to a 64 KiB page table.
-        if aperture(big_directory) == 0 {
-            return Err(fault(PageFaultKind::Directory));
-        }
-        let big_table = Self::directory(big_directory, 256)?;
-        let entry = self.read_entry(big_table.offset(((offset >> 16) & 31) * 8), dma)?;
-        if entry == 0 {
             return Err(fault(PageFaultKind::Page));
         }
-        Self::page(entry, 1 << 16, directory)
+        Err(fault(if has_big_table {
+            PageFaultKind::Page
+        } else {
+            PageFaultKind::Directory
+        }))
     }
 
     fn map_framebuffer(&self) -> io::Result<&MmapRegion<()>> {
@@ -994,6 +1001,62 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn unmapped_big_page_faults_before_stale_small_mappings_and_replays() {
+        let framebuffer = allocate_framebuffer(0x40000).unwrap();
+        let bar = Bar2::new(framebuffer.try_clone().unwrap(), Model::RTX_5090);
+        let dma = DmaMappings::default();
+        let directory = VirtualDirectory::new(0x1000, false, 21);
+        let write = |offset, value: u64| {
+            framebuffer
+                .write_all_at(&value.to_le_bytes(), offset)
+                .unwrap();
+        };
+        write(0x1000, 0x2002);
+        write(0x1008, 0x3002);
+        write(0x3080, 0x4001);
+        let address = 0x10004;
+        // All-zero big PTE allows the small mapping.
+        bar.write_virtual(directory, address, b"A", &dma).unwrap();
+        write(0x2008, 0x18);
+        let mut data = [0];
+        for (write, error) in [
+            (
+                false,
+                bar.read_virtual(directory, address, &mut data, &dma)
+                    .unwrap_err(),
+            ),
+            (
+                true,
+                bar.write_virtual(directory, address, b"B", &dma)
+                    .unwrap_err(),
+            ),
+        ] {
+            assert_eq!(
+                error.get_ref().unwrap().downcast_ref::<PageFault>(),
+                Some(&PageFault {
+                    address,
+                    write,
+                    kind: PageFaultKind::Page
+                })
+            );
+        }
+        // A sparse PTE is distinct from the unmapped encoding.
+        write(0x2008, 0x08);
+        assert_eq!(
+            bar.write_virtual(directory, address, b"C", &dma)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
+        write(0x2008, 0x20001);
+        bar.write_virtual(directory, address, b"D", &dma).unwrap();
+        framebuffer.read_exact_at(&mut data, 0x20004).unwrap();
+        assert_eq!(&data, b"D");
+        framebuffer.read_exact_at(&mut data, 0x4004).unwrap();
+        assert_eq!(&data, b"A");
     }
 
     #[test]
