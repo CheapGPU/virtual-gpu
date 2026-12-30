@@ -86,7 +86,7 @@ in total for the APT index refresh and QEMU dependency downloads. The runner
 installs those archives with further downloads disabled. Package installation,
 guest networking and CUDA execution keep their own deadlines.
 
-If the download deadline expires, the [shared workflow](https://github.com/CheapGPU/github-actions/blob/9e4e8008573b65dec2b83ecd903daa804004899d/.github/workflows/nested-vm.yml)
+If the download deadline expires, the [shared workflow](https://github.com/CheapGPU/github-actions/blob/12bba0db5ddfa5a7739c5403461d0b0abeb27bae/.github/workflows/nested-vm.yml)
 schedules that case on a fresh runner with the same source, inputs and build.
 The case gets three attempts total, shared with the first PCI checkpoint on
 VFIO runs. APT errors, guest download timeouts and test failures fail the case.
@@ -383,7 +383,7 @@ It retains early kernel notices, warnings, errors and the fixture's own
 progress messages. The CUDA guest keeps its stock console settings.
 
 For manual and release runs, the
-[shared VFIO workflow](https://github.com/CheapGPU/github-actions/blob/9e4e8008573b65dec2b83ecd903daa804004899d/.github/workflows/nested-vm.yml)
+[shared VFIO workflow](https://github.com/CheapGPU/github-actions/blob/12bba0db5ddfa5a7739c5403461d0b0abeb27bae/.github/workflows/nested-vm.yml)
 allows 60 seconds from the start of the first GPU PCI wait through guest
 shutdown. If that limit expires, even during a `virsh domstate` poll, the
 controller checks the `virsh domstats` snapshot collected before destroying
@@ -400,14 +400,16 @@ The same first-cycle limit applies to the configurable PCI fixture. The
 second PCI cycle and CUDA keep their existing deadlines. Local runs and
 individual composite steps do not request fresh runners.
 
-Every disposable Ubuntu guest uses the shared VM profile to stop and mask
-scheduled APT timers at boot. This covers direct and outer guests as well as
+The pinned [VM runtime](https://github.com/CheapGPU/github-actions/blob/12bba0db5ddfa5a7739c5403461d0b0abeb27bae/actions/vm-cpu-profiles/vm_test.py)
+builds overlays and NoCloud seeds, runs QEMU and verifies each paused
+libvirt domain before resume. The same runtime is staged in the outer guest.
+It masks scheduled APT timers at boot. This covers direct and outer guests as well as
 the nested Ubuntu CUDA guest. The guest reports a failed result if either
 timer is still enabled or active. Explicit driver installation still runs.
 
 The PCI and CUDA guests request their own poweroff. Once the controller sees
 that request, it allows up to 90 seconds for a clean libvirt shutdown, using
-the [shared QEMU exit limit](https://github.com/CheapGPU/github-actions/blob/2818b7536638791dd389f45cb94ed344cfd9bdc4/actions/capture-vm-console/qemu_shutdown.py).
+the [shared QEMU exit limit](https://github.com/CheapGPU/github-actions/blob/12bba0db5ddfa5a7739c5403461d0b0abeb27bae/actions/capture-vm-console/qemu_shutdown.py).
 The earlier scenario deadline still applies. The controller reserves one exit
 window for device reattachment and outer VM shutdown.
 

@@ -131,17 +131,45 @@ def wait_for_domain(domain, console, deadline, exit_timeout, *, cycle=None, dete
 def main():
     # These verified public helpers are installed with the outer VM's seed.
     from qemu_shutdown import QEMU_EXIT_TIMEOUT_SECONDS
+    import vm_cpu_profiles
+    import vm_test
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("domain")
+    parser.add_argument("--directory", type=Path, required=True)
+    parser.add_argument("--vcpus", type=int, required=True)
     parser.add_argument("console", type=Path)
     scenario = parser.add_mutually_exclusive_group(required=True)
     scenario.add_argument("--pci-cycle", type=int, choices=(1, 2))
     scenario.add_argument("--cuda-timeout", type=int)
     args = parser.parse_args()
+    def virsh(*arguments):
+        return subprocess.check_output(["virsh", *arguments], text=True, env={**os.environ, "LC_ALL": "C"})
+
+    if args.cuda_timeout:
+        vm_test.overlay(args.directory / "cuda-base.qcow2", args.directory / "cuda.qcow2", size="8G")
+    # Keep the definition until we have verified the exit reason.
+    virsh("define", str(args.directory / "domain.xml"))
+    try:
+        try:
+            vm_test.start_domain(virsh, args.domain, vm_cpu_profiles.require_domain, args.vcpus, paused=True)
+        except Exception:
+            if args.cuda_timeout:
+                print("VFIO_NESTED_CUDA_STATE=start failed", flush=True)
+            report_domain_stats(args.domain, QEMU_EXIT_TIMEOUT_SECONDS)
+            raise
+        if args.cuda_timeout:
+            print("VFIO_NESTED_CUDA_STARTED", flush=True)
+        return wait_for_scenario(args, QEMU_EXIT_TIMEOUT_SECONDS)
+    finally:
+        # A cleanup error supersedes a retryable first PCI timeout.
+        vm_test.remove_domain(virsh, args.domain)
+
+
+def wait_for_scenario(args, exit_timeout):
     # Leave one exit window for VFIO reattachment and outer poweroff. The
     # runner enforces the original hard limit independently of guest clocks.
-    deadline = int(os.environ["VIRTUAL_GPU_OUTER_TIMEOUT"]) - QEMU_EXIT_TIMEOUT_SECONDS
+    deadline = int(os.environ["VIRTUAL_GPU_OUTER_TIMEOUT"]) - exit_timeout
     detector = None
     if args.pci_cycle:
         deadline = min(deadline, int(os.environ["VIRTUAL_GPU_PCI_TIMEOUT"]))
@@ -151,7 +179,7 @@ def main():
         detector = detect_boot_failure
         deadline = min(deadline, uptime() + args.cuda_timeout)
     checkpoint = os.environ.get("VIRTUAL_GPU_FIRST_PCI_SECONDS")
-    return wait_for_domain(args.domain, args.console, deadline, QEMU_EXIT_TIMEOUT_SECONDS,
+    return wait_for_domain(args.domain, args.console, deadline, exit_timeout,
                            cycle=args.pci_cycle, detect_boot_failure=detector,
                            first_pci_seconds=int(checkpoint) if checkpoint else None)
 
