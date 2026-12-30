@@ -5,8 +5,9 @@ use std::io;
 use rustc_apfloat::{ieee::Half, Float, Round};
 
 use super::{
-    invalid, tensor::TensorInstruction, uniform_register, TRUE_PREDICATE, UNIFORM_ZERO_REGISTER,
-    ZERO_REGISTER,
+    invalid,
+    tensor::{BarrierArrival, TensorInstruction},
+    uniform_register, TRUE_PREDICATE, UNIFORM_ZERO_REGISTER, ZERO_REGISTER,
 };
 
 #[derive(Clone, Copy)]
@@ -3857,7 +3858,7 @@ impl Instruction {
                 dst,
                 address: src,
                 offset: (operand as i32) >> 8,
-                bytes: Some(operand as u8),
+                arrival: BarrierArrival::Expect(operand as u8),
                 uniform_address: false,
             }),
             0x79a7
@@ -3870,31 +3871,49 @@ impl Instruction {
                     dst,
                     address: src,
                     offset: 0,
-                    bytes: None,
+                    arrival: BarrierArrival::One,
                     uniform_address: false,
                 })
             }
             0x79a7
-                if dst == ZERO_REGISTER
-                    && src == ZERO_REGISTER
+                if src == ZERO_REGISTER
+                    && (dst == ZERO_REGISTER || (dst < 64 && dst.is_multiple_of(2)))
                     && operand < 256
-                    && mode & !0x3f == 0x0800_0000 =>
+                    && matches!(mode & !0x3f, 0x0800_0000 | 0x0850_0000) =>
             {
                 Self::Tensor(TensorInstruction::Arrive {
                     dst,
                     address: (mode & 0x3f) as u8,
                     offset: 0,
-                    bytes: Some(operand as u8),
+                    arrival: if mode & 0x0050_0000 == 0 {
+                        BarrierArrival::Expect(operand as u8)
+                    } else {
+                        BarrierArrival::Count(operand as u8)
+                    },
                     uniform_address: true,
                 })
             }
-            0x79a7 if mode & !0x3f == 0x0810_0000 && src == ZERO_REGISTER && operand == 0xff => {
+            0x79a7
+                if src == ZERO_REGISTER
+                    && operand == 0xff
+                    && (mode & !0x3f == 0x0810_0000
+                        || (dst == ZERO_REGISTER && mode & !0x3f == 0x0810_0400)) =>
+            {
                 Self::Tensor(TensorInstruction::Arrive {
                     dst,
                     address: mode as u8 & 63,
                     offset: 0,
-                    bytes: None,
+                    arrival: BarrierArrival::One,
                     uniform_address: true,
+                })
+            }
+            0x79a7
+                if dst == ZERO_REGISTER && src == ZERO_REGISTER
+                    && operand < 256 && mode & !0x3f == 0x0840_0400 =>
+            {
+                Self::Tensor(TensorInstruction::CompleteTransactions {
+                    address: (mode & 0x3f) as u8,
+                    bytes: Some(operand as u8),
                 })
             }
             0x79a7
@@ -3913,7 +3932,8 @@ impl Instruction {
                     && operand == 0
                     && mode & !0x3f == 0x0800_2a00 =>
             {
-                Self::Tensor(TensorInstruction::CompleteAsyncCopy {
+                Self::Tensor(TensorInstruction::CompleteTransactions {
+                    bytes: None,
                     address: (mode & 0x3f) as u8,
                 })
             }
@@ -5853,7 +5873,7 @@ mod tests {
                 dst: ZERO_REGISTER,
                 address: 3,
                 offset: 0,
-                bytes: None,
+                arrival: BarrierArrival::One,
                 uniform_address: false,
             })
         ));
@@ -5874,7 +5894,7 @@ mod tests {
                 dst: 4,
                 address: 3,
                 offset: 0,
-                bytes: None,
+                arrival: BarrierArrival::One,
                 uniform_address: false,
             })
         ));
