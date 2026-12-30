@@ -280,7 +280,9 @@ Missing, duplicate, skipped or unexpected cases fail verification.
 With the build tools below installed, run `scripts/build-cccl-gb202.sh` and
 use `build/cccl-gb202.tar.gz` as the suite in the two smoke tests below.
 The CI build uses Ubuntu's `llvm-21-tools` with `/usr/lib/llvm-21/bin` on
-`PATH` and the CUDA 13.5 NVRTC and cuRAND development packages.
+`PATH` and the CUDA 13.5 NVRTC and cuRAND development packages. When
+LLVM's `FileCheck` is available, CUB also requires `cuobjdump` during
+configuration. Install `cuda-cuobjdump-13-5=13.5.76-1` on the build host.
 
 Use CUDA Toolkit 13.5.79, CMake, Ninja, and LLVM lit on an Ubuntu 26.04 amd64
 build host. Make `lit` available on `PATH` before configuring. The configure

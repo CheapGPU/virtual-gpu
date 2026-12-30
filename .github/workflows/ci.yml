@@ -577,8 +577,10 @@ jobs:
       - name: Install the CUDA toolchain and upstream CCCL build dependencies
         run: |
           sudo sh scripts/install-upstream-cuda-toolchain.sh
+          # CUB requires cuobjdump at configure time when LLVM FileCheck is on PATH.
           sudo apt-get install -qy --no-install-recommends cmake ninja-build llvm-21-tools python3-psutil \
-            cuda-nvrtc-13-5=13.5.79-1 cuda-nvrtc-dev-13-5=13.5.79-1 libcurand-dev-13-5=10.4.5.76-1
+            cuda-cuobjdump-13-5=13.5.76-1 cuda-nvrtc-13-5=13.5.79-1 cuda-nvrtc-dev-13-5=13.5.79-1 \
+            libcurand-dev-13-5=10.4.5.76-1
       - name: Compile the native SM120 C++17 regression cases
         run: PATH="/usr/local/cuda-13.5/bin:/usr/lib/llvm-21/bin:$PATH" scripts/build-cccl-gb202.sh
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
