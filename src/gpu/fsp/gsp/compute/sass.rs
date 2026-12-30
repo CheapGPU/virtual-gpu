@@ -703,13 +703,7 @@ impl Grid {
                             _ => unreachable!("not a vote instruction"),
                         };
                     }
-                    let warp_source = match decoded.instruction {
-                        Instruction::Shuffle { src, .. } | Instruction::MatchAny(_, src) => {
-                            Some(src)
-                        }
-                        _ => None,
-                    };
-                    if let Some(src) = warp_source {
+                    if let Instruction::Shuffle { src, .. } = decoded.instruction {
                         // Snapshot inputs once, including across service slices, so an in-place
                         // warp operation can never read a register it has already written.
                         let start = dispatch.warp * WARP_THREADS;
@@ -723,22 +717,47 @@ impl Grid {
                             *value = lane.registers[usize::from(src)];
                         }
                     }
-                    if let Instruction::MatchAny(..) = decoded.instruction {
+                    if let Instruction::MatchAny { src, wide, .. } = decoded.instruction {
                         let participants = self.ctas[self.rank].predicated_lanes(
                             dispatch,
                             decoded.predicate,
                             decoded.inverted,
                             decoded.uniform_predicate,
                         );
-                        let sources = self.shuffle_sources;
-                        for (lane, &value) in sources.iter().enumerate() {
-                            self.shuffle_sources[lane] = sources
-                                .iter()
-                                .enumerate()
-                                .filter(|(other, source)| {
-                                    participants & (1 << other) != 0 && **source == value
-                                })
-                                .fold(0, |mask, (other, _)| mask | (1 << other));
+                        // Compute all masks before writing any destinations. A
+                        // matching lane can overwrite either word of its source.
+                        let start = dispatch.warp * WARP_THREADS;
+                        let lanes = &self.ctas[self.rank].lanes[start..];
+                        let mut keys = [0u64; WARP_THREADS];
+                        let mut pending = participants;
+                        while pending != 0 {
+                            let index = pending.trailing_zeros() as usize;
+                            pending &= pending - 1;
+                            let regs = &lanes[index].registers;
+                            keys[index] = if wide {
+                                pair(regs, src)?
+                            } else {
+                                u64::from(regs[usize::from(src)])
+                            };
+                        }
+                        let mut remaining = participants;
+                        while remaining != 0 {
+                            let key = keys[remaining.trailing_zeros() as usize];
+                            let mut group = 0;
+                            let mut candidates = remaining;
+                            while candidates != 0 {
+                                let index = candidates.trailing_zeros() as usize;
+                                candidates &= candidates - 1;
+                                if keys[index] == key {
+                                    group |= 1 << index;
+                                }
+                            }
+                            remaining &= !group;
+                            let mut members = group;
+                            while members != 0 {
+                                self.shuffle_sources[members.trailing_zeros() as usize] = group;
+                                members &= members - 1;
+                            }
                         }
                     }
                     self.ctas[self.rank].open_reconvergence(dispatch, decoded)?;
@@ -837,7 +856,7 @@ impl Grid {
                     | Instruction::EndCollective
                     | Instruction::SynchronizeWarp(..)
                     | Instruction::Shuffle { .. }
-                    | Instruction::MatchAny(..)
+                    | Instruction::MatchAny { .. }
                     | Instruction::StoreGlobal { system: true, .. }
             ) {
                 yielded = self.execute_warp_instruction(memory, &mut dispatch, decoded, count)?;
@@ -1050,7 +1069,7 @@ impl Grid {
                             exclusive,
                         )?;
                     }
-                    Instruction::MatchAny(dst, _) => {
+                    Instruction::MatchAny { dst, .. } => {
                         lane.registers[usize::from(dst)] =
                             self.shuffle_sources[lane_index as usize];
                     }
@@ -4865,7 +4884,7 @@ impl Lane {
             | Instruction::BreakReconvergence { .. }
             | Instruction::SynchronizeWarp(..)
             | Instruction::Shuffle { .. }
-            | Instruction::MatchAny(..)
+            | Instruction::MatchAny { .. }
             | Instruction::BeginCollective { .. }
             | Instruction::EndCollective
             | Instruction::BranchIfDivergent { .. }

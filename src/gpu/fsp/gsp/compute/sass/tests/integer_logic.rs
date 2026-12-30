@@ -473,6 +473,21 @@ fn cccl_block_radix_sort_match_any_returns_equal_lane_masks() {
     for (index, lane) in grid.ctas[0].lanes.iter().enumerate() {
         assert_eq!(lane.registers[12], [0b0101, 0b1010, 0b0101, 0b1010][index]);
     }
+
+    // @P0 MATCH.ANY.U64 R12, R12 with aliased low word. The low
+    // words alone match every lane, but lane 3 does not participate.
+    let wide = [(0x0000_0000_0c0c_03a1, 0x0008_6400_000e_8200), EXIT];
+    let grid = execute(&wide, 5, |grid| {
+        for (index, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.registers[12] = 99;
+            lane.registers[13] = [2, 3, 2, 2, 3][index];
+            lane.predicates[0] = index != 3;
+        }
+    });
+    for (i, lane) in grid.ctas[0].lanes.iter().enumerate() {
+        assert_eq!(lane.registers[12], [5, 18, 5, 99, 18][i]);
+    }
+    assert!(Instruction::decode(0x0000_0000_0d0e_73a1, 0x000e_8200).is_err());
 }
 
 #[test]

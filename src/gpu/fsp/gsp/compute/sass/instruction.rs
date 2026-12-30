@@ -180,7 +180,11 @@ pub(super) enum Instruction {
         predicate: usize,
         mode: ShuffleMode,
     },
-    MatchAny(u8, u8),
+    MatchAny {
+        dst: u8,
+        src: u8,
+        wide: bool,
+    },
     ReadUniformBlockId {
         dst: u8,
         axis: u8,
@@ -1306,7 +1310,11 @@ impl Instruction {
                     .ok_or_else(|| invalid("Unsupported convergence state destination"))?;
                 Self::WriteConvergenceRegister(register, operand as u8)
             }
-            0x73a1 if mode == 0x000e_8000 && operand == 0 => Self::MatchAny(dst, src),
+            0x73a1 if operand == 0 && matches!(mode, 0x000e_8000 | 0x000e_8200)
+                && (mode == 0x000e_8000 || src == ZERO_REGISTER || src.is_multiple_of(2)) =>
+            {
+                Self::MatchAny { dst, src, wide: mode & 0x200 != 0 }
+            }
             0x7389 | 0x7989
                 if mode & !0x000e_00ff == 0
                     && operand & !(if opcode == 0x7989 { 31 << 21 } else { 0xff })
