@@ -1601,7 +1601,7 @@ fn integer_conversion_rounds_up_from_general_and_uniform_registers() {
 }
 
 #[test]
-fn blackwell_hfma2_adds_packed_half_immediates_to_negated_zero() {
+fn blackwell_hfma2_fuses_both_halves_of_the_immediate_addend() {
     with_memory(|memory| {
         let mut writes = StagedWrites::default();
         for (low, dst, expected) in [
@@ -1621,6 +1621,19 @@ fn blackwell_hfma2_adds_packed_half_immediates_to_negated_zero() {
             lane.execute_for_test(&instruction, memory, &mut writes)
                 .unwrap();
             assert_eq!(lane.registers[dst], expected, "instruction {low:016x}");
+        }
+
+        // (1 + 2^-10) * (1 - 2^-10) rounds to 1 if computed
+        // separately. A fused subtraction from 1 leaves 2^-20.
+        let mut lane = Lane::default();
+        lane.registers[2] = 0x3bfe_3c01;
+        for (low, mode, dst, expected) in [
+            (0x4000_3c00_0202_7431, 0x0006_0902, 2, 0x3c00_0010),
+            (0x4020_3fc0_ff00_7431, 0x0024_09ff, 0, 0x4020_3fc0),
+        ] {
+            let fused = Instruction::decode(low, mode).unwrap();
+            lane.execute_for_test(&fused, memory, &mut writes).unwrap();
+            assert_eq!(lane.registers[dst], expected);
         }
     });
 }
@@ -2274,5 +2287,107 @@ fn isclose_uniform_fma_and_ftz_multiply_use_the_encoded_banks() {
                 .unwrap();
             assert_eq!(lane.registers[2], (-0f32).to_bits());
         }
+    });
+}
+
+#[test]
+fn fused_modifiers_follow_the_encoded_slots_and_saturate_after_rounding() {
+    with_memory(|memory| {
+        let mut lane = Lane::default();
+        let mut writes = StagedWrites::default();
+        // The product alone rounds to 1.0. A fused subtraction must keep its residual.
+        let delta = 2.0f32.powi(-13);
+        lane.registers[2] = (-(1.0 + delta)).to_bits();
+        lane.registers[3] = (1.0 - delta).to_bits();
+        lane.registers[4] = 1.0f32.to_bits();
+        let fused = Instruction::decode(0x0000_0003_0204_7223, 0x0000_0a04).unwrap();
+        lane.execute_for_test(&fused, memory, &mut writes).unwrap();
+        assert_eq!(lane.registers[4], (-(delta * delta)).to_bits());
+
+        // Immediate addend, negated register multiplier and an aliased destination.
+        let uniform = Instruction::decode(0x3f80_0000_0405_7455, 0x0800_0805).unwrap();
+        lane.uniform[4] = 2f32.to_bits();
+        lane.uniform[5] = 3f32.to_bits();
+        lane.execute_for_test(&uniform, memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.uniform[5], (-5.0f32).to_bits());
+
+        let saturated = Instruction::decode(0x3f00_0000_1600_7423, 0x0000_2003).unwrap();
+        lane.registers[3] = 1.0f32.to_bits();
+        for (value, expected) in [
+            (f32::NAN, 0f32),
+            (f32::NEG_INFINITY, 0.0),
+            (-0.25, 0.25),
+            (f32::INFINITY, 1.0),
+        ] {
+            lane.registers[22] = value.to_bits();
+            lane.execute_for_test(&saturated, memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.registers[0], expected.to_bits());
+        }
+        assert!(Instruction::decode(0x0000_0103_0204_7223, 0x0000_0a04).is_err());
+        assert!(Instruction::decode(0x0000_0080_0405_7255, 0x0800_0805).is_err());
+    });
+}
+
+#[test]
+fn uniform_float_round_comparison_and_selection_obey_the_uniform_guard() {
+    use super::control_flow::{execute, EXIT};
+    let code = [
+        (0x0000_0009_0007_725d, 0x0820_1000), // UFRND UR7, UR9
+        (0x0000_0007_0700_7253, 0x0bf0_8000), // UFSETP.NAN.AND UP0, UPT, UR7, UR7, UPT
+        (0x3f80_0000_0704_7851, 0x0c00_0000), // UFSEL UR4, UR7, 1, !UP0
+        (0x4000_0000_0404_0856, 0x0840_0000), // @UP0 UFMUL UR4, UR4, 2
+        (0x0000_0004_ff06_7c3e, 0x0800_00ff), // F2FP.F16.F32.PACK_AB R6, RZ, UR4
+        EXIT,
+    ];
+    for (input, rounded, half) in [
+        (2.5f32, 2.0f32, 0x4000),
+        (3.5, 4., 0x4400),
+        (-0.5, -0., 0x8000),
+        (f32::NAN, 2., 0x4000),
+    ] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[9] = input.to_bits();
+            lane.predicates[0] = !input.is_nan();
+        });
+        let lane = &grid.ctas[0].lanes[0];
+        assert_eq!(lane.uniform_predicates[0], input.is_nan());
+        assert_eq!(lane.uniform[4], rounded.to_bits());
+        assert_eq!(lane.registers[6], half);
+    }
+}
+
+#[test]
+fn single_arithmetic_canonicalizes_nan_while_selection_preserves_the_payload() {
+    with_memory(|memory| {
+        let mut lane = Lane::default();
+        let mut writes = StagedWrites::default();
+        // Payload-bearing quiet and signaling NaNs, then zero times infinity.
+        for bits in [0x7fc0_1234, 0x7fa0_0000] {
+            for (low, mode) in [
+                (0x0000_0005_0408_7223, 0x0000_0a06), // FFMA
+                (0x8000_0005_0408_7221, 0x0000_0100), // FADD
+                (0x0000_0004_0008_7307, 0x0020_d000), // FRND.TRUNC
+                (0x0000_0004_0008_7308, 0x0000_1000), // MUFU.RCP
+            ] {
+                lane.registers[4] = bits;
+                lane.registers[5] = 1f32.to_bits();
+                let instruction = Instruction::decode(low, mode).unwrap();
+                lane.execute_for_test(&instruction, memory, &mut writes)
+                    .unwrap();
+                assert_eq!(lane.registers[8], 0x7fff_ffff);
+            }
+            lane.registers[4] = bits;
+            let select = Instruction::decode(0x0000_0005_0408_7208, 0x0380_0000).unwrap();
+            lane.execute_for_test(&select, memory, &mut writes).unwrap();
+            assert_eq!(lane.registers[8], bits);
+        }
+        lane.uniform[4] = 0;
+        let multiply = Instruction::decode(0x7f80_0000_0404_7856, 0x0840_0000).unwrap();
+        lane.execute_for_test(&multiply, memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.uniform[4], 0x7fff_ffff);
     });
 }

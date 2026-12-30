@@ -21,13 +21,38 @@ fn cccl_thrust_pair_scan_sign_extends_sgxt_byte() {
 }
 
 #[test]
-fn released_device_launch_single_lane_r2ur_sets_branch_predicate() {
-    // The device runtime transfers a one-lane vote to the branch predicate.
+fn r2ur_marks_unmatched_sources_even_when_the_uniform_result_is_discarded() {
+    // Native SM120 sets the retry predicate only for participating lanes
+    // whose source differs from the lowest participating lane's word.
+    for dst in [4, ZERO_REGISTER] {
+        let code = [
+            (0x0000_0000_0700_02ca | (u64::from(dst) << 16), 0x0002_0000),
+            EXIT,
+        ];
+        let grid = execute(&code, 5, |grid| {
+            for (lane, value) in grid.ctas[0].lanes.iter_mut().zip([8, 9, 10, 9, 7]) {
+                lane.predicates[0] = value != 8;
+                lane.predicates[1] = true;
+                lane.registers[7] = value;
+            }
+        });
+        for (lane, pending) in grid.ctas[0]
+            .lanes
+            .iter()
+            .zip([true, false, true, false, true])
+        {
+            assert_eq!(lane.predicates[1], pending);
+            assert_eq!(lane.uniform[4], if dst == 4 { 9 } else { 0 });
+        }
+    }
+    // R2UR P0, URZ, R15 in the device runtime has no unmatched peer.
     let code = [(0x0000_0000_0fff_72ca, 0x000f_e400_0000_0000), EXIT];
     let grid = execute(&code, 1, |grid| {
-        grid.ctas[0].lanes[0].registers[15] = 1;
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.predicates[0] = true;
+        lane.registers[15] = 1;
     });
-    assert!(grid.ctas[0].lanes[0].predicates[0]);
+    assert!(!grid.ctas[0].lanes[0].predicates[0]);
 }
 
 #[test]
@@ -699,26 +724,33 @@ fn cccl_reference_and_barrier_use_packed_minmax_uniform_shift_and_clock() {
         (0x0000_0000_0026_78cb, 0x000f_e200_0001_5200),
         // CS2UR UR6, SR_CLOCKLO from released CUB examples.
         (0x0000_0000_0006_78cb, 0x000f_e200_0001_5000),
-        // S2R R6, SR_CLOCKLO from the same examples.
+        // CS2R R6, SR_CLOCKLO from the same examples.
         (0x0000_0000_0006_7805, 0x000f_e200_0001_5000),
+        (0x0000_0000_0008_78cb, 0x0000_5000), // CS2UR.32 UR8, SR_CLOCKLO
+        (0x0000_0000_0008_7805, 0x0000_5000), // CS2R.32 R8, SR_CLOCKLO
         EXIT,
     ];
-    let grid = execute(&code, 1, |grid| {
+    let grid = execute(&code, 2, |grid| {
         let lane = &mut grid.ctas[0].lanes[0];
         lane.registers[0] = 0x8002_0003;
         lane.registers[1] = 0x8002_0003;
         lane.uniform[4] = 4;
-        lane.uniform[38] = u32::MAX;
-        lane.uniform[6] = u32::MAX;
-        lane.registers[6] = u32::MAX;
+        lane.uniform[38..40].fill(u32::MAX);
+        lane.uniform[6..10].fill(u32::MAX);
+        lane.registers[6..10].fill(u32::MAX);
     });
     let lane = &grid.ctas[0].lanes[0];
     assert_eq!(lane.registers[0], 0x0009_0009);
     assert_eq!(lane.registers[1], 0x8002_0009);
     assert_eq!(lane.registers[2], 0x0020_0090);
-    assert_ne!(lane.uniform[38], u32::MAX);
-    assert_ne!(lane.uniform[6], u32::MAX);
-    assert_ne!(lane.registers[6], u32::MAX);
+    assert_ne!(lane.uniform[39], u32::MAX);
+    let peer = &grid.ctas[0].lanes[1];
+    assert_eq!(lane.uniform[38..40], peer.uniform[38..40]);
+    assert_eq!(lane.uniform[6..9], peer.uniform[6..9]);
+    for bank in [lane.uniform.as_slice(), lane.registers.as_slice()] {
+        assert_ne!(bank[7], u32::MAX);
+        assert_eq!(bank[9], u32::MAX);
+    }
 }
 
 #[test]
@@ -1577,5 +1609,68 @@ fn isetp_uses_signedness_and_combines_predicates_per_lane() {
         let selected = (left == uniform) ^ signed_less;
         assert_eq!(lane.predicates[..3], [signed_less, unsigned_less, selected]);
         assert_eq!(lane.registers[8], u32::from(selected));
+    }
+}
+
+#[test]
+fn uniform_logic_compare_and_select_read_the_original_predicate() {
+    let code = [
+        (0x0000_0007_04ff_7292, 0x0800_fcff), // ULOP3.LUT UP0, URZ, UR4, UR7, URZ, 0xfc, UP0
+        (0x0000_0001_ff04_7887, 0x0c00_0000), // USEL UR4, URZ, 1, !UP0
+        (0xfc2f_6fff_0800_788c, 0x0c71_4470), // UISETP.GT.U64.OR UP0, UPT, UR8, -0x3d09001, !UP0
+        (0x0000_0001_ff48_7487, 0x0800_0001), // USEL.64 UR72, URZ, -0xffffffff, UP0
+        (0x8000_0001_ff4a_7487, 0x0800_0000), // USEL.64 UR74, URZ, 0x80000001, UP0
+        EXIT,
+    ];
+    for (initial, word, pair_value, selected, compared) in [
+        (true, 0, 0, true, false),
+        (false, 0, 0, false, true),
+        (false, 1, u64::MAX, true, true),
+        (false, 1, 0xffff_ffff_fc2f_6fff, true, false),
+    ] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform_predicates[0] = initial;
+            lane.predicates[0] = !initial;
+            lane.uniform[7] = word;
+            set_pair(&mut lane.uniform, 8, pair_value).unwrap();
+        });
+        let lane = &grid.ctas[0].lanes[0];
+        assert_eq!(lane.uniform[4], u32::from(selected));
+        assert_eq!(lane.uniform_predicates[0], compared);
+        assert_eq!(
+            pair(&lane.uniform, 72).unwrap(),
+            if compared { 0 } else { 0xffff_ffff_0000_0001 }
+        );
+        assert_eq!(
+            pair(&lane.uniform, 74).unwrap(),
+            if compared { 0 } else { 0x8000_0001 }
+        );
+        assert_eq!(lane.predicates[0], !initial);
+    }
+}
+
+#[test]
+fn fast_modulo_division_conditionally_replaces_the_full_uniform_pair() {
+    let code = [
+        (0x0000_000a_0400_728c, 0x0ff5_4470), // UISETP.GT.U64.OR UP2, UPT, UR4, UR10, !UPT
+        (0x0000_0000_0204_2482, 0x0880_0000), // @UP2 UMOV.64 UR4, 0x8000000000000002
+        EXIT,
+    ];
+    let divisor = 0x7fff_ffff_ffff_fffe;
+    for (input, expected) in [
+        (1, 1),
+        (divisor, divisor),
+        (divisor + 1, 0x8000_0000_0000_0002),
+    ] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.predicates[2] = input <= divisor;
+            set_pair(&mut lane.uniform, 4, input).unwrap();
+            set_pair(&mut lane.uniform, 10, divisor).unwrap();
+        });
+        let lane = &grid.ctas[0].lanes[0];
+        assert_eq!(lane.uniform_predicates[2], input > divisor);
+        assert_eq!(pair(&lane.uniform, 4).unwrap(), expected);
     }
 }
