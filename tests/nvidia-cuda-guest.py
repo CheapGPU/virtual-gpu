@@ -98,6 +98,33 @@ LAUNCH_COORDINATES = b"""
 }
 """
 
+PACKED_DOT = b"""
+.version 8.8
+.target sm_120
+.address_size 64
+.visible .entry packed_dot(.param .u64 dst) {
+    .reg .b64 %out, %offset;
+    .reg .b32 %lane, %a, %b, %sum, %signed, %unsigned, %lo, %hi;
+
+    mov.u32 %lane, %tid.x;
+    // The first halfword is -3 or -2. The second is 2. Select both pairs of %b.
+    add.u32 %a, %lane, 0x0002fffd;
+    mov.u32 %b, 0x04fe0301;
+    mov.u32 %sum, 20;
+    dp4a.s32.s32 %signed, %a, %b, %sum;
+    dp4a.u32.u32 %unsigned, %a, %b, %sum;
+    dp2a.lo.s32.s32 %lo, %a, %b, %sum;
+    dp2a.hi.s32.s32 %hi, %a, %b, %sum;
+
+    ld.param.u64 %out, [dst];
+    mul.wide.u32 %offset, %lane, 16;
+    add.u64 %out, %out, %offset;
+    st.global.v4.b32 [%out], {%signed, %unsigned, %lo, %hi};
+    ret;
+}
+"""
+
+
 WARP_AND = b"""
 .version 8.8
 .target sm_120
@@ -349,6 +376,7 @@ def check_launch_coordinates(call, arch, board, report):
 
 def check_gb202_kernels(call, report):
     for name, ptx, threads, expected in (
+        ("packed_dot", PACKED_DOT, 2, [10, 1546, 23, 34, 11, 1547, 24, 32]),
         ("warp_and", WARP_AND, 32, [0] * 32),
         ("warp_sum", WARP_SUM, 32, [528] * 32),
         ("warp_min", WARP_MIN, 32, [1] * 32),
