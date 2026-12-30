@@ -30,9 +30,9 @@ use cluster::{
 use cta::{Cta, Dispatch, WARP_THREADS};
 use instruction::{
     AtomicOperands, ComparePrecision, ConvergenceRegister, Decoded, DoubleOperation,
-    FloatComparison, FloatInput, HalfInput, HalfLanes, HalfOperation, HalfSource, Instruction,
-    IntToFloatFormat, OperandSource, PredicateCombination, QueriedAddressSpace, ScalarOperand,
-    SharedAtomicOperation,
+    FloatComparison, FloatInput, FloatOperation, HalfInput, HalfLanes, HalfOperation, HalfSource,
+    Instruction, IntToFloatFormat, OperandSource, PredicateCombination, QueriedAddressSpace,
+    RightShift, ScalarOperand, SharedAtomicOperation,
 };
 
 const INSTRUCTION_BYTES: u64 = 16;
@@ -2770,21 +2770,18 @@ impl Lane {
                 left,
                 right,
                 third,
-                negate_left,
-                negate_right,
+                negated,
                 carry_in,
                 carry_out,
             } => {
-                let left = pair(uniform, left)?;
-                let right = right.wide_value(uniform, true)?;
-                let third = third
-                    .map(|third| pair(uniform, third))
-                    .transpose()?
-                    .unwrap_or(0);
                 let extended = carry_in.is_some();
-                let sum = wide_integer_addend(left, negate_left, extended)
-                    + wide_integer_addend(right, negate_right, extended)
-                    + u128::from(third)
+                let sum = wide_integer_addend(pair(uniform, left)?, negated & 1 != 0, extended)
+                    + wide_integer_addend(
+                        right.wide_value(uniform, true)?,
+                        negated & 2 != 0,
+                        extended,
+                    )
+                    + wide_integer_addend(pair(uniform, third)?, negated & 4 != 0, extended)
                     + carry_in
                         .into_iter()
                         .flatten()
@@ -2836,50 +2833,6 @@ impl Lane {
                     | (u64::from(registers[usize::from(high)]) << 32);
                 let shift = uniform[usize::from(shift)];
                 registers[usize::from(dst)] = (value.checked_shl(shift).unwrap_or(0) >> 32) as u32;
-            }
-            Instruction::CompareUnsigned {
-                left,
-                right,
-                destination,
-                input,
-                extended,
-                uniform: both_uniform,
-                greater_or_equal,
-            } => {
-                let right = right.value(uniform);
-                let (left, output) = if both_uniform {
-                    (uniform[usize::from(left)], &mut *uniform_predicates)
-                } else {
-                    (registers[usize::from(left)], &mut *predicates)
-                };
-                output[destination] = match left.cmp(&right) {
-                    std::cmp::Ordering::Less => !greater_or_equal,
-                    std::cmp::Ordering::Equal if extended => output[input],
-                    std::cmp::Ordering::Equal | std::cmp::Ordering::Greater => greater_or_equal,
-                };
-            }
-            Instruction::CompareWideUnsigned {
-                left,
-                right,
-                destination,
-                uniform: both_uniform,
-                greater_or_equal,
-            } => {
-                let right = match right {
-                    // The SASS immediate is signed even for a U64 comparison.
-                    ScalarOperand::Immediate(value) => value as i32 as i64 as u64,
-                    ScalarOperand::Register(register) => pair(uniform, register)?,
-                };
-                let (left, output) = if both_uniform {
-                    (pair(uniform, left)?, &mut *uniform_predicates)
-                } else {
-                    (pair(registers, left)?, &mut *predicates)
-                };
-                output[destination] = if greater_or_equal {
-                    left >= right
-                } else {
-                    left < right
-                };
             }
             Instruction::UniformMultiplyAdd {
                 dst,
@@ -2959,38 +2912,6 @@ impl Lane {
                     predicates[target] = carry || extra_carry;
                 }
             }
-            Instruction::UniformNegate { dst, src, extended } => {
-                let value = uniform[usize::from(src)];
-                uniform[usize::from(dst)] = if extended {
-                    (!value).wrapping_add(u32::from(uniform_predicates[0]))
-                } else {
-                    uniform_predicates[0] = value == 0;
-                    value.wrapping_neg()
-                };
-            }
-            Instruction::UniformFunnelShiftRight {
-                dst,
-                low,
-                high,
-                shift,
-                high_result,
-            } => {
-                let value = u64::from(uniform[usize::from(low)])
-                    | (u64::from(uniform[usize::from(high)]) << 32);
-                let shift = if high_result { shift + 32 } else { shift };
-                uniform[usize::from(dst)] = (value >> shift) as u32;
-            }
-            Instruction::UniformFunnelShiftRightRegister {
-                dst,
-                low,
-                high,
-                shift,
-            } => {
-                let value = u64::from(uniform[usize::from(low)])
-                    | (u64::from(uniform[usize::from(high)]) << 32);
-                uniform[usize::from(dst)] =
-                    value.checked_shr(uniform[usize::from(shift)]).unwrap_or(0) as u32;
-            }
             Instruction::UniformAndNotImmediate(dst, src, mask) => {
                 uniform[usize::from(dst)] = !uniform[usize::from(src)] & mask;
             }
@@ -3006,9 +2927,6 @@ impl Lane {
                 let shifted = value << shift;
                 uniform[usize::from(dst)] =
                     (if high_result { shifted >> 32 } else { shifted }) as u32;
-            }
-            Instruction::UniformShiftRightSigned(dst, src, shift) => {
-                uniform[usize::from(dst)] = ((uniform[usize::from(src)] as i32) >> shift) as u32;
             }
             Instruction::UniformExtractUnsigned(dst, src, width) => {
                 uniform[usize::from(dst)] = uniform[usize::from(src)] & ((1u32 << width) - 1);
@@ -3529,68 +3447,35 @@ impl Lane {
                     .checked_shl(uniform[usize::from(shift)])
                     .unwrap_or(0);
             }
-            Instruction::ShiftRightHighUniform(dst, high, shift) => {
-                registers[usize::from(dst)] = registers[usize::from(high)]
-                    .checked_shr(uniform[usize::from(shift)])
-                    .unwrap_or(0);
-            }
             Instruction::UniformShiftLeftRegister(dst, src, shift) => {
                 uniform[usize::from(dst)] = uniform[usize::from(src)]
                     .checked_shl(uniform[usize::from(shift)])
                     .unwrap_or(0);
             }
-            Instruction::UniformShiftRightRegister(dst, src, shift) => {
-                uniform[usize::from(dst)] = uniform[usize::from(src)]
-                    .checked_shr(uniform[usize::from(shift)])
-                    .unwrap_or(0);
-            }
-            Instruction::ShiftRightLow {
+            Instruction::FunnelShiftRight {
                 dst,
                 low,
                 high,
                 shift,
+                uniform: uniform_result,
                 uniform_shift,
-                wrap,
+                kind,
             } => {
-                let value = u64::from(registers[usize::from(low)])
-                    | (u64::from(registers[usize::from(high)]) << 32);
-                let shift = if uniform_shift {
-                    uniform[usize::from(shift)]
-                } else {
-                    registers[usize::from(shift)]
+                let shift = shift.value(if uniform_shift { uniform } else { registers });
+                let bank: &mut [u32] = if uniform_result { uniform } else { registers };
+                let high = high.value(bank);
+                let value = u64::from(bank[usize::from(low)]) | (u64::from(high) << 32);
+                // Clamped shifts consume at most the operand width. The .W
+                // forms instead use the count modulo the word size.
+                bank[usize::from(dst)] = match kind {
+                    RightShift::Signed64 => ((value as i64) >> shift.min(63)) as u32,
+                    RightShift::Unsigned64 => value.checked_shr(shift).unwrap_or(0) as u32,
+                    RightShift::Low32 => (value >> shift.min(32)) as u32,
+                    RightShift::SignedHigh => ((high as i32) >> shift.min(31)) as u32,
+                    RightShift::UnsignedHigh => high.checked_shr(shift).unwrap_or(0),
+                    RightShift::WrapLow => (value >> (shift & 31)) as u32,
+                    RightShift::WrapHigh => high.wrapping_shr(shift),
                 };
-                let shift = if wrap { shift & 31 } else { shift };
-                registers[usize::from(dst)] = value.checked_shr(shift).unwrap_or(0) as u32;
-            }
-            Instruction::ShiftRightLowImmediateHigh(dst, low, shift, high) => {
-                let value = u64::from(registers[usize::from(low)]) | (u64::from(high) << 32);
-                registers[usize::from(dst)] = value
-                    .checked_shr(registers[usize::from(shift)])
-                    .unwrap_or(0) as u32;
-            }
-            Instruction::ShiftRightImmediate(dst, src, shift) => {
-                registers[usize::from(dst)] = registers[usize::from(src)] >> shift
-            }
-            Instruction::AddUniformRegisters {
-                dst,
-                left,
-                right,
-                negate_left,
-                negate_right,
-            } => {
-                let left = uniform[usize::from(left)];
-                let left = if negate_left {
-                    left.wrapping_neg()
-                } else {
-                    left
-                };
-                let right = uniform[usize::from(right)];
-                let right = if negate_right {
-                    right.wrapping_neg()
-                } else {
-                    right
-                };
-                uniform[usize::from(dst)] = left.wrapping_add(right);
             }
             Instruction::AddImmediate(dst, src, value) => {
                 registers[usize::from(dst)] = registers[usize::from(src)].wrapping_add(value);
@@ -3796,20 +3681,6 @@ impl Lane {
                 let shift = if wrap { shift & 31 } else { shift };
                 registers[usize::from(dst)] = (value.checked_shl(shift).unwrap_or(0) >> 32) as u32;
             }
-            Instruction::ShiftRightHighRegister(dst, src, shift) => {
-                registers[usize::from(dst)] = registers[usize::from(src)]
-                    .checked_shr(registers[usize::from(shift)])
-                    .unwrap_or(0);
-            }
-            Instruction::ShiftRightLowImmediate(dst, low, high, shift) => {
-                let value = u64::from(registers[usize::from(low)])
-                    | (u64::from(registers[usize::from(high)]) << 32);
-                registers[usize::from(dst)] = (value >> shift) as u32;
-            }
-            Instruction::ShiftRightSigned(dst, src, shift) => {
-                registers[usize::from(dst)] =
-                    ((registers[usize::from(src)] as i32) >> shift) as u32;
-            }
             Instruction::DotProduct {
                 dst,
                 left,
@@ -3896,108 +3767,50 @@ impl Lane {
             Instruction::Absolute(dst, src) => {
                 registers[usize::from(dst)] = (registers[usize::from(src)] as i32).unsigned_abs();
             }
-            Instruction::FloatAdd {
+            Instruction::FloatArithmetic {
                 dst,
                 left,
                 right,
-                absolute_left,
-                negate_left,
-                negate_right,
-                flush_subnormal: ftz,
-            } => {
-                let left = (registers[usize::from(left)] & !(u32::from(absolute_left) << 31))
-                    ^ (u32::from(negate_left) << 31);
-                let right = right.value(registers) ^ (u32::from(negate_right) << 31);
-                let sum = flush_subnormal(f32::from_bits(left), ftz)
-                    + flush_subnormal(f32::from_bits(right), ftz);
-                registers[usize::from(dst)] = flush_subnormal(sum, ftz).to_bits();
-            }
-            Instruction::FloatAddUniform(dst, left, right) => {
-                let sum = f32::from_bits(registers[usize::from(left)])
-                    + f32::from_bits(uniform[usize::from(right)]);
-                registers[usize::from(dst)] = sum.to_bits();
-            }
-            Instruction::FloatSubtractUniform(dst, left, right) => {
-                let difference = f32::from_bits(registers[usize::from(left)])
-                    - f32::from_bits(uniform[usize::from(right)]);
-                registers[usize::from(dst)] = difference.to_bits();
-            }
-            Instruction::FloatAddUniformNegateLeft(dst, left, right, absolute_right) => {
-                let right = f32::from_bits(uniform[usize::from(right)]);
-                let sum = -f32::from_bits(registers[usize::from(left)])
-                    + if absolute_right { right.abs() } else { right };
-                registers[usize::from(dst)] = sum.to_bits();
-            }
-            Instruction::UniformFloatSubtract(dst, left, right) => {
-                let difference = f32::from_bits(uniform[usize::from(left)])
-                    - f32::from_bits(uniform[usize::from(right)]);
-                uniform[usize::from(dst)] = difference.to_bits();
-            }
-            Instruction::FloatMultiply {
-                dst,
-                left,
-                right,
-                absolute_left,
-                uniform_right,
-                flush_subnormal: ftz,
-                round_toward_zero,
-            } => {
-                let left = registers[usize::from(left)] & !(u32::from(absolute_left) << 31);
-                let right = right.value(if uniform_right { uniform } else { registers });
-                registers[usize::from(dst)] = if round_toward_zero {
-                    // FMUL.RZ needs directed rounding before the result is written.
-                    Single::from_bits(u128::from(left))
-                        .mul_r(
-                            Single::from_bits(u128::from(right)),
-                            rustc_apfloat::Round::TowardZero,
-                        )
-                        .value
-                        .to_bits() as u32
-                } else {
-                    let product = flush_subnormal(f32::from_bits(left), ftz)
-                        * flush_subnormal(f32::from_bits(right), ftz);
-                    flush_subnormal(product, ftz).to_bits()
-                };
-            }
-            Instruction::UniformFloatMultiply(dst, left, right) => {
-                uniform[usize::from(dst)] = (f32::from_bits(uniform[usize::from(left)])
-                    * f32::from_bits(uniform[usize::from(right)]))
-                .to_bits();
-            }
-            Instruction::FloatMultiplyAdd {
-                dst,
-                left,
-                right,
-                addend,
-                negate_left,
+                operation,
+                uniform: uniform_result,
                 rounding,
-                uniform: uniform_destination,
-                right_uniform,
-                addend_uniform,
+                flush_subnormal: ftz,
+                saturate,
             } => {
-                let left = if uniform_destination {
-                    uniform[usize::from(left)]
-                } else {
-                    registers[usize::from(left)]
+                let single = |v: f32| Single::from_bits(u128::from(v.to_bits()));
+                let left = left.single(registers, uniform, ftz);
+                let right = right.single(registers, uniform, ftz);
+                let result = match operation {
+                    FloatOperation::Add if rounding == Round::NearestTiesToEven => left + right,
+                    FloatOperation::Multiply if rounding == Round::NearestTiesToEven => {
+                        left * right
+                    }
+                    _ => {
+                        let left = single(left);
+                        let right = single(right);
+                        let result = match operation {
+                            FloatOperation::Add => left.add_r(right, rounding),
+                            FloatOperation::Multiply => left.mul_r(right, rounding),
+                            FloatOperation::MultiplyAdd(addend) => {
+                                let addend = single(addend.single(registers, uniform, ftz));
+                                left.mul_add_r(right, addend, rounding)
+                            }
+                        };
+                        f32::from_bits(result.value.to_bits() as u32)
+                    }
                 };
-                let left = Single::from_bits(u128::from(left ^ (u32::from(negate_left) << 31)));
-                let right = Single::from_bits(u128::from(right.value(if right_uniform {
-                    uniform
+                // .SAT maps NaN and negative results to positive zero.
+                let result = if saturate {
+                    if result.is_nan() || result <= 0.0 {
+                        0.0
+                    } else {
+                        result.min(1.0)
+                    }
                 } else {
-                    registers
-                })));
-                let addend = Single::from_bits(u128::from(addend.value(if addend_uniform {
-                    uniform
-                } else {
-                    registers
-                })));
-                let bank: &mut [u32] = if uniform_destination {
-                    uniform
-                } else {
-                    registers
+                    flush_subnormal(result, ftz)
                 };
-                bank[usize::from(dst)] =
-                    left.mul_add_r(right, addend, rounding).value.to_bits() as u32;
+                let bank: &mut [u32] = if uniform_result { uniform } else { registers };
+                bank[usize::from(dst)] = result.to_bits();
             }
             Instruction::DoubleArithmetic {
                 dst,
