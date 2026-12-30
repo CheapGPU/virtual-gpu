@@ -58,8 +58,6 @@ jobs:
           cache-key: virtual-gpu-quality
           # Merge queue refs consume caches without writing their own copies.
           cache-write: ${{ github.event_name != 'merge_group' }}
-      - name: Install Rust quality tools
-        run: rustup component add rustfmt clippy
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy
