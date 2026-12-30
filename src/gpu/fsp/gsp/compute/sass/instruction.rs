@@ -2452,9 +2452,9 @@ impl Instruction {
                         || matches!(opcode, 0x72a5 | 0x78a5)
                             && (matches!(mode & !0x000e_003f, 0x0f80_0000 | 0x0f80_0200)
                                 || mode & !0x0380_003f == 0x080e_0400
-                                // The released sm_120 DeviceScan also uses the
-                                // 0x200 form with URZ encoded as 0xff.
-                                || matches!(mode, 0x0f8e_00ff | 0x0f8e_02ff))) =>
+                                // The 0xff URZ addend also permits a carry destination
+                                // (UP0 in SM120 mul_hi, UPT in DeviceScan).
+                                || matches!(mode & !0x000e_0000, 0x0f80_00ff | 0x0f80_02ff))) =>
             {
                 // The wide forms can encode URZ as 0x3f or 0xff.
                 Self::UniformMultiplyAdd {

@@ -7,17 +7,24 @@ fn words(value: u64) -> [u32; 2] {
 }
 
 #[test]
-fn isclose_wide_immediate_reads_the_uniform_zero_register() {
-    // UIMAD.WIDE.U32 UR4, URZ, 0xa3d70a, URZ on SM120.
-    let code = [(0x00a3_d70a_ff04_78a5, 0x000f_c800_0f8e_00ff), EXIT];
-    let grid = execute(&code, 1, |grid| {
-        let lane = &mut grid.ctas[0].lanes[0];
-        lane.uniform[4..6].fill(u32::MAX);
-        lane.uniform[63] = 9;
-    });
-    let lane = &grid.ctas[0].lanes[0];
-    assert_eq!(lane.uniform[4..6], [0, 0]);
-    assert_eq!(lane.uniform[63], 9);
+fn wide_immediate_reads_urz_and_only_writes_the_selected_carry() {
+    for (instruction, carry) in [
+        // isclose uses UIMAD.WIDE.U32 UR4, URZ, 0xa3d70a, URZ.
+        ((0x00a3_d70a_ff04_78a5, 0x000f_c800_0f8e_00ff), true),
+        // mul_hi uses UIMAD.WIDE.U32 UR4, UP0, URZ, -0x1, URZ.
+        ((0xffff_ffff_ff04_78a5, 0x000f_c800_0f80_00ff), false),
+    ] {
+        let grid = execute(&[instruction, EXIT], 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[4..6].fill(u32::MAX);
+            lane.uniform[63] = 9;
+            lane.uniform_predicates[0] = true;
+        });
+        let lane = &grid.ctas[0].lanes[0];
+        assert_eq!(lane.uniform[4..6], [0, 0]);
+        assert_eq!(lane.uniform[63], 9);
+        assert_eq!(lane.uniform_predicates[0], carry);
+    }
 }
 
 #[test]
