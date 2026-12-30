@@ -2345,3 +2345,36 @@ fn uniform_float_round_comparison_and_selection_obey_the_uniform_guard() {
         assert_eq!(lane.registers[6], half);
     }
 }
+
+#[test]
+fn single_arithmetic_canonicalizes_nan_while_selection_preserves_the_payload() {
+    with_memory(|memory| {
+        let mut lane = Lane::default();
+        let mut writes = StagedWrites::default();
+        // Payload-bearing quiet and signaling NaNs, then zero times infinity.
+        for bits in [0x7fc0_1234, 0x7fa0_0000] {
+            for (low, mode) in [
+                (0x0000_0005_0408_7223, 0x0000_0a06), // FFMA
+                (0x8000_0005_0408_7221, 0x0000_0100), // FADD
+                (0x0000_0004_0008_7307, 0x0020_d000), // FRND.TRUNC
+                (0x0000_0004_0008_7308, 0x0000_1000), // MUFU.RCP
+            ] {
+                lane.registers[4] = bits;
+                lane.registers[5] = 1f32.to_bits();
+                let instruction = Instruction::decode(low, mode).unwrap();
+                lane.execute_for_test(&instruction, memory, &mut writes)
+                    .unwrap();
+                assert_eq!(lane.registers[8], 0x7fff_ffff);
+            }
+            lane.registers[4] = bits;
+            let select = Instruction::decode(0x0000_0005_0408_7208, 0x0380_0000).unwrap();
+            lane.execute_for_test(&select, memory, &mut writes).unwrap();
+            assert_eq!(lane.registers[8], bits);
+        }
+        lane.uniform[4] = 0;
+        let multiply = Instruction::decode(0x7f80_0000_0404_7856, 0x0840_0000).unwrap();
+        lane.execute_for_test(&multiply, memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.uniform[4], 0x7fff_ffff);
+    });
+}

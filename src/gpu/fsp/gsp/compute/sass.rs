@@ -2349,7 +2349,9 @@ fn predicate_value(predicates: &[bool; 8], encoded: u8) -> bool {
     predicates[usize::from(encoded & 7)] ^ (encoded & 8 != 0)
 }
 
-fn mufu_bits(value: f32) -> u32 {
+// F32 arithmetic on SM120 produces the same quiet NaN for all input
+// payloads and invalid operations. A register move or select keeps the bits.
+fn single_result_bits(value: f32) -> u32 {
     if value.is_nan() {
         0x7fff_ffff
     } else {
@@ -3821,7 +3823,7 @@ impl Lane {
                     flush_subnormal(result, ftz)
                 };
                 let bank: &mut [u32] = if uniform_result { uniform } else { registers };
-                bank[usize::from(dst)] = result.to_bits();
+                bank[usize::from(dst)] = single_result_bits(result);
             }
             Instruction::DoubleArithmetic {
                 dst,
@@ -3856,7 +3858,8 @@ impl Lane {
                     let bits = input.single(registers, uniform, false).to_bits();
                     let result = Single::from_bits(u128::from(bits)).round_to_integral(rounding);
                     let bank: &mut [u32] = if uniform_result { uniform } else { registers };
-                    bank[usize::from(dst)] = result.value.to_bits() as u32;
+                    bank[usize::from(dst)] =
+                        single_result_bits(f32::from_bits(result.value.to_bits() as u32));
                 }
             }
             Instruction::FloatCompare {
@@ -4281,7 +4284,7 @@ impl Lane {
             }
             Instruction::Reciprocal(dst, input) => {
                 registers[usize::from(dst)] =
-                    input.single(registers, uniform, false).recip().to_bits();
+                    single_result_bits(input.single(registers, uniform, false).recip());
             }
             Instruction::ReciprocalDoubleHigh(dst, src) => {
                 let high = src.value(registers);
@@ -4290,7 +4293,7 @@ impl Lane {
             }
             Instruction::SquareRoot(dst, src) => {
                 registers[usize::from(dst)] =
-                    mufu_bits(f32::from_bits(registers[usize::from(src)]).sqrt());
+                    single_result_bits(f32::from_bits(registers[usize::from(src)]).sqrt());
             }
             Instruction::Exp2(dst, input) => {
                 registers[usize::from(dst)] = mufu::exp2(input.single(registers, uniform, false));
