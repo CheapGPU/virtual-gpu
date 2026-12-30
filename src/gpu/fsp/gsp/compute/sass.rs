@@ -2297,10 +2297,21 @@ fn flush_subnormal(value: f32, enabled: bool) -> f32 {
     }
 }
 
-fn compare_float(left: f32, right: f32, comparison: FloatComparison) -> bool {
-    let unordered = left.is_nan() || right.is_nan();
+fn unpack_half(bits: u16, bfloat: bool) -> f32 {
+    if bfloat {
+        f32::from_bits(u32::from(bits) << 16)
+    } else {
+        let single: Single = Half::from_bits(u128::from(bits)).convert(&mut false).value;
+        f32::from_bits(single.to_bits() as u32)
+    }
+}
+
+fn compare_float<T: PartialOrd>(left: T, right: T, comparison: FloatComparison) -> bool {
+    let unordered = left.partial_cmp(&right).is_none();
     match comparison {
         FloatComparison::Less => left < right,
+        FloatComparison::LessOrEqual => left <= right,
+        FloatComparison::Number => !unordered,
         FloatComparison::Greater => left > right,
         FloatComparison::Equal => left == right,
         FloatComparison::GreaterOrEqual => left >= right,
@@ -2310,6 +2321,21 @@ fn compare_float(left: f32, right: f32, comparison: FloatComparison) -> bool {
         FloatComparison::NotEqualUnordered => left != right,
         FloatComparison::EqualUnordered => unordered || left == right,
         FloatComparison::Nan => unordered,
+    }
+}
+
+impl IntToFloatFormat {
+    fn read(self, operand: ScalarOperand, bank: &[u32]) -> io::Result<i128> {
+        let word = operand.value(bank);
+        Ok(match self {
+            Self::U16 => i128::from(word as u16),
+            Self::U32 => i128::from(word),
+            Self::U64 => i128::from(operand.wide_value(bank, false)?),
+            Self::S8 => i128::from(word as i8),
+            Self::S16 => i128::from(word as i16),
+            Self::S32 => i128::from(word as i32),
+            Self::S64 => i128::from(operand.wide_value(bank, true)? as i64),
+        })
     }
 }
 
@@ -3484,11 +3510,12 @@ impl Lane {
                 right,
                 condition,
                 uniform_right,
+                absolute_left,
                 absolute_right,
                 negate_right,
             } => {
                 registers[usize::from(dst)] = if predicate_value(predicates, condition) {
-                    registers[usize::from(left)]
+                    registers[usize::from(left)] & !(u32::from(absolute_left) << 31)
                 } else if uniform_right {
                     (right.value(uniform) & !(u32::from(absolute_right) << 31))
                         ^ (u32::from(negate_right) << 31)
@@ -3762,9 +3789,10 @@ impl Lane {
                     - f32::from_bits(uniform[usize::from(right)]);
                 registers[usize::from(dst)] = difference.to_bits();
             }
-            Instruction::FloatAddUniformNegateLeft(dst, left, right) => {
+            Instruction::FloatAddUniformNegateLeft(dst, left, right, absolute_right) => {
+                let right = f32::from_bits(uniform[usize::from(right)]);
                 let sum = -f32::from_bits(registers[usize::from(left)])
-                    + f32::from_bits(uniform[usize::from(right)]);
+                    + if absolute_right { right.abs() } else { right };
                 registers[usize::from(dst)] = sum.to_bits();
             }
             Instruction::UniformFloatSubtract(dst, left, right) => {
@@ -3777,10 +3805,12 @@ impl Lane {
                 left,
                 right,
                 absolute_left,
+                uniform_right,
+                flush_subnormal: ftz,
                 round_toward_zero,
             } => {
                 let left = registers[usize::from(left)] & !(u32::from(absolute_left) << 31);
-                let right = right.value(registers);
+                let right = right.value(if uniform_right { uniform } else { registers });
                 registers[usize::from(dst)] = if round_toward_zero {
                     // FMUL.RZ needs directed rounding before the result is written.
                     Single::from_bits(u128::from(left))
@@ -3791,24 +3821,9 @@ impl Lane {
                         .value
                         .to_bits() as u32
                 } else {
-                    (f32::from_bits(left) * f32::from_bits(right)).to_bits()
-                };
-            }
-            Instruction::FloatMultiplyUniform {
-                dst,
-                left,
-                right,
-                round_toward_zero,
-            } => {
-                let left = registers[usize::from(left)];
-                let right = uniform[usize::from(right)];
-                registers[usize::from(dst)] = if round_toward_zero {
-                    Single::from_bits(u128::from(left))
-                        .mul_r(Single::from_bits(u128::from(right)), Round::TowardZero)
-                        .value
-                        .to_bits() as u32
-                } else {
-                    (f32::from_bits(left) * f32::from_bits(right)).to_bits()
+                    let product = flush_subnormal(f32::from_bits(left), ftz)
+                        * flush_subnormal(f32::from_bits(right), ftz);
+                    flush_subnormal(product, ftz).to_bits()
                 };
             }
             Instruction::UniformFloatMultiply(dst, left, right) => {
@@ -3823,32 +3838,33 @@ impl Lane {
                 addend,
                 negate_left,
                 rounding,
+                uniform: uniform_destination,
+                right_uniform,
+                addend_uniform,
             } => {
-                let left = registers[usize::from(left)] ^ (u32::from(negate_left) << 31);
-                let left = Single::from_bits(u128::from(left));
-                let right = Single::from_bits(u128::from(right.value(registers)));
-                let addend = Single::from_bits(u128::from(addend.value(registers)));
-                registers[usize::from(dst)] =
+                let left = if uniform_destination {
+                    uniform[usize::from(left)]
+                } else {
+                    registers[usize::from(left)]
+                };
+                let left = Single::from_bits(u128::from(left ^ (u32::from(negate_left) << 31)));
+                let right = Single::from_bits(u128::from(right.value(if right_uniform {
+                    uniform
+                } else {
+                    registers
+                })));
+                let addend = Single::from_bits(u128::from(addend.value(if addend_uniform {
+                    uniform
+                } else {
+                    registers
+                })));
+                let bank: &mut [u32] = if uniform_destination {
+                    uniform
+                } else {
+                    registers
+                };
+                bank[usize::from(dst)] =
                     left.mul_add_r(right, addend, rounding).value.to_bits() as u32;
-            }
-            Instruction::FloatMultiplyAddUniformAddend(dst, left, right, addend) => {
-                let left = Single::from_bits(u128::from(registers[usize::from(left)]));
-                let right = Single::from_bits(u128::from(registers[usize::from(right)]));
-                let addend = Single::from_bits(u128::from(uniform[usize::from(addend)]));
-                registers[usize::from(dst)] = left
-                    .mul_add_r(right, addend, Round::NearestTiesToEven)
-                    .value
-                    .to_bits() as u32;
-            }
-            Instruction::FloatMultiplyAddUniformRight(dst, left, right, addend) => {
-                let left = Single::from_bits(u128::from(registers[usize::from(left)]));
-                let right = Single::from_bits(u128::from(uniform[usize::from(right)]));
-                let addend =
-                    Single::from_bits(u128::from(ScalarOperand::Register(addend).value(registers)));
-                registers[usize::from(dst)] = left
-                    .mul_add_r(right, addend, Round::NearestTiesToEven)
-                    .value
-                    .to_bits() as u32;
             }
             Instruction::DoubleMultiplyAdd {
                 dst,
@@ -3941,29 +3957,21 @@ impl Lane {
                 let left = f64::from_bits(pair(registers, left)?);
                 let left = if absolute_left { left.abs() } else { left };
                 let right = f64::from_bits(right);
-                let unordered = left.is_nan() || right.is_nan();
-                let compared = match comparison {
-                    FloatComparison::Less => left < right,
-                    FloatComparison::Greater => left > right,
-                    FloatComparison::Equal => left == right,
-                    FloatComparison::GreaterOrEqual => left >= right,
-                    FloatComparison::GreaterOrEqualUnordered => unordered || left >= right,
-                    FloatComparison::GreaterUnordered => unordered || left > right,
-                    FloatComparison::NotEqual => !unordered && left != right,
-                    FloatComparison::NotEqualUnordered => left != right,
-                    FloatComparison::EqualUnordered => unordered || left == right,
-                    FloatComparison::Nan => unordered,
-                };
+                let compared = compare_float(left, right, comparison);
                 predicates[target] =
                     compared && (input_predicate == 7 || predicates[input_predicate]);
             }
-            Instruction::DoubleNotEqualUniform {
+            Instruction::DoubleCompareUniform {
                 left,
                 right,
                 target,
+                comparison,
             } => {
-                predicates[target] =
-                    f64::from_bits(pair(registers, left)?) != f64::from_bits(pair(uniform, right)?);
+                predicates[target] = compare_float(
+                    f64::from_bits(pair(registers, left)?),
+                    f64::from_bits(pair(uniform, right)?),
+                    comparison,
+                );
             }
             Instruction::DoubleNotEqualZero { left, target } => {
                 let value = f64::from_bits(pair(registers, left)?);
@@ -3985,24 +3993,7 @@ impl Lane {
                     std::mem::swap(&mut left, &mut right);
                 }
                 let input = predicates[input_predicate] ^ invert_input_predicate;
-                let compared = match comparison {
-                    FloatComparison::Less => left < right,
-                    FloatComparison::Greater => left > right,
-                    FloatComparison::Equal => left == right,
-                    FloatComparison::GreaterOrEqual => left >= right,
-                    FloatComparison::GreaterUnordered => {
-                        left.is_nan() || right.is_nan() || left > right
-                    }
-                    FloatComparison::NotEqual => !left.is_nan() && !right.is_nan() && left != right,
-                    FloatComparison::NotEqualUnordered => left != right,
-                    FloatComparison::EqualUnordered => {
-                        left.is_nan() || right.is_nan() || left == right
-                    }
-                    FloatComparison::Nan => left.is_nan() || right.is_nan(),
-                    FloatComparison::GreaterOrEqualUnordered => {
-                        left.is_nan() || right.is_nan() || left >= right
-                    }
-                };
+                let compared = compare_float(left, right, comparison);
                 predicates[target] = match predicate_combination {
                     PredicateCombination::And => compared && input,
                     PredicateCombination::Or => compared || input,
@@ -4018,10 +4009,12 @@ impl Lane {
                 minimum,
             } => {
                 let left = f64::from_bits(pair(registers, left)?);
-                let right = f64::from_bits(pair(
-                    if uniform_right { uniform } else { registers },
-                    right,
-                )?);
+                let right = f64::from_bits(match right {
+                    ScalarOperand::Immediate(high) => u64::from(high) << 32,
+                    ScalarOperand::Register(src) => {
+                        pair(if uniform_right { uniform } else { registers }, src)?
+                    }
+                });
                 predicates[select_left] = if right.is_nan() {
                     true
                 } else if left.is_nan() {
@@ -4045,11 +4038,8 @@ impl Lane {
                 absolute_right,
             } => {
                 let left = f32::from_bits(registers[usize::from(left)]);
-                let right = f32::from_bits(if uniform_right {
-                    uniform[usize::from(right)]
-                } else {
-                    registers[usize::from(right)]
-                });
+                let right =
+                    f32::from_bits(right.value(if uniform_right { uniform } else { registers }));
                 let left = if absolute_left { left.abs() } else { left };
                 let right = if absolute_right { right.abs() } else { right };
                 registers[usize::from(dst)] = if minimum {
@@ -4154,24 +4144,13 @@ impl Lane {
                 right,
                 target,
                 bfloat,
-                greater_or_equal_unordered,
+                comparison,
             } => {
-                let to_float = |bits: u16| {
-                    if bfloat {
-                        f32::from_bits(u32::from(bits) << 16)
-                    } else {
-                        let half = Half::from_bits(u128::from(bits));
-                        let single: Single = half.convert(&mut false).value;
-                        f32::from_bits(single.to_bits() as u32)
-                    }
-                };
-                let left = to_float(registers[usize::from(left)] as u16);
-                let right = to_float(right);
-                predicates[target] = if greater_or_equal_unordered {
-                    left.is_nan() || right.is_nan() || left >= right
-                } else {
-                    left > right
-                };
+                predicates[target] = compare_float(
+                    unpack_half(registers[usize::from(left)] as u16, bfloat),
+                    unpack_half(right, bfloat),
+                    comparison,
+                );
             }
             Instruction::PackedHalfCompare {
                 left,
@@ -4188,15 +4167,7 @@ impl Lane {
                 right_high,
                 comparison,
             } => {
-                let decode = |bits: u32| {
-                    if bfloat {
-                        f32::from_bits(bits << 16)
-                    } else {
-                        let half = Half::from_bits(u128::from(bits));
-                        let single: Single = half.convert(&mut false).value;
-                        f32::from_bits(single.to_bits() as u32)
-                    }
-                };
+                let decode = |bits: u32| unpack_half(bits as u16, bfloat);
                 let left = if left == ZERO_REGISTER {
                     0
                 } else {
@@ -4215,19 +4186,7 @@ impl Lane {
                     right & 0xffff
                 });
                 let first_left = if left_high { left >> 16 } else { left };
-                let compare = |value: f32, right: f32| match comparison {
-                    FloatComparison::Greater => value > right,
-                    FloatComparison::Less => value < right,
-                    FloatComparison::GreaterOrEqualUnordered => {
-                        value.is_nan() || right.is_nan() || value >= right
-                    }
-                    FloatComparison::NotEqualUnordered => value != right,
-                    FloatComparison::EqualUnordered => {
-                        value.is_nan() || right.is_nan() || value == right
-                    }
-                    FloatComparison::Nan => value.is_nan() || right.is_nan(),
-                    _ => unreachable!(),
-                };
+                let compare = |left, right| compare_float(left, right, comparison);
                 // Read the incoming predicate before writing the result: the
                 // released GEU form uses !P0 as input and P0 as output.
                 let input = predicates[input_predicate] ^ invert_input_predicate;
@@ -4348,14 +4307,12 @@ impl Lane {
                 } else {
                     registers[usize::from(left)]
                 };
+                let right = match right {
+                    ScalarOperand::Register(ZERO_REGISTER) => 0,
+                    source => source.value(if uniform_right { uniform } else { registers }),
+                };
                 let add = |bits: u16, shift: u32| {
-                    let other = if uniform_right {
-                        (uniform[usize::from(right)] >> shift) as u16
-                    } else if right == ZERO_REGISTER {
-                        0
-                    } else {
-                        (registers[usize::from(right)] >> shift) as u16
-                    };
+                    let other = (right >> shift) as u16;
                     if bfloat {
                         BFloat::from_bits(u128::from(bits))
                             .add_r(
@@ -4469,20 +4426,8 @@ impl Lane {
                 } else {
                     &registers[..]
                 };
-                let word = source[usize::from(src)];
-                let result = match format {
-                    IntToFloatFormat::U16 => Single::from_u128_r(u128::from(word as u16), rounding),
-                    IntToFloatFormat::U32 => Single::from_u128_r(u128::from(word), rounding),
-                    IntToFloatFormat::U64 => {
-                        Single::from_u128_r(u128::from(pair(source, src)?), rounding)
-                    }
-                    IntToFloatFormat::S64 => {
-                        Single::from_i128_r(i128::from(pair(source, src)? as i64), rounding)
-                    }
-                    IntToFloatFormat::S8 => Single::from_i128_r(i128::from(word as i8), rounding),
-                    IntToFloatFormat::S16 => Single::from_i128_r(i128::from(word as i16), rounding),
-                    IntToFloatFormat::S32 => Single::from_i128_r(i128::from(word as i32), rounding),
-                };
+                let value = format.read(ScalarOperand::Register(src), source)?;
+                let result = Single::from_i128_r(value, rounding);
                 if destination_uniform {
                     uniform[usize::from(dst)] = result.value.to_bits() as u32;
                 } else {
@@ -4539,18 +4484,10 @@ impl Lane {
                 bfloat,
                 source_uniform,
                 destination_uniform,
-                short,
+                format,
             } => {
-                let word = match source {
-                    ScalarOperand::Immediate(value) => value,
-                    ScalarOperand::Register(src) if source_uniform => uniform[usize::from(src)],
-                    ScalarOperand::Register(src) => registers[usize::from(src)],
-                };
-                let value = if short {
-                    i128::from(word as i16)
-                } else {
-                    i128::from(word as i32)
-                };
+                let value =
+                    format.read(source, if source_uniform { uniform } else { registers })?;
                 let result = if bfloat {
                     BFloat::from_i128_r(value, Round::NearestTiesToEven)
                         .value
@@ -4583,16 +4520,63 @@ impl Lane {
                 let input = f32::from_bits(registers[usize::from(src)]);
                 registers[usize::from(dst)] = signed_float_to_int(input);
             }
-            Instruction::NarrowFloatToSigned { dst, src, bfloat } => {
-                let bits = registers[usize::from(src)] & 0xffff;
-                let input = if bfloat {
-                    f32::from_bits(bits << 16)
+            Instruction::ConvertNarrowFloat {
+                dst,
+                src,
+                double,
+                bfloat,
+            } => {
+                // Convert directly so an intermediate f32 cannot round a double twice.
+                let bits = if double {
+                    let input = Double::from_bits(u128::from(pair(registers, src)?));
+                    if bfloat {
+                        let result: BFloat = input.convert(&mut false).value;
+                        result.to_bits()
+                    } else {
+                        let result: Half = input.convert(&mut false).value;
+                        result.to_bits()
+                    }
                 } else {
-                    let half = Half::from_bits(u128::from(bits));
-                    let single: Single = half.convert(&mut false).value;
-                    f32::from_bits(single.to_bits() as u32)
+                    let bits = u128::from(registers[usize::from(src)] as u16);
+                    if bfloat {
+                        let result: BFloat = Half::from_bits(bits).convert(&mut false).value;
+                        result.to_bits()
+                    } else {
+                        let result: Half = BFloat::from_bits(bits).convert(&mut false).value;
+                        result.to_bits()
+                    }
                 };
-                registers[usize::from(dst)] = signed_float_to_int(input);
+                registers[usize::from(dst)] = bits as u32;
+            }
+            Instruction::NarrowFloatToInt {
+                dst,
+                src,
+                bfloat,
+                uniform: uniform_bank,
+                width,
+                signed,
+            } => {
+                let bank: &mut [u32] = if uniform_bank { uniform } else { registers };
+                let input = unpack_half(bank[usize::from(src)] as u16, bfloat);
+                match (width, signed) {
+                    (8, true) => bank[usize::from(dst)] = input as i8 as u32,
+                    (8, false) => bank[usize::from(dst)] = input as u8 as u32,
+                    (16, true) => bank[usize::from(dst)] = input as i16 as u32,
+                    (16, false) => bank[usize::from(dst)] = input as u16 as u32,
+                    (32, true) => bank[usize::from(dst)] = signed_float_to_int(input),
+                    (32, false) => bank[usize::from(dst)] = input as u32,
+                    (64, true) => set_pair(
+                        bank,
+                        dst,
+                        if input.is_nan() {
+                            i64::MIN as u64
+                        } else {
+                            input as i64 as u64
+                        },
+                    )?,
+                    (64, false) => set_pair(bank, dst, input as u64)?,
+                    _ => unreachable!(),
+                }
             }
             Instruction::UniformFloatToSigned(dst, src) => {
                 let input = f32::from_bits(uniform[usize::from(src)]);
@@ -4659,11 +4643,17 @@ impl Lane {
                 registers[usize::from(dst)] =
                     f32::from_bits(registers[usize::from(src)]).sqrt().to_bits();
             }
-            Instruction::ReciprocalSquareRoot(dst, src) => {
-                registers[usize::from(dst)] = f32::from_bits(src.value(registers))
-                    .sqrt()
-                    .recip()
-                    .to_bits();
+            Instruction::ReciprocalSquareRootDoubleHigh(dst, src) => {
+                // RSQ64H supplies the high word of the seed refined by subsequent DFMAs.
+                let input = f64::from_bits(u64::from(registers[usize::from(src)]) << 32);
+                registers[usize::from(dst)] = (input.sqrt().recip().to_bits() >> 32) as u32;
+            }
+            Instruction::ReciprocalSquareRoot(dst, src, uniform_source) => {
+                registers[usize::from(dst)] =
+                    f32::from_bits(src.value(if uniform_source { uniform } else { registers }))
+                        .sqrt()
+                        .recip()
+                        .to_bits();
             }
             Instruction::MultiplyHigh {
                 dst,
