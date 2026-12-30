@@ -763,6 +763,21 @@ fn cccl_partial_thread_scans_multiply_broadcast_half_values() {
             assert_eq!(lane.registers[9], expected | expected << 16);
         }
 
+        // The libcu++ SIMD reductions scale both packed lanes by the low
+        // half, or broadcast the high half of the left operand as well.
+        for (encoding, mode, expected) in [
+            (0x2000_0013_0000_7232, 0x0000_0000, 0x4400_4000),
+            (0x2000_0013_0019_7232, 0x0000_0c00, 0x4400_4400),
+        ] {
+            let instruction = Instruction::decode(encoding, mode).unwrap();
+            let mut lane = Lane::default();
+            lane.registers[0] = 0x4000_3c00;
+            lane.registers[19] = 0x5678_4000;
+            lane.execute_for_test(&instruction, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[(encoding >> 16) as u8 as usize], expected);
+        }
+
         // HFMA2[.BF16_V2] R0, R0, R7, -RZ from released thread.reduce.
         for (mode, left, right, expected) in [
             (
@@ -938,6 +953,38 @@ fn packed_half_conversion_preserves_rounding_and_signed_zero() {
         lane.execute_for_test(&add_halves, memory, &mut writes)
             .unwrap();
         assert_eq!(lane.registers[0], 0x40a0_40a0);
+
+        // The libcu++ SIMD test also uses RZ as a packed source and a
+        // scalar low or high half for each destination lane.
+        let mut lane = Lane::default();
+        lane.registers[usize::from(ZERO_REGISTER)] = u32::MAX;
+        lane.registers[17] = 0x1234_3c00;
+        let packed_zero =
+            Instruction::decode(0x3c00_3c00_ff17_7831, 0x000f_ca00_0000_00ff).unwrap();
+        lane.execute_for_test(&packed_zero, memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.registers[23], 0);
+
+        let add_half_to_zero =
+            Instruction::decode(0x2000_00ff_1116_7230, 0x000f_ca00_0000_0800).unwrap();
+        lane.execute_for_test(&add_half_to_zero, memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.registers[22], 0x3c00_3c00);
+
+        let add_high_half =
+            Instruction::decode(0x2000_0011_0d1a_7230, 0x000f_ca00_0000_0c00).unwrap();
+        lane.registers[13] = 0x4000_3c00;
+        lane.execute_for_test(&add_high_half, memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.registers[26], 0x4200_4200);
+
+        let add_bfloat_scalar =
+            Instruction::decode(0x2000_0016_0316_7230, 0x000f_c800_0020_0000).unwrap();
+        lane.registers[3] = 0x4000_3f80;
+        lane.registers[22] = 0xdead_3f80;
+        lane.execute_for_test(&add_bfloat_scalar, memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.registers[22], 0x4040_4000);
 
         // HFMA2.BF16_V2 R0, R0, 1, 1, R7 from released thread.reduce.
         let add_pair = Instruction::decode(0x3f80_3f80_0000_7831, 0x000f_c800_0020_0007).unwrap();
@@ -1739,5 +1786,35 @@ fn released_pstl_packed_half_comparison_broadcasts_high_lane_half() {
                 .unwrap();
             assert_eq!(lane.predicates[6], expected, "mode {mode:016x}");
         }
+
+        // The libcu++ SIMD reduction compares against RZ and compares a
+        // BF16 low half against a broadcast high half of the same register.
+        let compare_zero =
+            Instruction::decode(0x2000_00ff_1700_7234, 0x000f_da00_03f0_d800).unwrap();
+        let compare_bfloat_zeros =
+            Instruction::decode(0x2000_00ff_ff00_7234, 0x000f_da00_03f0_d802).unwrap();
+        let compare_low_high =
+            Instruction::decode(0x3000_001a_1a00_7234, 0x000f_da00_03f0_d802).unwrap();
+        let compare_high_high =
+            Instruction::decode(0x3000_001a_1a00_7234, 0x000f_da00_03f0_dc02).unwrap();
+        let mut lane = Lane::default();
+        lane.registers[usize::from(ZERO_REGISTER)] = u32::MAX;
+        lane.execute_for_test(&compare_zero, memory, &mut StagedWrites::default())
+            .unwrap();
+        assert!(!lane.predicates[0]);
+        lane.registers[23] = 0x0000_3c00;
+        lane.execute_for_test(&compare_zero, memory, &mut StagedWrites::default())
+            .unwrap();
+        assert!(lane.predicates[0]);
+        lane.execute_for_test(&compare_bfloat_zeros, memory, &mut StagedWrites::default())
+            .unwrap();
+        assert!(!lane.predicates[0]);
+        lane.registers[26] = 0x4000_3f80;
+        lane.execute_for_test(&compare_low_high, memory, &mut StagedWrites::default())
+            .unwrap();
+        assert!(lane.predicates[0]);
+        lane.execute_for_test(&compare_high_high, memory, &mut StagedWrites::default())
+            .unwrap();
+        assert!(!lane.predicates[0]);
     });
 }

@@ -79,6 +79,21 @@ Commit your changes and push from that clean checkout so the hook measures the
 commit being sent. Run `scripts/coverage.sh pre-push` to check both thresholds
 without pushing.
 
+### Runner package downloads
+
+The stock, upstream CUDA and CUDA compatibility jobs give the runner 120 seconds
+in total for the APT index refresh and QEMU dependency downloads. The runner
+installs those archives with further downloads disabled. Package installation,
+guest networking and CUDA execution keep their own deadlines.
+
+If the download deadline expires, the [shared workflow](https://github.com/CheapGPU/github-actions/blob/258579e21374c3e5ad200b034670846cbcfbc27d/.github/workflows/nested-vm.yml)
+schedules that case on a fresh runner with the same source, inputs and build.
+The case gets three attempts total, shared with the first PCI checkpoint on
+VFIO runs. APT errors, guest download timeouts and test failures fail the case.
+A handoff uploads no acceptance or coverage artifacts. The protected stock
+checks verify the matching R620 result for the tested commit. The final gate
+also verifies the complete set of scenarios.
+
 ### Check QEMU acceptance coverage
 
 CI requires the following QEMU acceptance line coverage on both R580 and R620.
@@ -368,7 +383,7 @@ It retains early kernel notices, warnings, errors and the fixture's own
 progress messages. The CUDA guest keeps its stock console settings.
 
 For manual and release runs, the
-[shared VFIO workflow](https://github.com/CheapGPU/github-actions/blob/35cc3b6f633d04083e32c9c79b80785c2101a7b2/.github/workflows/nested-vm.yml)
+[shared VFIO workflow](https://github.com/CheapGPU/github-actions/blob/258579e21374c3e5ad200b034670846cbcfbc27d/.github/workflows/nested-vm.yml)
 allows 60 seconds from the start of the first GPU PCI wait through guest
 shutdown. If that limit expires, even during a `virsh domstate` poll, the
 controller checks the `virsh domstats` snapshot collected before destroying
