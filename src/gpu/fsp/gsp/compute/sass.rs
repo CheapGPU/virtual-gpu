@@ -2251,6 +2251,16 @@ fn integer_addend(word: u32, negated: bool, extended: bool) -> u64 {
     }
 }
 
+fn wide_integer_addend(pair: u64, negated: bool, extended: bool) -> u128 {
+    if negated {
+        // Keep the carry from negating zero. Extended forms take the low-word
+        // carry as an input and therefore only complement this operand.
+        u128::from(!pair) + u128::from(!extended)
+    } else {
+        u128::from(pair)
+    }
+}
+
 fn flush_subnormal(value: f32, enabled: bool) -> f32 {
     if enabled && value.is_subnormal() {
         0.0_f32.copysign(value)
@@ -2555,23 +2565,15 @@ impl Lane {
                 let left = pair(registers, left)?;
                 let right =
                     right.wide_value(if uniform_right { uniform } else { registers }, true)?;
-                let left = if negate_left {
-                    left.wrapping_neg()
-                } else {
-                    left
-                };
-                let right = if negate_right {
-                    right.wrapping_neg()
-                } else {
-                    right
-                };
-                let (value, carry) = left.overflowing_add(right);
-                let (value, extra_carry) = value.overflowing_add(u64::from(
-                    carry_in.is_some_and(|encoded| predicate_value(predicates, encoded)),
-                ));
-                set_pair(registers, dst, value)?;
+                let extended = carry_in.is_some();
+                let sum = wide_integer_addend(left, negate_left, extended)
+                    + wide_integer_addend(right, negate_right, extended)
+                    + u128::from(
+                        carry_in.is_some_and(|encoded| predicate_value(predicates, encoded)),
+                    );
+                set_pair(registers, dst, sum as u64)?;
                 if let Some(target) = carry_out {
-                    predicates[target] = carry || extra_carry;
+                    predicates[target] = sum >> 64 != 0;
                 }
             }
             Instruction::AddUniformPair {
@@ -2590,21 +2592,13 @@ impl Lane {
                     .map(|third| pair(uniform, third))
                     .transpose()?
                     .unwrap_or(0);
-                let left = if negate_left {
-                    left.wrapping_neg()
-                } else {
-                    left
-                };
-                let right = if negate_right {
-                    right.wrapping_neg()
-                } else {
-                    right
-                };
-                let sum = u128::from(left)
-                    + u128::from(right)
+                let extended = carry_in.is_some();
+                let sum = wide_integer_addend(left, negate_left, extended)
+                    + wide_integer_addend(right, negate_right, extended)
                     + u128::from(third)
                     + carry_in
                         .into_iter()
+                        .flatten()
                         .map(|encoded| u128::from(predicate_value(uniform_predicates, encoded)))
                         .sum::<u128>();
                 set_pair(uniform, dst, sum as u64)?;
@@ -3188,6 +3182,10 @@ impl Lane {
                 uniform[usize::from(dst)] = uniform[usize::from(left)]
                     | uniform[usize::from(right)]
                     | uniform[usize::from(third)];
+            }
+            Instruction::UniformPredicateOr { src, target } => {
+                uniform_predicates[target] =
+                    uniform[usize::from(src)] != 0 || uniform_predicates[0];
             }
             Instruction::Logic {
                 dst,

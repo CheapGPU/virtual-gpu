@@ -174,7 +174,7 @@ pub(super) enum Instruction {
         third: Option<u8>,
         negate_left: bool,
         negate_right: bool,
-        carry_in: [u8; 2],
+        carry_in: Option<[u8; 2]>,
         carry_out: [usize; 2],
     },
     MaskLowBits {
@@ -340,6 +340,10 @@ pub(super) enum Instruction {
     UniformAnd(u8, u8, u8),
     UniformOr(u8, u8, u8),
     UniformOr3(u8, u8, u8, u8),
+    UniformPredicateOr {
+        src: u8,
+        target: usize,
+    },
     ReduceWarpAnd(u8, u8),
     ReduceWarpMin(u8, u8),
     ReduceWarpSum(u8, u8),
@@ -1605,7 +1609,7 @@ impl Instruction {
                     carry_out: TRUE_PREDICATE,
                 }
             }
-            0x7c35 if mode & !0x100 == 0x0f8e_0000 && operand & !0x8000_003f == 0 => {
+            0x7c35 if mode & !0x000e_0100 == 0x0f80_0000 && operand & !0x8000_003f == 0 => {
                 Self::AddUniform {
                     dst,
                     left: src,
@@ -1616,11 +1620,11 @@ impl Instruction {
                     negate_third: false,
                     carry_in: None,
                     carry_in_second: None,
-                    carry_out: TRUE_PREDICATE,
+                    carry_out: ((mode >> 17) & 7) as usize,
                 }
             }
             0x7235 | 0x7835
-                if mode & !0x100 == 0x078e_0200
+                if mode & !0x000e_0100 == 0x0780_0200
                     && (opcode == 0x7835 || operand & !0x8000_00ff == 0) =>
             {
                 Self::AddWide {
@@ -1634,31 +1638,26 @@ impl Instruction {
                     uniform_right: false,
                     negate_left: mode & 0x100 != 0,
                     negate_right: opcode == 0x7235 && operand & 0x8000_0000 != 0,
-                    carry_out: None,
-                    carry_in: None,
-                }
-            }
-            0x7235 if mode & !0x000e_0100 == 0x0780_0200 && operand & !0x8000_00ff == 0 => {
-                Self::AddWide {
-                    dst,
-                    left: src,
-                    right: ScalarOperand::Register(operand as u8),
-                    uniform_right: false,
-                    negate_left: mode & 0x100 != 0,
-                    negate_right: operand & 0x8000_0000 != 0,
                     carry_out: (((mode >> 17) & 7) < 7).then_some(((mode >> 17) & 7) as usize),
                     carry_in: None,
                 }
             }
-            0x7235 if mode & !0x0380_0100 == 0x000e_0600 && operand & !0x8000_00ff == 0 => {
+            0x7235 | 0x7835
+                if mode & !0x038e_0100 == 0x0000_0600
+                    && (opcode == 0x7835 || operand & !0x8000_00ff == 0) =>
+            {
                 Self::AddWide {
                     dst,
                     left: src,
-                    right: ScalarOperand::Register(operand as u8),
+                    right: if opcode == 0x7835 {
+                        ScalarOperand::Immediate(operand)
+                    } else {
+                        ScalarOperand::Register(operand as u8)
+                    },
                     uniform_right: false,
                     negate_left: mode & 0x100 != 0,
-                    negate_right: operand & 0x8000_0000 != 0,
-                    carry_out: None,
+                    negate_right: opcode == 0x7235 && operand & 0x8000_0000 != 0,
+                    carry_out: (((mode >> 17) & 7) < 7).then_some(((mode >> 17) & 7) as usize),
                     carry_in: Some(((mode >> 23) & 7) as u8),
                 }
             }
@@ -1674,7 +1673,7 @@ impl Instruction {
                     carry_in: None,
                 }
             }
-            0x7c35 if mode & !0x0380_0100 == 0x080e_0600 && operand & !0x8000_003f == 0 => {
+            0x7c35 if mode & !0x038e_0100 == 0x0800_0600 && operand & !0x8000_003f == 0 => {
                 Self::AddWide {
                     dst,
                     left: src,
@@ -1682,7 +1681,7 @@ impl Instruction {
                     uniform_right: true,
                     negate_left: mode & 0x100 != 0,
                     negate_right: operand & 0x8000_0000 != 0,
-                    carry_out: None,
+                    carry_out: (((mode >> 17) & 7) < 7).then_some(((mode >> 17) & 7) as usize),
                     carry_in: Some(((mode >> 23) & 7) as u8),
                 }
             }
@@ -1702,12 +1701,13 @@ impl Instruction {
             0x7297 | 0x7897
                 if (mode & !0x1ff == 0x0fff_e000
                     || mode & !0x000e_0000 == 0x0ff1_e0ff
-                    || (opcode == 0x7297 && mode & !0x0380_0000 == 0x087f_e4ff))
-                    && (dst < 64 || (opcode == 0x7297 && dst == 255))
+                    || mode & !0x038e_0000 == 0x0871_e4ff)
+                    && (dst < 64 || dst == ZERO_REGISTER)
                     && (src < 64
+                        || (src == ZERO_REGISTER && mode & !0x038e_0000 == 0x0871_e4ff)
                         || (opcode == 0x7297
-                            && mode & !0x0380_0000 == 0x087f_e4ff
-                            && src == 255))
+                            && src == ZERO_REGISTER
+                            && mode & !0x000e_0000 == 0x0ff1_e0ff))
                     && (mode as u8 == 0xff
                         || (opcode == 0x7297
                             && (mode as u8) < 64
@@ -1730,11 +1730,8 @@ impl Instruction {
                     third: (mode as u8 != 0xff).then_some(mode as u8),
                     negate_left: mode & 0x100 != 0,
                     negate_right: opcode == 0x7297 && operand & 0x8000_0000 != 0,
-                    carry_in: if mode & 0x400 != 0 {
-                        [((mode >> 23) & 15) as u8, ((mode >> 13) & 15) as u8]
-                    } else {
-                        [15; 2]
-                    },
+                    carry_in: (mode & 0x400 != 0)
+                        .then_some([((mode >> 23) & 15) as u8, ((mode >> 13) & 15) as u8]),
                     carry_out: [((mode >> 17) & 7) as usize, ((mode >> 20) & 7) as usize],
                 }
             }
@@ -2633,6 +2630,20 @@ impl Instruction {
             // LUT 0xfe is the OR of its three uniform register inputs.
             0x7292 if dst < 64 && src < 64 && operand < 64 && mode & !0x3f == 0x0f8e_fe00 => {
                 Self::UniformOr3(dst, src, operand as u8, mode as u8)
+            }
+            // With the other two register operands set to URZ, the released
+            // overflow test ORs the nonzero result with UP0 and discards URZ.
+            0x7292
+                if dst == ZERO_REGISTER
+                    && src < 64
+                    && operand == u32::from(ZERO_REGISTER)
+                    && mode & !0x000e_0000 == 0x0800_fcff
+                    && (mode >> 17) & 7 < 7 =>
+            {
+                Self::UniformPredicateOr {
+                    src,
+                    target: ((mode >> 17) & 7) as usize,
+                }
             }
             0x73c4 if dst < 64 && operand == 0 && mode == 0 => Self::ReduceWarpAnd(dst, src),
             0x73c4 if dst < 64 && operand == 0 && mode == 0x10000 => Self::ReduceWarpMin(dst, src),
