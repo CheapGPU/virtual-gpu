@@ -201,6 +201,29 @@ SHARED_ATOMICS = b"""
 """
 
 
+ASYNC_COPY = b"""
+.version 8.8
+.target sm_120
+.address_size 64
+.visible .entry async_copy(.param .u64 dst) {
+    .reg .b64 %out;
+    .reg .b32 %value;
+    .shared .align 4 .b32 stage;
+
+    ld.param.u64 %out, [dst];
+    mov.u32 %value, 0x12345678;
+    st.global.u32 [%out + 4], %value;
+    fence.sc.cta;
+    cp.async.ca.shared.global [stage], [%out + 4], 4;
+    cp.async.commit_group;
+    cp.async.wait_group 0;
+    ld.shared.u32 %value, [stage];
+    st.global.u32 [%out], %value;
+    ret;
+}
+"""
+
+
 def target_ptx(ptx, arch):
     ptx = ptx.replace(b"sm_MODEL", f"sm_{arch}".encode())
     if arch == "107":
@@ -354,6 +377,7 @@ def check_gb202_kernels(call, report):
         ("warp_min", WARP_MIN, 32, [1] * 32),
         ("warp_shuffle", WARP_SHUFFLE, 32, [lane ^ 1 for lane in range(32)]),
         ("shared_atomics", SHARED_ATOMICS, 1, [0xFFFFFFFB, 0xFFFFFFFE, 0xFFFFFFF6, 12]),
+        ("async_copy", ASYNC_COPY, 1, [0x12345678, 0x12345678]),
     ):
         words = c.c_uint32 * len(expected)
         size = c.c_size_t(c.sizeof(words))
