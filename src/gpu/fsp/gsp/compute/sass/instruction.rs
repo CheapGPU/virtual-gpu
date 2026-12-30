@@ -5,8 +5,9 @@ use std::io;
 use rustc_apfloat::{ieee::Half, Float, Round};
 
 use super::{
-    invalid, tensor::TensorInstruction, uniform_register, TRUE_PREDICATE, UNIFORM_ZERO_REGISTER,
-    ZERO_REGISTER,
+    invalid,
+    tensor::{BarrierArrival, TensorInstruction},
+    uniform_register, TRUE_PREDICATE, UNIFORM_ZERO_REGISTER, ZERO_REGISTER,
 };
 
 #[derive(Clone, Copy)]
@@ -54,6 +55,61 @@ pub(super) enum IntToFloatFormat {
     S8,
     S16,
     S32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum HalfSource {
+    Lane(u8),
+    Uniform(u8),
+    Immediate(u32),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum HalfLanes {
+    Pair,
+    Low,
+    High,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct HalfInput {
+    pub(super) source: HalfSource,
+    pub(super) lanes: HalfLanes,
+    pub(super) negate: bool,
+    pub(super) absolute: bool,
+}
+
+impl HalfInput {
+    fn packed(source: HalfSource) -> Self {
+        Self {
+            source,
+            lanes: HalfLanes::Pair,
+            negate: false,
+            absolute: false,
+        }
+    }
+
+    fn left(register: u8, mode: u32) -> Self {
+        Self {
+            source: HalfSource::Lane(register),
+            lanes: if mode & 0x800 == 0 {
+                HalfLanes::Pair
+            } else if mode & 0x400 == 0 {
+                HalfLanes::Low
+            } else {
+                HalfLanes::High
+            },
+            negate: mode & 0x100 != 0,
+            absolute: mode & 0x200 != 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum HalfOperation {
+    Add,
+    Equal { float_result: bool },
+    MultiplyAdd(HalfInput),
 }
 
 #[derive(Clone, Copy)]
@@ -678,6 +734,7 @@ pub(super) enum Instruction {
         condition: u8,
         uniform_right: bool,
         absolute_left: bool,
+        negate_left: bool,
         absolute_right: bool,
         negate_right: bool,
     },
@@ -853,7 +910,7 @@ pub(super) enum Instruction {
         minimum: u8,
     },
     HalfCompareImmediate {
-        left: u8,
+        left: HalfInput,
         right: u16,
         target: usize,
         bfloat: bool,
@@ -893,15 +950,11 @@ pub(super) enum Instruction {
         right_high: bool,
         bfloat: bool,
     },
-    PackedHalfAdd {
+    PackedHalf {
         dst: u8,
-        left: u8,
-        right: ScalarOperand,
-        uniform_right: bool,
-        left_broadcast: bool,
-        left_high: bool,
-        right_broadcast: bool,
-        right_high: bool,
+        left: HalfInput,
+        right: HalfInput,
+        operation: HalfOperation,
         bfloat: bool,
     },
     FloatDivideRangeCheck(u8, u8, usize),
@@ -949,6 +1002,7 @@ pub(super) enum Instruction {
     UniformUnsignedToFloatUpward(u8, u8),
     FloatToUnsigned(u8, u8),
     FloatToSigned(u8, u8),
+    FloatToSignedNearest(u8, u8),
     NarrowFloatToInt {
         dst: u8,
         src: u8,
@@ -973,6 +1027,8 @@ pub(super) enum Instruction {
     Reciprocal(u8, u8, bool),
     ReciprocalDoubleHigh(u8, ScalarOperand),
     SquareRoot(u8, u8),
+    Exp2(u8, u8),
+    Log2(u8, u8),
     ReciprocalSquareRoot(u8, ScalarOperand, bool),
     ReciprocalSquareRootDoubleHigh(u8, u8),
     MultiplyHigh {
@@ -3857,7 +3913,7 @@ impl Instruction {
                 dst,
                 address: src,
                 offset: (operand as i32) >> 8,
-                bytes: Some(operand as u8),
+                arrival: BarrierArrival::Expect(operand as u8),
                 uniform_address: false,
             }),
             0x79a7
@@ -3870,31 +3926,49 @@ impl Instruction {
                     dst,
                     address: src,
                     offset: 0,
-                    bytes: None,
+                    arrival: BarrierArrival::One,
                     uniform_address: false,
                 })
             }
             0x79a7
-                if dst == ZERO_REGISTER
-                    && src == ZERO_REGISTER
+                if src == ZERO_REGISTER
+                    && (dst == ZERO_REGISTER || (dst < 64 && dst.is_multiple_of(2)))
                     && operand < 256
-                    && mode & !0x3f == 0x0800_0000 =>
+                    && matches!(mode & !0x3f, 0x0800_0000 | 0x0850_0000) =>
             {
                 Self::Tensor(TensorInstruction::Arrive {
                     dst,
                     address: (mode & 0x3f) as u8,
                     offset: 0,
-                    bytes: Some(operand as u8),
+                    arrival: if mode & 0x0050_0000 == 0 {
+                        BarrierArrival::Expect(operand as u8)
+                    } else {
+                        BarrierArrival::Count(operand as u8)
+                    },
                     uniform_address: true,
                 })
             }
-            0x79a7 if mode & !0x3f == 0x0810_0000 && src == ZERO_REGISTER && operand == 0xff => {
+            0x79a7
+                if src == ZERO_REGISTER
+                    && operand == 0xff
+                    && (mode & !0x3f == 0x0810_0000
+                        || (dst == ZERO_REGISTER && mode & !0x3f == 0x0810_0400)) =>
+            {
                 Self::Tensor(TensorInstruction::Arrive {
                     dst,
                     address: mode as u8 & 63,
                     offset: 0,
-                    bytes: None,
+                    arrival: BarrierArrival::One,
                     uniform_address: true,
+                })
+            }
+            0x79a7
+                if dst == ZERO_REGISTER && src == ZERO_REGISTER
+                    && operand < 256 && mode & !0x3f == 0x0840_0400 =>
+            {
+                Self::Tensor(TensorInstruction::CompleteTransactions {
+                    address: (mode & 0x3f) as u8,
+                    bytes: Some(operand as u8),
                 })
             }
             0x79a7
@@ -3913,7 +3987,8 @@ impl Instruction {
                     && operand == 0
                     && mode & !0x3f == 0x0800_2a00 =>
             {
-                Self::Tensor(TensorInstruction::CompleteAsyncCopy {
+                Self::Tensor(TensorInstruction::CompleteTransactions {
+                    bytes: None,
                     address: (mode & 0x3f) as u8,
                 })
             }
@@ -3974,7 +4049,7 @@ impl Instruction {
                 }
             }
             0x7207 | 0x7208 | 0x7807 | 0x7808
-                if (mode & !0x0780_0000 == 0 || (opcode == 0x7208 && mode & !0x0780_0000 == 0x200))
+                if (mode & !0x0780_0000 == 0 || (opcode == 0x7208 && mode & !0x0780_0000 == 0x200) || (matches!(opcode, 0x7208 | 0x7808) && mode & !0x0780_0000 == 0x100))
                     && (matches!(opcode, 0x7807 | 0x7808)
                         || (opcode == 0x7208 && operand & !0xc000_00ff == 0)
                         || operand < 256) =>
@@ -3991,6 +4066,7 @@ impl Instruction {
                     condition: ((mode >> 23) & 15) as u8,
                     uniform_right: false,
                     absolute_left: mode & 0x200 != 0,
+                    negate_left: mode & 0x100 != 0,
                     absolute_right: opcode == 0x7208 && operand & 0x4000_0000 != 0,
                     negate_right: opcode == 0x7208 && operand & 0x8000_0000 != 0,
                 }
@@ -4003,6 +4079,7 @@ impl Instruction {
                 condition: ((mode >> 23) & 15) as u8,
                 uniform_right: true,
                 absolute_left: false,
+                negate_left: false,
                 absolute_right: false,
                 negate_right: false,
             },
@@ -4237,11 +4314,14 @@ impl Instruction {
                 }
             }
             0x7223 | 0x7423 | 0x7823
-                if mode & !0xc1ff == 0 && (opcode != 0x7223 || operand < 256) =>
+                if (mode & !0xc1ff == 0 && (opcode != 0x7223 || operand < 256))
+                    || (opcode == 0x7823 && mode == 0x08ff) =>
             {
                 let register = ScalarOperand::Register(mode as u8);
                 let (right, addend) = match opcode {
                     0x7423 => (register, ScalarOperand::Immediate(operand)),
+                    // FFMA with -RZ preserves a negative zero product.
+                    0x7823 if mode == 0x08ff => (ScalarOperand::Immediate(operand), ScalarOperand::Immediate((-0.0f32).to_bits())),
                     0x7823 => (ScalarOperand::Immediate(operand), register),
                     _ => (ScalarOperand::Register(operand as u8), register),
                 };
@@ -4487,17 +4567,26 @@ impl Instruction {
                     flush_subnormal: mode & 0x10000 != 0,
                 }
             }
-            // H0 broadcast, duplicated immediate, PT input and a single output.
+            // Half broadcast, duplicated immediate, PT input and a single output.
+            0x7234 if dst == 0 && operand == 0x2000_00ff && mode & !0x000e_0000 == 0x03f0_4a00 => {
+                Self::HalfCompareImmediate {
+                    left: HalfInput::left(src, mode),
+                    right: 0,
+                    target: ((mode >> 17) & 7) as usize,
+                    bfloat: false,
+                    comparison: FloatComparison::Greater,
+                }
+            }
             0x7434
                 if dst == 0
                     && operand as u16 == (operand >> 16) as u16
                     && matches!(
                         mode & !0x000e_0002,
-                        0x03f0_4800 | 0x03f0_c800 | 0x03f0_d800 | 0x03f0_e800
+                        0x03f0_4800 | 0x03f0_c800 | 0x03f0_d800 | 0x03f0_d900 | 0x03f0_dc00 | 0x03f0_dd00 | 0x03f0_e800 | 0x03f0_ea00
                     ) =>
             {
                 Self::HalfCompareImmediate {
-                    left: src,
+                    left: HalfInput::left(src, mode),
                     right: operand as u16,
                     target: ((mode >> 17) & 7) as usize,
                     bfloat: mode & 2 != 0,
@@ -4524,7 +4613,8 @@ impl Instruction {
                             && operand < 256
                             && matches!(mode & !0x007e_0002, 0x0380_e000 | 0x0380_4000)))
                     && ((opcode == 0x7e34
-                        && matches!(mode & !0x007e_0800, 0x0b80_d000 | 0x0b80_d002))
+                        && (matches!(mode & !0x007e_0800, 0x0b80_d000 | 0x0b80_d002)
+                        || mode & !0x000e_0002 == 0x0bf0_dc00))
                         || (opcode == 0x7234
                             && matches!(
                                 mode & !0x000e_0000,
@@ -4799,7 +4889,10 @@ impl Instruction {
             0x783e if mode == 0x10ff => {
                 Self::PackBfloatFromFloat(dst, src, ScalarOperand::Immediate(operand))
             }
-            0x723e if mode == 0x10ff && src == ZERO_REGISTER && operand < 256 => {
+            0x7304 if src == 0 && mode == 0x0020_2000 && operand < 256 => {
+                Self::PackBfloatFromFloat(dst, ZERO_REGISTER, ScalarOperand::Register(operand as u8))
+            }
+            0x723e if mode == 0x10ff && operand < 256 => {
                 Self::PackBfloatFromFloat(dst, src, ScalarOperand::Register(operand as u8))
             }
             0x723e
@@ -4825,87 +4918,104 @@ impl Instruction {
                     high: operand & 0x1000_0000 != 0,
                 }
             }
-            0x7430 if matches!(mode, 0x0800 | 0x0020_0800) => Self::PackedHalfAdd {
+            0x7430 if matches!(mode & !0x0020_0000, 0 | 0x0800 | 0x0900) => Self::PackedHalf {
                 dst,
-                left: src,
-                right: ScalarOperand::Immediate(operand),
-                uniform_right: false,
-                left_broadcast: true,
-                left_high: false,
-                right_broadcast: false,
-                right_high: false,
+                left: HalfInput::left(src, mode),
+                right: HalfInput::packed(HalfSource::Immediate(operand)),
+                operation: HalfOperation::Add,
                 bfloat: mode & 0x0020_0000 != 0,
             },
             0x7e30
-                if matches!(mode, 0x0800_0000 | 0x0800_0800 | 0x0820_0000 | 0x0820_0800)
-                    && operand & !0x3f == 0x2000_0000 =>
+                if matches!(mode & !0x0020_0800, 0x0800_0000)
+                    && operand & !0x8000_003f == 0x2000_0000 =>
             {
-                Self::PackedHalfAdd {
+                Self::PackedHalf {
                     dst,
-                    left: src,
-                    right: ScalarOperand::Register(operand as u8),
-                    uniform_right: true,
-                    left_broadcast: mode & 0x800 != 0,
-                    left_high: false,
-                    right_broadcast: true,
-                    right_high: false,
-                    bfloat: mode & 0x20_0000 != 0,
+                    left: HalfInput::left(src, mode),
+                    right: HalfInput {
+                        lanes: HalfLanes::Low,
+                        negate: operand & 0x8000_0000 != 0,
+                        ..HalfInput::packed(HalfSource::Uniform(operand as u8))
+                    },
+                    operation: HalfOperation::Add,
+                    bfloat: mode & 0x0020_0000 != 0,
                 }
             }
             0x7230
-                if dst < 64
-                    && src < 64
-                    && (operand & !0x1000_003f == 0x2000_0000
-                        || operand == 0x2000_00ff)
-                    && matches!(mode, 0x0000_0800 | 0x0000_0c00 | 0x0020_0800) =>
+                if dst < 64 && src < 64
+                    && ((operand < 64 && matches!(mode, 0 | 0x0020_0000))
+                        || ((operand & !0x1000_003f == 0x2000_0000 || operand == 0x2000_00ff)
+                            && matches!(mode, 0x0800 | 0x0c00 | 0x0020_0800))
+                        || (operand & !0x3f == 0x2000_0000 && mode == 0x0020_0000)
+                        || (operand == 0xa000_00ff && matches!(mode, 0x0a00 | 0x0d00))) =>
             {
-                Self::PackedHalfAdd {
+                Self::PackedHalf {
                     dst,
-                    left: src,
-                    right: ScalarOperand::Register(operand as u8),
-                    uniform_right: false,
-                    left_broadcast: true,
-                    left_high: mode & 0x400 != 0,
-                    right_broadcast: true,
-                    right_high: operand & 0x1000_0000 != 0,
-                    bfloat: mode & 0x20_0000 != 0,
+                    left: HalfInput::left(src, mode),
+                    right: HalfInput {
+                        source: HalfSource::Lane(operand as u8),
+                        lanes: if operand & 0x2000_0000 == 0 {
+                            HalfLanes::Pair
+                        } else if operand & 0x1000_0000 != 0 {
+                            HalfLanes::High
+                        } else {
+                            HalfLanes::Low
+                        },
+                        negate: operand & 0x8000_0000 != 0,
+                        absolute: false,
+                    },
+                    operation: HalfOperation::Add,
+                    bfloat: mode & 0x0020_0000 != 0,
                 }
             }
-            // BF16 reduction adds each packed lane to a broadcast low half.
-            0x7230
-                if dst < 64
-                    && src < 64
-                    && operand & !0x3f == 0x2000_0000
-                    && mode == 0x0020_0000 =>
+            // HSET2.EQ with PT returns either an all-ones mask or a floating one per lane.
+            0x7233 | 0x7433
+                if (opcode == 0x7433 || operand < 256 || (operand == 0x2000_00ff && mode == 0x0380_2800))
+                && matches!(mode, 0x0380_2000 | 0x0380_2800 | 0x0380_2082 | 0x0380_2880 | 0x0380_2a80) =>
             {
-                Self::PackedHalfAdd {
+                Self::PackedHalf {
                     dst,
-                    left: src,
-                    right: ScalarOperand::Register(operand as u8),
-                    uniform_right: false,
-                    left_broadcast: false,
-                    left_high: false,
-                    right_broadcast: true,
-                    right_high: false,
+                    left: HalfInput::left(src, mode),
+                    right: HalfInput::packed(if opcode == 0x7433 {
+                        HalfSource::Immediate(operand)
+                    } else {
+                        HalfSource::Lane(operand as u8)
+                    }),
+                    operation: HalfOperation::Equal { float_result: mode & 0x80 != 0 },
+                    bfloat: mode & 2 != 0,
+                }
+            }
+            // HFMA2 correction terms in half math broadcast the addend's low half.
+            0x7831 if matches!(mode & !0x3f, 0x0004_0800 | 0x0004_0c00 | 0x000c_0800) => {
+                Self::PackedHalf {
+                    dst,
+                    left: HalfInput::left(src, mode),
+                    right: HalfInput::packed(HalfSource::Immediate(operand)),
+                    operation: HalfOperation::MultiplyAdd(HalfInput {
+                        source: HalfSource::Lane(mode as u8),
+                        lanes: HalfLanes::Low,
+                        absolute: mode & 0x80000 != 0,
+                        negate: false,
+                    }),
+                    bfloat: false,
+                }
+            }
+            // BF16 projection and conjugation use -0 * 0 plus a modified broadcast addend.
+            0x7231 if src == ZERO_REGISTER && operand == 0x2000_00ff && matches!(mode & !0x3f, 0x0036_0900 | 0x002c_0900) => {
+                Self::PackedHalf {
+                    dst,
+                    left: HalfInput::left(src, mode),
+                    right: HalfInput::packed(HalfSource::Lane(ZERO_REGISTER)),
+                    operation: HalfOperation::MultiplyAdd(HalfInput {
+                        source: HalfSource::Lane(mode as u8),
+                        lanes: if mode & 0x20000 != 0 { HalfLanes::High } else { HalfLanes::Low },
+                        absolute: mode & 0x80000 != 0,
+                        negate: mode & 0x100000 != 0,
+                    }),
                     bfloat: true,
                 }
             }
-            // Released thread reduction adds both packed half/BF16 lanes.
-            0x7230 if dst < 64 && src < 64 && operand < 64 && matches!(mode, 0 | 0x0020_0000) => {
-                Self::PackedHalfAdd {
-                    dst,
-                    left: src,
-                    right: ScalarOperand::Register(operand as u8),
-                    uniform_right: false,
-                    left_broadcast: false,
-                    left_high: false,
-                    right_broadcast: false,
-                    right_high: false,
-                    bfloat: mode & 0x20_0000 != 0,
-                }
-            }
-            // HFMA2 with both literal multipliers equal to one is the
-            // released thread reduction's pairwise half/BF16 addition.
+            // HFMA2 with both literal multipliers equal to one is a packed addition.
             0x7831
                 if dst < 64
                     && ((src < 64
@@ -4915,15 +5025,11 @@ impl Instruction {
                         ))
                         || (src == ZERO_REGISTER && operand == 0x3c00_3c00 && mode == 0xff)) =>
             {
-                Self::PackedHalfAdd {
+                Self::PackedHalf {
                     dst,
-                    left: src,
-                    right: ScalarOperand::Register(mode as u8),
-                    uniform_right: false,
-                    left_broadcast: false,
-                    left_high: false,
-                    right_broadcast: false,
-                    right_high: false,
+                    left: HalfInput::packed(HalfSource::Lane(src)),
+                    right: HalfInput::packed(HalfSource::Lane(mode as u8)),
+                    operation: HalfOperation::Add,
                     bfloat: mode & 0x0020_0000 != 0,
                 }
             }
@@ -5157,7 +5263,7 @@ impl Instruction {
                             operand < 256 && matches!(mode & !0x3c00, 0x0010_0000 | 0x0020_0000)
                         }
                         0x7d06 | 0x725a => {
-                            operand < 64
+                            (operand < 64 || (opcode == 0x725a && operand == 0xff))
                                 && (opcode != 0x725a || dst < 64)
                                 && mode & !0x3800 == 0x0820_0400
                         }
@@ -5178,6 +5284,8 @@ impl Instruction {
                     dst,
                     source: if matches!(opcode, 0x785a | 0x7906) {
                         ScalarOperand::Immediate(operand)
+                    } else if opcode == 0x725a && operand == 0xff {
+                        ScalarOperand::Immediate(0)
                     } else {
                         ScalarOperand::Register(operand as u8)
                     },
@@ -5216,6 +5324,9 @@ impl Instruction {
             }
             0x7305 if matches!(mode, 0x0020_f000 | 0x0021_f000) && src == 0 && operand < 256 => {
                 Self::FloatToUnsigned(dst, operand as u8)
+            }
+            0x7305 if mode == 0x0020_3100 && src == 0 && operand < 256 => {
+                Self::FloatToSignedNearest(dst, operand as u8)
             }
             0x7305 if mode == 0x0020_f100 && src == 0 && operand < 256 => {
                 Self::FloatToSigned(dst, operand as u8)
@@ -5308,6 +5419,8 @@ impl Instruction {
             {
                 Self::SignedDoubleToWideTruncate(dst, operand as u8)
             }
+            0x7308 if mode == 0x0800 && src == 0 && operand < 256 => Self::Exp2(dst, operand as u8),
+            0x7308 if mode == 0x0c00 && src == 0 && operand < 256 => Self::Log2(dst, operand as u8),
             0x7308 if mode == 0x1000 && src == 0 && operand < 256 => {
                 Self::Reciprocal(dst, operand as u8, false)
             }
@@ -5853,7 +5966,7 @@ mod tests {
                 dst: ZERO_REGISTER,
                 address: 3,
                 offset: 0,
-                bytes: None,
+                arrival: BarrierArrival::One,
                 uniform_address: false,
             })
         ));
@@ -5874,7 +5987,7 @@ mod tests {
                 dst: 4,
                 address: 3,
                 offset: 0,
-                bytes: None,
+                arrival: BarrierArrival::One,
                 uniform_address: false,
             })
         ));

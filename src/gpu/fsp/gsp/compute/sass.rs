@@ -20,6 +20,7 @@ use super::{ConstantBanks, Memory, TexturePool};
 mod cluster;
 mod cta;
 mod instruction;
+mod mufu;
 mod parallel;
 mod tensor;
 
@@ -28,8 +29,9 @@ use cluster::{
 };
 use cta::{Cta, Dispatch, WARP_THREADS};
 use instruction::{
-    AtomicOperands, ConvergenceRegister, Decoded, FloatComparison, Instruction, IntToFloatFormat,
-    OperandSource, PredicateCombination, QueriedAddressSpace, ScalarOperand, SharedAtomicOperation,
+    AtomicOperands, ConvergenceRegister, Decoded, FloatComparison, HalfInput, HalfLanes,
+    HalfOperation, HalfSource, Instruction, IntToFloatFormat, OperandSource, PredicateCombination,
+    QueriedAddressSpace, ScalarOperand, SharedAtomicOperation,
 };
 
 const INSTRUCTION_BYTES: u64 = 16;
@@ -2261,6 +2263,14 @@ fn predicate_value(predicates: &[bool; 8], encoded: u8) -> bool {
     predicates[usize::from(encoded & 7)] ^ (encoded & 8 != 0)
 }
 
+fn mufu_bits(value: f32) -> u32 {
+    if value.is_nan() {
+        0x7fff_ffff
+    } else {
+        value.to_bits()
+    }
+}
+
 fn signed_float_to_int(input: f32) -> u32 {
     // PTX cvt.rzi.s32 maps NaN to MININT, unlike Rust's NaN-to-integer cast.
     if input.is_nan() {
@@ -2294,6 +2304,57 @@ fn flush_subnormal(value: f32, enabled: bool) -> f32 {
         0.0_f32.copysign(value)
     } else {
         value
+    }
+}
+
+impl HalfInput {
+    fn read(self, registers: &[u32], uniform: &[u32]) -> [u16; 2] {
+        let packed = match self.source {
+            HalfSource::Lane(ZERO_REGISTER) => 0,
+            HalfSource::Lane(reg) => registers[usize::from(reg)],
+            HalfSource::Uniform(reg) => uniform[usize::from(reg)],
+            HalfSource::Immediate(bits) => bits,
+        };
+        let low = packed as u16;
+        let high = (packed >> 16) as u16;
+        let halves = match self.lanes {
+            HalfLanes::Pair => [low, high],
+            HalfLanes::Low => [low, low],
+            HalfLanes::High => [high, high],
+        };
+        halves
+            .map(|bits| (bits & !(u16::from(self.absolute) << 15)) ^ (u16::from(self.negate) << 15))
+    }
+}
+
+fn packed_half_result<T: Float>(a: u16, b: u16, op: HalfOperation, addend: u16) -> u32 {
+    let a = T::from_bits(u128::from(a));
+    let b = T::from_bits(u128::from(b));
+    half_bits(match op {
+        HalfOperation::Equal { .. } if a != b => return 0,
+        HalfOperation::Equal {
+            float_result: false,
+        } => return 0xffff,
+        HalfOperation::Equal { float_result: true } => T::from_u128(1).value,
+        HalfOperation::Add => a.add_r(b, Round::NearestTiesToEven).value,
+        HalfOperation::MultiplyAdd(_) => {
+            a.mul_add_r(
+                b,
+                T::from_bits(u128::from(addend)),
+                Round::NearestTiesToEven,
+            )
+            .value
+        }
+    })
+}
+
+// F2FP and packed half arithmetic produce the same canonical NaN for
+// both formats regardless of the input sign and payload.
+fn half_bits<T: Float>(value: T) -> u32 {
+    if value.is_nan() {
+        0x7fff
+    } else {
+        value.to_bits() as u32
     }
 }
 
@@ -3507,11 +3568,13 @@ impl Lane {
                 condition,
                 uniform_right,
                 absolute_left,
+                negate_left,
                 absolute_right,
                 negate_right,
             } => {
                 registers[usize::from(dst)] = if predicate_value(predicates, condition) {
-                    registers[usize::from(left)] & !(u32::from(absolute_left) << 31)
+                    (registers[usize::from(left)] & !(u32::from(absolute_left) << 31))
+                        ^ (u32::from(negate_left) << 31)
                 } else if uniform_right {
                     (right.value(uniform) & !(u32::from(absolute_right) << 31))
                         ^ (u32::from(negate_right) << 31)
@@ -4143,7 +4206,7 @@ impl Lane {
                 comparison,
             } => {
                 predicates[target] = compare_float(
-                    unpack_half(registers[usize::from(left)] as u16, bfloat),
+                    unpack_half(left.read(registers, uniform)[0], bfloat),
                     unpack_half(right, bfloat),
                     comparison,
                 );
@@ -4287,61 +4350,26 @@ impl Lane {
                 };
                 registers[usize::from(dst)] = low | high << 16;
             }
-            Instruction::PackedHalfAdd {
+            Instruction::PackedHalf {
                 dst,
                 left,
                 right,
-                uniform_right,
-                left_broadcast,
-                left_high,
-                right_broadcast,
-                right_high,
+                operation,
                 bfloat,
             } => {
-                let source = if left == ZERO_REGISTER {
-                    0
-                } else {
-                    registers[usize::from(left)]
+                let left = left.read(registers, uniform);
+                let right = right.read(registers, uniform);
+                let addend = match operation {
+                    HalfOperation::MultiplyAdd(input) => input.read(registers, uniform),
+                    _ => [0; 2],
                 };
-                let right = match right {
-                    ScalarOperand::Register(ZERO_REGISTER) => 0,
-                    source => source.value(if uniform_right { uniform } else { registers }),
-                };
-                let add = |bits: u16, shift: u32| {
-                    let other = (right >> shift) as u16;
+                let [low, high] = [0, 1].map(|i| {
                     if bfloat {
-                        BFloat::from_bits(u128::from(bits))
-                            .add_r(
-                                BFloat::from_bits(u128::from(other)),
-                                Round::NearestTiesToEven,
-                            )
-                            .value
-                            .to_bits() as u32
+                        packed_half_result::<BFloat>(left[i], right[i], operation, addend[i])
                     } else {
-                        Half::from_bits(u128::from(bits))
-                            .add_r(Half::from_bits(u128::from(other)), Round::NearestTiesToEven)
-                            .value
-                            .to_bits() as u32
+                        packed_half_result::<Half>(left[i], right[i], operation, addend[i])
                     }
-                };
-                let first_left = if left_high { source >> 16 } else { source };
-                let low = add(first_left as u16, if right_high { 16 } else { 0 });
-                let high = add(
-                    if left_broadcast {
-                        first_left as u16
-                    } else {
-                        (source >> 16) as u16
-                    },
-                    if right_broadcast {
-                        if right_high {
-                            16
-                        } else {
-                            0
-                        }
-                    } else {
-                        16
-                    },
-                );
+                });
                 registers[usize::from(dst)] = low | (high << 16);
             }
             Instruction::FloatDivideRangeCheck(left, right, target) => {
@@ -4362,8 +4390,7 @@ impl Lane {
                 let low = Single::from_bits(u128::from(registers[usize::from(low)]));
                 let high: Half = high.convert(&mut false).value;
                 let low: Half = low.convert(&mut false).value;
-                registers[usize::from(dst)] =
-                    ((high.to_bits() as u32) << 16) | low.to_bits() as u32;
+                registers[usize::from(dst)] = (half_bits(high) << 16) | half_bits(low);
             }
             Instruction::PackBfloatFromFloat(dst, high, low) => {
                 let high = if high == ZERO_REGISTER {
@@ -4380,8 +4407,7 @@ impl Lane {
                 let low = Single::from_bits(u128::from(low));
                 let high: BFloat = high.convert(&mut false).value;
                 let low: BFloat = low.convert(&mut false).value;
-                registers[usize::from(dst)] =
-                    ((high.to_bits() as u32) << 16) | low.to_bits() as u32;
+                registers[usize::from(dst)] = (half_bits(high) << 16) | half_bits(low);
             }
             Instruction::PackFloatToFp8 { dst, src, e5m2 } => {
                 let value = f32::from_bits(registers[usize::from(src)]);
@@ -4512,6 +4538,11 @@ impl Lane {
             Instruction::FloatToUnsigned(dst, src) => {
                 registers[usize::from(dst)] = f32::from_bits(registers[usize::from(src)]) as u32;
             }
+            Instruction::FloatToSignedNearest(dst, src) => {
+                // F2I.NTZ rounds to nearest even, saturates and maps NaN to zero.
+                let input = f32::from_bits(registers[usize::from(src)]);
+                registers[usize::from(dst)] = input.round_ties_even() as i32 as u32;
+            }
             Instruction::FloatToSigned(dst, src) => {
                 let input = f32::from_bits(registers[usize::from(src)]);
                 registers[usize::from(dst)] = signed_float_to_int(input);
@@ -4637,7 +4668,15 @@ impl Lane {
             }
             Instruction::SquareRoot(dst, src) => {
                 registers[usize::from(dst)] =
-                    f32::from_bits(registers[usize::from(src)]).sqrt().to_bits();
+                    mufu_bits(f32::from_bits(registers[usize::from(src)]).sqrt());
+            }
+            Instruction::Exp2(dst, src) => {
+                registers[usize::from(dst)] =
+                    mufu::exp2(f32::from_bits(registers[usize::from(src)]));
+            }
+            Instruction::Log2(dst, src) => {
+                registers[usize::from(dst)] =
+                    mufu::log2(f32::from_bits(registers[usize::from(src)]));
             }
             Instruction::ReciprocalSquareRootDoubleHigh(dst, src) => {
                 // RSQ64H supplies the high word of the seed refined by subsequent DFMAs.

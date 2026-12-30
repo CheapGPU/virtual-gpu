@@ -159,12 +159,65 @@ fn cccl_fabric_packs_float_and_immediate_as_bfloat_pair() {
             (1.5f32.to_bits(), 0x3fc0u32),
             (0x3f80_8000, 0x3f80), // Halfway rounds to the even BF16 value.
             (0x3f81_8000, 0x3f82),
+            (0xffc0_0123, 0x7fff),
         ] {
             let mut lane = Lane::default();
             lane.registers[22] = input;
             lane.execute_for_test(&pack, memory, &mut StagedWrites::default())
                 .unwrap();
             assert_eq!(lane.registers[22], (expected_high << 16) | 0x4080);
+        }
+    });
+}
+
+#[test]
+fn host_device_math_preserves_zero_and_canonicalizes_invalid_results() {
+    with_memory(|memory| {
+        let mut lane = Lane::default();
+        let mut writes = StagedWrites::default();
+        for (mode, input, expected) in [
+            (0x0800, 3.0f32, 8.0f32.to_bits()),
+            (0x0800, -1.0, 0x3f00_0000),
+            (0x0800, -3.772_985_7, 0x3d95_d000),
+            (0x0800, -4.280_183_3, 0x3d52_d000),
+            (0x0800, -127.0, 0),
+            (0x0800, 128.0, f32::INFINITY.to_bits()),
+            (0x0800, f32::NAN, 0x7fff_ffff),
+            (0x0c00, 0.5, 0xbf7f_fffe),
+            (0x0c00, 1.0, 0),
+            (0x0c00, 1.010_742_2, 0x3c7c_8fd4),
+            (0x0c00, 0.999_023_44, 0xbab8_bf25),
+            (0x0c00, f32::from_bits(1), f32::NEG_INFINITY.to_bits()),
+            (0x0c00, f32::INFINITY, f32::INFINITY.to_bits()),
+            (0x0800, f32::NEG_INFINITY, 0),
+            (0x0c00, 8.0, 3.0f32.to_bits()),
+            (0x0c00, -0.0, f32::NEG_INFINITY.to_bits()),
+            (0x0c00, -1.0, 0x7fff_ffff),
+            (0x2000, -1.0, 0x7fff_ffff),
+            (0x2000, -0.0, 0x8000_0000),
+        ] {
+            lane.registers[0] = input.to_bits();
+            let op = Instruction::decode(0x0000_0000_0004_7308, mode).unwrap();
+            lane.execute_for_test(&op, memory, &mut writes).unwrap();
+            assert_eq!(lane.registers[4], expected);
+        }
+        let pack = Instruction::decode(0x0000_0004_ff04_723e, 0xff).unwrap();
+        lane.registers[4] = 0xff80_0001;
+        lane.execute_for_test(&pack, memory, &mut writes).unwrap();
+        assert_eq!(lane.registers[4], 0x7fff);
+        let convert = Instruction::decode(0x0000_0003_0003_7305, 0x0020_3100).unwrap();
+        for (input, expected) in [
+            (1.5f32, 2),
+            (2.5, 2),
+            (-2.5, -2),
+            (f32::NAN, 0),
+            (f32::INFINITY, i32::MAX),
+            (f32::NEG_INFINITY, i32::MIN),
+        ] {
+            lane.registers[3] = input.to_bits();
+            lane.execute_for_test(&convert, memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.registers[3] as i32, expected);
         }
     });
 }
@@ -1899,18 +1952,73 @@ fn cccl_narrow_rounds_once_from_double_and_preserves_wide_signedness() {
 }
 
 #[test]
-fn isclose_broadcasts_the_low_half_before_adding_each_immediate() {
+fn packed_half_add_preserves_lane_selection_and_operand_signs() {
     with_memory(|memory| {
         let mut lane = Lane::default();
         let mut writes = StagedWrites::default();
         for (mode, source, expected) in [
             (0x0000_0800, 0x7fff_3c00, 0x4200_4000),
             (0x0020_0800, 0x7fff_3f80, 0x4040_3f81),
+            (0x0000_0000, 0x4000_3c00, 0x4400_4000),
+            (0x0000_0900, 0x7fff_3c00, 0x3c00_0000),
         ] {
             lane.registers[16] = source;
             let add = Instruction::decode(0x4000_3c00_1000_7430, mode).unwrap();
             lane.execute_for_test(&add, memory, &mut writes).unwrap();
             assert_eq!(lane.registers[0], expected);
+        }
+
+        lane.uniform[4] = 0x7e00_3c00;
+        lane.registers[16] = 0x4200_4000;
+        let subtract = Instruction::decode(0xa000_0004_1011_7e30, 0x0800_0000).unwrap();
+        lane.execute_for_test(&subtract, memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.registers[17], 0x4000_3c00);
+
+        // Conjugating a positive zero preserves the negative sign on both lanes.
+        lane.registers[0] = 0x0000_3c00;
+        lane.registers[ZERO_REGISTER as usize] = u32::MAX;
+        for (low, high) in [
+            (0xa000_00ff_0002_7230, 0x0000_0d00),
+            (0x2000_00ff_ff02_7231, 0x0036_0900),
+        ] {
+            let op = Instruction::decode(low, high).unwrap();
+            lane.execute_for_test(&op, memory, &mut writes).unwrap();
+            assert_eq!(lane.registers[2], 0x8000_8000);
+        }
+    });
+}
+
+#[test]
+fn packed_half_equality_encodes_each_lane_as_mask_or_floating_one() {
+    with_memory(|memory| {
+        let mut lane = Lane::default();
+        let mut writes = StagedWrites::default();
+        for (mode, src, expected) in [
+            (0x0380_2000, 0x7e00_0000, 0x0000_ffff),
+            (0x0380_2082, 0x3f80_4000, 0x3f80_0000),
+            (0x0380_2a80, 0x0000_bf80, 0x3c00_0000),
+        ] {
+            lane.registers[0] = src;
+            let op = Instruction::decode(0x3f80_8000_0000_7433, mode).unwrap();
+            lane.execute_for_test(&op, memory, &mut writes).unwrap();
+            assert_eq!(lane.registers[0], expected);
+        }
+        let positive = Instruction::decode(0x2000_00ff_0600_7234, 0x03f2_4a00).unwrap();
+        for (src, nonzero) in [(0xbc00, true), (0x8000, false), (0xfe00, false)] {
+            lane.registers[6] = 0x4000_0000 | src;
+            lane.execute_for_test(&positive, memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.predicates[1], nonzero);
+        }
+
+        // The negated high half must be compared before writing P6.
+        let compare = Instruction::decode(0xc090_c090_1100_7434, 0x03fc_dd02).unwrap();
+        for (high, different) in [(0x4090, false), (0x7fc0, true)] {
+            lane.registers[17] = (high << 16) | 0x4000;
+            lane.execute_for_test(&compare, memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.predicates[6], different);
         }
     });
 }
