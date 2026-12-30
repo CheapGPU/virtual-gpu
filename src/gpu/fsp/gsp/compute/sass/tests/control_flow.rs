@@ -337,8 +337,34 @@ fn effective_pc_supplies_an_absolute_return_address() {
 }
 
 #[test]
+fn relative_return_requires_both_the_instruction_and_return_predicates() {
+    let code = [
+        (0xffff_fffc_02fc_0950, 0x00c3_ffff), // @P0 RET.REL.NODEC P1, R2, -0x10
+        (0x0000_0011_0008_7802, 0xf00),
+        EXIT,
+        (0x0000_0022_0008_7802, 0xf00),
+        EXIT,
+    ];
+    let grid = execute(&code, 4, |grid| {
+        for (i, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.predicates[0] = i & 1 != 0;
+            lane.predicates[1] = i & 2 != 0;
+            lane.registers[2] = if i == 3 {
+                3 * INSTRUCTION_BYTES as u32
+            } else {
+                1
+            };
+        }
+    });
+    for (i, lane) in grid.ctas[0].lanes.iter().enumerate() {
+        assert_eq!(lane.registers[8], if i == 3 { 0x22 } else { 0x11 });
+    }
+}
+
+#[test]
 fn register_relative_branches_use_the_displaced_successor_and_signed_lane_offsets() {
     for branch in [
+        (0xffff_fffc_02fc_7344, 0x03c3_ffff), // CALL.REL.NOINC R2, -0x10
         (0xffff_fffc_02fc_7950, 0x03c3_ffff), // RET.REL R2, -0x10
         (0xffff_fffc_02fc_7949, 0x0383_ffff), // BRX R2, -0x10
     ] {

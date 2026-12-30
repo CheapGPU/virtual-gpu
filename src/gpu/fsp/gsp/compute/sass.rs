@@ -5063,7 +5063,9 @@ impl Lane {
                     .ok_or_else(|| invalid("Effective shader address wraps"))?;
                 set_pair(registers, dst, address)?;
             }
-            Instruction::BranchRelativeRegister(source, delta) => {
+            Instruction::BranchRelativeRegister(_, _, condition)
+                if !predicate_value(predicates, condition) => {}
+            Instruction::BranchRelativeRegister(source, delta, _) => {
                 // BRX tables load a signed byte offset, extended into the high word.
                 let bytes = pair(registers, source)? as i64;
                 let magnitude = instruction_index(bytes.unsigned_abs())?;

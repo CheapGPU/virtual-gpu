@@ -447,7 +447,7 @@ pub(super) enum Instruction {
     JumpImmediate(u64),
     JumpRegister(u8),
     JumpUniformRegister(u8),
-    BranchRelativeRegister(u8, isize),
+    BranchRelativeRegister(u8, isize, u8),
     LoadEffectivePc(u8, isize),
     BranchIfDivergent {
         mask: u8,
@@ -3107,14 +3107,18 @@ impl Instruction {
             {
                 Self::Branch(branch_offset(dst, operand, mode), TRUE_PREDICATE as u8)
             }
-            // BRX jump tables and RET.REL both add a byte offset in a
-            // register pair to the displaced successor PC.
-            0x7949 | 0x7950
-                if mode & !0x3ffff == if opcode == 0x7949 { 0x0380_0000 } else { 0x03c0_0000 }
-                    && operand & 3 == 0
-                    && dst & 3 == 0 =>
+            // Register-relative CALL.NOINC and RET.NODEC use the same
+            // displaced successor as BRX. RET can additionally gate the
+            // transfer on a predicate distinct from instruction predication.
+            0x7949 | 0x7344 | 0x7950
+                if operand & 3 == 0 && dst & 3 == 0
+                    && match opcode {
+                        0x7949 => mode & !0x3ffff == 0x0380_0000,
+                        0x7344 => mode & !0x3ffff == 0x03c0_0000,
+                        _ => mode & !0x0783_ffff == 0x0040_0000,
+                    } =>
             {
-                Self::BranchRelativeRegister(src, branch_offset(dst, operand, mode))
+                Self::BranchRelativeRegister(src, branch_offset(dst, operand, mode), ((mode >> 23) & 15) as u8)
             }
             0x794e if dst.is_multiple_of(2) && src & 15 == 0 && mode == 0 => {
                 Self::LoadEffectivePc(dst, ((low as i64) >> 28) as isize)
