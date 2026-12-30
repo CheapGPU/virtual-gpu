@@ -535,14 +535,23 @@ fn cccl_block_radix_sort_shuffle_up_respects_two_lane_segments() {
 #[test]
 fn released_warp_reduce_butterfly_exchanges_neighboring_lanes() {
     // SHFL.BFLY PT, R14, R2, 1, 0x1f.
-    let code = [(0x0c20_1f00_020e_7f89, 0x000e_a200_000e_0000), EXIT];
+    let code = [
+        (0x0c20_1f00_020e_7f89, 0x000e_a200_000e_0000),
+        (0x0c00_000c_0d0f_7389, 0x000c_000b), // SHFL.BFLY P6, R15, R13, R12, R11
+        EXIT,
+    ];
     let grid = execute(&code, 4, |grid| {
         for (index, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
             lane.registers[2] = [10, 20, 30, 40][index];
+            lane.registers[13] = lane.registers[2];
+            lane.registers[12] = 2;
+            lane.registers[11] = 2;
         }
     });
     for (index, lane) in grid.ctas[0].lanes.iter().enumerate() {
         assert_eq!(lane.registers[14], [20, 10, 40, 30][index]);
+        assert_eq!(lane.registers[15], [30, 20, 10, 20][index]);
+        assert_eq!(lane.predicates[6], index != 1);
     }
 }
 
