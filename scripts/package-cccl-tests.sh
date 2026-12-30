@@ -47,7 +47,7 @@ printf '%s\n' "$lit_filter" > "$stage/lit-filter"
 # Use the same CMake test metadata and precompiled lit executables as the
 # upstream CCCL artifact. CTest also needs the generated RAPIDS GPU fixture.
 find "$build" -path "$build/_deps" -prune -o -name CTestTestfile.cmake -print > "$stage/files"
-ctest --test-dir "$build" --tests-from-file "$cases" --show-only=json-v1 > "$stage/ctest-selection.json"
+/usr/bin/ctest --test-dir "$build" --tests-from-file "$cases" --show-only=json-v1 > "$stage/ctest-selection.json"
 python3 - "$root" "$build" "$stage" >> "$stage/files" <<'PY'
 import json
 from pathlib import Path
@@ -66,6 +66,11 @@ bin_dir = root / build / "bin"
 debuggers = set()
 for test in tests:
     command = test.get("command", [])
+    # An existing build may have been configured with a runner-only CMake.
+    launcher = Path(command[0])
+    if launcher.name == "cmake" and launcher != Path("/usr/bin/cmake"):
+        sys.exit(f"{test['name']} launches {launcher}, but the guest uses /usr/bin/cmake. "
+                 "Reconfigure with scripts/configure-cccl-tests.sh before packaging.")
     if "--debugger-executable" in command:
         debugger = Path(command[command.index("--debugger-executable") + 1]).name
         if debugger not in ("gdb", "lldb"):

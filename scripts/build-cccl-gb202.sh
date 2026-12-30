@@ -9,7 +9,7 @@ lit_cases=tests/cccl-gb202-lit.txt
 mapfile -t targets < "$ctest_cases"
 filter=$(python3 scripts/cccl-lit-runtime-filter.py 17 --roster "$lit_cases")
 root=$(scripts/configure-cccl-tests.sh 120 17)
-cmake --build "$root/sm120" --target "${targets[@]}" generate_ctest_json
+/usr/bin/cmake --build "$root/sm120" --target "${targets[@]}" generate_ctest_json
 LIBCUDACXX_SITE_CONFIG="$root/sm120/libcudacxx/test/libcudacxx/lit.site.cfg" \
     lit '-Dexecutor=NoopExecutor()' -Dtest_executable_mode=build \
         --filter "$filter" "$root/source/libcudacxx/test/libcudacxx"
