@@ -450,10 +450,12 @@ impl Cta {
         enabled
     }
 
-    pub fn broadcast_uniform(&mut self, warp: usize, dst: u8, value: u32) {
+    pub fn broadcast_uniform(&mut self, warp: usize, dst: u8, value: u32, hopper: bool) {
         let start = warp * WARP_THREADS;
         let end = (start + WARP_THREADS).min(self.lanes.len());
-        let value = if usize::from(dst) == UNIFORM_ZERO_REGISTER {
+        let value = if usize::from(dst) == UNIFORM_ZERO_REGISTER
+            || (hopper && usize::from(dst) == super::HOPPER_URZ)
+        {
             0
         } else {
             value
