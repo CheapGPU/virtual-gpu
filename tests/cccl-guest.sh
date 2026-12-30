@@ -1,6 +1,28 @@
 #!/bin/sh
 set -eu
 
+install_cccl_runtimes() {
+    # The pinned CCCL build links optional CUDA libraries directly. Inspect
+    # the selected binaries and their packaged libraries without running them.
+    build_dir="$1/$(cat "$1/cccl-build")"
+    dynamic="$1/cccl-dynamic.txt"
+    LC_ALL=C find "$build_dir" -type f \
+        \( -path "$build_dir/bin/*" -o -name '*.exe' -o -name '*.so*' -o -name generate_ctest_json \) \
+        -exec readelf --wide --dynamic {} + > "$dynamic"
+
+    set --
+    if grep -q '(NEEDED).*\[libnvrtc\.so\.13\]' "$dynamic"; then
+        set -- "$@" cuda-nvrtc-13-5=13.5.79-1
+    fi
+    if grep -q '(NEEDED).*\[libcurand\.so\.10\]' "$dynamic"; then
+        set -- "$@" libcurand-13-5=10.4.5.76-1
+    fi
+    rm "$dynamic"
+    if [ "$#" -gt 0 ]; then
+        apt-get install -qy --no-install-recommends "$@"
+    fi
+}
+
 export DEBIAN_FRONTEND=noninteractive
 if [ ! -f /run/cccl-suite-root ]; then
     seed=$(mktemp -d)
@@ -26,7 +48,7 @@ if [ ! -f /run/cccl-suite-root ]; then
         esac
     done
     sh "$seed/install-upstream-cuda-toolchain.sh"
-    apt-get install -qy --no-install-recommends cuda-nvrtc-13-5=13.5.79-1 libcurand-13-5=10.4.5.76-1
+    install_cccl_runtimes "$root"
     printf '%s\n' "$root" > /run/cccl-suite-root
     umount "$seed"
     rmdir "$seed"

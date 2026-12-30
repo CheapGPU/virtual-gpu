@@ -321,6 +321,11 @@ the inventory records 24 CUB CTest selections that match no Catch2 test case
 on physical GB202. Report these selections separately and omit them from the
 applicable execution roster; do not count their CTest exit status as a pass.
 
+The guest installs the compiler used by lit for configuration checks. It
+inspects the packaged ELF dependencies before installing optional CUDA
+runtimes. For example, `cub.test.nvrtc` requires NVRTC, while the GB202
+regression subset needs neither NVRTC nor cuRAND.
+
 Package the build with the same lit filter used to compile it and run it under
 the stock guest driver. The `.` filter includes compile-only, negative-compile,
 and upstream-unsupported cases, so it cannot establish complete GPU execution
