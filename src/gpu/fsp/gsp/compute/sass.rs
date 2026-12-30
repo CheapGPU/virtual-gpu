@@ -3424,13 +3424,6 @@ impl Lane {
                 let shift = if wrap { shift & 31 } else { shift };
                 registers[usize::from(dst)] = value.checked_shr(shift).unwrap_or(0) as u32;
             }
-            Instruction::ShiftLeftHighImmediate(dst, low, shift, high) => {
-                let value = u64::from(registers[usize::from(low)]) | (u64::from(high) << 32);
-                registers[usize::from(dst)] = (value
-                    .checked_shl(registers[usize::from(shift)])
-                    .unwrap_or(0)
-                    >> 32) as u32;
-            }
             Instruction::ShiftRightLowImmediateHigh(dst, low, shift, high) => {
                 let value = u64::from(registers[usize::from(low)]) | (u64::from(high) << 32);
                 registers[usize::from(dst)] = value
@@ -3650,7 +3643,7 @@ impl Lane {
                 let value = if complement { !value } else { value };
                 registers[usize::from(dst)] = value.wrapping_add(u32::from(predicates[carry]));
             }
-            Instruction::ShiftLeftHighRegister {
+            Instruction::ShiftLeftHighVariable {
                 dst,
                 low,
                 high,
@@ -3658,7 +3651,7 @@ impl Lane {
                 wrap,
             } => {
                 let value = u64::from(registers[usize::from(low)])
-                    | (u64::from(registers[usize::from(high)]) << 32);
+                    | (u64::from(high.value(registers)) << 32);
                 let shift = registers[usize::from(shift)];
                 let shift = if wrap { shift & 31 } else { shift };
                 registers[usize::from(dst)] = (value.checked_shl(shift).unwrap_or(0) >> 32) as u32;
@@ -4565,16 +4558,16 @@ impl Lane {
                     (16, false) => bank[usize::from(dst)] = input as u16 as u32,
                     (32, true) => bank[usize::from(dst)] = signed_float_to_int(input),
                     (32, false) => bank[usize::from(dst)] = input as u32,
-                    (64, true) => set_pair(
-                        bank,
-                        dst,
-                        if input.is_nan() {
-                            i64::MIN as u64
-                        } else {
+                    (64, _) => {
+                        let value = if input.is_nan() {
+                            1 << 63
+                        } else if signed {
                             input as i64 as u64
-                        },
-                    )?,
-                    (64, false) => set_pair(bank, dst, input as u64)?,
+                        } else {
+                            input as u64
+                        };
+                        set_pair(bank, dst, value)?;
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -4657,6 +4650,7 @@ impl Lane {
             }
             Instruction::MultiplyHigh {
                 dst,
+                carry_out,
                 left,
                 right,
                 addend,
@@ -4672,8 +4666,11 @@ impl Lane {
                 };
                 // IMAD.HI adds a 64-bit register pair before selecting
                 // the high word, including any carry from its low word.
-                let sum = product.wrapping_add(pair(registers, addend)?);
+                let (sum, carry) = product.overflowing_add(pair(registers, addend)?);
                 registers[usize::from(dst)] = (sum >> 32) as u32;
+                if carry_out != TRUE_PREDICATE {
+                    predicates[carry_out] = carry;
+                }
             }
             Instruction::Negate(dst, src) => {
                 registers[usize::from(dst)] = registers[usize::from(src)].wrapping_neg();
@@ -4691,7 +4688,7 @@ impl Lane {
                     &mut registers[..]
                 };
                 let value = u64::from(registers[usize::from(low)])
-                    | (u64::from(registers[usize::from(high)]) << 32);
+                    | (u64::from(high.value(registers)) << 32);
                 let selectors = selectors.value(registers);
                 let bytes = std::array::from_fn(|index| {
                     let select = (selectors >> (index * 4)) & 15;

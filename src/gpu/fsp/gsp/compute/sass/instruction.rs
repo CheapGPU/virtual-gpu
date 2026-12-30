@@ -618,7 +618,6 @@ pub(super) enum Instruction {
         wrap: bool,
     },
     ShiftRightHighRegister(u8, u8, u8),
-    ShiftLeftHighImmediate(u8, u8, u8, u32),
     ShiftRightLowImmediateHigh(u8, u8, u8, u32),
     ShiftRightImmediate(u8, u8, u32),
     UniformFunnelShiftLeft {
@@ -639,10 +638,10 @@ pub(super) enum Instruction {
     },
     AddImmediate(u8, u8, u32),
     AddPredicate(u8, u8, usize, bool),
-    ShiftLeftHighRegister {
+    ShiftLeftHighVariable {
         dst: u8,
         low: u8,
-        high: u8,
+        high: ScalarOperand,
         shift: u8,
         wrap: bool,
     },
@@ -977,6 +976,7 @@ pub(super) enum Instruction {
     ReciprocalSquareRootDoubleHigh(u8, u8),
     MultiplyHigh {
         dst: u8,
+        carry_out: usize,
         left: u8,
         right: ScalarOperand,
         addend: u8,
@@ -1000,7 +1000,7 @@ pub(super) enum Instruction {
     Permute {
         dst: u8,
         low: u8,
-        high: u8,
+        high: ScalarOperand,
         selectors: ScalarOperand,
         uniform: bool,
     },
@@ -3573,9 +3573,6 @@ impl Instruction {
                     wrap: mode & !0xff == 0x1e00,
                 }
             }
-            0x7419 if mode & !0xff == 0x0001_0200 => {
-                Self::ShiftLeftHighImmediate(dst, src, mode as u8, operand)
-            }
             0x7419 if mode & !0xff == 0x0000_1200 => {
                 Self::ShiftRightLowImmediateHigh(dst, src, mode as u8, operand)
             }
@@ -3608,14 +3605,13 @@ impl Instruction {
                     mode & 0x800 != 0,
                 )
             }
-            0x7219 if matches!(mode & !0xff, 0x0001_0200 | 0x0001_0e00) && operand < 256 => {
-                Self::ShiftLeftHighRegister {
-                    dst,
-                    low: src,
-                    high: mode as u8,
-                    shift: operand as u8,
-                    wrap: mode & 0x800 != 0,
-                }
+            0x7219 | 0x7419 if matches!(mode & !0xff, 0x0001_0200 | 0x0001_0e00) && (opcode == 0x7419 || operand < 256) => {
+                let (shift, high) = if opcode == 0x7419 {
+                    (mode as u8, ScalarOperand::Immediate(operand))
+                } else {
+                    (operand as u8, ScalarOperand::Register(mode as u8))
+                };
+                Self::ShiftLeftHighVariable { dst, low: src, high, shift, wrap: mode & 0x800 != 0 }
             }
             0x7219 if mode & !0xff == 0x0001_1600 && src == ZERO_REGISTER && operand < 256 => {
                 Self::ShiftRightHighRegister(dst, mode as u8, operand as u8)
@@ -3765,6 +3761,13 @@ impl Instruction {
                 high: mode as u8,
                 selector: operand as u8,
             },
+            0x7416 if mode < 256 => Self::Permute {
+                dst,
+                low: src,
+                high: ScalarOperand::Immediate(operand),
+                selectors: ScalarOperand::Register(mode as u8),
+                uniform: false,
+            },
             0x7216 | 0x7816
                 if mode < 256 && operand < if opcode == 0x7216 { 256 } else { 65536 } =>
             {
@@ -3776,7 +3779,7 @@ impl Instruction {
                 Self::Permute {
                     dst,
                     low: src,
-                    high: mode as u8,
+                    high: ScalarOperand::Register(mode as u8),
                     selectors,
                     uniform: false,
                 }
@@ -3791,7 +3794,7 @@ impl Instruction {
                 Self::Permute {
                     dst,
                     low: src,
-                    high: (mode & 0x3f) as u8,
+                    high: ScalarOperand::Register(uniform_register(mode as u8)),
                     selectors: ScalarOperand::Immediate(operand),
                     uniform: true,
                 }
@@ -4449,7 +4452,7 @@ impl Instruction {
                         || (opcode == 0x7234
                             && matches!(
                                 mode & !0x000e_0000,
-                                0x03f0_c800 | 0x03f0_d800
+                                0x03f0_6802 | 0x03f0_c800 | 0x03f0_d800
                                     | 0x03f0_d802
                                     | 0x03f0_dc00
                                     | 0x03f0_dc02
@@ -4491,6 +4494,7 @@ impl Instruction {
                             }
                             0x03f0_4800 | 0x03f0_4802 => FloatComparison::Greater,
                             0x03f0_c800 => FloatComparison::GreaterUnordered,
+                            0x03f0_6802 => FloatComparison::GreaterOrEqual,
                             0x03f0_8800 | 0x03f0_8802 => FloatComparison::Nan,
                             _ => FloatComparison::NotEqualUnordered,
                         }
@@ -4730,7 +4734,7 @@ impl Instruction {
                     high: operand & 0x1000_0000 != 0,
                 }
             }
-            0x7430 if mode == 0x0800 => Self::PackedHalfAdd {
+            0x7430 if matches!(mode, 0x0800 | 0x0020_0800) => Self::PackedHalfAdd {
                 dst,
                 left: src,
                 right: ScalarOperand::Immediate(operand),
@@ -4739,7 +4743,7 @@ impl Instruction {
                 left_high: false,
                 right_broadcast: false,
                 right_high: false,
-                bfloat: false,
+                bfloat: mode & 0x0020_0000 != 0,
             },
             0x7e30
                 if matches!(mode, 0x0800_0000 | 0x0800_0800 | 0x0820_0000 | 0x0820_0800)
@@ -5211,12 +5215,7 @@ impl Instruction {
                 Self::UniformUnsignedToFloatUpward(dst, operand as u8)
             }
             0x7227 | 0x7827 | 0x7c27
-                if mode & !0x2ff
-                    == if opcode == 0x7c27 {
-                        0x0f8e_0000
-                    } else {
-                        0x078e_0000
-                    }
+                if mode & !0x000e_02ff == if opcode == 0x7c27 { 0x0f80_0000 } else { 0x0780_0000 }
                     && (opcode != 0x7227 || operand < 256)
                     && (opcode != 0x7c27 || operand < 64) =>
             {
@@ -5227,6 +5226,7 @@ impl Instruction {
                 };
                 Self::MultiplyHigh {
                     dst,
+                    carry_out: ((mode >> 17) & 7) as usize,
                     left: src,
                     right,
                     addend: mode as u8,
