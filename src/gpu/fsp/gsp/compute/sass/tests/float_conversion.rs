@@ -1899,18 +1899,58 @@ fn cccl_narrow_rounds_once_from_double_and_preserves_wide_signedness() {
 }
 
 #[test]
-fn isclose_broadcasts_the_low_half_before_adding_each_immediate() {
+fn packed_half_add_preserves_lane_selection_and_operand_signs() {
     with_memory(|memory| {
         let mut lane = Lane::default();
         let mut writes = StagedWrites::default();
         for (mode, source, expected) in [
             (0x0000_0800, 0x7fff_3c00, 0x4200_4000),
             (0x0020_0800, 0x7fff_3f80, 0x4040_3f81),
+            (0x0000_0000, 0x4000_3c00, 0x4400_4000),
+            (0x0000_0900, 0x7fff_3c00, 0x3c00_0000),
         ] {
             lane.registers[16] = source;
             let add = Instruction::decode(0x4000_3c00_1000_7430, mode).unwrap();
             lane.execute_for_test(&add, memory, &mut writes).unwrap();
             assert_eq!(lane.registers[0], expected);
+        }
+
+        // Conjugating a positive zero preserves the negative sign on both lanes.
+        lane.registers[0] = 0x0000_3c00;
+        lane.registers[ZERO_REGISTER as usize] = u32::MAX;
+        for (low, high) in [
+            (0xa000_00ff_0002_7230, 0x0000_0d00),
+            (0x2000_00ff_ff02_7231, 0x0036_0900),
+        ] {
+            let op = Instruction::decode(low, high).unwrap();
+            lane.execute_for_test(&op, memory, &mut writes).unwrap();
+            assert_eq!(lane.registers[2], 0x8000_8000);
+        }
+    });
+}
+
+#[test]
+fn packed_half_equality_encodes_each_lane_as_mask_or_floating_one() {
+    with_memory(|memory| {
+        let mut lane = Lane::default();
+        let mut writes = StagedWrites::default();
+        for (mode, src, expected) in [
+            (0x0380_2000, 0x7e00_0000, 0x0000_ffff),
+            (0x0380_2082, 0x3f80_4000, 0x3f80_0000),
+            (0x0380_2a80, 0x0000_bf80, 0x3c00_0000),
+        ] {
+            lane.registers[0] = src;
+            let op = Instruction::decode(0x3f80_8000_0000_7433, mode).unwrap();
+            lane.execute_for_test(&op, memory, &mut writes).unwrap();
+            assert_eq!(lane.registers[0], expected);
+        }
+        // The negated high half must be compared before writing P6.
+        let compare = Instruction::decode(0xc090_c090_1100_7434, 0x03fc_dd02).unwrap();
+        for (high, different) in [(0x4090, false), (0x7fc0, true)] {
+            lane.registers[17] = (high << 16) | 0x4000;
+            lane.execute_for_test(&compare, memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.predicates[6], different);
         }
     });
 }
