@@ -27,7 +27,7 @@ use cluster::{local_shared_range, MAX_CTAS_PER_CLUSTER, SHARED_WINDOW_HIGH};
 use cta::{Cta, Dispatch, WARP_THREADS};
 use instruction::{
     AtomicOperands, ConvergenceRegister, Decoded, FloatComparison, Instruction, IntToFloatFormat,
-    OperandSource, PredicateCombination, ScalarOperand,
+    OperandSource, PredicateCombination, ScalarOperand, SharedAtomicOperation,
 };
 
 const INSTRUCTION_BYTES: u64 = 16;
@@ -418,12 +418,12 @@ impl Grid {
                                 decoded.inverted,
                                 decoded.uniform_predicate,
                             );
-                            if enabled != 0 {
-                                let thread = dispatch.warp * WARP_THREADS
-                                    + enabled.trailing_zeros() as usize;
-                                let token = cta.lanes[thread].registers[usize::from(src)];
-                                cta.restore_reconvergence(dispatch.warp, id, token, enabled)?;
-                            }
+                            cta.restore_reconvergence_from_register(
+                                dispatch.warp,
+                                id,
+                                src,
+                                enabled,
+                            )?;
                             decoded.instruction = Instruction::Nop;
                         }
                         _ => {}
@@ -2206,6 +2206,16 @@ fn integer_addend(word: u32, negated: bool, extended: bool) -> u64 {
     }
 }
 
+fn wide_integer_addend(pair: u64, negated: bool, extended: bool) -> u128 {
+    if negated {
+        // Keep the carry from negating zero. Extended forms take the low-word
+        // carry as an input and therefore only complement this operand.
+        u128::from(!pair) + u128::from(!extended)
+    } else {
+        u128::from(pair)
+    }
+}
+
 fn flush_subnormal(value: f32, enabled: bool) -> f32 {
     if enabled && value.is_subnormal() {
         0.0_f32.copysign(value)
@@ -2510,23 +2520,15 @@ impl Lane {
                 let left = pair(registers, left)?;
                 let right =
                     right.wide_value(if uniform_right { uniform } else { registers }, true)?;
-                let left = if negate_left {
-                    left.wrapping_neg()
-                } else {
-                    left
-                };
-                let right = if negate_right {
-                    right.wrapping_neg()
-                } else {
-                    right
-                };
-                let (value, carry) = left.overflowing_add(right);
-                let (value, extra_carry) = value.overflowing_add(u64::from(
-                    carry_in.is_some_and(|encoded| predicate_value(predicates, encoded)),
-                ));
-                set_pair(registers, dst, value)?;
+                let extended = carry_in.is_some();
+                let sum = wide_integer_addend(left, negate_left, extended)
+                    + wide_integer_addend(right, negate_right, extended)
+                    + u128::from(
+                        carry_in.is_some_and(|encoded| predicate_value(predicates, encoded)),
+                    );
+                set_pair(registers, dst, sum as u64)?;
                 if let Some(target) = carry_out {
-                    predicates[target] = carry || extra_carry;
+                    predicates[target] = sum >> 64 != 0;
                 }
             }
             Instruction::AddUniformPair {
@@ -2545,21 +2547,13 @@ impl Lane {
                     .map(|third| pair(uniform, third))
                     .transpose()?
                     .unwrap_or(0);
-                let left = if negate_left {
-                    left.wrapping_neg()
-                } else {
-                    left
-                };
-                let right = if negate_right {
-                    right.wrapping_neg()
-                } else {
-                    right
-                };
-                let sum = u128::from(left)
-                    + u128::from(right)
+                let extended = carry_in.is_some();
+                let sum = wide_integer_addend(left, negate_left, extended)
+                    + wide_integer_addend(right, negate_right, extended)
                     + u128::from(third)
                     + carry_in
                         .into_iter()
+                        .flatten()
                         .map(|encoded| u128::from(predicate_value(uniform_predicates, encoded)))
                         .sum::<u128>();
                 set_pair(uniform, dst, sum as u64)?;
@@ -3119,6 +3113,10 @@ impl Lane {
                 uniform[usize::from(dst)] = uniform[usize::from(left)]
                     | uniform[usize::from(right)]
                     | uniform[usize::from(third)];
+            }
+            Instruction::UniformPredicateOr { src, target } => {
+                uniform_predicates[target] =
+                    uniform[usize::from(src)] != 0 || uniform_predicates[0];
             }
             Instruction::Logic {
                 dst,
@@ -4046,6 +4044,7 @@ impl Lane {
                 left_high,
                 right_uniform,
                 right_broadcast,
+                right_high,
                 comparison,
             } => {
                 let decode = |bits: u32| {
@@ -4057,13 +4056,23 @@ impl Lane {
                         f32::from_bits(single.to_bits() as u32)
                     }
                 };
-                let left = registers[usize::from(left)];
+                let left = if left == ZERO_REGISTER {
+                    0
+                } else {
+                    registers[usize::from(left)]
+                };
                 let right = if right_uniform {
                     uniform[usize::from(right)]
+                } else if right == ZERO_REGISTER {
+                    0
                 } else {
                     registers[usize::from(right)]
                 };
-                let first_right = decode(right & 0xffff);
+                let first_right = decode(if right_high {
+                    right >> 16
+                } else {
+                    right & 0xffff
+                });
                 let first_left = if left_high { left >> 16 } else { left };
                 let compare = |value: f32, right: f32| match comparison {
                     FloatComparison::Greater => value > right,
@@ -4146,6 +4155,8 @@ impl Lane {
                 left,
                 right,
                 broadcast,
+                left_high,
+                right_broadcast,
                 right_high,
                 bfloat,
             } => {
@@ -4169,8 +4180,15 @@ impl Lane {
                             .to_bits() as u32
                     }
                 };
-                let low = multiply(0, if right_high { 16 } else { 0 });
-                let high = if broadcast { low } else { multiply(16, 16) };
+                let low = multiply(
+                    if left_high { 16 } else { 0 },
+                    if right_high { 16 } else { 0 },
+                );
+                let high = if broadcast {
+                    low
+                } else {
+                    multiply(16, if right_broadcast { 0 } else { 16 })
+                };
                 registers[usize::from(dst)] = low | high << 16;
             }
             Instruction::PackedHalfAdd {
@@ -4179,14 +4197,21 @@ impl Lane {
                 right,
                 uniform_right,
                 left_broadcast,
+                left_high,
                 right_broadcast,
                 right_high,
                 bfloat,
             } => {
-                let source = registers[usize::from(left)];
+                let source = if left == ZERO_REGISTER {
+                    0
+                } else {
+                    registers[usize::from(left)]
+                };
                 let add = |bits: u16, shift: u32| {
                     let other = if uniform_right {
                         (uniform[usize::from(right)] >> shift) as u16
+                    } else if right == ZERO_REGISTER {
+                        0
                     } else {
                         (registers[usize::from(right)] >> shift) as u16
                     };
@@ -4205,10 +4230,11 @@ impl Lane {
                             .to_bits() as u32
                     }
                 };
-                let low = add(source as u16, if right_high { 16 } else { 0 });
+                let first_left = if left_high { source >> 16 } else { source };
+                let low = add(first_left as u16, if right_high { 16 } else { 0 });
                 let high = add(
                     if left_broadcast {
-                        source as u16
+                        first_left as u16
                     } else {
                         (source >> 16) as u16
                     },
@@ -4670,8 +4696,8 @@ impl Lane {
                     self.pc = branch_target(self.pc, delta)?;
                 }
             }
-            Instruction::BarrierResultPredicate => {
-                predicates[0] = self
+            Instruction::BarrierResultPredicate { target } => {
+                predicates[target] = self
                     .barrier_result
                     .take()
                     .ok_or_else(|| invalid("barrier reduction result is not ready"))?;
@@ -5315,6 +5341,48 @@ impl Lane {
                     .ok_or_else(|| invalid("CTA atomic exceeds shared allocation"))?;
                 let previous = AtomicOperation::Add32(value).execute_shared(bytes);
                 registers[usize::from(dst)] = previous as u32;
+            }
+            Instruction::AtomicSharedOperation {
+                dst,
+                address,
+                uniform_address,
+                offset,
+                value,
+                operation,
+            } => {
+                let range = local_shared_range(
+                    if uniform_address {
+                        uniform[usize::from(address)]
+                    } else {
+                        registers[usize::from(address)]
+                    },
+                    0,
+                    offset,
+                    4,
+                    inputs.cluster_rank,
+                )?;
+                if !range.start.is_multiple_of(4) {
+                    return Err(invalid("Unaligned shared atomic"));
+                }
+                let bytes = shared
+                    .get_mut(range)
+                    .ok_or_else(|| invalid("CTA atomic exceeds shared allocation"))?;
+                let value = registers[usize::from(value)];
+                let operation = match operation {
+                    SharedAtomicOperation::Extremum32 { signed, minimum } => {
+                        AtomicOperation::Extremum32 {
+                            value,
+                            signed,
+                            minimum,
+                        }
+                    }
+                    SharedAtomicOperation::Exchange32 => AtomicOperation::Exchange32(value),
+                    SharedAtomicOperation::And32 => AtomicOperation::And32(value),
+                };
+                let previous = operation.execute_shared(bytes);
+                if dst != ZERO_REGISTER {
+                    registers[usize::from(dst)] = previous as u32;
+                }
             }
         }
         registers[usize::from(ZERO_REGISTER)] = 0;
@@ -7075,6 +7143,18 @@ mod tests {
         lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
             .unwrap();
         assert_eq!(lane.uniform[4], 0);
+
+        // CUB DeviceFindBound uses an immediate multiplier for the high half.
+        let instruction =
+            Instruction::decode(0x2492_4925_0707_78a6, 0x000f_c600_0f8e_0004).unwrap();
+        lane.uniform[7] = u32::MAX;
+        lane.uniform[4] = 9;
+        lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(
+            lane.uniform[7],
+            ((u64::from(u32::MAX) * 0x2492_4925) >> 32) as u32 + 9
+        );
     }
 
     #[test]
@@ -7358,7 +7438,7 @@ mod tests {
     }
 
     #[test]
-    fn released_topk_shared_atomics_handle_cas_and_uniform_increment() {
+    fn released_shared_atomics_return_previous_values_and_update_memory() {
         let model = Model::H100_SXM;
         let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
         let bar = Bar2::new(framebuffer, model);
@@ -7402,6 +7482,24 @@ mod tests {
             7
         );
 
+        let returned_wide_cas =
+            Instruction::decode(0x0000_0004_0306_738d, 0x000e_2800_0000_0406).unwrap();
+        let cas_inputs = DispatchInputs {
+            instruction: &returned_wide_cas.instruction,
+            ..inputs
+        };
+        lane.registers[3] = 0x4010;
+        set_pair(&mut lane.registers, 4, 5).unwrap();
+        set_pair(&mut lane.registers, 6, 9).unwrap();
+        shared[0x4010..0x4018].copy_from_slice(&5u64.to_le_bytes());
+        lane.execute(&cas_inputs, 0, &mut writes, &mut shared)
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 6).unwrap(), 5);
+        assert_eq!(
+            u64::from_le_bytes(shared[0x4010..0x4018].try_into().unwrap()),
+            9
+        );
+
         // ATOMS.POPC.INC.32 RZ, [UR4+0x410] discards the previous value.
         let increment = Instruction::decode(0x0004_1000_ffff_7f8c, 0x000f_f400_0d80_0004).unwrap();
         let increment_inputs = DispatchInputs {
@@ -7420,6 +7518,69 @@ mod tests {
             9
         );
         assert_eq!(lane.registers[usize::from(ZERO_REGISTER)], 0);
+
+        // The libcu++ small tests use returned signed extrema and exchange.
+        let atomics = [
+            (
+                0x0000_0003_ff00_798c,
+                0x000e_2800_0900_0204,
+                -2i32,
+                -5i32,
+                -2i32,
+            ),
+            (0x0000_0003_ff00_798c, 0x000e_2800_0880_0204, -10, -2, -10),
+            (0x0000_00ff_ff00_798c, 0x000e_2800_0c00_0004, 0, -10, 0),
+        ];
+        shared[0x1000..0x1004].copy_from_slice(&(-5i32).to_le_bytes());
+        for (low, high, value, expected_previous, expected_shared) in atomics {
+            let decoded = Instruction::decode(low, high).unwrap();
+            let inputs = DispatchInputs {
+                instruction: &decoded.instruction,
+                ..inputs
+            };
+            lane.registers[3] = value as u32;
+            lane.execute(&inputs, 0, &mut writes, &mut shared).unwrap();
+            assert_eq!(lane.registers[0] as i32, expected_previous);
+            assert_eq!(
+                i32::from_le_bytes(shared[0x1000..0x1004].try_into().unwrap()),
+                expected_shared
+            );
+        }
+
+        // Unsigned extrema must compare the same bit pattern differently.
+        for (high, expected_shared) in [
+            (0x000e_2800_0900_0004, u32::MAX - 1),
+            (0x000e_2800_0880_0004, 3),
+        ] {
+            let decoded = Instruction::decode(0x0000_0003_ff00_798c, high).unwrap();
+            let inputs = DispatchInputs {
+                instruction: &decoded.instruction,
+                ..inputs
+            };
+            shared[0x1000..0x1004].copy_from_slice(&(u32::MAX - 1).to_le_bytes());
+            lane.registers[3] = 3;
+            lane.execute(&inputs, 0, &mut writes, &mut shared).unwrap();
+            assert_eq!(lane.registers[0], u32::MAX - 1);
+            assert_eq!(
+                u32::from_le_bytes(shared[0x1000..0x1004].try_into().unwrap()),
+                expected_shared
+            );
+        }
+
+        let and = Instruction::decode(0x0000_0003_04ff_038c, 0x0005_e200_0280_0000).unwrap();
+        let inputs = DispatchInputs {
+            instruction: &and.instruction,
+            ..inputs
+        };
+        lane.registers[4] = 0x1000;
+        lane.registers[3] = 0b1010;
+        shared[0x1000..0x1004].copy_from_slice(&0b1100u32.to_le_bytes());
+        lane.execute(&inputs, 0, &mut writes, &mut shared).unwrap();
+        assert_eq!(lane.registers[usize::from(ZERO_REGISTER)], 0);
+        assert_eq!(
+            u32::from_le_bytes(shared[0x1000..0x1004].try_into().unwrap()),
+            0b1000
+        );
     }
 
     #[test]
