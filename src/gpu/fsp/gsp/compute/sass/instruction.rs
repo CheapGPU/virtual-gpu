@@ -734,6 +734,7 @@ pub(super) enum Instruction {
         condition: u8,
         uniform_right: bool,
         absolute_left: bool,
+        negate_left: bool,
         absolute_right: bool,
         negate_right: bool,
     },
@@ -1001,6 +1002,7 @@ pub(super) enum Instruction {
     UniformUnsignedToFloatUpward(u8, u8),
     FloatToUnsigned(u8, u8),
     FloatToSigned(u8, u8),
+    FloatToSignedNearest(u8, u8),
     NarrowFloatToInt {
         dst: u8,
         src: u8,
@@ -1025,6 +1027,8 @@ pub(super) enum Instruction {
     Reciprocal(u8, u8, bool),
     ReciprocalDoubleHigh(u8, ScalarOperand),
     SquareRoot(u8, u8),
+    Exp2(u8, u8),
+    Log2(u8, u8),
     ReciprocalSquareRoot(u8, ScalarOperand, bool),
     ReciprocalSquareRootDoubleHigh(u8, u8),
     MultiplyHigh {
@@ -4045,7 +4049,7 @@ impl Instruction {
                 }
             }
             0x7207 | 0x7208 | 0x7807 | 0x7808
-                if (mode & !0x0780_0000 == 0 || (opcode == 0x7208 && mode & !0x0780_0000 == 0x200))
+                if (mode & !0x0780_0000 == 0 || (opcode == 0x7208 && mode & !0x0780_0000 == 0x200) || (matches!(opcode, 0x7208 | 0x7808) && mode & !0x0780_0000 == 0x100))
                     && (matches!(opcode, 0x7807 | 0x7808)
                         || (opcode == 0x7208 && operand & !0xc000_00ff == 0)
                         || operand < 256) =>
@@ -4062,6 +4066,7 @@ impl Instruction {
                     condition: ((mode >> 23) & 15) as u8,
                     uniform_right: false,
                     absolute_left: mode & 0x200 != 0,
+                    negate_left: mode & 0x100 != 0,
                     absolute_right: opcode == 0x7208 && operand & 0x4000_0000 != 0,
                     negate_right: opcode == 0x7208 && operand & 0x8000_0000 != 0,
                 }
@@ -4074,6 +4079,7 @@ impl Instruction {
                 condition: ((mode >> 23) & 15) as u8,
                 uniform_right: true,
                 absolute_left: false,
+                negate_left: false,
                 absolute_right: false,
                 negate_right: false,
             },
@@ -4308,11 +4314,14 @@ impl Instruction {
                 }
             }
             0x7223 | 0x7423 | 0x7823
-                if mode & !0xc1ff == 0 && (opcode != 0x7223 || operand < 256) =>
+                if (mode & !0xc1ff == 0 && (opcode != 0x7223 || operand < 256))
+                    || (opcode == 0x7823 && mode == 0x08ff) =>
             {
                 let register = ScalarOperand::Register(mode as u8);
                 let (right, addend) = match opcode {
                     0x7423 => (register, ScalarOperand::Immediate(operand)),
+                    // FFMA with -RZ preserves a negative zero product.
+                    0x7823 if mode == 0x08ff => (ScalarOperand::Immediate(operand), ScalarOperand::Immediate((-0.0f32).to_bits())),
                     0x7823 => (ScalarOperand::Immediate(operand), register),
                     _ => (ScalarOperand::Register(operand as u8), register),
                 };
@@ -5302,6 +5311,9 @@ impl Instruction {
             0x7305 if matches!(mode, 0x0020_f000 | 0x0021_f000) && src == 0 && operand < 256 => {
                 Self::FloatToUnsigned(dst, operand as u8)
             }
+            0x7305 if mode == 0x0020_3100 && src == 0 && operand < 256 => {
+                Self::FloatToSignedNearest(dst, operand as u8)
+            }
             0x7305 if mode == 0x0020_f100 && src == 0 && operand < 256 => {
                 Self::FloatToSigned(dst, operand as u8)
             }
@@ -5393,6 +5405,8 @@ impl Instruction {
             {
                 Self::SignedDoubleToWideTruncate(dst, operand as u8)
             }
+            0x7308 if mode == 0x0800 && src == 0 && operand < 256 => Self::Exp2(dst, operand as u8),
+            0x7308 if mode == 0x0c00 && src == 0 && operand < 256 => Self::Log2(dst, operand as u8),
             0x7308 if mode == 0x1000 && src == 0 && operand < 256 => {
                 Self::Reciprocal(dst, operand as u8, false)
             }

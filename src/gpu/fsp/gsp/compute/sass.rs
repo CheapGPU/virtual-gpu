@@ -2262,6 +2262,14 @@ fn predicate_value(predicates: &[bool; 8], encoded: u8) -> bool {
     predicates[usize::from(encoded & 7)] ^ (encoded & 8 != 0)
 }
 
+fn mufu_bits(value: f32) -> u32 {
+    if value.is_nan() {
+        0x7fff_ffff
+    } else {
+        value.to_bits()
+    }
+}
+
 fn signed_float_to_int(input: f32) -> u32 {
     // PTX cvt.rzi.s32 maps NaN to MININT, unlike Rust's NaN-to-integer cast.
     if input.is_nan() {
@@ -2321,7 +2329,7 @@ impl HalfInput {
 fn packed_half_result<T: Float>(a: u16, b: u16, op: HalfOperation, addend: u16) -> u32 {
     let a = T::from_bits(u128::from(a));
     let b = T::from_bits(u128::from(b));
-    match op {
+    half_bits(match op {
         HalfOperation::Equal { .. } if a != b => return 0,
         HalfOperation::Equal {
             float_result: false,
@@ -2336,8 +2344,17 @@ fn packed_half_result<T: Float>(a: u16, b: u16, op: HalfOperation, addend: u16) 
             )
             .value
         }
+    })
+}
+
+// F2FP and packed half arithmetic produce the same canonical NaN for
+// both formats regardless of the input sign and payload.
+fn half_bits<T: Float>(value: T) -> u32 {
+    if value.is_nan() {
+        0x7fff
+    } else {
+        value.to_bits() as u32
     }
-    .to_bits() as u32
 }
 
 fn unpack_half(bits: u16, bfloat: bool) -> f32 {
@@ -3550,11 +3567,13 @@ impl Lane {
                 condition,
                 uniform_right,
                 absolute_left,
+                negate_left,
                 absolute_right,
                 negate_right,
             } => {
                 registers[usize::from(dst)] = if predicate_value(predicates, condition) {
-                    registers[usize::from(left)] & !(u32::from(absolute_left) << 31)
+                    (registers[usize::from(left)] & !(u32::from(absolute_left) << 31))
+                        ^ (u32::from(negate_left) << 31)
                 } else if uniform_right {
                     (right.value(uniform) & !(u32::from(absolute_right) << 31))
                         ^ (u32::from(negate_right) << 31)
@@ -4370,8 +4389,7 @@ impl Lane {
                 let low = Single::from_bits(u128::from(registers[usize::from(low)]));
                 let high: Half = high.convert(&mut false).value;
                 let low: Half = low.convert(&mut false).value;
-                registers[usize::from(dst)] =
-                    ((high.to_bits() as u32) << 16) | low.to_bits() as u32;
+                registers[usize::from(dst)] = (half_bits(high) << 16) | half_bits(low);
             }
             Instruction::PackBfloatFromFloat(dst, high, low) => {
                 let high = if high == ZERO_REGISTER {
@@ -4388,8 +4406,7 @@ impl Lane {
                 let low = Single::from_bits(u128::from(low));
                 let high: BFloat = high.convert(&mut false).value;
                 let low: BFloat = low.convert(&mut false).value;
-                registers[usize::from(dst)] =
-                    ((high.to_bits() as u32) << 16) | low.to_bits() as u32;
+                registers[usize::from(dst)] = (half_bits(high) << 16) | half_bits(low);
             }
             Instruction::PackFloatToFp8 { dst, src, e5m2 } => {
                 let value = f32::from_bits(registers[usize::from(src)]);
@@ -4520,6 +4537,11 @@ impl Lane {
             Instruction::FloatToUnsigned(dst, src) => {
                 registers[usize::from(dst)] = f32::from_bits(registers[usize::from(src)]) as u32;
             }
+            Instruction::FloatToSignedNearest(dst, src) => {
+                // F2I.NTZ rounds to nearest even, saturates and maps NaN to zero.
+                let input = f32::from_bits(registers[usize::from(src)]);
+                registers[usize::from(dst)] = input.round_ties_even() as i32 as u32;
+            }
             Instruction::FloatToSigned(dst, src) => {
                 let input = f32::from_bits(registers[usize::from(src)]);
                 registers[usize::from(dst)] = signed_float_to_int(input);
@@ -4645,7 +4667,15 @@ impl Lane {
             }
             Instruction::SquareRoot(dst, src) => {
                 registers[usize::from(dst)] =
-                    f32::from_bits(registers[usize::from(src)]).sqrt().to_bits();
+                    mufu_bits(f32::from_bits(registers[usize::from(src)]).sqrt());
+            }
+            Instruction::Exp2(dst, src) => {
+                registers[usize::from(dst)] =
+                    mufu_bits(f32::from_bits(registers[usize::from(src)]).exp2());
+            }
+            Instruction::Log2(dst, src) => {
+                registers[usize::from(dst)] =
+                    mufu_bits(f32::from_bits(registers[usize::from(src)]).log2());
             }
             Instruction::ReciprocalSquareRootDoubleHigh(dst, src) => {
                 // RSQ64H supplies the high word of the seed refined by subsequent DFMAs.

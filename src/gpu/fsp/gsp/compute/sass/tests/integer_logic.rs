@@ -256,6 +256,14 @@ fn released_block_topk_selects_negated_zero() {
         });
         assert_eq!(grid.ctas[0].lanes[0].registers[25], expected);
     }
+    // The sine and cosine kernels can negate the selected left source.
+    let code = [(0x0000_0004_0406_7208, 0x001f_ce00_0480_0100), EXIT];
+    for (predicate, expected) in [(false, 0x8000_0000), (true, 0)] {
+        let grid = execute(&code, 1, |grid| {
+            grid.ctas[0].lanes[0].predicates[1] = predicate;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].registers[6], expected);
+    }
 }
 
 #[test]

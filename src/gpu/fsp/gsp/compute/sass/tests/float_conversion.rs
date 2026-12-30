@@ -159,12 +159,53 @@ fn cccl_fabric_packs_float_and_immediate_as_bfloat_pair() {
             (1.5f32.to_bits(), 0x3fc0u32),
             (0x3f80_8000, 0x3f80), // Halfway rounds to the even BF16 value.
             (0x3f81_8000, 0x3f82),
+            (0xffc0_0123, 0x7fff),
         ] {
             let mut lane = Lane::default();
             lane.registers[22] = input;
             lane.execute_for_test(&pack, memory, &mut StagedWrites::default())
                 .unwrap();
             assert_eq!(lane.registers[22], (expected_high << 16) | 0x4080);
+        }
+    });
+}
+
+#[test]
+fn host_device_math_preserves_zero_and_canonicalizes_invalid_results() {
+    with_memory(|memory| {
+        let mut lane = Lane::default();
+        let mut writes = StagedWrites::default();
+        for (mode, input, expected) in [
+            (0x0800, 3.0f32, 8.0f32.to_bits()),
+            (0x0800, f32::NEG_INFINITY, 0),
+            (0x0c00, 8.0, 3.0f32.to_bits()),
+            (0x0c00, -0.0, f32::NEG_INFINITY.to_bits()),
+            (0x0c00, -1.0, 0x7fff_ffff),
+            (0x2000, -1.0, 0x7fff_ffff),
+            (0x2000, -0.0, 0x8000_0000),
+        ] {
+            lane.registers[0] = input.to_bits();
+            let op = Instruction::decode(0x0000_0000_0004_7308, mode).unwrap();
+            lane.execute_for_test(&op, memory, &mut writes).unwrap();
+            assert_eq!(lane.registers[4], expected);
+        }
+        let pack = Instruction::decode(0x0000_0004_ff04_723e, 0xff).unwrap();
+        lane.registers[4] = 0xff80_0001;
+        lane.execute_for_test(&pack, memory, &mut writes).unwrap();
+        assert_eq!(lane.registers[4], 0x7fff);
+        let convert = Instruction::decode(0x0000_0003_0003_7305, 0x0020_3100).unwrap();
+        for (input, expected) in [
+            (1.5f32, 2),
+            (2.5, 2),
+            (-2.5, -2),
+            (f32::NAN, 0),
+            (f32::INFINITY, i32::MAX),
+            (f32::NEG_INFINITY, i32::MIN),
+        ] {
+            lane.registers[3] = input.to_bits();
+            lane.execute_for_test(&convert, memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.registers[3] as i32, expected);
         }
     });
 }
