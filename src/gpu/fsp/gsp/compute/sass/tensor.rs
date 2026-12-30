@@ -3,8 +3,8 @@
 use std::{collections::BTreeMap, io};
 
 use super::{
-    cluster::local_shared_range, cta::Cta, invalid, pair, set_pair, Memory, StagedWrites,
-    ZERO_REGISTER,
+    cluster::local_shared_range, cta::Cta, invalid, pair, read_staged_global_bytes, set_pair,
+    Memory, StagedWrites, ZERO_REGISTER,
 };
 
 const AXES: usize = 5;
@@ -98,6 +98,12 @@ pub(super) enum TensorInstruction {
         offset: i32,
         bytes: Option<u8>,
         uniform_address: bool,
+    },
+    ExpectAsyncCopy {
+        address: u8,
+    },
+    CompleteAsyncCopy {
+        address: u8,
     },
     TryWait {
         dst: usize,
@@ -254,7 +260,9 @@ impl Cta {
                     .tensor_barriers
                     .get_mut(&offset)
                     .ok_or_else(|| invalid("Blackwell tensor barrier was not initialized"))?;
-                let token = u64::from(barrier.arrive(bytes)?) << 32;
+                // PHASECHK reads the returned phase parity from bit 31 of
+                // the high result register, including after a phase rollover.
+                let token = u64::from(barrier.arrive(bytes)? & 1) << 63;
                 if bytes != 0 && lane.completed_bulk_copy_bytes == bytes as usize {
                     // The SASS bulk copy is synchronous in this interpreter.
                     // Retire its expected transaction bytes at this arrival.
@@ -264,6 +272,27 @@ impl Cta {
                 if dst != ZERO_REGISTER {
                     set_pair(&mut lane.registers, dst, token)?;
                 }
+            }
+            TensorInstruction::ExpectAsyncCopy { address } => {
+                let address = lane.uniform[usize::from(address)];
+                let offset = local_shared_range(address, 0, 0, 8, rank)?.start;
+                ensure_transaction_barrier(&mut self.tensor_barriers, &self.shared, offset)?;
+                // A0T1 adds one pending LDGSTS transaction without an arrival.
+                self.tensor_barriers
+                    .get_mut(&offset)
+                    .unwrap()
+                    .update_transactions(1)?;
+            }
+            TensorInstruction::CompleteAsyncCopy { address } => {
+                let address = lane.uniform[usize::from(address)];
+                let offset = local_shared_range(address, 0, 0, 8, rank)?.start;
+                ensure_transaction_barrier(&mut self.tensor_barriers, &self.shared, offset)?;
+                // LDGSTS copied synchronously; retire its pending transaction
+                // when the completion signal reaches the barrier.
+                self.tensor_barriers
+                    .get_mut(&offset)
+                    .unwrap()
+                    .update_transactions(-1)?;
             }
             TensorInstruction::TryWait {
                 dst,
@@ -298,7 +327,7 @@ impl Cta {
                     return Err(invalid("Unaligned Blackwell tensor map address"));
                 }
                 let mut data = [0; 128];
-                memory.read(address, &mut data)?;
+                read_staged_global_bytes(memory, writes, address, &mut data)?;
                 let map = TensorMap::decode(&data, dimensions)?;
                 // Coordinates follow the shared address and, for loads, its barrier address.
                 let first_coordinate = usize::from(shared) + if load { 2 } else { 1 };
@@ -339,7 +368,7 @@ impl Cta {
                         .ok_or_else(|| invalid("Blackwell tensor barrier was not initialized"))?;
                     for (index, word) in tile.chunks_exact_mut(WORD_BYTES).enumerate() {
                         if let Some(address) = map.element_address(origin, index)? {
-                            memory.read(address, word)?;
+                            read_staged_global_bytes(memory, writes, address, word)?;
                         } else {
                             word.fill(0);
                         }
@@ -407,6 +436,51 @@ mod tests {
         assert_eq!(barrier.phase, 1);
         barrier.update_transactions(-128).unwrap();
         assert_eq!(barrier.phase, 2);
+    }
+
+    #[test]
+    fn async_copy_transaction_counts_without_a_thread_arrival() {
+        let model = Model::RTX_5090;
+        let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let mut cta = Cta::new(1, 64, 0);
+        let initial = (1u64 << 20) - 1;
+        let state = (initial << 43) | (initial << 1);
+        cta.shared[0x10..0x18].copy_from_slice(&state.to_le_bytes());
+        cta.lanes[0].uniform[6] = 0x10;
+        for (low, high, pending) in [
+            (0x0000_00ff_ffff_79a7, 0x000f_e200_0820_0406, 1),
+            (0x0000_0000_ff00_79b0, 0x000f_e200_0800_2a06, 0),
+        ] {
+            let Instruction::Tensor(instruction) =
+                Instruction::decode(low, high).unwrap().instruction
+            else {
+                panic!("async copy barrier instruction did not decode");
+            };
+            cta.execute_tensor(
+                instruction,
+                0,
+                true,
+                0,
+                &memory,
+                &mut StagedWrites::default(),
+            )
+            .unwrap();
+            assert_eq!(cta.tensor_barriers[&0x10].pending_bytes, pending);
+            assert_eq!(cta.tensor_barriers[&0x10].pending_arrivals, 1);
+        }
+        assert_eq!(
+            cta.tensor_barriers
+                .get_mut(&0x10)
+                .unwrap()
+                .arrive(0)
+                .unwrap(),
+            0
+        );
+        assert_eq!(cta.tensor_barriers[&0x10].phase, 1);
     }
 
     #[test]
@@ -600,6 +674,44 @@ mod tests {
         assert_eq!(cta.tensor_barriers[&16].phase, 1);
         assert_eq!(cta.tensor_barriers[&16].pending_bytes, 0);
         assert_eq!(cta.lanes[0].completed_bulk_copy_bytes, 0);
+
+        let returned = Instruction::decode(0x0000_00ff_0304_79a7, 0x000e_6400_0810_00ff)
+            .unwrap()
+            .instruction;
+        let Instruction::Tensor(returned) = returned else {
+            panic!("Returned barrier arrival did not decode");
+        };
+        cta.lanes[0].registers[3] = 16;
+        cta.execute_tensor(returned, 0, true, 0, &memory, &mut writes)
+            .unwrap();
+        assert_eq!(pair(&cta.lanes[0].registers, 4).unwrap(), 1u64 << 63);
+        assert_eq!(cta.tensor_barriers[&16].phase, 2);
+        cta.lanes[0].uniform[4] = 16;
+        let completed = Instruction::decode(0x0000_0000_ff00_79b0, 0x000f_e200_0800_2a04)
+            .unwrap()
+            .instruction;
+        let Instruction::Tensor(completed) = completed else {
+            panic!("LDGSTS barrier completion did not decode");
+        };
+        cta.execute_tensor(completed, 0, true, 0, &memory, &mut writes)
+            .unwrap();
+        assert_eq!(cta.tensor_barriers[&16].phase, 2);
+        cta.execute_tensor(
+            TensorInstruction::TryWait {
+                dst: 0,
+                address: 3,
+                offset: 0,
+                token: 5,
+                uniform_address: false,
+            },
+            0,
+            true,
+            0,
+            &memory,
+            &mut writes,
+        )
+        .unwrap();
+        assert!(cta.lanes[0].predicates[0]);
     }
 
     #[test]

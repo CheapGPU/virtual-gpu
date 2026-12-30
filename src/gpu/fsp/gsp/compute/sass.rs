@@ -23,11 +23,13 @@ mod instruction;
 mod parallel;
 mod tensor;
 
-use cluster::{local_shared_range, MAX_CTAS_PER_CLUSTER, SHARED_WINDOW_HIGH};
+use cluster::{
+    is_cluster_shared_address, local_shared_range, MAX_CTAS_PER_CLUSTER, SHARED_WINDOW_HIGH,
+};
 use cta::{Cta, Dispatch, WARP_THREADS};
 use instruction::{
     AtomicOperands, ConvergenceRegister, Decoded, FloatComparison, Instruction, IntToFloatFormat,
-    OperandSource, PredicateCombination, ScalarOperand, SharedAtomicOperation,
+    OperandSource, PredicateCombination, QueriedAddressSpace, ScalarOperand, SharedAtomicOperation,
 };
 
 const INSTRUCTION_BYTES: u64 = 16;
@@ -820,6 +822,7 @@ impl Grid {
                     texture_headers: self.texture_headers,
                     texture_header_version: self.texture_header_version,
                     cluster_rank: self.rank as u32,
+                    cluster_ctas: self.ctas.len() as u32,
                     exited_lanes: self.ctas[self.rank].exited_lanes(dispatch.warp),
                 };
                 // The selected lanes are all at dispatch.pc. Bind their slice
@@ -927,6 +930,7 @@ impl Grid {
         count: usize,
     ) -> io::Result<bool> {
         let mut yielded = false;
+        let cluster_ctas = self.ctas.len() as u32;
         for _ in 0..count {
             let lane_index = dispatch.lanes.trailing_zeros();
             let bit = 1 << lane_index;
@@ -1072,6 +1076,7 @@ impl Grid {
                             texture_headers: self.texture_headers,
                             texture_header_version: self.texture_header_version,
                             cluster_rank: self.rank as u32,
+                            cluster_ctas,
                             exited_lanes: 0,
                         };
                         lane.execute(&inputs, thread as u32, &mut self.writes, &mut cta.shared)?;
@@ -1884,6 +1889,7 @@ struct DispatchInputs<'a> {
     texture_headers: TexturePool,
     texture_header_version: u8,
     cluster_rank: u32,
+    cluster_ctas: u32,
     exited_lanes: u32,
 }
 
@@ -2035,8 +2041,10 @@ fn global_address(
     width: usize,
 ) -> io::Result<u64> {
     // The stock driver supplies the flat global descriptor in constant bank 0.
-    // This mode uses the complete virtual address in the general register pair.
-    if pair(uniform, descriptor)? != 0 {
+    // CCCL's annotated_ptr::persisting access property emits the cache-policy
+    // descriptor below. It is an eviction hint, so the address remains flat.
+    let descriptor_value = pair(uniform, descriptor)?;
+    if !matches!(descriptor_value, 0 | 0x14f0_0000_0000_0000) {
         return Err(invalid("Unsupported global memory descriptor"));
     }
     let address = pair(registers, address)?
@@ -2046,6 +2054,43 @@ fn global_address(
         return Err(invalid("Unaligned global address"));
     }
     Ok(address)
+}
+
+fn read_staged_global_bytes(
+    memory: &Memory<'_>,
+    writes: &StagedWrites,
+    address: u64,
+    output: &mut [u8],
+) -> io::Result<()> {
+    debug_assert!(address.is_multiple_of(4) && output.len().is_multiple_of(4));
+    if writes.is_empty() {
+        return memory.read(address, output);
+    }
+    for (index, bytes) in output.chunks_mut(MAX_GLOBAL_LOAD_BYTES).enumerate() {
+        let address = address
+            .checked_add((index * MAX_GLOBAL_LOAD_BYTES) as u64)
+            .ok_or_else(|| invalid("Global memory address wraps"))?;
+        let words = bytes.len() / 4;
+        let staged = writes.read_words(address, words);
+        if staged[..words]
+            .iter()
+            .any(|word| !matches!(word, Some((_, 0xf))))
+        {
+            memory.read(address, bytes)?;
+        }
+        for (destination, staged) in bytes.chunks_exact_mut(4).zip(staged) {
+            if let Some((word, valid)) = staged {
+                for (index, (byte, source)) in
+                    destination.iter_mut().zip(word.to_le_bytes()).enumerate()
+                {
+                    if valid & (1 << index) != 0 {
+                        *byte = source;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn valid_load_destination(dst: u8, width: usize) -> bool {
@@ -2978,6 +3023,30 @@ impl Lane {
                         carry.is_some_and(|index| uniform_predicates[index]),
                     ));
             }
+            Instruction::CopyGlobalToShared {
+                shared: destination,
+                global: source,
+                descriptor,
+                shared_offset,
+                global_offset,
+                width,
+            } => {
+                let source =
+                    global_address(registers, uniform, source, descriptor, global_offset, width)?;
+                let range = local_shared_range(
+                    registers[usize::from(destination)],
+                    0,
+                    shared_offset,
+                    width,
+                    inputs.cluster_rank,
+                )?;
+                let bytes = shared
+                    .get_mut(range)
+                    .ok_or_else(|| invalid("LDGSTS exceeds CTA shared allocation"))?;
+                // The interpreter completes the copy at issue time. A later
+                // ARRIVES observes that completion on the same lane.
+                read_staged_global_bytes(inputs.memory, writes, source, bytes)?;
+            }
             Instruction::BulkCopyGlobalToShared {
                 shared: destination,
                 global: source,
@@ -3002,7 +3071,7 @@ impl Lane {
                 let bytes = shared
                     .get_mut(start..end)
                     .ok_or_else(|| invalid("Bulk copy exceeds CTA shared allocation"))?;
-                inputs.memory.read(pair(uniform, source)?, bytes)?;
+                read_staged_global_bytes(inputs.memory, writes, pair(uniform, source)?, bytes)?;
                 // UBLKCP.S.G has completed by the time its issuing lane
                 // reaches the following transaction-barrier arrival. Several
                 // copies may contribute to one arrival's transaction count.
@@ -3550,6 +3619,60 @@ impl Lane {
             Instruction::ShiftRightSigned(dst, src, shift) => {
                 registers[usize::from(dst)] =
                     ((registers[usize::from(src)] as i32) >> shift) as u32;
+            }
+            Instruction::DotProduct {
+                dst,
+                left,
+                right,
+                uniform_right,
+                addend,
+                signed_left,
+                signed_right,
+                half_words,
+                high_bytes,
+            } => {
+                let left = registers[usize::from(left)];
+                let right = if uniform_right {
+                    uniform[usize::from(right)]
+                } else {
+                    registers[usize::from(right)]
+                };
+                let mut result = registers[usize::from(addend)];
+                if half_words {
+                    let byte_offset = usize::from(high_bytes) * 2;
+                    for index in 0..2 {
+                        let half = (left >> (index * 16)) as u16;
+                        let byte = (right >> ((index + byte_offset) * 8)) as u8;
+                        let half = if signed_left {
+                            i32::from(half as i16)
+                        } else {
+                            i32::from(half)
+                        };
+                        let byte = if signed_right {
+                            i32::from(byte as i8)
+                        } else {
+                            i32::from(byte)
+                        };
+                        result = result.wrapping_add((half * byte) as u32);
+                    }
+                } else {
+                    for index in 0..4 {
+                        let left_byte = (left >> (index * 8)) as u8;
+                        let right_byte = (right >> (index * 8)) as u8;
+                        let left_byte = if signed_left {
+                            i32::from(left_byte as i8)
+                        } else {
+                            i32::from(left_byte)
+                        };
+                        let right_byte = if signed_right {
+                            i32::from(right_byte as i8)
+                        } else {
+                            i32::from(right_byte)
+                        };
+                        result = result.wrapping_add((left_byte * right_byte) as u32);
+                    }
+                }
+                registers[usize::from(dst)] = result;
             }
             Instruction::MultiplyAddRegisters {
                 dst,
@@ -4662,17 +4785,24 @@ impl Lane {
                 address,
                 offset,
                 predicate,
-                shared,
+                space,
             } => {
                 predicates[predicate] = pair(registers, address)?
                     .checked_add_signed(i64::from(offset))
-                    .is_some_and(|address| {
-                        if shared {
+                    .is_some_and(|address| match space {
+                        QueriedAddressSpace::Global => {
+                            !inputs.thread_local_memory.is_local_or_shared(address)
+                        }
+                        QueriedAddressSpace::Local => {
+                            inputs.thread_local_memory.offset(address).is_some()
+                        }
+                        QueriedAddressSpace::Shared => {
                             (address >> 32) as u32 == SHARED_WINDOW_HIGH
                                 && local_shared_range(address as u32, 0, 0, 1, inputs.cluster_rank)
                                     .is_ok()
-                        } else {
-                            inputs.thread_local_memory.offset(address).is_some()
+                        }
+                        QueriedAddressSpace::ClusterShared => {
+                            is_cluster_shared_address(address, inputs.cluster_ctas)
                         }
                     });
             }
@@ -4953,43 +5083,17 @@ impl Lane {
                     }
                     load_register_bytes(&mut registers[start..], &bytes[..width], signed);
                 } else {
-                    let words = width / 4;
                     let mut bytes = [0; MAX_GLOBAL_LOAD_BYTES];
                     // A naturally aligned multiword load must see one staged
                     // store version across all its words, including another
                     // CTA's status and payload written together.
-                    let staged = writes.read_words(address, words);
-                    if staged[..words]
-                        .iter()
-                        .any(|word| !matches!(word, Some((_, 0xf))))
-                    {
-                        inputs.memory.read(address, &mut bytes[..width])?;
-                    }
-                    let mut loaded = [0; MAX_GLOBAL_LOAD_BYTES / 4];
-                    for (index, destination) in loaded[..words].iter_mut().enumerate() {
-                        let input: [u8; 4] = bytes[index * 4..index * 4 + 4].try_into().unwrap();
-                        *destination = match staged[index] {
-                            Some((word, 0xf)) => word,
-                            Some((word, valid)) => {
-                                let mut merged = input;
-                                for (index, (byte, staged)) in
-                                    merged.iter_mut().zip(word.to_le_bytes()).enumerate()
-                                {
-                                    if valid & (1 << index) != 0 {
-                                        *byte = staged;
-                                    }
-                                }
-                                u32::from_le_bytes(merged)
-                            }
-                            None => u32::from_le_bytes(input),
-                        };
-                    }
+                    read_staged_global_bytes(inputs.memory, writes, address, &mut bytes[..width])?;
                     if let Some(second) = second_destination {
-                        registers[start..start + 4].copy_from_slice(&loaded[..4]);
+                        load_register_bytes(&mut registers[start..], &bytes[..16], false);
                         let second = usize::from(second);
-                        registers[second..second + 4].copy_from_slice(&loaded[4..8]);
+                        load_register_bytes(&mut registers[second..], &bytes[16..32], false);
                     } else {
-                        registers[start..start + words].copy_from_slice(&loaded[..words]);
+                        load_register_bytes(&mut registers[start..], &bytes[..width], signed);
                     }
                 }
             }
@@ -5485,6 +5589,7 @@ mod tests {
                 texture_headers: TexturePool::default(),
                 texture_header_version: 0,
                 cluster_rank: 0,
+                cluster_ctas: 1,
                 exited_lanes: 0,
             };
             self.execute(&inputs, 0, writes, &mut [])
@@ -5988,7 +6093,7 @@ mod tests {
     }
 
     #[test]
-    fn released_cccl_partition_shifts_signed_uniform_pair() {
+    fn released_cccl_uniform_shift_forms() {
         let model = Model::Gb100;
         let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
         let bar = Bar2::new(framebuffer, model);
@@ -6010,6 +6115,12 @@ mod tests {
             lane.execute_for_test(&shift, &memory, &mut writes).unwrap();
             assert_eq!(lane.uniform[4], expected);
         }
+
+        // Annotated-pointer memcpy shifts a uniform word right with URZ high.
+        let shift = Instruction::decode(0x0000_0004_0404_7899, 0x000f_e200_0800_16ff).unwrap();
+        lane.uniform[4] = 0x1234_5678;
+        lane.execute_for_test(&shift, &memory, &mut writes).unwrap();
+        assert_eq!(lane.uniform[4], 0x0123_4567);
     }
 
     #[test]
@@ -6835,6 +6946,31 @@ mod tests {
             0x1234_5678
         );
 
+        // annotated_ptr::persisting supplies an eviction hint in desc[UR4].
+        // It changes cache preference, not the address read by LDG.E.
+        let mut policy_grid = pending_load(&[0x3004], 4);
+        let policy_lane = &mut policy_grid.ctas[0].lanes[0];
+        set_pair(&mut policy_lane.registers, 4, 0x3004).unwrap();
+        set_pair(&mut policy_lane.uniform, 4, 0x14f0_0000_0000_0000).unwrap();
+        policy_grid.dispatch.as_mut().unwrap().1 =
+            Instruction::decode(0x0000_0004_0409_7981, 0x005e_a200_0c1e_1900).unwrap();
+        assert!(!policy_grid.step(&memory, &mut 1).unwrap());
+        assert_eq!(policy_grid.ctas[0].lanes[0].registers[9], 2);
+
+        let mut unsupported_policy = pending_load(&[0x3004], 4);
+        let unsupported_lane = &mut unsupported_policy.ctas[0].lanes[0];
+        set_pair(&mut unsupported_lane.registers, 4, 0x3004).unwrap();
+        set_pair(&mut unsupported_lane.uniform, 4, 0x14f0_0000_0000_0001).unwrap();
+        unsupported_policy.dispatch.as_mut().unwrap().1 =
+            Instruction::decode(0x0000_0004_0409_7981, 0x005e_a200_0c1e_1900).unwrap();
+        assert_eq!(
+            unsupported_policy
+                .step(&memory, &mut 1)
+                .unwrap_err()
+                .to_string(),
+            "Unsupported global memory descriptor"
+        );
+
         // CCCL mdspan uses the U8 constant-cache policy with a descriptor.
         let mut byte_grid = pending_load(&[0x3004], 1);
         let byte_lane = &mut byte_grid.ctas[0].lanes[0];
@@ -6899,6 +7035,81 @@ mod tests {
         assert!(!grid.step(&memory, &mut 2).unwrap());
         assert_eq!(grid.ctas[0].lanes[3].registers[4], 3);
         assert_eq!(grid.ctas[0].lanes[4].registers[4], 4);
+    }
+
+    #[test]
+    fn released_memcpy_async_atomic_add64_returns_previous_global_value() {
+        let model = Model::H100_SXM;
+        let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+            .unwrap();
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        memory.write(0x3008, &7u64.to_le_bytes()).unwrap();
+        let mut grid = pending_load(&[0x3008], 8);
+        let lane = &mut grid.ctas[0].lanes[0];
+        set_pair(&mut lane.registers, 28, 0x3000).unwrap();
+        set_pair(&mut lane.registers, 8, 3).unwrap();
+        lane.predicates[0] = false;
+        let decoded = Instruction::decode(0x8000_0808_1c04_798a, 0x0107_2400_0810_b504).unwrap();
+        grid.dispatch.as_mut().unwrap().1 = decoded;
+
+        assert!(!grid.step(&memory, &mut 1).unwrap());
+        assert_eq!(pair(&grid.ctas[0].lanes[0].registers, 4).unwrap(), 7);
+        assert!(grid.ctas[0].lanes[0].predicates[0]);
+        let mut updated = [0; 8];
+        memory.read(0x3008, &mut updated).unwrap();
+        assert_eq!(u64::from_le_bytes(updated), 10);
+    }
+
+    #[test]
+    fn released_ldgsts_copies_global_words_into_cta_shared_memory() {
+        let model = Model::H100_SXM;
+        let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+            .unwrap();
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        memory.write(0x3004, &24u32.to_le_bytes()).unwrap();
+        memory
+            .write(0x3020, &0x1122_3344_5566_7788u64.to_le_bytes())
+            .unwrap();
+        let first = Instruction::decode(0x0009_0004_1e03_2fae, 0x0003_e800_0b9a_1004).unwrap();
+        let inputs = DispatchInputs {
+            instruction: &first.instruction,
+            constants: &Default::default(),
+            memory: &memory,
+            block_coordinates: [0; 3],
+            block_dimensions: [1; 3],
+            thread_local_memory: ThreadLocalLayout::default(),
+            texture_headers: TexturePool::default(),
+            texture_header_version: 0,
+            cluster_rank: 0,
+            cluster_ctas: 1,
+            exited_lanes: 0,
+        };
+        let mut lane = Lane::default();
+        lane.registers[3] = 0x20;
+        set_pair(&mut lane.registers, 30, 0x3000).unwrap();
+        let mut shared = vec![0; 0x100];
+        let mut writes = StagedWrites::default();
+        writes.stage(0x3004, &[12]).unwrap();
+        lane.execute(&inputs, 0, &mut writes, &mut shared).unwrap();
+        assert_eq!(&shared[0xb0..0xb4], &12u32.to_le_bytes());
+
+        let second = Instruction::decode(0x0000_8000_020b_7fae, 0x0003_e400_0b9a_1404).unwrap();
+        let inputs = DispatchInputs {
+            instruction: &second.instruction,
+            ..inputs
+        };
+        lane.registers[11] = 0x40;
+        set_pair(&mut lane.registers, 2, 0x3020).unwrap();
+        lane.execute(&inputs, 0, &mut writes, &mut shared).unwrap();
+        assert_eq!(&shared[0x48..0x50], &0x1122_3344_5566_7788u64.to_le_bytes());
     }
 
     #[test]
@@ -7458,6 +7669,7 @@ mod tests {
             texture_headers: TexturePool::default(),
             texture_header_version: 0,
             cluster_rank: 0,
+            cluster_ctas: 1,
             exited_lanes: 0,
         };
         let mut lane = Lane::default();
@@ -7581,6 +7793,62 @@ mod tests {
             u32::from_le_bytes(shared[0x1000..0x1004].try_into().unwrap()),
             0b1000
         );
+    }
+
+    #[test]
+    fn query_global_space_excludes_local_and_shared_windows() {
+        let model = Model::H100_SXM;
+        let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let decoded = Instruction::decode(0x0000_0000_02ff_73aa, 0x000e_6200_0002_0100).unwrap();
+        let inputs = DispatchInputs {
+            instruction: &decoded.instruction,
+            constants: &Default::default(),
+            memory: &memory,
+            block_coordinates: [0; 3],
+            block_dimensions: [1; 3],
+            thread_local_memory: ThreadLocalLayout {
+                window: Some(0x2000),
+                ..Default::default()
+            },
+            texture_headers: TexturePool::default(),
+            texture_header_version: 0,
+            cluster_rank: 0,
+            cluster_ctas: 1,
+            exited_lanes: 0,
+        };
+        let mut lane = Lane::default();
+        let mut shared = vec![];
+        let mut writes = StagedWrites::default();
+        for (address, global) in [
+            (0x1000u64, true),
+            (0x2010, false),
+            (0xffff_ffff_0000_0010, false),
+        ] {
+            set_pair(&mut lane.registers, 2, address).unwrap();
+            lane.execute(&inputs, 0, &mut writes, &mut shared).unwrap();
+            assert_eq!(lane.predicates[1], global);
+        }
+
+        let decoded = Instruction::decode(0x0000_0000_10ff_73aa, 0x000f_6200_0000_0700).unwrap();
+        let inputs = DispatchInputs {
+            instruction: &decoded.instruction,
+            cluster_ctas: 2,
+            ..inputs
+        };
+        for (address, cluster_shared) in [
+            (0xffff_ffff_0000_0010, true),
+            (0xffff_ffff_0100_0010, true),
+            (0xffff_ffff_0200_0010, false),
+            (0x1000, false),
+        ] {
+            set_pair(&mut lane.registers, 16, address).unwrap();
+            lane.execute(&inputs, 0, &mut writes, &mut shared).unwrap();
+            assert_eq!(lane.predicates[0], cluster_shared);
+        }
     }
 
     #[test]
@@ -7734,6 +8002,7 @@ mod tests {
             texture_headers: TexturePool::default(),
             texture_header_version: 0,
             cluster_rank: 0,
+            cluster_ctas: 1,
             exited_lanes: 0,
         };
         let mut writes = StagedWrites::default();
@@ -7780,6 +8049,7 @@ mod tests {
             texture_headers: TexturePool::default(),
             texture_header_version: 0,
             cluster_rank: 0,
+            cluster_ctas: 1,
             exited_lanes: 0,
         };
         let mut whole = StagedWrites::default();
@@ -9110,6 +9380,203 @@ mod tests {
             .unwrap();
         assert_eq!(pair(&lane.registers, 48).unwrap(), 0x0000_0001_ffff_fffd);
         assert!(lane.predicates[3]);
+    }
+
+    #[test]
+    fn released_simd_dot_accumulates_signed_and_unsigned_byte_products() {
+        let model = Model::RTX_5090;
+        let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let signed = [0xff, 2, 0xfd, 4];
+        let unsigned = [5, 6, 7, 8];
+        let other_unsigned = [1, 255, 2, 3];
+        let other_signed = [0xff, 2, 0xfd, 4];
+        for (
+            low,
+            high,
+            left_register,
+            right_register,
+            uniform_right,
+            addend_register,
+            left,
+            right,
+            addend,
+            expected,
+        ) in [
+            (
+                0x0000_0004_0000_7c26,
+                0x000f_ca00_0800_0603,
+                0,
+                4,
+                true,
+                3,
+                signed,
+                [5, 0xfa, 7, 0xf8],
+                100,
+                30,
+            ),
+            (
+                0x0000_0004_0400_7c26,
+                0x002f_e200_0800_0007,
+                4,
+                4,
+                true,
+                7,
+                other_unsigned,
+                unsigned,
+                10,
+                1_583,
+            ),
+            (
+                0x0000_0003_0200_7226,
+                0x028f_ca00_0000_0000,
+                2,
+                3,
+                false,
+                0,
+                other_unsigned,
+                unsigned,
+                u32::MAX,
+                1_572,
+            ),
+            (
+                0x0000_0004_0200_7c26,
+                0x008f_c800_0800_0205,
+                2,
+                4,
+                true,
+                5,
+                signed,
+                unsigned,
+                100,
+                118,
+            ),
+            (
+                0x0000_0003_2020_7226,
+                0x030f_e400_0000_0400,
+                32,
+                3,
+                false,
+                0,
+                other_unsigned,
+                other_signed,
+                0,
+                515,
+            ),
+            (
+                0x0000_0003_1a1a_7226,
+                0x024f_ce00_0000_0204,
+                26,
+                3,
+                false,
+                4,
+                signed,
+                unsigned,
+                100,
+                118,
+            ),
+            (
+                0x0000_0003_0202_7226,
+                0x024f_d600_0000_02ff,
+                2,
+                3,
+                false,
+                255,
+                signed,
+                unsigned,
+                0,
+                18,
+            ),
+            (
+                0x0000_0004_1212_7c26,
+                0x000f_c400_0800_04ff,
+                18,
+                4,
+                true,
+                255,
+                other_unsigned,
+                other_signed,
+                0,
+                515,
+            ),
+        ] {
+            let decoded = Instruction::decode(low, high).unwrap();
+            let mut lane = Lane::default();
+            lane.registers[left_register] = u32::from_le_bytes(left);
+            if uniform_right {
+                lane.uniform[right_register] = u32::from_le_bytes(right);
+            } else {
+                lane.registers[right_register] = u32::from_le_bytes(right);
+            }
+            lane.registers[addend_register] = addend;
+            lane.execute_for_test(&decoded, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[((low >> 16) & 0xff) as usize], expected);
+        }
+    }
+
+    #[test]
+    fn released_simd_dot_selects_lower_and_upper_byte_pairs() {
+        let model = Model::RTX_5090;
+        let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        for (low, high, left_register, right_register, uniform_right, right, expected) in [
+            (
+                0x0000_0005_0200_7226,
+                0x000f_c800_0000_1600,
+                2,
+                5,
+                false,
+                [4, 0xfb, 6, 0xf9],
+                (-13i32) as u32,
+            ),
+            (
+                0x0000_0002_0700_7226,
+                0x000f_c800_0000_3000,
+                7,
+                2,
+                false,
+                [1, 2, 4, 5],
+                262_161,
+            ),
+            (
+                0x0000_0004_0200_7c26,
+                0x000f_e400_0800_1200,
+                2,
+                4,
+                true,
+                [4, 5, 6, 7],
+                17,
+            ),
+            (
+                0x0000_0004_0700_7c26,
+                0x000f_c600_0800_3400,
+                7,
+                4,
+                true,
+                [1, 2, 0xfc, 5],
+                (-262_111i32) as u32,
+            ),
+        ] {
+            let decoded = Instruction::decode(low, high).unwrap();
+            let mut lane = Lane::default();
+            lane.registers[left_register] = 0x0003_fffe;
+            if uniform_right {
+                lane.uniform[right_register] = u32::from_le_bytes(right);
+            } else {
+                lane.registers[right_register] = u32::from_le_bytes(right);
+            }
+            lane.registers[0] = 10;
+            lane.execute_for_test(&decoded, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[0], expected);
+        }
     }
 
     #[test]
