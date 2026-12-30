@@ -909,26 +909,13 @@ pub(super) enum Instruction {
         immediate: u32,
         minimum: u8,
     },
-    HalfCompareImmediate {
-        left: HalfInput,
-        right: u16,
-        target: usize,
-        bfloat: bool,
-        comparison: FloatComparison,
-    },
     PackedHalfCompare {
-        left: u8,
-        right: u8,
+        left: HalfInput,
+        right: HalfInput,
         bfloat: bool,
-        target: usize,
-        second_target: usize,
-        input_predicate: usize,
-        invert_input_predicate: bool,
-        left_broadcast: bool,
-        left_high: bool,
-        right_uniform: bool,
-        right_broadcast: bool,
-        right_high: bool,
+        targets: [usize; 2],
+        input: u8,
+        combination: PredicateCombination,
         comparison: FloatComparison,
     },
     HalfMinMax {
@@ -1150,6 +1137,7 @@ pub(super) enum FloatComparison {
     Greater,
     Equal,
     GreaterOrEqual,
+    LessOrEqualUnordered,
     GreaterOrEqualUnordered,
     GreaterUnordered,
     NotEqual,
@@ -4571,103 +4559,58 @@ impl Instruction {
                     flush_subnormal: mode & 0x10000 != 0,
                 }
             }
-            // Half broadcast, duplicated immediate, PT input and a single output.
-            0x7234 if dst == 0 && operand == 0x2000_00ff && mode & !0x000e_0000 == 0x03f0_4a00 => {
-                Self::HalfCompareImmediate {
-                    left: HalfInput::left(src, mode),
-                    right: 0,
-                    target: ((mode >> 17) & 7) as usize,
-                    bfloat: false,
-                    comparison: FloatComparison::Greater,
-                }
-            }
-            0x7434
-                if dst == 0
-                    && operand as u16 == (operand >> 16) as u16
-                    && matches!(
-                        mode & !0x000e_0002,
-                        0x03f0_4800 | 0x03f0_c800 | 0x03f0_d800 | 0x03f0_d900 | 0x03f0_dc00 | 0x03f0_dd00 | 0x03f0_e800 | 0x03f0_ea00
-                    ) =>
+            // HSETP2 applies one comparison and boolean operation to both
+            // half lanes. PT discards its output, independently on each lane.
+            0x7234 | 0x7434 | 0x7e34
+                if dst == 0 && mode & 0xf001_009d == 0
+                    && (mode & 0x0800_0000 != 0) == (opcode == 0x7e34)
+                    && (opcode != 0x7e34 || usize::from(uniform_register(operand as u8)) <= UNIFORM_ZERO_REGISTER)
+                    && mode & 0xc00 != 0x400
+                    && (opcode == 0x7434 || (operand & 0x0fff_ff00 == 0
+                        && operand & 0x3000_0000 != 0x1000_0000)) =>
             {
-                Self::HalfCompareImmediate {
+                let right = if opcode == 0x7434 {
+                    HalfInput::packed(HalfSource::Immediate(operand))
+                } else {
+                    HalfInput {
+                        source: if opcode == 0x7e34 {
+                            HalfSource::Uniform(uniform_register(operand as u8))
+                        } else {
+                            HalfSource::Lane(operand as u8)
+                        },
+                        lanes: match operand & 0x3000_0000 {
+                            0x2000_0000 => HalfLanes::Low,
+                            0x3000_0000 => HalfLanes::High,
+                            _ => HalfLanes::Pair,
+                        },
+                        absolute: operand & 0x4000_0000 != 0,
+                        negate: operand & 0x8000_0000 != 0,
+                    }
+                };
+                Self::PackedHalfCompare {
                     left: HalfInput::left(src, mode),
-                    right: operand as u16,
-                    target: ((mode >> 17) & 7) as usize,
+                    right,
                     bfloat: mode & 2 != 0,
+                    targets: [((mode >> 17) & 7) as usize, ((mode >> 20) & 7) as usize],
+                    input: ((mode >> 23) & 15) as u8,
+                    combination: match mode & 0x60 {
+                        0 => PredicateCombination::And,
+                        0x20 => PredicateCombination::Or,
+                        0x40 => PredicateCombination::Xor,
+                        _ => return Err(invalid("Invalid HSETP2 predicate combination")),
+                    },
                     comparison: match mode & 0xf000 {
+                        0x1000 => FloatComparison::Less,
+                        0x2000 => FloatComparison::Equal,
                         0x4000 => FloatComparison::Greater,
+                        0x6000 => FloatComparison::GreaterOrEqual,
+                        0x7000 => FloatComparison::Number,
+                        0x8000 => FloatComparison::Nan,
+                        0xb000 => FloatComparison::LessOrEqualUnordered,
                         0xc000 => FloatComparison::GreaterUnordered,
                         0xd000 => FloatComparison::NotEqualUnordered,
-                        _ => FloatComparison::GreaterOrEqualUnordered,
-                    },
-                }
-            } // The right operand broadcasts its low half and the input
-              // predicate is PT. The left operand can broadcast its low half or
-              // compare both packed halves into separate predicate destinations.
-            0x7e34 | 0x7234
-                if dst == 0
-                    && (operand & !0x3f == 0x2000_0000
-                        || (opcode == 0x7234
-                            && operand & !0x3f == 0x3000_0000
-                            && matches!(mode & !0x000e_0000, 0x03f0_d802 | 0x03f0_dc02))
-                        || (opcode == 0x7234
-                            && operand == 0x2000_00ff
-                            && matches!(mode & !0x000e_0000, 0x03f0_c800 | 0x03f0_d800 | 0x03f0_d802))
-                        || (opcode == 0x7234
-                            && operand < 256
-                            && matches!(mode & !0x007e_0002, 0x0380_e000 | 0x0380_4000)))
-                    && ((opcode == 0x7e34
-                        && (matches!(mode & !0x007e_0800, 0x0b80_d000 | 0x0b80_d002)
-                        || mode & !0x000e_0002 == 0x0bf0_dc00))
-                        || (opcode == 0x7234
-                            && matches!(
-                                mode & !0x000e_0000,
-                                0x03f0_6802 | 0x03f0_c800 | 0x03f0_d800
-                                    | 0x03f0_d802
-                                    | 0x03f0_dc00
-                                    | 0x03f0_dc02
-                                    | 0x03f0_8800
-                                    | 0x03f0_8802
-                                    | 0x03f0_e800
-                                    | 0x03f0_e802
-                                    | 0x03f0_4800
-                                    | 0x03f0_4802
-                                    | 0x0470_e800
-                                    | 0x0470_e802
-                                    | 0x0380_e000
-                                    | 0x0380_e002
-                                    | 0x0380_4000
-                                    | 0x0380_4002
-                            )
-                            || (opcode == 0x7234
-                                && matches!(mode & !0x007e_0002, 0x0380_e000 | 0x0380_4000)))) =>
-            {
-                Self::PackedHalfCompare {
-                    left: src,
-                    right: operand as u8,
-                    bfloat: mode & 2 != 0 || mode & !0x000e_0000 == 0x03f0_4800,
-                    target: ((mode >> 17) & 7) as usize,
-                    second_target: ((mode >> 20) & 7) as usize,
-                    input_predicate: ((mode >> 23) & 7) as usize,
-                    invert_input_predicate: mode & 0x0400_0000 != 0,
-                    left_broadcast: mode & 0x800 != 0,
-                    left_high: mode & 0x400 != 0,
-                    right_uniform: opcode == 0x7e34,
-                    right_broadcast: operand & 0x2000_0000 != 0,
-                    right_high: operand & 0x1000_0000 != 0,
-                    comparison: if matches!(mode & !0x007e_0002, 0x0380_e000 | 0x0380_4000) {
-                        FloatComparison::GreaterOrEqualUnordered
-                    } else {
-                        match mode & !0x000e_0000 {
-                            0x03f0_e800 | 0x03f0_e802 | 0x0470_e800 | 0x0470_e802 => {
-                                FloatComparison::GreaterOrEqualUnordered
-                            }
-                            0x03f0_4800 | 0x03f0_4802 => FloatComparison::Greater,
-                            0x03f0_c800 => FloatComparison::GreaterUnordered,
-                            0x03f0_6802 => FloatComparison::GreaterOrEqual,
-                            0x03f0_8800 | 0x03f0_8802 => FloatComparison::Nan,
-                            _ => FloatComparison::NotEqualUnordered,
-                        }
+                        0xe000 => FloatComparison::GreaterOrEqualUnordered,
+                        _ => return Err(invalid("Unsupported HSETP2 comparison")),
                     },
                 }
             }

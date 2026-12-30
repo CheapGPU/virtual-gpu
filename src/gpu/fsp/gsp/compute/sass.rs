@@ -2367,6 +2367,16 @@ fn unpack_half(bits: u16, bfloat: bool) -> f32 {
     }
 }
 
+impl PredicateCombination {
+    fn combine(self, compared: bool, input: bool) -> bool {
+        match self {
+            Self::And => compared && input,
+            Self::Or => compared || input,
+            Self::Xor => compared ^ input,
+        }
+    }
+}
+
 fn compare_float<T: PartialOrd>(left: T, right: T, comparison: FloatComparison) -> bool {
     let unordered = left.partial_cmp(&right).is_none();
     match comparison {
@@ -2376,6 +2386,7 @@ fn compare_float<T: PartialOrd>(left: T, right: T, comparison: FloatComparison) 
         FloatComparison::Greater => left > right,
         FloatComparison::Equal => left == right,
         FloatComparison::GreaterOrEqual => left >= right,
+        FloatComparison::LessOrEqualUnordered => unordered || left <= right,
         FloatComparison::GreaterOrEqualUnordered => unordered || left >= right,
         FloatComparison::GreaterUnordered => unordered || left > right,
         FloatComparison::NotEqual => !unordered && left != right,
@@ -3987,11 +3998,7 @@ impl Lane {
                 }
                 let input = predicates[input_predicate] ^ invert_input_predicate;
                 let compared = compare_float(left, right, comparison);
-                predicates[target] = match predicate_combination {
-                    PredicateCombination::And => compared && input,
-                    PredicateCombination::Or => compared || input,
-                    PredicateCombination::Xor => compared ^ input,
-                };
+                predicates[target] = predicate_combination.combine(compared, input);
             }
             Instruction::FloatSet {
                 dst,
@@ -4053,11 +4060,7 @@ impl Lane {
                 }
                 let input = predicates[input_predicate] ^ invert_input_predicate;
                 let compared = compare_float(left, right, comparison);
-                predicates[target] = match predicate_combination {
-                    PredicateCombination::And => compared && input,
-                    PredicateCombination::Or => compared || input,
-                    PredicateCombination::Xor => compared ^ input,
-                };
+                predicates[target] = predicate_combination.combine(compared, input);
             }
             Instruction::DoubleMinMaxCompare {
                 left,
@@ -4198,71 +4201,28 @@ impl Lane {
                     immediate
                 };
             }
-            Instruction::HalfCompareImmediate {
-                left,
-                right,
-                target,
-                bfloat,
-                comparison,
-            } => {
-                predicates[target] = compare_float(
-                    unpack_half(left.read(registers, uniform)[0], bfloat),
-                    unpack_half(right, bfloat),
-                    comparison,
-                );
-            }
             Instruction::PackedHalfCompare {
                 left,
                 right,
                 bfloat,
-                target,
-                second_target,
-                input_predicate,
-                invert_input_predicate,
-                left_broadcast,
-                left_high,
-                right_uniform,
-                right_broadcast,
-                right_high,
+                targets,
+                input,
+                combination,
                 comparison,
             } => {
-                let decode = |bits: u32| unpack_half(bits as u16, bfloat);
-                let left = if left == ZERO_REGISTER {
-                    0
-                } else {
-                    registers[usize::from(left)]
-                };
-                let right = if right_uniform {
-                    uniform[usize::from(right)]
-                } else if right == ZERO_REGISTER {
-                    0
-                } else {
-                    registers[usize::from(right)]
-                };
-                let first_right = decode(if right_high {
-                    right >> 16
-                } else {
-                    right & 0xffff
-                });
-                let first_left = if left_high { left >> 16 } else { left };
-                let compare = |left, right| compare_float(left, right, comparison);
-                // Read the incoming predicate before writing the result: the
-                // released GEU form uses !P0 as input and P0 as output.
-                let input = predicates[input_predicate] ^ invert_input_predicate;
-                predicates[target] = compare(decode(first_left & 0xffff), first_right) && input;
-                if second_target != 7 {
-                    let second_left = if left_broadcast {
-                        first_left
-                    } else {
-                        left >> 16
-                    };
-                    let second_right = if right_broadcast {
-                        first_right
-                    } else {
-                        decode(right >> 16)
-                    };
-                    predicates[second_target] =
-                        compare(decode(second_left & 0xffff), second_right) && input;
+                // An output can alias the input predicate. Sample it once.
+                let input = predicate_value(predicates, input);
+                let left = left.read(registers, uniform);
+                let right = right.read(registers, uniform);
+                for (i, target) in targets.into_iter().enumerate() {
+                    if target != TRUE_PREDICATE {
+                        let result = compare_float(
+                            unpack_half(left[i], bfloat),
+                            unpack_half(right[i], bfloat),
+                            comparison,
+                        );
+                        predicates[target] = combination.combine(result, input);
+                    }
                 }
             }
             Instruction::HalfMinMax {

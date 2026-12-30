@@ -1283,6 +1283,34 @@ fn cccl_mdspan_f2f_f64_f32_widens_the_observed_register_form() {
 }
 
 #[test]
+fn half_predicate_outputs_share_the_original_input_and_select_distinct_immediates() {
+    with_memory(|memory| {
+        let mut lane = Lane::default();
+        let mut writes = StagedWrites::default();
+        lane.registers[3] = 0x4000_4000;
+        lane.predicates[0] = true;
+        // NEU.AND P0,P1,R3,3,2,P0. Updating P0 must not mask P1.
+        let compare = Instruction::decode(0x4200_4000_0300_7434, 0x0010_d000).unwrap();
+        lane.execute_for_test(&compare, memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.predicates[..2], [false, true]);
+        for (mode, prior, expected) in [
+            (0x0470_8820, false, true), // NAN.OR !P0
+            (0x0470_8820, true, false),
+            (0x0070_2840, true, false), // EQ.XOR P0
+            (0x0070_2840, false, true),
+        ] {
+            lane.predicates[0] = prior;
+            let compare = Instruction::decode(0x4000_4000_0300_7434, mode).unwrap();
+            lane.execute_for_test(&compare, memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.predicates[0], expected);
+        }
+        assert!(Instruction::decode(0x2000_00fe_0300_7e34, 0x0bf0_d800).is_err());
+    });
+}
+
+#[test]
 fn packed_half_comparisons_distinguish_ordered_and_unordered_conditions() {
     with_memory(|memory| {
         let gt_half = Instruction::decode(0xc500_c500_1e00_7434, 0x03f0_4800).unwrap();
@@ -1579,9 +1607,9 @@ fn released_pstl_packed_half_comparison_reads_lane_right_operand() {
                 "BF16 GEU {left:04x} {right:04x}"
             );
         }
-        // Released is_sorted_comp: HSETP2.BF16_V2.GT.AND P0, PT,
-        // R8.H0_H0, R5.H0_H0, PT.
-        for mode in [0x03f0_4800, 0x03f0_4802] {
+        // GT interprets the same bits as either half or BF16. 0x7c01
+        // encodes a half NaN but a finite BF16 value.
+        for (mode, ordered) in [(0x03f0_4800, false), (0x03f0_4802, true)] {
             let gt =
                 Instruction::decode(0x2000_0005_0800_7234, 0x004f_da00_0000_0000 | mode).unwrap();
             for (left, right, expected) in [
@@ -1589,6 +1617,7 @@ fn released_pstl_packed_half_comparison_reads_lane_right_operand() {
                 (0x3f80, 0x3f80, false),
                 (0x3f80, 0x4000, false),
                 (0x7fc1, 0x3f80, false),
+                (0x7c01, 0x3f80, ordered),
             ] {
                 let mut lane = Lane::default();
                 lane.registers[8] = left;
@@ -1597,7 +1626,7 @@ fn released_pstl_packed_half_comparison_reads_lane_right_operand() {
                     .unwrap();
                 assert_eq!(
                     lane.predicates[0], expected,
-                    "BF16 GT {left:04x} {right:04x}"
+                    "GT {mode:08x} {left:04x} {right:04x}"
                 );
             }
         }
