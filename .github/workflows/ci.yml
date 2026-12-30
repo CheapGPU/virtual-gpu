@@ -53,10 +53,10 @@ jobs:
           cache-key: virtual-gpu-quality
           # Merge queue refs consume caches without writing their own copies.
           cache-write: ${{ github.event_name != 'merge_group' }}
-      - name: Check Rust formatting
-        run: cargo fmt --all -- --check
-      - name: Run Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Check Rust formatting and lint
+        uses: tonypottera24/github-actions/actions/check-rust-quality@d59a3c4b2a7b2e40676744bdf70c6e36f1426256
+        with:
+          clippy-arguments: '["--all-targets"]'
       - name: Test Action input validation and failure reporting
         run: python3 -m unittest discover -s tests -p 'test_*.py'
 
