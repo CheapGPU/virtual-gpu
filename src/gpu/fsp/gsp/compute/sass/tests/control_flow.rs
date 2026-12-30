@@ -158,22 +158,25 @@ fn cccl_block_scan_uniform_address_carry_reaches_inactive_lanes() {
 
 #[test]
 fn divergent_uniform_paths_do_not_interleave_a_shared_address_sequence() {
-    let code = [
-        (0x0000_0000_0014_7947, 0),                     // @P0 BRA to R2UR.
-        (0x0000_0400_0004_7882, 0),                     // UMOV UR4, 0x400.
+    let mut code = vec![
+        (0x0000_0000_0054_7947, 0),                     // @P0 BRA to R2UR.
+        (0x0100_0004_0004_7482, 0x0800_0000),           // UMOV.64 UR4, 0x100000400.
         (0x7918, 0),                                    // NOP between the uniform write and read.
         (0x0000_0004_0504_7291, 0x000f_e200_0f8e_c0ff), // ULEA UR4, UR5, UR4, 0x18.
         (0x0000_0004_0008_7c02, 0x0800_0f00),           // MOV R8, UR4.
         EXIT,
-        (0x0000_0000_1604_72ca, 0x000e_0000), // R2UR UR4, R22.
+        (0x0000_0000_1605_72ca, 0x000e_0000), // R2UR UR5, R22.
         EXIT,
     ];
+    // A competing R2UR must not overwrite half of a pipeline barrier
+    // increment. Semaphore release also has a long gap before the read.
+    code.splice(3..3, [(0x7918, 0); 16]);
     let grid = execute(&code, 2, |grid| {
         let lanes = &mut grid.ctas[0].lanes;
         lanes[0].predicates[0] = true;
         lanes[0].registers[22] = 0x1fff_ffff;
     });
-    assert_eq!(grid.ctas[0].lanes[1].registers[8], 0x400);
+    assert_eq!(grid.ctas[0].lanes[1].registers[8], 0x0100_0400);
 }
 
 #[test]

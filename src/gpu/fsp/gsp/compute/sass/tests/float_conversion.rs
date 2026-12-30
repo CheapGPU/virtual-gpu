@@ -1601,7 +1601,7 @@ fn integer_conversion_rounds_up_from_general_and_uniform_registers() {
 }
 
 #[test]
-fn blackwell_hfma2_adds_packed_half_immediates_to_negated_zero() {
+fn blackwell_hfma2_fuses_both_halves_of_the_immediate_addend() {
     with_memory(|memory| {
         let mut writes = StagedWrites::default();
         for (low, dst, expected) in [
@@ -1621,6 +1621,19 @@ fn blackwell_hfma2_adds_packed_half_immediates_to_negated_zero() {
             lane.execute_for_test(&instruction, memory, &mut writes)
                 .unwrap();
             assert_eq!(lane.registers[dst], expected, "instruction {low:016x}");
+        }
+
+        // (1 + 2^-10) * (1 - 2^-10) rounds to 1 if computed
+        // separately. A fused subtraction from 1 leaves 2^-20.
+        let mut lane = Lane::default();
+        lane.registers[2] = 0x3bfe_3c01;
+        for (low, mode, dst, expected) in [
+            (0x4000_3c00_0202_7431, 0x0006_0902, 2, 0x3c00_0010),
+            (0x4020_3fc0_ff00_7431, 0x0024_09ff, 0, 0x4020_3fc0),
+        ] {
+            let fused = Instruction::decode(low, mode).unwrap();
+            lane.execute_for_test(&fused, memory, &mut writes).unwrap();
+            assert_eq!(lane.registers[dst], expected);
         }
     });
 }

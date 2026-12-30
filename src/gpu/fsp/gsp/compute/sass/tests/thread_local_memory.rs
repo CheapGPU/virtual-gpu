@@ -14,7 +14,7 @@ fn local_spills_use_each_threads_qmd_allocation() {
     let dma = DmaMappings::default();
     let memory = Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
     let program = 0x3000;
-    let instructions: [(u64, u64); 17] = [
+    let instructions: [(u64, u64); 19] = [
         (0x0000_1802_0100_7387, 0x0003_e800_0010_0a00), // STL.64 [R1+0x18], R2
         (0x0000_0004_ff00_7387, 0x0010_0400),           // STL.U16 [RZ], R4
         (0x0000_0423_ff00_7987, 0x0005_e800_0810_0804), // STL [UR4+0x4], R35 from CCCL warp scan.
@@ -31,6 +31,8 @@ fn local_spills_use_each_threads_qmd_allocation() {
         (0x0000_3400_0129_7983, 0x0010_0800),           // LDL R41, [R1+0x34]
         (0x0000_00f4_ff00_7987, 0x0810_0c09),           // STL.128 [UR9], R244
         (0x0000_0000_012c_7983, 0x0010_0c00),           // LDL.128 R44, [R1]
+        (0x0000_0805_ff10_7983, 0x0810_0a00),           // LDL.64 R16, [UR5+0x8]
+        (0x0000_0024_0313_7983, 0x0810_0800),           // LDL R19, [R3+UR36]
         (0x794d, 0x0380_0000),                          // EXIT
     ];
     let code: Vec<_> = instructions
@@ -63,6 +65,8 @@ fn local_spills_use_each_threads_qmd_allocation() {
         lane.registers[4] = signed;
         lane.registers[35] = low;
         lane.uniform[4] = stack + 0x20;
+        lane.uniform[5] = stack + 0x10;
+        lane.uniform[36] = (stack + 0x24).wrapping_sub(high);
         lane.uniform[9] = stack;
         lane.registers[244..248].copy_from_slice(&[low, high, signed, !high]);
         set_pair(&mut lane.registers, 8, window + u64::from(stack) + 0x18).unwrap();
@@ -77,6 +81,8 @@ fn local_spills_use_each_threads_qmd_allocation() {
         assert_eq!(lane.registers[6], signed as i16 as i32 as u32);
         assert_eq!(lane.registers[12..14], [low, high]);
         assert_eq!(lane.registers[14..16], [low, high]);
+        assert_eq!(lane.registers[16..18], [low, high]);
+        assert_eq!(lane.registers[19], low);
         assert_eq!(lane.registers[40], low);
         assert_eq!(lane.registers[41], 0);
         assert_eq!(lane.registers[44..48], [low, high, signed, !high]);

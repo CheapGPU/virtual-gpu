@@ -2,7 +2,7 @@
 
 use std::io;
 
-use rustc_apfloat::{ieee::Half, Float, Round};
+use rustc_apfloat::Round;
 
 use super::{
     invalid,
@@ -491,6 +491,7 @@ pub(super) enum Instruction {
     },
     LoadThreadLocal {
         dst: u8,
+        uniform: u8,
         address: u8,
         offset: i32,
         width: usize,
@@ -571,10 +572,10 @@ pub(super) enum Instruction {
     },
     MoveImmediate(u8, u32),
     MoveFromUniform(u8, u8),
-    MoveToUniform(u8, u8),
-    CheckUniformTransfer {
+    MoveToUniform {
+        dst: u8,
         src: u8,
-        target: usize,
+        unmatched: usize,
     },
     VoteUniformAll {
         dst: usize,
@@ -612,22 +613,14 @@ pub(super) enum Instruction {
     CountBits(u8, u8),
     ShiftLeftRegister(u8, u8, u8, bool),
     ShiftLeftUniform(u8, u8, u8),
-    UniformShiftLeftRegister(u8, u8, u8),
-    FunnelShiftRight {
+    FunnelShift {
         dst: u8,
         low: u8,
         high: ScalarOperand,
         shift: ScalarOperand,
         uniform: bool,
         uniform_shift: bool,
-        kind: RightShift,
-    },
-    UniformFunnelShiftLeft {
-        dst: u8,
-        low: u8,
-        high: u8,
-        shift: u32,
-        high_result: bool,
+        kind: FunnelShiftKind,
     },
     UniformExtractUnsigned(u8, u8, u8),
     AddImmediate(u8, u8, u32),
@@ -659,9 +652,11 @@ pub(super) enum Instruction {
         uniform_addend: bool,
         uniform_right: bool,
     },
-    ReadClock(u8),
-    ReadClockLow(u8),
-    ReadUniformClockLow(u8),
+    ReadClock {
+        dst: u8,
+        uniform: bool,
+        wide: bool,
+    },
     ClearPair(u8),
     Select {
         dst: u8,
@@ -722,6 +717,12 @@ pub(super) enum Instruction {
         right: FloatInput,
         operation: DoubleOperation,
     },
+    HalfRound {
+        dst: u8,
+        input: HalfInput,
+        bfloat: bool,
+        rounding: Round,
+    },
     FloatRound {
         uniform: bool,
         double: bool,
@@ -741,8 +742,8 @@ pub(super) enum Instruction {
     },
     FloatSet {
         dst: u8,
-        left: u8,
-        right: u8,
+        left: FloatInput,
+        right: FloatInput,
         comparison: FloatComparison,
     },
     DoubleMinMaxCompare {
@@ -1055,14 +1056,17 @@ impl FloatInput {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum RightShift {
-    Signed64,
-    Unsigned64,
-    Low32,
-    SignedHigh,
-    UnsignedHigh,
-    WrapLow,
-    WrapHigh,
+pub(super) enum FunnelShiftKind {
+    LeftLow32,
+    LeftHigh64,
+    LeftWrapHigh,
+    RightSigned64,
+    RightUnsigned64,
+    RightLow32,
+    RightSignedHigh,
+    RightUnsignedHigh,
+    RightWrapLow,
+    RightWrapHigh,
 }
 
 #[derive(Clone, Copy)]
@@ -1148,8 +1152,7 @@ impl Instruction {
                 | Self::AddWide { .. }
                 | Self::AddUniformPair { .. }
                 | Self::AddImmediate(..)
-                | Self::FunnelShiftRight { .. }
-                | Self::UniformFunnelShiftLeft { .. }
+                | Self::FunnelShift { .. }
                 | Self::ShiftLeftHighVariable { .. }
                 | Self::MultiplyAdd { .. }
                 | Self::MultiplyAddWide { .. }
@@ -1187,7 +1190,7 @@ impl Instruction {
                 | 0x7287 | 0x7887 | 0x7487 | 0x7c87 // USEL
                 | 0x7251 | 0x7851     // UFSEL
                 | 0x7292 | 0x7892     // ULOP3
-                | 0x7299 | 0x7899     // USHF
+                | 0x7299 | 0x7499 | 0x7899 // USHF
                 | 0x729b              // UBMSK
                 | 0x7482 | 0x7882     // UMOV immediate
                 | 0x79c3              // S2UR
@@ -1443,18 +1446,6 @@ impl Instruction {
             {
                 Self::Move(dst, mode as u8)
             }
-            // HFMA2 Rd, -RZ, RZ, hi, lo adds -0 to each literal half. This
-            // preserves the literal's bits except for Blackwell's canonical NaN.
-            0x7431 if src == ZERO_REGISTER && mode == 0x1ff => {
-                let [lo, hi] = [operand as u16, (operand >> 16) as u16].map(|bits| {
-                    if Half::from_bits(u128::from(bits)).is_nan() {
-                        0x7fff
-                    } else {
-                        bits
-                    }
-                });
-                Self::MoveImmediate(dst, u32::from(lo) | (u32::from(hi) << 16))
-            }
             0x7435 if src == ZERO_REGISTER && operand <= 0x7ff && mode == 0x1ff => {
                 Self::MoveImmediate(dst, operand)
             }
@@ -1679,7 +1670,7 @@ impl Instruction {
                     carry_out: TRUE_PREDICATE,
                 }
             }
-            0x7c35 if mode & !0x000e_0100 == 0x0f80_0000 && operand & !0x8000_003f == 0 => {
+            0x7c35 if mode & !0x000e_0100 == 0x0f80_0000 && operand & !0x8000_007f == 0 => {
                 Self::AddUniform {
                     dst,
                     left: src,
@@ -2395,20 +2386,6 @@ impl Instruction {
                     signed: mode & 0x200 != 0,
                 }
             }
-            0x7299 if operand < 256 && mode == 0x0800_06ff => {
-                Self::UniformShiftLeftRegister(checked_uniform_register(dst, false)?,
-                    checked_uniform_register(src, false)?, checked_uniform_register(operand as u8, false)?)
-            }
-            0x7899 if operand < 32 &&
-                matches!(mode & !0xff, 0x0800_0600 | 0x0801_0200 | 0x0801_0e00) => {
-                Self::UniformFunnelShiftLeft {
-                    dst: checked_uniform_register(dst, false)?,
-                    low: checked_uniform_register(src, false)?,
-                    high: checked_uniform_register(mode as u8, false)?,
-                    shift: operand,
-                    high_result: mode & 0x10000 != 0,
-                }
-            }
             0x73c4 if dst < 64 && operand == 0 && mode == 0 => Self::ReduceWarpAnd(dst, src),
             0x73c4 if dst < 64 && operand == 0 && mode == 0x10000 => Self::ReduceWarpMin(dst, src),
             0x73c4 if dst < 64 && operand == 0 && matches!(mode, 0xc000 | 0xc200) => {
@@ -2425,9 +2402,9 @@ impl Instruction {
             0x73c4 if dst < 64 && operand == 0 && mode == 0x8000 => Self::ReduceWarpXor(dst, src),
             // HMNMX2 selects the minimum with PT and maximum with !PT.
             0x7240 | 0x7840
-                if matches!(mode & !0x0020_0c00, 0x0380_0000 | 0x0780_0000)
+                if matches!(mode & !0x0020_0f00, 0x0380_0000 | 0x0780_0000)
                     && mode & 0xc00 != 0x400
-                    && (opcode == 0x7840 || matches!(operand & !0xff, 0 | 0x2000_0000 | 0x3000_0000)) =>
+                    && (opcode == 0x7840 || valid_half_register(operand)) =>
             {
                 Self::PackedHalf {
                     dst,
@@ -2540,7 +2517,7 @@ impl Instruction {
             }
             0x7947
                 if mode & !0x0003_ffff == 0x0390_0000
-                    && operand & 3 == 0
+                    && operand & 2 == 0
                     && low & 0xff03_0000 == 0 =>
             {
                 Self::BranchWarpAny(branch_offset(dst, operand, mode))
@@ -2746,7 +2723,8 @@ impl Instruction {
             // completed before the interpreter advances this lane.
             0x79af if low >> 16 == 0 && mode == 0 => Self::Nop,
             0x7fae
-                if matches!(mode & !0x3f, 0x0b9a_1000 | 0x0b9a_1400)
+                if matches!(mode & !0x7f, 0x0b9a_1000 | 0x0b9a_1400)
+                    && (mode & 0x7f) != 0x7f
                     && src != ZERO_REGISTER
                     && src.is_multiple_of(2) =>
             {
@@ -2755,7 +2733,7 @@ impl Instruction {
                 Self::CopyGlobalToShared {
                     shared: dst,
                     global: src,
-                    descriptor: (mode & 0x3f) as u8,
+                    descriptor: (mode & 0x7f) as u8,
                     shared_offset: (operand as i32) >> 12,
                     global_offset: ((operand << 20) as i32) >> 20,
                     width: if mode & 0x400 != 0 { 8 } else { 4 },
@@ -3054,34 +3032,37 @@ impl Instruction {
                     shift: operand as u8,
                 }
             }
-            0x7219 | 0x7419 | 0x7819 | 0x7c19 | 0x7299 | 0x7899
-                if mode & 0x1000 != 0 =>
+            0x7219 | 0x7419 | 0x7819 | 0x7c19 | 0x7299 | 0x7499 | 0x7899
+                if mode & 0x1000 != 0 || matches!(opcode, 0x7299 | 0x7499 | 0x7899) =>
             {
-                let uniform = matches!(opcode, 0x7299 | 0x7899);
+                let uniform = matches!(opcode, 0x7299 | 0x7499 | 0x7899);
                 let uniform_shift = uniform || opcode == 0x7c19;
                 if (mode & 0x0800_0000 != 0) != uniform_shift {
                     return Err(invalid("Invalid SHF register bank"));
                 }
                 let kind = match mode & !0x0800_00ff {
-                    0x1000 => RightShift::Signed64,
-                    0x1200 => RightShift::Unsigned64,
-                    0x1600 => RightShift::Low32,
-                    0x1e00 => RightShift::WrapLow,
-                    0x11400 => RightShift::SignedHigh,
-                    0x11600 => RightShift::UnsignedHigh,
-                    0x11e00 => RightShift::WrapHigh,
+                    0x0600 => FunnelShiftKind::LeftLow32,
+                    0x10200 => FunnelShiftKind::LeftHigh64,
+                    0x10e00 => FunnelShiftKind::LeftWrapHigh,
+                    0x1000 => FunnelShiftKind::RightSigned64,
+                    0x1200 => FunnelShiftKind::RightUnsigned64,
+                    0x1600 => FunnelShiftKind::RightLow32,
+                    0x1e00 => FunnelShiftKind::RightWrapLow,
+                    0x11400 => FunnelShiftKind::RightSignedHigh,
+                    0x11600 => FunnelShiftKind::RightUnsignedHigh,
+                    0x11e00 => FunnelShiftKind::RightWrapHigh,
                     _ => return Err(invalid("Unsupported SHF mode")),
                 };
                 let register = |index| if uniform { checked_uniform_register(index, false) } else { Ok(index) };
                 let last = ScalarOperand::Register(register(mode as u8)?);
                 let (shift, high) = match opcode {
-                    0x7419 => (last, ScalarOperand::Immediate(operand)),
+                    0x7419 | 0x7499 => (last, ScalarOperand::Immediate(operand)),
                     0x7819 | 0x7899 if operand < 64 => (ScalarOperand::Immediate(operand), last),
                     0x7219 if operand < 256 => (ScalarOperand::Register(operand as u8), last),
                     0x7c19 | 0x7299 if operand < 256 => (ScalarOperand::Register(checked_uniform_register(operand as u8, false)?), last),
                     _ => return Err(invalid("Invalid SHF count")),
                 };
-                Self::FunnelShiftRight {
+                Self::FunnelShift {
                     dst: register(dst)?, low: register(src)?, high, shift, uniform, uniform_shift, kind,
                 }
             }
@@ -3171,14 +3152,11 @@ impl Instruction {
                 }
             }
             0x72ca
-                if matches!(mode, 0x000e_0000 | 0x004e_0000 | 0x008e_0000)
+                if (mode & !0x000e_0000 == 0 || matches!(mode, 0x004e_0000 | 0x008e_0000))
                     && operand == 0
-                    && dst < 128 =>
+                    && (usize::from(dst) < UNIFORM_ZERO_REGISTER || dst == ZERO_REGISTER) =>
             {
-                Self::MoveToUniform(dst, src)
-            }
-            0x72ca if dst == ZERO_REGISTER && operand == 0 && src < 64 && mode & !0x000e_0000 == 0 => {
-                Self::CheckUniformTransfer { src, target: ((mode >> 17) & 7) as usize }
+                Self::MoveToUniform { dst, src, unmatched: ((mode >> 17) & 7) as usize }
             }
             0x789a if mode == 0x0800_0000 && dst < 64 && src < 64 && operand < 32 => {
                 Self::UniformExtractUnsigned(dst, src, operand as u8)
@@ -3186,15 +3164,19 @@ impl Instruction {
             0x7890 if mode == 0x0fff_e0ff && dst < 64 && src < 64 => {
                 Self::AddUniformImmediate(dst, src, operand)
             }
-            0x7805 if mode == 0x0001_5200 && src == 0 && operand == 0 => Self::ReadClock(dst),
-            0x7805 if mode == 0x0001_5000 && src == 0 && operand == 0 => Self::ReadClockLow(dst),
-            0x78cb
+            0x7805 | 0x78cb
                 if matches!(mode, 0x0000_5000 | 0x0001_5000 | 0x0001_5200)
-                    && src == 0
-                    && operand == 0
-                    && dst < 64 =>
+                    && src == 0 && operand == 0 =>
             {
-                Self::ReadUniformClockLow(dst)
+                // CS2R and CS2UR both read a pair unless .32 is encoded.
+                // The CLOCKLO and GLOBALTIMERLO selectors both have a high word.
+                let wide = mode & 0x10000 != 0;
+                let uniform = opcode == 0x78cb;
+                Self::ReadClock {
+                    dst: if uniform { checked_uniform_register(dst, wide)? } else { dst },
+                    uniform,
+                    wide,
+                }
             }
             0x7805 if mode == 0x0001_ff00 && src == 0 && operand == 0 => Self::ClearPair(dst),
             0x7836 if mode == 0 => Self::AddImmediate(dst, src, operand),
@@ -3750,16 +3732,13 @@ impl Instruction {
             } // The released Thrust functional test uses FSET.BF with a register
               // result. Keep its validated EQ and unordered-NE forms distinct
               // from FSETP, which writes a predicate register.
-            0x720a if operand < 256 && matches!(mode, 0x0380_2000 | 0x0380_d000) => {
+            0x720a | 0x780a if mode & !0xf300 == 0x0380_0000 => {
+                let bank = if opcode == 0x780a { OperandSource::Immediate } else { OperandSource::Register };
                 Self::FloatSet {
                     dst,
-                    left: src,
-                    right: operand as u8,
-                    comparison: if mode == 0x0380_2000 {
-                        FloatComparison::Equal
-                    } else {
-                        FloatComparison::NotEqualUnordered
-                    },
+                    left: FloatInput::first(src, mode),
+                    right: FloatInput::second(operand, bank)?,
+                    comparison: FloatComparison::decode(mode)?,
                 }
             }
             // The register, immediate and uniform forms differ only in the
@@ -3863,6 +3842,21 @@ impl Instruction {
                     } else {
                         DoubleOperation::Multiply
                     },
+                }
+            }
+            0x7307 | 0x7907
+                if src == 0 && matches!(mode & !0xc000, 0x0010_0800 | 0x0040_2000)
+                    && ((opcode == 0x7307 && operand & !0xc000_00ff == 0) || (opcode == 0x7907 && operand <= 0xffff)) =>
+            {
+                Self::HalfRound {
+                    dst,
+                    input: HalfInput::right(operand, if opcode == 0x7307 {
+                        HalfSource::Lane(operand as u8)
+                    } else {
+                        HalfSource::Immediate(operand)
+                    }),
+                    bfloat: mode & 0x2000 != 0,
+                    rounding: arithmetic_rounding(mode),
                 }
             }
             0x7307 | 0x7907 | 0x725d | 0x785d | 0x7313 | 0x7913
@@ -4008,14 +4002,14 @@ impl Instruction {
                     bfloat: mode & 2 != 0,
                 }
             }
-            0x7231 | 0x7831 | 0x7e31
+            0x7231 | 0x7431 | 0x7831 | 0x7e31
                 if mode & !0x003e_0fff == if opcode == 0x7e31 { 0x0800_0000 } else { 0 }
                     && mode & 0xc00 != 0x400
                     && mode & 0x60000 != 0x20000
-                    && (opcode == 0x7831 || valid_half_register(operand)) =>
+                    && (matches!(opcode, 0x7431 | 0x7831) || valid_half_register(operand)) =>
             {
                 let second = match opcode {
-                    0x7831 => HalfInput::packed(HalfSource::Immediate(operand)),
+                    0x7431 | 0x7831 => HalfInput::packed(HalfSource::Immediate(operand)),
                     0x7e31 => HalfInput::right(
                         operand,
                         HalfSource::Uniform(checked_uniform_register(operand as u8, false)?),
@@ -4034,7 +4028,7 @@ impl Instruction {
                     absolute: mode & 0x80000 != 0,
                     negate: mode & 0x100000 != 0,
                 };
-                let (right, addend) = if opcode == 0x7e31 {
+                let (right, addend) = if matches!(opcode, 0x7431 | 0x7e31) {
                     (third, second)
                 } else {
                     (second, third)
@@ -4173,8 +4167,12 @@ impl Instruction {
                     signed: mode & 0x400 != 0,
                 }
             }
-            0x7310 if mode == 0x0020_1800 && src == 0 && dst.is_multiple_of(2) => {
-                Self::FloatToDouble(dst, FloatInput::second(operand, OperandSource::Register)?)
+            0x7310 | 0x7d10
+                if mode == if opcode == 0x7d10 { 0x0820_1800 } else { 0x0020_1800 }
+                    && src == 0 && dst.is_multiple_of(2) =>
+            {
+                let bank = if opcode == 0x7d10 { OperandSource::Uniform } else { OperandSource::Register };
+                Self::FloatToDouble(dst, FloatInput::second(operand, bank)?)
             } // Released CUB reduction narrows a lane double to a float.
             0x7310
                 if mode == 0x0030_1000
@@ -4574,7 +4572,9 @@ impl Instruction {
             0x795d if dst == 0 && src == 0 && mode == 0x0380_0000 => Self::NanoSleep,
             0x7946 if low >> 16 == 0 && matches!(mode, 0 | 0x0380_0000) => Self::Yield,
             // LDL.LU adds a last-use cache hint to the same local read.
-            0x7983 if operand as u8 == 0 && mode & !0x0020_0e00 == 0x0010_0000 => {
+            0x7983 if mode & !0x0820_0e00 == 0x0010_0000
+                && (mode & 0x0800_0000 != 0 || operand as u8 == 0) =>
+            {
                 let kind = mode & 0xe00;
                 let (width, signed) = match kind {
                     0x200 => (1, true),
@@ -4583,6 +4583,11 @@ impl Instruction {
                 };
                 Self::LoadThreadLocal {
                     dst,
+                    uniform: if mode & 0x0800_0000 != 0 {
+                        checked_uniform_register(operand as u8, false)?
+                    } else {
+                        UNIFORM_ZERO_REGISTER as u8
+                    },
                     address: src,
                     offset: (operand as i32) >> 8,
                     width,

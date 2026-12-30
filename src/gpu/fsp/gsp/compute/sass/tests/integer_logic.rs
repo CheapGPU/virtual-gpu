@@ -21,13 +21,38 @@ fn cccl_thrust_pair_scan_sign_extends_sgxt_byte() {
 }
 
 #[test]
-fn released_device_launch_single_lane_r2ur_sets_branch_predicate() {
-    // The device runtime transfers a one-lane vote to the branch predicate.
+fn r2ur_marks_unmatched_sources_even_when_the_uniform_result_is_discarded() {
+    // Native SM120 sets the retry predicate only for participating lanes
+    // whose source differs from the lowest participating lane's word.
+    for dst in [4, ZERO_REGISTER] {
+        let code = [
+            (0x0000_0000_0700_02ca | (u64::from(dst) << 16), 0x0002_0000),
+            EXIT,
+        ];
+        let grid = execute(&code, 5, |grid| {
+            for (lane, value) in grid.ctas[0].lanes.iter_mut().zip([8, 9, 10, 9, 7]) {
+                lane.predicates[0] = value != 8;
+                lane.predicates[1] = true;
+                lane.registers[7] = value;
+            }
+        });
+        for (lane, pending) in grid.ctas[0]
+            .lanes
+            .iter()
+            .zip([true, false, true, false, true])
+        {
+            assert_eq!(lane.predicates[1], pending);
+            assert_eq!(lane.uniform[4], if dst == 4 { 9 } else { 0 });
+        }
+    }
+    // R2UR P0, URZ, R15 in the device runtime has no unmatched peer.
     let code = [(0x0000_0000_0fff_72ca, 0x000f_e400_0000_0000), EXIT];
     let grid = execute(&code, 1, |grid| {
-        grid.ctas[0].lanes[0].registers[15] = 1;
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.predicates[0] = true;
+        lane.registers[15] = 1;
     });
-    assert!(grid.ctas[0].lanes[0].predicates[0]);
+    assert!(!grid.ctas[0].lanes[0].predicates[0]);
 }
 
 #[test]
@@ -699,26 +724,33 @@ fn cccl_reference_and_barrier_use_packed_minmax_uniform_shift_and_clock() {
         (0x0000_0000_0026_78cb, 0x000f_e200_0001_5200),
         // CS2UR UR6, SR_CLOCKLO from released CUB examples.
         (0x0000_0000_0006_78cb, 0x000f_e200_0001_5000),
-        // S2R R6, SR_CLOCKLO from the same examples.
+        // CS2R R6, SR_CLOCKLO from the same examples.
         (0x0000_0000_0006_7805, 0x000f_e200_0001_5000),
+        (0x0000_0000_0008_78cb, 0x0000_5000), // CS2UR.32 UR8, SR_CLOCKLO
+        (0x0000_0000_0008_7805, 0x0000_5000), // CS2R.32 R8, SR_CLOCKLO
         EXIT,
     ];
-    let grid = execute(&code, 1, |grid| {
+    let grid = execute(&code, 2, |grid| {
         let lane = &mut grid.ctas[0].lanes[0];
         lane.registers[0] = 0x8002_0003;
         lane.registers[1] = 0x8002_0003;
         lane.uniform[4] = 4;
-        lane.uniform[38] = u32::MAX;
-        lane.uniform[6] = u32::MAX;
-        lane.registers[6] = u32::MAX;
+        lane.uniform[38..40].fill(u32::MAX);
+        lane.uniform[6..10].fill(u32::MAX);
+        lane.registers[6..10].fill(u32::MAX);
     });
     let lane = &grid.ctas[0].lanes[0];
     assert_eq!(lane.registers[0], 0x0009_0009);
     assert_eq!(lane.registers[1], 0x8002_0009);
     assert_eq!(lane.registers[2], 0x0020_0090);
-    assert_ne!(lane.uniform[38], u32::MAX);
-    assert_ne!(lane.uniform[6], u32::MAX);
-    assert_ne!(lane.registers[6], u32::MAX);
+    assert_ne!(lane.uniform[39], u32::MAX);
+    let peer = &grid.ctas[0].lanes[1];
+    assert_eq!(lane.uniform[38..40], peer.uniform[38..40]);
+    assert_eq!(lane.uniform[6..9], peer.uniform[6..9]);
+    for bank in [lane.uniform.as_slice(), lane.registers.as_slice()] {
+        assert_ne!(bank[7], u32::MAX);
+        assert_eq!(bank[9], u32::MAX);
+    }
 }
 
 #[test]

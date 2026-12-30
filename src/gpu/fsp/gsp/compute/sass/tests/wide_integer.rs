@@ -849,3 +849,26 @@ fn high_uniform_words_survive_spill_fill_and_extended_multiplication() {
         words(0x8000_0000u64 * 0xd2e7_470e + 0x1235_0000_0000)
     );
 }
+
+#[test]
+fn uniform_funnel_shifts_read_the_count_and_aliased_words_before_writing() {
+    let code = [
+        (0xffff_ffff_0509_7499, 0x0801_0204), // USHF.L.U64.HI UR9, UR5, UR4, -1
+        (0x4344_8dce_050a_7499, 0x0800_1204), // USHF.R.U64 UR10, UR5, UR4, 0x43448dce
+        (0x0000_0004_0506_7299, 0x0801_0206), // USHF.L.U64.HI UR6, UR5, UR4, UR6
+        EXIT,
+    ];
+    for count in [0, 1, 31, 32, 33, 63, 64, 65] {
+        let grid = execute(&code, 1, |grid| {
+            grid.ctas[0].lanes[0].uniform[4..7].copy_from_slice(&[count, 0x7123_4567, 0x89ab_cdef]);
+        });
+        let ur = &grid.ctas[0].lanes[0].uniform;
+        let high = |value: u64| (value.checked_shl(count).unwrap_or(0) >> 32) as u32;
+        assert_eq!(ur[6], high(0x89ab_cdef_7123_4567));
+        assert_eq!(ur[9], high(0xffff_ffff_7123_4567));
+        assert_eq!(
+            ur[10],
+            0x4344_8dce_7123_4567u64.checked_shr(count).unwrap_or(0) as u32
+        );
+    }
+}
