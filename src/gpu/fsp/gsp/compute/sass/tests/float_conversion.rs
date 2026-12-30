@@ -788,6 +788,16 @@ fn cccl_thread_reduce_selects_each_packed_bfloat_lane() {
             .unwrap();
         assert_eq!(lane.registers[0], 0x4080_4040);
 
+        // In a zero tie min selects -0 and max selects +0, independently
+        // of the source order. Use opposite signs in the two packed halves.
+        for (mode, expected) in [(0x0380_0000, 0x8000_8000), (0x0780_0000, 0)] {
+            let select = Instruction::decode(0x8000_0000_0000_7840, mode).unwrap();
+            lane.registers[0] = 0x0000_8000;
+            lane.execute_for_test(&select, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[0], expected);
+        }
+
         // HMNMX2.BF16_V2 R0, R0.H0_H0, R0.H1_H1, !PT reduces one packed word.
         let reduce_pair =
             Instruction::decode(0x3000_0000_0000_7240, 0x000f_ca00_03a0_0800).unwrap();

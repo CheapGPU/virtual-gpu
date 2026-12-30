@@ -2337,6 +2337,11 @@ fn packed_half_result<T: Float>(a: u16, b: u16, op: HalfOperation, addend: u16) 
         } => return 0xffff,
         HalfOperation::Equal { float_result: true } => T::from_u128(1).value,
         HalfOperation::Add => a.add_r(b, Round::NearestTiesToEven).value,
+        // Ignore one NaN and preserve the ordering of signed zeros.
+        HalfOperation::Min | HalfOperation::Max if a.is_nan() => b,
+        HalfOperation::Min | HalfOperation::Max if b.is_nan() => a,
+        HalfOperation::Min => a.minimum(b),
+        HalfOperation::Max => a.maximum(b),
         HalfOperation::Multiply => a.mul_r(b, Round::NearestTiesToEven).value,
         HalfOperation::MultiplyAdd(_) => {
             a.mul_add_r(
@@ -4226,50 +4231,6 @@ impl Lane {
                         predicates[target] = combination.combine(result, input);
                     }
                 }
-            }
-            Instruction::HalfMinMax {
-                dst,
-                left,
-                right,
-                broadcast,
-                right_high,
-                minimum,
-                bfloat,
-            } => {
-                let decode = |bits: u16| {
-                    if bfloat {
-                        f32::from_bits(u32::from(bits) << 16)
-                    } else {
-                        let half = Half::from_bits(u128::from(bits));
-                        let single: Single = half.convert(&mut false).value;
-                        f32::from_bits(single.to_bits() as u32)
-                    }
-                };
-                let left = registers[usize::from(left)];
-                let right = registers[usize::from(right)];
-                let lane = |left_shift: u32, right_shift: u32| {
-                    let left = decode((left >> left_shift) as u16);
-                    let right = decode((right >> right_shift) as u16);
-                    let result = if minimum {
-                        left.min(right)
-                    } else {
-                        left.max(right)
-                    };
-                    if bfloat {
-                        let narrow: BFloat = Single::from_bits(u128::from(result.to_bits()))
-                            .convert(&mut false)
-                            .value;
-                        narrow.to_bits() as u32
-                    } else {
-                        let narrow: Half = Single::from_bits(u128::from(result.to_bits()))
-                            .convert(&mut false)
-                            .value;
-                        narrow.to_bits() as u32
-                    }
-                };
-                let low = lane(0, if right_high { 16 } else { 0 });
-                let high = if broadcast { low } else { lane(16, 16) };
-                registers[usize::from(dst)] = low | high << 16;
             }
             Instruction::PackedHalf {
                 dst,
@@ -9555,13 +9516,20 @@ mod tests {
             .unwrap();
         assert_eq!(pair(&lane.registers, 4).unwrap(), 2.0f64.to_bits());
 
-        let round_up = Instruction::decode(0x0000_0008_0c08_7228, 0x000e_2400_0000_8000).unwrap();
         let just_above_one = f64::from_bits(1.0f64.to_bits() + 1);
-        set_pair(&mut lane.registers, 12, just_above_one.to_bits()).unwrap();
-        set_pair(&mut lane.registers, 8, just_above_one.to_bits()).unwrap();
-        lane.execute_for_test(&round_up, &memory, &mut StagedWrites::default())
-            .unwrap();
-        assert_eq!(pair(&lane.registers, 8).unwrap(), 1.0f64.to_bits() + 3);
+        for (mode, positive, negative) in
+            [(0, 2, 2), (0x4000, 2, 3), (0x8000, 3, 2), (0xc000, 2, 2)]
+        {
+            let multiply =
+                Instruction::decode(0x0000_0008_0c08_7228, 0x000e_2400_0000_0000 | mode).unwrap();
+            set_pair(&mut lane.registers, 12, just_above_one.to_bits()).unwrap();
+            for (sign, extra) in [(1.0_f64, positive), (-1.0, negative)] {
+                set_pair(&mut lane.registers, 8, (sign * just_above_one).to_bits()).unwrap();
+                lane.execute_for_test(&multiply, &memory, &mut StagedWrites::default())
+                    .unwrap();
+                assert_eq!(pair(&lane.registers, 8).unwrap(), sign.to_bits() + extra);
+            }
+        }
 
         let unordered_ge =
             Instruction::decode(0x0000_00ff_0c00_722a, 0x000f_d800_03f4_e000).unwrap();
