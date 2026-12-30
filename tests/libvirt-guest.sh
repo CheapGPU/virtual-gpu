@@ -196,31 +196,7 @@ node_name() {
 }
 
 run_domain() {
-    # Keep the definition until we can verify the exit reason. A failed
-    # domstate query on a transient domain could also mean a libvirt error.
-    virsh define "$scratch/domain.xml" || return 1
-    status=0
-    if virsh start "$guest_domain" --paused &&
-        python3 "$profile" domain "$guest_domain" "$inner_vcpus" &&
-        virsh resume "$guest_domain"; then
-        if [ "$scenario" = cuda ]; then
-            echo 'VFIO_NESTED_CUDA_STARTED'
-        fi
-        python3 /root/wait_for_domain.py "$guest_domain" "$@" || status=$?
-    else
-        if [ "$scenario" = cuda ]; then
-            echo 'VFIO_NESTED_CUDA_STATE=start failed'
-        fi
-        # The wait controller collects the pre-destroy snapshot for guests
-        # that reached it. A startup failure bypasses that controller.
-        virsh domstats --state --vcpu "$guest_domain" >&2 || true
-        status=1
-    fi
-    if [ "$status" -ne 0 ]; then
-        virsh destroy "$guest_domain" || status=1
-    fi
-    virsh undefine "$guest_domain" || return 1
-    return "$status"
+    python3 /root/wait_for_domain.py "$guest_domain" "$@" --directory "$scratch" --vcpus "$inner_vcpus"
 }
 
 export LIBVIRT_DEFAULT_URI=qemu:///system
@@ -279,7 +255,6 @@ if [ "$model" != pci ]; then
     # an overlay. The usual libvirt VFIO path assigns the same isolated card.
     cp --sparse=always /dev/disk/by-id/virtio-inner-cuda-base "$scratch/cuda-base.qcow2"
     chmod 0644 "$scratch/cuda-base.qcow2"
-    qemu-img create -q -f qcow2 -F qcow2 -b "$scratch/cuda-base.qcow2" "$scratch/cuda.qcow2" 8G
     write_domain "$isolated" cuda
     node=$(node_name "$isolated")
     original_driver=$(readlink "$isolated/driver" || true)
