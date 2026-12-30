@@ -3104,7 +3104,7 @@ impl Instruction {
             // Barrier state is read directly from shared memory here.
             0x79b1
                 if dst == 0
-                    && operand == 0
+                    && operand as u8 == 0
                     && ((src == ZERO_REGISTER && mode & !0x3f == 0x0800_0000)
                         || mode == 0x0800_00ff) =>
             {
@@ -3761,6 +3761,8 @@ impl Instruction {
                     load,
                 })
             }
+            // The low operand byte is the argument or token register. The
+            // upper 24 bits hold a signed byte displacement for either base.
             0x75b2
                 if mode == 0x0800_0100
                     && dst == ZERO_REGISTER
@@ -3784,14 +3786,14 @@ impl Instruction {
                 },
                 uniform_address: false,
             }),
-            0x79a7 if dst == ZERO_REGISTER && operand == 0xff
+            0x79a7 if dst == ZERO_REGISTER && operand as u8 == ZERO_REGISTER
                 && (mode == 0x0810_08ff || (src == ZERO_REGISTER && mode & !0x3f == 0x0810_0800)) =>
             {
                 let uniform_address = mode as u8 != 0xff;
                 Self::Tensor(TensorInstruction::Arrive {
                     dst,
                     address: if uniform_address { mode as u8 } else { src },
-                    offset: 0,
+                    offset: (operand as i32) >> 8,
                     arrival: BarrierArrival::Drop,
                     uniform_address,
                 })
@@ -3800,12 +3802,12 @@ impl Instruction {
                 if mode == 0x0810_00ff
                     && (dst == ZERO_REGISTER || (dst < 64 && dst.is_multiple_of(2)))
                     && src < 64
-                    && operand == 0xff =>
+                    && operand as u8 == ZERO_REGISTER =>
             {
                 Self::Tensor(TensorInstruction::Arrive {
                     dst,
                     address: src,
-                    offset: 0,
+                    offset: (operand as i32) >> 8,
                     arrival: BarrierArrival::One,
                     uniform_address: false,
                 })
@@ -3813,13 +3815,12 @@ impl Instruction {
             0x79a7
                 if src == ZERO_REGISTER
                     && (dst == ZERO_REGISTER || (dst < 64 && dst.is_multiple_of(2)))
-                    && operand < 256
                     && matches!(mode & !0x3f, 0x0800_0000 | 0x0850_0000) =>
             {
                 Self::Tensor(TensorInstruction::Arrive {
                     dst,
                     address: (mode & 0x3f) as u8,
-                    offset: 0,
+                    offset: (operand as i32) >> 8,
                     arrival: if mode & 0x0050_0000 == 0 {
                         BarrierArrival::Expect(operand as u8)
                     } else {
@@ -3830,46 +3831,49 @@ impl Instruction {
             }
             0x79a7
                 if src == ZERO_REGISTER
-                    && operand == 0xff
+                    && operand as u8 == ZERO_REGISTER
                     && (mode & !0x3f == 0x0810_0000
                         || (dst == ZERO_REGISTER && mode & !0x3f == 0x0810_0400)) =>
             {
                 Self::Tensor(TensorInstruction::Arrive {
                     dst,
                     address: mode as u8 & 63,
-                    offset: 0,
+                    offset: (operand as i32) >> 8,
                     arrival: BarrierArrival::One,
                     uniform_address: true,
                 })
             }
             0x79a7
                 if dst == ZERO_REGISTER && src == ZERO_REGISTER
-                    && operand < 256 && mode & !0x3f == 0x0840_0400 =>
+                    && mode & !0x3f == 0x0840_0400 =>
             {
                 Self::Tensor(TensorInstruction::CompleteTransactions {
                     address: (mode & 0x3f) as u8,
+                    offset: (operand as i32) >> 8,
                     bytes: Some(operand as u8),
                 })
             }
             0x79a7
                 if dst == ZERO_REGISTER
                     && src == ZERO_REGISTER
-                    && operand == 0xff
+                    && operand as u8 == ZERO_REGISTER
                     && mode & !0x3f == 0x0820_0400 =>
             {
                 Self::Tensor(TensorInstruction::ExpectAsyncCopy {
                     address: (mode & 0x3f) as u8,
+                    offset: (operand as i32) >> 8,
                 })
             }
             0x79b0
                 if dst == 0
                     && src == ZERO_REGISTER
-                    && operand == 0
+                    && operand as u8 == 0
                     && mode & !0x3f == 0x0800_2a00 =>
             {
                 Self::Tensor(TensorInstruction::CompleteTransactions {
                     bytes: None,
                     address: (mode & 0x3f) as u8,
+                    offset: (operand as i32) >> 8,
                 })
             }
             0x75a7 if matches!(mode & !0x000e_0000, 0x0800_10ff | 0x0800_11ff) && ((mode >> 17) & 7) < 7 && dst < 7 => {
@@ -3885,13 +3889,12 @@ impl Instruction {
                 if mode & !0x000e_003f == 0x0800_1100
                     && ((mode >> 17) & 7) < 7
                     && src == ZERO_REGISTER
-                    && dst < 7
-                    && operand < 256 =>
+                    && dst < 7 =>
             {
                 Self::Tensor(TensorInstruction::TryWait {
                     dst: ((mode >> 17) & 7) as usize,
                     address: (mode & 0x3f) as u8,
-                    offset: 0,
+                    offset: (operand as i32) >> 8,
                     token: operand as u8,
                     uniform_address: true,
                 })
