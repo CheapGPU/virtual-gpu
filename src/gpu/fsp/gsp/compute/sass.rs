@@ -20,6 +20,7 @@ use super::{ConstantBanks, Memory, TexturePool};
 mod cluster;
 mod cta;
 mod instruction;
+mod mufu;
 mod parallel;
 mod tensor;
 
@@ -4671,11 +4672,11 @@ impl Lane {
             }
             Instruction::Exp2(dst, src) => {
                 registers[usize::from(dst)] =
-                    mufu_bits(f32::from_bits(registers[usize::from(src)]).exp2());
+                    mufu::exp2(f32::from_bits(registers[usize::from(src)]));
             }
             Instruction::Log2(dst, src) => {
                 registers[usize::from(dst)] =
-                    mufu_bits(f32::from_bits(registers[usize::from(src)]).log2());
+                    mufu::log2(f32::from_bits(registers[usize::from(src)]));
             }
             Instruction::ReciprocalSquareRootDoubleHigh(dst, src) => {
                 // RSQ64H supplies the high word of the seed refined by subsequent DFMAs.

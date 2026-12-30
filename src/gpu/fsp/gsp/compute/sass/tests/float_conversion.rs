@@ -177,6 +177,18 @@ fn host_device_math_preserves_zero_and_canonicalizes_invalid_results() {
         let mut writes = StagedWrites::default();
         for (mode, input, expected) in [
             (0x0800, 3.0f32, 8.0f32.to_bits()),
+            (0x0800, -1.0, 0x3f00_0000),
+            (0x0800, -3.772_985_7, 0x3d95_d000),
+            (0x0800, -4.280_183_3, 0x3d52_d000),
+            (0x0800, -127.0, 0),
+            (0x0800, 128.0, f32::INFINITY.to_bits()),
+            (0x0800, f32::NAN, 0x7fff_ffff),
+            (0x0c00, 0.5, 0xbf7f_fffe),
+            (0x0c00, 1.0, 0),
+            (0x0c00, 1.010_742_2, 0x3c7c_8fd4),
+            (0x0c00, 0.999_023_44, 0xbab8_bf25),
+            (0x0c00, f32::from_bits(1), f32::NEG_INFINITY.to_bits()),
+            (0x0c00, f32::INFINITY, f32::INFINITY.to_bits()),
             (0x0800, f32::NEG_INFINITY, 0),
             (0x0c00, 8.0, 3.0f32.to_bits()),
             (0x0c00, -0.0, f32::NEG_INFINITY.to_bits()),
