@@ -288,8 +288,11 @@ The CI build uses Ubuntu's `llvm-21-tools` with `/usr/lib/llvm-21/bin` on
 LLVM's `FileCheck` is available, CUB also requires `cuobjdump` during
 configuration. Install `cuda-cuobjdump-13-5=13.5.76-1` on the build host.
 
-Use CUDA Toolkit 13.5.79, CMake, Ninja, and LLVM lit on an Ubuntu 26.04 amd64
-build host. Make `lit` available on `PATH` before configuring. The configure
+Use CUDA Toolkit 13.5.79, Ubuntu's `cmake` package, Ninja, and LLVM lit on
+an Ubuntu 26.04 amd64 build host. RAPIDS records the absolute CMake path
+in CTest launchers. The configure script uses `/usr/bin/cmake` to match
+the guest even when a hosted runner provides another CMake on `PATH`.
+Make `lit` available on `PATH` before configuring. The configure
 script prints the path to the source and native builds for its pinned CCCL
 release.
 
@@ -304,7 +307,7 @@ counts, not execution results.
 
 ```sh
 cccl=$(scripts/configure-cccl-tests.sh 120)
-cmake --build "$cccl/sm120" --target cub.test cub.example thrust.cpp.cuda.test libcudacxx.test.c2h_all \
+/usr/bin/cmake --build "$cccl/sm120" --target cub.test cub.example thrust.cpp.cuda.test libcudacxx.test.c2h_all \
   thrust.cpp.cuda.example libcudacxx.test.debugging generate_ctest_json
 lit_filter=$(python3 scripts/cccl-lit-runtime-filter.py 17)
 LIBCUDACXX_SITE_CONFIG="$cccl/sm120/libcudacxx/test/libcudacxx/lit.site.cfg" \
