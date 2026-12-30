@@ -19,7 +19,7 @@ runs:
   steps:
     - name: Install QEMU dependencies
       id: apt
-      uses: CheapGPU/github-actions/actions/setup-libvirt@258579e21374c3e5ad200b034670846cbcfbc27d
+      uses: CheapGPU/github-actions/actions/setup-libvirt@9e4e8008573b65dec2b83ecd903daa804004899d
       with:
         mode: qemu
         packages: build-essential curl python3
