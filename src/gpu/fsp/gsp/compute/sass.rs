@@ -43,6 +43,10 @@ const MAX_CTA_THREADS: u32 = 1024;
 // instructions in one thread but passes 14,156 assertions at this bound (#454).
 // Keep the per-grid bound below to cap total work across threads.
 const MAX_INSTRUCTIONS_PER_THREAD: usize = 1 << 21;
+// A one-thread grid runs the entire serial workload on one lane. The SM120
+// CCCL bitset right_shift kernel reaches EXIT at step 324,146,386 (#728).
+// Keep a finite cap without extending the wait for multi-thread kernels.
+const MAX_SERIAL_INSTRUCTIONS: usize = 1 << 29;
 // Released CCCL v3.6.1 nvmath transpose's 12,504 x 256 grid exhausted
 // 2^33 instructions after 9,200 blocks, and its 97,969 x 256 grid
 // exhausted 2^34. Both complete with 2^36. Keep a finite grid budget and
@@ -263,6 +267,9 @@ impl Grid {
             ctas: (0..cluster_size)
                 .map(|rank| {
                     let mut cta = Cta::new(threads, shared, entry);
+                    if blocks == 1 && threads == 1 {
+                        cta.lanes[0].remaining = MAX_SERIAL_INSTRUCTIONS;
+                    }
                     cta.coordinates = coordinates(rank, cluster_dimensions);
                     cta
                 })
@@ -5480,6 +5487,52 @@ mod tests {
                 [1; 3]
             )
             .is_ok());
+        }
+    }
+
+    #[test]
+    fn only_single_thread_grids_get_extra_work_and_still_stop_across_slices() {
+        let model = Model::RTX_5090;
+        let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+            .unwrap();
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let program = 0x3000;
+        // BRA back to the same instruction.
+        memory
+            .write(program, &0xffff_fffc_00fc_7947u64.to_le_bytes())
+            .unwrap();
+        memory
+            .write(program + 8, &0x0383_ffffu64.to_le_bytes())
+            .unwrap();
+        for (blocks, threads, clusters) in [(1, 1, 1), (1, 2, 1), (2, 1, 1), (1, 1, 2)] {
+            let mut grid = Grid::new(
+                program,
+                Default::default(),
+                [blocks, 1, 1],
+                [threads, 1, 1],
+                0,
+                [clusters, 1, 1],
+            )
+            .unwrap();
+            let lane = &mut grid.ctas[0].lanes[0];
+            if blocks * threads * clusters == 1 {
+                assert!(lane.remaining > MAX_INSTRUCTIONS_PER_THREAD);
+                // Start two instructions from the boundary to exercise the
+                // actual runaway check without spending the full allowance.
+                lane.remaining = 2;
+                assert!(!grid.step(&memory, &mut 1).unwrap());
+                assert!(!grid.step(&memory, &mut 1).unwrap());
+                assert_eq!(
+                    grid.step(&memory, &mut 1).unwrap_err().to_string(),
+                    "shader exceeds the per-thread execution budget"
+                );
+            } else {
+                assert_eq!(lane.remaining, MAX_INSTRUCTIONS_PER_THREAD);
+            }
         }
     }
 
