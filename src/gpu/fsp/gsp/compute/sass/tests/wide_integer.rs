@@ -7,6 +7,40 @@ fn words(value: u64) -> [u32; 2] {
 }
 
 #[test]
+fn isclose_wide_immediate_reads_the_uniform_zero_register() {
+    // UIMAD.WIDE.U32 UR4, URZ, 0xa3d70a, URZ on SM120.
+    let code = [(0x00a3_d70a_ff04_78a5, 0x000f_c800_0f8e_00ff), EXIT];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.uniform[4..6].fill(u32::MAX);
+        lane.uniform[63] = 9;
+    });
+    let lane = &grid.ctas[0].lanes[0];
+    assert_eq!(lane.uniform[4..6], [0, 0]);
+    assert_eq!(lane.uniform[63], 9);
+}
+
+#[test]
+fn saturating_multiply_register_pair_reports_unsigned_carry() {
+    // IMAD.WIDE.U32 R4, P0, R46, R25, R2 on SM120.
+    let code = [(0x0000_0019_2e04_7225, 0x000f_e200_0780_0002), EXIT];
+    let product = u64::from(u32::MAX) * 2;
+    for addend in [0, u64::MAX - product, u64::MAX - product + 1] {
+        let (sum, carry) = product.overflowing_add(addend);
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.registers[2..4].copy_from_slice(&words(addend));
+            lane.registers[46] = u32::MAX;
+            lane.registers[25] = 2;
+            lane.predicates[0] = !carry;
+        });
+        let lane = &grid.ctas[0].lanes[0];
+        assert_eq!(lane.registers[4..6], words(sum));
+        assert_eq!(lane.predicates[0], carry);
+    }
+}
+
+#[test]
 fn thrust_merge_by_key_wide_uniform_add_reads_zero_pair() {
     // UIADD3.64 UR4, UPT, UPT, -UR42, URZ, URZ from the released CTest.
     let code = [(0x0000_00ff_2a04_7297, 0x000f_c800_0fff_e1ff), EXIT];

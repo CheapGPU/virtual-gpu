@@ -3707,10 +3707,8 @@ impl Lane {
                 left,
                 right,
                 addend,
-                wide,
                 uniform_addend,
                 uniform_right,
-                signed,
             } => {
                 let left = registers[usize::from(left)];
                 let right = if uniform_right {
@@ -3718,22 +3716,12 @@ impl Lane {
                 } else {
                     registers[usize::from(right)]
                 };
-                if wide {
-                    let product = if signed {
-                        (i64::from(left as i32) * i64::from(right as i32)) as u64
-                    } else {
-                        u64::from(left) * u64::from(right)
-                    };
-                    let value = product.wrapping_add(pair(registers, addend)?);
-                    set_pair(registers, dst, value)?;
+                let addend = if uniform_addend {
+                    uniform[usize::from(addend)]
                 } else {
-                    let addend = if uniform_addend {
-                        uniform[usize::from(addend)]
-                    } else {
-                        registers[usize::from(addend)]
-                    };
-                    registers[usize::from(dst)] = left.wrapping_mul(right).wrapping_add(addend);
-                }
+                    registers[usize::from(addend)]
+                };
+                registers[usize::from(dst)] = left.wrapping_mul(right).wrapping_add(addend);
             }
             Instruction::ReadClock(dst) => set_pair(registers, dst, gpu_time_ns())?,
             Instruction::ReadClockLow(dst) => {

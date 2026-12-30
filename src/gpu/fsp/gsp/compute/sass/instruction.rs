@@ -664,10 +664,8 @@ pub(super) enum Instruction {
         left: u8,
         right: u8,
         addend: u8,
-        wide: bool,
         uniform_addend: bool,
         uniform_right: bool,
-        signed: bool,
     },
     ReadClock(u8),
     ReadClockLow(u8),
@@ -2428,7 +2426,7 @@ impl Instruction {
             }
             0x72a4 | 0x78a4 | 0x72a5 | 0x78a5
                 if dst < 64
-                    && src < 64
+                    && (src < 64 || (opcode == 0x78a5 && src == ZERO_REGISTER))
                     && (matches!(opcode, 0x78a4 | 0x78a5) || operand < 64)
                     && (matches!(opcode, 0x72a4 | 0x78a4)
                         && (mode & !0x3f == 0x0f8e_0200
@@ -2444,7 +2442,7 @@ impl Instruction {
                 // The wide forms can encode URZ as 0x3f or 0xff.
                 Self::UniformMultiplyAdd {
                     dst,
-                    left: src,
+                    left: uniform_register(src),
                     right: if matches!(opcode, 0x78a4 | 0x78a5) {
                         ScalarOperand::Immediate(operand)
                     } else {
@@ -2480,17 +2478,20 @@ impl Instruction {
                     carry_in: None,
                 }
             }
-            0x7c25
-                if operand < 64
-                    && (mode & !0x000e_00ff == 0x0f80_0000
-                        || mode & !0x000e_00ff == 0x0f80_0200
-                        || mode & !0x0380_00ff == 0x080e_0400) =>
+            // IMAD.WIDE encodes the same carry destination for R and UR multipliers.
+            0x7225 | 0x7c25
+                if (opcode == 0x7225 && operand < 256
+                    && (mode & !0x000e_00ff == 0x0780_0000 || mode & !0xff == 0x078e_0200))
+                    || (opcode == 0x7c25 && operand < 64
+                        && (mode & !0x000e_00ff == 0x0f80_0000
+                            || mode & !0x000e_00ff == 0x0f80_0200
+                            || mode & !0x0380_00ff == 0x080e_0400)) =>
             {
                 Self::MultiplyWideMixed {
                     dst,
                     left: src,
                     right: operand as u8,
-                    right_uniform: true,
+                    right_uniform: opcode == 0x7c25,
                     addend: mode as u8,
                     addend_uniform: false,
                     carry_out: (((mode >> 17) & 7) < 7).then_some(((mode >> 17) & 7) as usize),
@@ -3614,22 +3615,14 @@ impl Instruction {
             0x7819 if mode & !0xff == 0x0001_1400 && src == ZERO_REGISTER && operand < 32 => {
                 Self::ShiftRightSigned(dst, mode as u8, operand)
             }
-            0x7224 | 0x7225
-                if operand < 256
-                    && matches!(
-                        (opcode, mode & !0xff),
-                        (0x7224, 0x078e_0200) | (0x7225, 0x078e_0000 | 0x078e_0200)
-                    ) =>
-            {
+            0x7224 if operand < 256 && mode & !0xff == 0x078e_0200 => {
                 Self::MultiplyAddRegisters {
                     dst,
                     left: src,
                     right: operand as u8,
                     addend: mode as u8,
-                    wide: opcode == 0x7225,
                     uniform_addend: false,
                     uniform_right: false,
-                    signed: mode & 0x200 != 0,
                 }
             }
             0x7e24 if operand < 64 && matches!(mode & !0xff, 0x0f8e_0000 | 0x0f8e_0200) => {
@@ -3638,10 +3631,8 @@ impl Instruction {
                     left: src,
                     right: mode as u8,
                     addend: operand as u8,
-                    wide: false,
                     uniform_addend: true,
                     uniform_right: false,
-                    signed: false,
                 }
             }
             // IDP.4A multiplies four byte pairs; IDP.2A uses two halfwords
@@ -3670,10 +3661,8 @@ impl Instruction {
                     left: src,
                     right: operand as u8,
                     addend: mode as u8,
-                    wide: false,
                     uniform_addend: false,
                     uniform_right: true,
-                    signed: false,
                 }
             }
             0x72ca if matches!(mode, 0x000e_0000 | 0x008e_0000) && operand == 0 && dst < 128 => {
