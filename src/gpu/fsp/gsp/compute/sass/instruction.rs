@@ -730,7 +730,13 @@ pub(super) enum Instruction {
         absolute_left: bool,
         round_toward_zero: bool,
     },
-    FloatMultiplyUniform(u8, u8, u8),
+    FloatMultiplyUniform {
+        dst: u8,
+        left: u8,
+        right: u8,
+        round_toward_zero: bool,
+    },
+    UniformFloatMultiply(u8, u8, u8),
     FloatMultiplyAdd {
         dst: u8,
         left: u8,
@@ -4150,8 +4156,16 @@ impl Instruction {
                 absolute_left: mode & 0x200 != 0,
                 round_toward_zero: false,
             },
-            0x7c20 if mode == 0x0840_0000 && operand < 64 => {
-                Self::FloatMultiplyUniform(dst, src, operand as u8)
+            0x7c20 if matches!(mode, 0x0840_0000 | 0x0840_c000) && operand < 64 => {
+                Self::FloatMultiplyUniform {
+                    dst,
+                    left: src,
+                    right: operand as u8,
+                    round_toward_zero: mode == 0x0840_c000,
+                }
+            }
+            0x7256 if mode == 0x0840_0000 && dst < 64 && src < 64 && operand < 64 => {
+                Self::UniformFloatMultiply(dst, src, operand as u8)
             }
             0x7209
                 if operand & !0x4000_00ff == 0
@@ -4871,6 +4885,25 @@ impl Instruction {
                     rounding: Round::NearestTiesToEven,
                 }
             }
+            0x725e
+                if matches!(mode, 0x0820_1000 | 0x0820_d000)
+                    && src == 0
+                    && dst < 64
+                    && operand < 64 =>
+            {
+                Self::IntToFloat {
+                    dst,
+                    src: operand as u8,
+                    format: IntToFloatFormat::U32,
+                    uniform: true,
+                    destination_uniform: true,
+                    rounding: if mode == 0x0820_d000 {
+                        Round::TowardZero
+                    } else {
+                        Round::NearestTiesToEven
+                    },
+                }
+            }
             0x7d12 if mode == 0x0820_1c00 && src == 0 && operand < 64 && dst & 1 == 0 => {
                 Self::IntToDouble {
                     dst,
@@ -5037,7 +5070,12 @@ impl Instruction {
             0x725c if mode == 0x0820_f100 && src == 0 && operand < 64 && dst < 64 => {
                 Self::UniformFloatToSigned(dst, operand as u8)
             }
-            0x725c if mode == 0x0821_f000 && src == 0 && operand < 64 && dst < 64 => {
+            0x725c
+                if matches!(mode, 0x0820_f000 | 0x0821_f000)
+                    && src == 0
+                    && operand < 64
+                    && dst < 64 =>
+            {
                 Self::UniformFloatToUnsigned(dst, operand as u8)
             }
             0x7311

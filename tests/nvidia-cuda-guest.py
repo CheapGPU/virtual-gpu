@@ -164,6 +164,43 @@ WARP_SUM = b"""
 """
 
 
+HIERARCHY_ROUNDING = b"""
+.version 8.8
+.target sm_120
+.address_size 64
+.visible .entry hierarchy_rounding(.param .u64 dst) {
+    .reg .b64 %out, %offset;
+    .reg .b32 %lane, %width, %n, %scale, %count;
+    .reg .f32 %down, %near, %factor, %area, %product;
+
+    mov.u32 %width, %ntid.x;
+    mov.u32 %lane, %tid.x;
+    // With two threads, 2^24 + 3 is halfway between adjacent floats.
+    add.u32 %n, %width, 0x01000001;
+    cvt.rz.f32.u32 %down, %n;
+    cvt.rn.f32.u32 %near, %n;
+    add.u32 %width, %width, 1;
+    cvt.rn.f32.u32 %factor, %width;
+    mul.rn.f32 %area, %down, %factor;
+    cvt.rzi.u32.f32 %count, %area;
+
+    // Multiply by 1.5 and the next float. The first product is another tie.
+    add.u32 %scale, %lane, 0x3fc00000;
+    mul.rz.f32 %product, %scale, %down;
+
+    // Tag each uniform result with the lane before storing it.
+    xor.b32 %down, %down, %lane;
+    xor.b32 %near, %near, %lane;
+    xor.b32 %count, %count, %lane;
+    ld.param.u64 %out, [dst];
+    mul.wide.u32 %offset, %lane, 16;
+    add.u64 %out, %out, %offset;
+    st.global.v4.b32 [%out], {%down, %near, %count, %product};
+    ret;
+}
+"""
+
+
 WARP_MIN = b"""
 .version 8.8
 .target sm_120
@@ -402,6 +439,11 @@ def check_gb202_kernels(call, report):
         ("packed_dot", PACKED_DOT, 2, [10, 1546, 23, 34, 11, 1547, 24, 32]),
         ("warp_and", WARP_AND, 32, [0] * 32),
         ("warp_sum", WARP_SUM, 32, [528] * 32),
+        (
+            "hierarchy_rounding", HIERARCHY_ROUNDING, 2,
+            [0x4B800001, 0x4B800002, 50_331_656, 0x4BC00001,
+             0x4B800000, 0x4B800003, 50_331_657, 0x4BC00002],
+        ),
         ("warp_min", WARP_MIN, 32, [1] * 32),
         ("warp_shuffle", WARP_SHUFFLE, 32, [lane ^ 1 for lane in range(32)]),
         ("shared_atomics", SHARED_ATOMICS, 1, [0xFFFFFFFB, 0xFFFFFFFE, 0xFFFFFFF6, 12]),
