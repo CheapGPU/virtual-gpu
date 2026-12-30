@@ -321,6 +321,105 @@ fn cccl_pstl_compares_broadcast_packed_halves_unordered() {
 }
 
 #[test]
+fn double_source_modifiers_follow_the_encoded_slot_through_fusion() {
+    with_memory(|memory| {
+        // (1 + 2^-27)(1 - 2^-27) rounds to 1 before subtraction if split.
+        let delta = 2.0_f64.powi(-27);
+        for (low, mode, r2, ur6, r4, expected) in [
+            // DFMA R4, -R2, UR6, -R4. R4 must be read before it is overwritten.
+            (
+                0x0000_0006_0204_7c2b,
+                0x0800_0904,
+                -1.0 - delta,
+                1.0 - delta,
+                1.0_f64,
+                -delta * delta,
+            ),
+            // DFMA R4, |R2|, -UR6, R4.
+            (0x8000_0006_0204_7c2b, 0x0800_0204, -2.0, 3.0, 7.0, 1.0),
+            // DFMA R4, R2, |R4|, -UR6.
+            (0x8000_0006_0204_7e2b, 0x0800_0404, 2.0, 5.0, -3.0, 1.0),
+            // DFMA R4, -R2, -0.25, R4.
+            (0xbfd0_0000_0204_782b, 0x104, 2.0, 0.0, 1.0, 1.5),
+            // DFMA R4, R2, -|R4|, 1.
+            (0x3ff0_0000_0204_742b, 0xc04, 2.0, 0.0, -3.0, -5.0),
+            // DFMA R4, RZ, UR6, R4.
+            (0x0000_0006_ff04_7c2b, 0x0800_0004, 1.0, 9.0, 2.0, 2.0),
+            // DMUL R4, R2, -R6. The low word of R6 is significant.
+            (0x8000_0006_0204_7228, 0, 1.0, 0.0, 0.0, -1.0 - f64::EPSILON),
+            // DMUL R4, |R2|, -UR6.
+            (0x8000_0006_0204_7c28, 0x0800_0200, -0.0, 3.0, 0.0, -0.0),
+            // DADD R4, |R2|, -|R4|.
+            (0x0000_0000_0204_7229, 0xe04, -3.0, 0.0, -1.0, 2.0),
+            (0x0000_0000_0204_7229, 0xe04, f64::NAN, 0.0, -1.0, f64::NAN),
+        ] {
+            let mut lane = Lane::default();
+            set_pair(&mut lane.registers, 2, r2.to_bits()).unwrap();
+            set_pair(&mut lane.registers, 4, r4.to_bits()).unwrap();
+            set_pair(&mut lane.registers, 6, (1.0 + f64::EPSILON).to_bits()).unwrap();
+            set_pair(&mut lane.uniform, 6, ur6.to_bits()).unwrap();
+            let op = Instruction::decode(low, mode).unwrap();
+            lane.execute_for_test(&op, memory, &mut StagedWrites::default())
+                .unwrap();
+            let actual = pair(&lane.registers, 4).unwrap();
+            if expected.is_nan() {
+                assert!(f64::from_bits(actual).is_nan());
+            } else {
+                assert_eq!(actual, expected.to_bits(), "{low:x}/{mode:x}");
+            }
+        }
+        for (low, mode) in [
+            (0x8000_0005_0204_7228, 0),
+            (0x0000_0080_0204_7c2b, 0x0800_0004),
+            (0x0000_0006_0204_7c2b, 4),
+            (0x0000_0006_0204_722b, 5),
+        ] {
+            assert!(Instruction::decode(low, mode).is_err());
+        }
+    });
+}
+
+#[test]
+fn frnd_double_reads_both_words_before_rounding_in_place() {
+    with_memory(|memory| {
+        for (low, mode) in [
+            (0x0000_0002_0002_7313, 0x0030_1800), // FRND.F64 R2, R2
+            (0x4000_0002_0002_7313, 0x0030_d800), // FRND.F64.TRUNC R2, |R2|
+        ] {
+            let op = Instruction::decode(low, mode).unwrap();
+            for value in [
+                0.0,
+                -0.0,
+                -0.5,
+                0.5 + f64::EPSILON,
+                -1.5,
+                2.5,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NAN,
+            ] {
+                let mut lane = Lane::default();
+                set_pair(&mut lane.registers, 2, value.to_bits()).unwrap();
+                lane.execute_for_test(&op, memory, &mut StagedWrites::default())
+                    .unwrap();
+                let actual = f64::from_bits(pair(&lane.registers, 2).unwrap());
+                let expected = if mode == 0x0030_1800 {
+                    value.round_ties_even()
+                } else {
+                    value.abs().trunc()
+                };
+                if expected.is_nan() {
+                    assert!(actual.is_nan());
+                } else {
+                    assert_eq!(actual.to_bits(), expected.to_bits(), "{value} {mode:x}");
+                }
+            }
+        }
+        assert!(Instruction::decode(0x4000_0003_0002_7313, 0x0030_d800).is_err());
+    });
+}
+
+#[test]
 fn double_comparisons_apply_modifiers_before_combining_the_original_predicate() {
     with_memory(|memory| {
         for (low, mode, left, right, guard, expected) in [

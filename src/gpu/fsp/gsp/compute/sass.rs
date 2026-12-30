@@ -29,9 +29,10 @@ use cluster::{
 };
 use cta::{Cta, Dispatch, WARP_THREADS};
 use instruction::{
-    AtomicOperands, ComparePrecision, ConvergenceRegister, Decoded, FloatComparison, FloatInput,
-    HalfInput, HalfLanes, HalfOperation, HalfSource, Instruction, IntToFloatFormat, OperandSource,
-    PredicateCombination, QueriedAddressSpace, ScalarOperand, SharedAtomicOperation,
+    AtomicOperands, ComparePrecision, ConvergenceRegister, Decoded, DoubleOperation,
+    FloatComparison, FloatInput, HalfInput, HalfLanes, HalfOperation, HalfSource, Instruction,
+    IntToFloatFormat, OperandSource, PredicateCombination, QueriedAddressSpace, ScalarOperand,
+    SharedAtomicOperation,
 };
 
 const INSTRUCTION_BYTES: u64 = 16;
@@ -2420,7 +2421,7 @@ impl FloatInput {
         )
     }
 
-    fn double(self, registers: &[u32; 256], uniform: &[u32; UNIFORM_SLOTS]) -> io::Result<f64> {
+    fn double(self, registers: &[u32; 256], uniform: &[u32; UNIFORM_SLOTS]) -> io::Result<Double> {
         let bits = match self.value {
             ScalarOperand::Immediate(high) => u64::from(high) << 32,
             ScalarOperand::Register(index) => {
@@ -2432,7 +2433,9 @@ impl FloatInput {
         } else {
             bits
         };
-        Ok(f64::from_bits(magnitude ^ (u64::from(self.negate) << 63)))
+        Ok(Double::from_bits(u128::from(
+            magnitude ^ (u64::from(self.negate) << 63),
+        )))
     }
 }
 
@@ -3996,39 +3999,32 @@ impl Lane {
                 bank[usize::from(dst)] =
                     left.mul_add_r(right, addend, rounding).value.to_bits() as u32;
             }
-            Instruction::DoubleMultiplyAdd {
+            Instruction::DoubleArithmetic {
                 dst,
                 rounding,
                 left,
                 right,
-                addend,
-                negate_left,
-                negate_right,
-                negate_addend,
-                right_uniform,
-                addend_uniform,
+                operation,
             } => {
-                let left = pair(registers, left)? ^ (u64::from(negate_left) << 63);
-                let right = match right {
-                    ScalarOperand::Register(index) => {
-                        pair(if right_uniform { uniform } else { registers }, index)?
+                let left = left.double(registers, uniform)?;
+                let right = right.double(registers, uniform)?;
+                let result = match operation {
+                    DoubleOperation::Add => left.add_r(right, rounding),
+                    DoubleOperation::Multiply => left.mul_r(right, rounding),
+                    DoubleOperation::MultiplyAdd(addend) => {
+                        left.mul_add_r(right, addend.double(registers, uniform)?, rounding)
                     }
-                    ScalarOperand::Immediate(high) => u64::from(high) << 32,
-                } ^ (u64::from(negate_right) << 63);
-                let addend = match addend {
-                    ScalarOperand::Register(index) => {
-                        pair(if addend_uniform { uniform } else { registers }, index)?
-                    }
-                    ScalarOperand::Immediate(high) => u64::from(high) << 32,
-                } ^ (u64::from(negate_addend) << 63);
-                let result = Double::from_bits(u128::from(left))
-                    .mul_add_r(
-                        Double::from_bits(u128::from(right)),
-                        Double::from_bits(u128::from(addend)),
-                        rounding,
-                    )
-                    .value;
-                set_pair(registers, dst, result.to_bits() as u64)?;
+                };
+                set_pair(registers, dst, result.value.to_bits() as u64)?;
+            }
+            Instruction::DoubleRound {
+                dst,
+                input,
+                rounding,
+            } => {
+                let value = input.double(registers, uniform)?;
+                let result = value.round_to_integral(rounding);
+                set_pair(registers, dst, result.value.to_bits() as u64)?;
             }
             Instruction::FloatCompare {
                 target,
@@ -4110,80 +4106,6 @@ impl Lane {
                     left.max(right)
                 }
                 .to_bits();
-            }
-            Instruction::DoubleAddImmediate(dst, left, right, negate_left) => {
-                let left = pair(registers, left)? ^ (u64::from(negate_left) << 63);
-                let left = Double::from_bits(u128::from(left));
-                let right = Double::from_bits(u128::from(right));
-                let result = left.add_r(right, Round::NearestTiesToEven).value;
-                set_pair(registers, dst, result.to_bits() as u64)?;
-            }
-            Instruction::DoubleAddRegister {
-                dst,
-                left,
-                right,
-                negate_left,
-                absolute_right,
-                negate_right,
-                round_toward_zero,
-            } => {
-                let left = pair(registers, left)? ^ (u64::from(negate_left) << 63);
-                let right = pair(registers, right)?;
-                let right = if absolute_right {
-                    right & !(1u64 << 63)
-                } else {
-                    right
-                } ^ (u64::from(negate_right) << 63);
-                let result = Double::from_bits(u128::from(left))
-                    .add_r(
-                        Double::from_bits(u128::from(right)),
-                        if round_toward_zero {
-                            Round::TowardZero
-                        } else {
-                            Round::NearestTiesToEven
-                        },
-                    )
-                    .value;
-                set_pair(registers, dst, result.to_bits() as u64)?;
-            }
-            Instruction::DoubleAddUniform {
-                dst,
-                left,
-                right,
-                negate_left,
-                negate_right,
-            } => {
-                let left = pair(registers, left)? ^ (u64::from(negate_left) << 63);
-                let right = pair(uniform, right)? ^ (u64::from(negate_right) << 63);
-                let result = Double::from_bits(u128::from(left))
-                    .add_r(
-                        Double::from_bits(u128::from(right)),
-                        Round::NearestTiesToEven,
-                    )
-                    .value;
-                set_pair(registers, dst, result.to_bits() as u64)?;
-            }
-            Instruction::DoubleMultiplyImmediate(dst, left, right) => {
-                let left = Double::from_bits(u128::from(pair(registers, left)?));
-                let right = Double::from_bits(u128::from(right));
-                let result = left.mul_r(right, Round::NearestTiesToEven).value;
-                set_pair(registers, dst, result.to_bits() as u64)?;
-            }
-            Instruction::DoubleMultiplyRegister(dst, left, right, rounding) => {
-                let left = Double::from_bits(u128::from(pair(registers, left)?));
-                let right = Double::from_bits(u128::from(pair(registers, right)?));
-                let result = left.mul_r(right, rounding).value;
-                set_pair(registers, dst, result.to_bits() as u64)?;
-            }
-            Instruction::DoubleMultiplyUniform(dst, left, right) => {
-                let left = Double::from_bits(u128::from(pair(registers, left)?));
-                let right = Double::from_bits(u128::from(pair(uniform, right)?));
-                let result = left.mul_r(right, Round::NearestTiesToEven).value;
-                set_pair(registers, dst, result.to_bits() as u64)?;
-            }
-            Instruction::DoubleRoundTruncate(dst, src) => {
-                let value = f64::from_bits(pair(registers, src)?).trunc();
-                set_pair(registers, dst, value.to_bits())?;
             }
             Instruction::FloatExtremumImmediate {
                 dst,

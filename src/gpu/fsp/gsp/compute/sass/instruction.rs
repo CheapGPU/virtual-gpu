@@ -814,17 +814,17 @@ pub(super) enum Instruction {
         src: u8,
         e5m2: bool,
     },
-    DoubleMultiplyAdd {
+    DoubleArithmetic {
         dst: u8,
         rounding: Round,
-        left: u8,
-        right: ScalarOperand,
-        addend: ScalarOperand,
-        negate_left: bool,
-        negate_right: bool,
-        negate_addend: bool,
-        right_uniform: bool,
-        addend_uniform: bool,
+        left: FloatInput,
+        right: FloatInput,
+        operation: DoubleOperation,
+    },
+    DoubleRound {
+        dst: u8,
+        input: FloatInput,
+        rounding: Round,
     },
     FloatCompare {
         target: usize,
@@ -857,27 +857,6 @@ pub(super) enum Instruction {
         absolute_left: bool,
         absolute_right: bool,
     },
-    DoubleAddImmediate(u8, u8, u64, bool),
-    DoubleAddRegister {
-        dst: u8,
-        left: u8,
-        right: u8,
-        negate_left: bool,
-        absolute_right: bool,
-        negate_right: bool,
-        round_toward_zero: bool,
-    },
-    DoubleAddUniform {
-        dst: u8,
-        left: u8,
-        right: u8,
-        negate_left: bool,
-        negate_right: bool,
-    },
-    DoubleMultiplyImmediate(u8, u8, u64),
-    DoubleMultiplyRegister(u8, u8, u8, Round),
-    DoubleMultiplyUniform(u8, u8, u8),
-    DoubleRoundTruncate(u8, u8),
     FloatExtremumImmediate {
         dst: u8,
         src: u8,
@@ -1107,6 +1086,65 @@ pub(super) struct FloatInput {
     pub(super) uniform: bool,
     pub(super) absolute: bool,
     pub(super) negate: bool,
+}
+
+impl FloatInput {
+    fn first(index: u8, mode: u32) -> Self {
+        Self {
+            value: ScalarOperand::Register(index),
+            uniform: false,
+            absolute: mode & 0x200 != 0,
+            negate: mode & 0x100 != 0,
+        }
+    }
+
+    // Only register operands have sign modifiers in their top two bits.
+    // An immediate uses all 32 bits, supplying the high word for F64.
+    fn second(operand: u32, source: OperandSource) -> io::Result<Self> {
+        let index = operand as u8;
+        let uniform = matches!(source, OperandSource::Uniform);
+        let immediate = matches!(source, OperandSource::Immediate);
+        if (!immediate && operand & 0x3fff_ff00 != 0)
+            || (uniform && index != ZERO_REGISTER && usize::from(index) >= UNIFORM_ZERO_REGISTER)
+        {
+            return Err(invalid("Invalid floating-point source"));
+        }
+        Ok(Self {
+            value: match source {
+                OperandSource::Immediate => ScalarOperand::Immediate(operand),
+                OperandSource::Register => ScalarOperand::Register(index),
+                OperandSource::Uniform => ScalarOperand::Register(uniform_register(index)),
+            },
+            uniform,
+            absolute: !immediate && operand & 0x4000_0000 != 0,
+            negate: !immediate && operand & 0x8000_0000 != 0,
+        })
+    }
+
+    fn third(mode: u32) -> Self {
+        Self {
+            value: ScalarOperand::Register(mode as u8),
+            uniform: false,
+            absolute: mode & 0x400 != 0,
+            negate: mode & 0x800 != 0,
+        }
+    }
+
+    fn wide(self) -> io::Result<Self> {
+        if let ScalarOperand::Register(index) = self.value {
+            if index != ZERO_REGISTER && !index.is_multiple_of(2) {
+                return Err(invalid("Invalid double source pair"));
+            }
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum DoubleOperation {
+    Add,
+    Multiply,
+    MultiplyAdd(FloatInput),
 }
 
 #[derive(Clone, Copy)]
@@ -4272,88 +4310,32 @@ impl Instruction {
                     rounding: Round::NearestTiesToEven,
                 }
             }
-            0x722b | 0x742b
-                if mode & !0xc9ff == 0
-                    && dst & 1 == 0
-                    && (src & 1 == 0 || src == ZERO_REGISTER)
-                    && (opcode == 0x742b
-                        || operand & !0x8000_00ff == 0
-                            && ((operand as u8) & 1 == 0 || operand as u8 == ZERO_REGISTER))
-                    && ((mode as u8) & 1 == 0 || mode as u8 == ZERO_REGISTER) =>
+            0x722b | 0x742b | 0x782b | 0x7c2b | 0x7e2b
+                if dst.is_multiple_of(2) && mode & !0x0800_cfff == 0 =>
             {
-                Self::DoubleMultiplyAdd {
-                    dst,
-                    rounding: arithmetic_rounding(mode),
-                    left: src,
-                    right: if opcode == 0x742b {
-                        ScalarOperand::Register(mode as u8)
-                    } else {
-                        ScalarOperand::Register(operand as u8)
-                    },
-                    addend: if opcode == 0x742b {
-                        ScalarOperand::Immediate(operand)
-                    } else {
-                        ScalarOperand::Register(mode as u8)
-                    },
-                    negate_left: mode & 0x100 != 0,
-                    negate_right: if opcode == 0x742b {
-                        mode & 0x800 != 0
-                    } else {
-                        operand & 0x8000_0000 != 0
-                    },
-                    negate_addend: opcode == 0x722b && mode & 0x800 != 0,
-                    right_uniform: false,
-                    addend_uniform: false,
+                let source = match opcode {
+                    0x722b => OperandSource::Register,
+                    0x742b | 0x782b => OperandSource::Immediate,
+                    _ => OperandSource::Uniform,
+                };
+                if (mode & 0x0800_0000 != 0) != matches!(source, OperandSource::Uniform) {
+                    return Err(invalid("Invalid DFMA register bank"));
                 }
-            }
-            0x782b
-                if mode & !0xc8ff == 0
-                    && dst & 1 == 0
-                    && (src & 1 == 0 || src == ZERO_REGISTER)
-                    && ((mode as u8) & 1 == 0 || mode as u8 == ZERO_REGISTER) =>
-            {
-                Self::DoubleMultiplyAdd {
+                let second = FloatInput::second(operand, source)?.wide()?;
+                let third = FloatInput::third(mode).wide()?;
+                // DFMA can encode the immediate or uniform operand in either
+                // position. Modifiers follow the encoded slot when swapped.
+                let (right, addend) = if matches!(opcode, 0x742b | 0x7e2b) {
+                    (third, second)
+                } else {
+                    (second, third)
+                };
+                Self::DoubleArithmetic {
                     dst,
                     rounding: arithmetic_rounding(mode),
-                    left: src,
-                    right: ScalarOperand::Immediate(operand),
-                    addend: ScalarOperand::Register(mode as u8),
-                    negate_left: false,
-                    negate_right: false,
-                    negate_addend: mode & 0x800 != 0,
-                    right_uniform: false,
-                    addend_uniform: false,
-                }
-            }
-            0x7c2b | 0x7e2b
-                if mode & !0xc8ff == 0x0800_0000
-                    && dst & 1 == 0
-                    && src & 1 == 0
-                    && operand & !0x8000_003f == 0
-                    && operand & 1 == 0
-                    && (operand as u8) < 63
-                    && mode as u8 & 1 == 0 =>
-            {
-                Self::DoubleMultiplyAdd {
-                    dst,
-                    rounding: arithmetic_rounding(mode),
-                    left: src,
-                    right: ScalarOperand::Register(if opcode == 0x7c2b {
-                        operand as u8
-                    } else {
-                        mode as u8
-                    }),
-                    addend: ScalarOperand::Register(if opcode == 0x7c2b {
-                        mode as u8
-                    } else {
-                        operand as u8
-                    }),
-                    negate_left: false,
-                    negate_right: opcode == 0x7c2b && operand & 0x8000_0000 != 0
-                        || opcode == 0x7e2b && mode & 0x800 != 0,
-                    negate_addend: opcode == 0x7e2b && operand & 0x8000_0000 != 0,
-                    right_uniform: opcode == 0x7c2b,
-                    addend_uniform: opcode == 0x7e2b,
+                    left: FloatInput::first(src, mode).wide()?,
+                    right,
+                    operation: DoubleOperation::MultiplyAdd(addend),
                 }
             }
             // The released Thrust functional test uses FSET.BF with a register
@@ -4378,35 +4360,19 @@ impl Instruction {
                 if dst == 0 && mode & 0xf000_00ff == 0 =>
             {
                 let double = matches!(opcode, 0x722a | 0x742a | 0x7e2a);
-                let immediate = matches!(opcode, 0x780b | 0x742a);
-                let uniform = matches!(opcode, 0x7c0b | 0x7e2a);
-                let index = operand as u8;
-                if (mode & 0x0800_0000 != 0) != uniform
-                    || (double && (mode & 0x10000 != 0 || (src != ZERO_REGISTER && src & 1 != 0)))
-                    || (!immediate && (operand & 0x3fff_ff00 != 0
-                        || (uniform && index != ZERO_REGISTER && usize::from(index) >= UNIFORM_ZERO_REGISTER)
-                        || (double && index != ZERO_REGISTER && index & 1 != 0)))
+                let source = match opcode {
+                    0x780b | 0x742a => OperandSource::Immediate,
+                    0x7c0b | 0x7e2a => OperandSource::Uniform,
+                    _ => OperandSource::Register,
+                };
+                if (mode & 0x0800_0000 != 0) != matches!(source, OperandSource::Uniform)
+                    || (double && mode & 0x10000 != 0)
                 {
                     return Err(invalid("Invalid floating-point comparison operand"));
                 }
-                let left = FloatInput {
-                    value: ScalarOperand::Register(src),
-                    uniform: false,
-                    absolute: mode & 0x200 != 0,
-                    negate: mode & 0x100 != 0,
-                };
-                let right = FloatInput {
-                    value: if immediate {
-                        ScalarOperand::Immediate(operand)
-                    } else if uniform {
-                        ScalarOperand::Register(uniform_register(index))
-                    } else {
-                        ScalarOperand::Register(index)
-                    },
-                    uniform,
-                    absolute: !immediate && operand & 0x4000_0000 != 0,
-                    negate: !immediate && operand & 0x8000_0000 != 0,
-                };
+                let left = FloatInput::first(src, mode);
+                let right = FloatInput::second(operand, source)?;
+                let (left, right) = if double { (left.wide()?, right.wide()?) } else { (left, right) };
                 let target = ((mode >> 17) & 7) as usize;
                 let second = ((mode >> 20) & 7) as usize;
                 let input = ((mode >> 23) & 15) as u8;
@@ -4468,74 +4434,33 @@ impl Instruction {
                     comparison: FloatComparison::decode(mode)?,
                 }
             }
-            0x7429 if matches!(mode, 0 | 0x100) => {
-                Self::DoubleAddImmediate(dst, src, u64::from(operand) << 32, mode == 0x100)
-            }
-            0x7229
-                if operand == 0
-                    && dst & 1 == 0
-                    && (src & 1 == 0 || src == ZERO_REGISTER)
-                    && (mode as u8) & 1 == 0
-                    && matches!(
-                        mode & !0xff,
-                        0 | 0x100 | 0x400 | 0x500 | 0x800 | 0x900 | 0xc000
-                    ) =>
-            {
-                Self::DoubleAddRegister {
+            0x7228 | 0x7828 | 0x7c28 | 0x7229 | 0x7429 | 0x7e29 if dst.is_multiple_of(2) => {
+                // DADD uses the third slot for a lane source. DMUL uses the second.
+                let right = match opcode {
+                    0x7229 if operand == 0 && mode & !0xcfff == 0 => FloatInput::third(mode),
+                    0x7228 if mode & !0xc300 == 0 => FloatInput::second(operand, OperandSource::Register)?,
+                    0x7429 | 0x7828 if mode & !0xc300 == 0 => FloatInput::second(operand, OperandSource::Immediate)?,
+                    0x7c28 | 0x7e29 if mode & !0xc300 == 0x0800_0000 => FloatInput::second(operand, OperandSource::Uniform)?,
+                    _ => return Err(invalid("Invalid double arithmetic operand")),
+                };
+                Self::DoubleArithmetic {
                     dst,
-                    left: src,
-                    right: mode as u8,
-                    negate_left: mode & 0x100 != 0,
-                    absolute_right: mode & 0x400 != 0,
-                    negate_right: mode & 0x800 != 0,
-                    round_toward_zero: mode & 0xc000 == 0xc000,
+                    rounding: arithmetic_rounding(mode),
+                    left: FloatInput::first(src, mode).wide()?,
+                    right: right.wide()?,
+                    operation: if matches!(opcode, 0x7229 | 0x7429 | 0x7e29) {
+                        DoubleOperation::Add
+                    } else {
+                        DoubleOperation::Multiply
+                    },
                 }
             }
-            0x7e29
-                if mode & !0x100 == 0x0800_0000
-                    && dst & 1 == 0
-                    && src & 1 == 0
-                    && operand & !0x8000_003f == 0
-                    && operand as u8 & 1 == 0
-                    && (operand as u8) < 63 =>
-            {
-                Self::DoubleAddUniform {
+            0x7313 if src == 0 && mode & !0xc000 == 0x0030_1800 && dst.is_multiple_of(2) => {
+                Self::DoubleRound {
                     dst,
-                    left: src,
-                    right: operand as u8,
-                    negate_left: mode & 0x100 != 0,
-                    negate_right: operand & 0x8000_0000 != 0,
+                    input: FloatInput::second(operand, OperandSource::Register)?.wide()?,
+                    rounding: arithmetic_rounding(mode),
                 }
-            }
-            0x7828 if mode == 0 && dst & 1 == 0 && src & 1 == 0 => {
-                Self::DoubleMultiplyImmediate(dst, src, u64::from(operand) << 32)
-            }
-            0x7228
-                if mode & !0xc000 == 0
-                    && dst & 1 == 0
-                    && (src & 1 == 0 || src == ZERO_REGISTER)
-                    && operand < 255
-                    && operand & 1 == 0 =>
-            {
-                Self::DoubleMultiplyRegister(dst, src, operand as u8, arithmetic_rounding(mode))
-            }
-            0x7c28
-                if mode == 0x0800_0000
-                    && dst.is_multiple_of(2)
-                    && src.is_multiple_of(2)
-                    && operand < 63
-                    && operand.is_multiple_of(2) =>
-            {
-                Self::DoubleMultiplyUniform(dst, src, operand as u8)
-            }
-            0x7313
-                if src == 0
-                    && mode == 0x0030_d800
-                    && dst & 1 == 0
-                    && operand < 256
-                    && operand & 1 == 0 =>
-            {
-                Self::DoubleRoundTruncate(dst, operand as u8)
             }
             0x7809 if mode & !0x0780_0000 == 0x0002_0000 => Self::FloatExtremumImmediate {
                 dst,
