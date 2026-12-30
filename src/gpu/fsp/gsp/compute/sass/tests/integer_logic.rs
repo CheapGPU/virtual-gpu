@@ -1757,10 +1757,12 @@ fn uniform_logic_compare_and_select_read_the_original_predicate() {
 }
 
 #[test]
-fn fast_modulo_division_conditionally_replaces_the_full_uniform_pair() {
+fn uniform_predicate_controls_both_words_of_immediates_across_the_register_bank() {
     let code = [
         (0x0000_000a_0400_728c, 0x0ff5_4470), // UISETP.GT.U64.OR UP2, UPT, UR4, UR10, !UPT
         (0x0000_0000_0204_2482, 0x0880_0000), // @UP2 UMOV.64 UR4, 0x8000000000000002
+        (0x5555_5502_a140_2482, 0x083f_a555), // @UP2 UMOV.64 UR64, 0x3fa55555555502a1
+        (0xffac_c000_184e_2482, 0x08ff_00ff), // @UP2 UMOV.64 UR78, 0xff00ffffacc00018
         EXIT,
     ];
     let divisor = 0x7fff_ffff_ffff_fffe;
@@ -1778,5 +1780,14 @@ fn fast_modulo_division_conditionally_replaces_the_full_uniform_pair() {
         let lane = &grid.ctas[0].lanes[0];
         assert_eq!(lane.uniform_predicates[2], input > divisor);
         assert_eq!(pair(&lane.uniform, 4).unwrap(), expected);
+        for (dst, literal) in [(64, 0x3fa5_5555_5555_02a1), (78, 0xff00_ffff_acc0_0018)] {
+            assert_eq!(
+                pair(&lane.uniform, dst).unwrap(),
+                if input > divisor { literal } else { 0 }
+            );
+        }
+    }
+    for dst in [65u64, 80] {
+        assert!(Instruction::decode(0x5555_5502_a100_7482 | (dst << 16), 0x083f_a555).is_err());
     }
 }

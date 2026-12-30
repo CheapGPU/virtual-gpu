@@ -28,6 +28,35 @@ fn wide_immediate_reads_urz_and_only_writes_the_selected_carry() {
 }
 
 #[test]
+fn high_multiply_carries_the_full_sum_into_an_in_place_wide_add() {
+    let code = [
+        (0x97f6_2c00_1614_78a6, 0x0f80_000c), // UIMAD.HI.U32 UR20, UP0, UR22, imm, UR12
+        (0x0000_00ff_ff06_72a5, 0x0800_0406), // UIMAD.WIDE.U32.X UR6, UP0, URZ, URZ, UR6, UP0
+        EXIT,
+    ];
+    let product = u64::from(u32::MAX) * 0x97f6_2c00;
+    for (addend, pair, high, sum, carry) in [
+        (!product, 7u64, u32::MAX, 7, false),
+        (product.wrapping_neg(), 7, 0, 8, false),
+        (product.wrapping_neg(), u64::MAX, 0, 0, true),
+    ] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[22] = u32::MAX;
+            lane.uniform[12..14].copy_from_slice(&words(addend));
+            lane.uniform[6..8].copy_from_slice(&words(pair));
+            lane.uniform_predicates[0] = addend == !product;
+            lane.predicates[0] = !carry;
+        });
+        let lane = &grid.ctas[0].lanes[0];
+        assert_eq!(lane.uniform[20], high);
+        assert_eq!(lane.uniform[6..8], words(sum));
+        assert_eq!(lane.uniform_predicates[0], carry);
+        assert_eq!(lane.predicates[0], !carry);
+    }
+}
+
+#[test]
 fn isclose_uniform_multiply_consumes_carry_before_shifting_the_high_word() {
     // Both the register and immediate UIMAD.X forms add UP0 to UR5.
     for low in [0x0000_00ff_ff04_72a4, 0xffff_ffff_ff04_78a4] {
