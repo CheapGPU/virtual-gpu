@@ -821,6 +821,8 @@ fn cccl_partial_thread_scans_multiply_broadcast_half_values() {
         for (encoding, mode, expected) in [
             (0x2000_0013_0000_7232, 0x0000_0000, 0x4400_4000),
             (0x2000_0013_0019_7232, 0x0000_0c00, 0x4400_4400),
+            (0x3c00_3c00_0000_7832, 0x0000_0800, 0x3c00_3c00),
+            (0x0000_0013_0000_7232, 0x0000_0800, 0x5678_4000),
         ] {
             let instruction = Instruction::decode(encoding, mode).unwrap();
             let mut lane = Lane::default();

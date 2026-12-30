@@ -89,6 +89,21 @@ impl HalfInput {
         }
     }
 
+    fn right(operand: u32) -> Self {
+        Self {
+            source: HalfSource::Lane(operand as u8),
+            lanes: if operand & 0x2000_0000 == 0 {
+                HalfLanes::Pair
+            } else if operand & 0x1000_0000 != 0 {
+                HalfLanes::High
+            } else {
+                HalfLanes::Low
+            },
+            negate: operand & 0x8000_0000 != 0,
+            absolute: false,
+        }
+    }
+
     fn left(register: u8, mode: u32) -> Self {
         Self {
             source: HalfSource::Lane(register),
@@ -108,6 +123,7 @@ impl HalfInput {
 #[derive(Clone, Copy)]
 pub(super) enum HalfOperation {
     Add,
+    Multiply,
     Equal { float_result: bool },
     MultiplyAdd(HalfInput),
 }
@@ -787,6 +803,7 @@ pub(super) enum Instruction {
     },
     DoubleMultiplyAdd {
         dst: u8,
+        rounding: Round,
         left: u8,
         right: ScalarOperand,
         addend: ScalarOperand,
@@ -903,16 +920,6 @@ pub(super) enum Instruction {
         broadcast: bool,
         right_high: bool,
         minimum: bool,
-        bfloat: bool,
-    },
-    HalfMultiply {
-        dst: u8,
-        left: u8,
-        right: u8,
-        broadcast: bool,
-        left_high: bool,
-        right_broadcast: bool,
-        right_high: bool,
         bfloat: bool,
     },
     PackedHalf {
@@ -2690,72 +2697,23 @@ impl Instruction {
                     bfloat: mode & 0x0020_0000 != 0,
                 }
             }
-            // Released partial thread scans multiply two low-half broadcasts.
-            0x7232
-                if dst < 64
-                    && src < 64
-                    && operand & !0x3000_00ff == 0
-                    && operand & 0x2000_0000 != 0
-                    && (operand as u8) < 64
-                    && matches!(mode, 0x0000_0800 | 0x0000_0c00 | 0x0020_0800 | 0x0020_0c00) =>
+            // Either side may independently broadcast one half. HFMA2
+            // with a -RZ addend is a packed product including signed zero.
+            0x7232 | 0x7832 | 0x7231
+                if (opcode == 0x7231 && operand < 256 && matches!(mode, 0x0010_00ff | 0x0030_00ff))
+                    || (matches!(mode & !0x0020_0000, 0 | 0x800 | 0xc00)
+                        && (opcode == 0x7832 || (opcode == 0x7232
+                            && matches!(operand & !0xff, 0 | 0x2000_0000 | 0x3000_0000)))) =>
             {
-                Self::HalfMultiply {
+                Self::PackedHalf {
                     dst,
-                    left: src,
-                    right: operand as u8,
-                    broadcast: true,
-                    left_high: mode & 0x400 != 0,
-                    right_broadcast: true,
-                    right_high: operand & 0x1000_0000 != 0,
-                    bfloat: mode & 0x0020_0000 != 0,
-                }
-            }
-            // Reduction scales each packed lane by one low-half scalar.
-            0x7232
-                if dst < 64
-                    && src < 64
-                    && operand & !0x3f == 0x2000_0000
-                    && matches!(mode, 0 | 0x0020_0000) =>
-            {
-                Self::HalfMultiply {
-                    dst,
-                    left: src,
-                    right: operand as u8,
-                    broadcast: false,
-                    left_high: false,
-                    right_broadcast: true,
-                    right_high: false,
-                    bfloat: mode & 0x0020_0000 != 0,
-                }
-            }
-            // Released thread reduction multiplies both packed lanes.
-            0x7232 if dst < 64 && src < 64 && operand < 64 && matches!(mode, 0 | 0x0020_0000) => {
-                Self::HalfMultiply {
-                    dst,
-                    left: src,
-                    right: operand as u8,
-                    broadcast: false,
-                    left_high: false,
-                    right_broadcast: false,
-                    right_high: false,
-                    bfloat: mode & 0x0020_0000 != 0,
-                }
-            }
-            // HFMA2 with -RZ addend multiplies corresponding packed lanes.
-            0x7231
-                if dst < 64
-                    && src < 64
-                    && operand < 64
-                    && matches!(mode, 0x0010_00ff | 0x0030_00ff) =>
-            {
-                Self::HalfMultiply {
-                    dst,
-                    left: src,
-                    right: operand as u8,
-                    broadcast: false,
-                    left_high: false,
-                    right_broadcast: false,
-                    right_high: false,
+                    left: HalfInput::left(src, mode),
+                    right: if opcode == 0x7832 {
+                        HalfInput::packed(HalfSource::Immediate(operand))
+                    } else {
+                        HalfInput::right(operand)
+                    },
+                    operation: HalfOperation::Multiply,
                     bfloat: mode & 0x0020_0000 != 0,
                 }
             }
@@ -3775,7 +3733,7 @@ impl Instruction {
                 }
             }
             0x7896
-                if src < 64
+                if (src < 64 || src == ZERO_REGISTER)
                     && dst < 64
                     && operand <= 0xffff
                     && (mode & !0x3f == 0x0800_0000 || mode == 0x0800_00ff) =>
@@ -3783,7 +3741,7 @@ impl Instruction {
                 // Blackwell UPRMT encodes the uniform zero source as 0xff.
                 Self::Permute {
                     dst,
-                    low: src,
+                    low: uniform_register(src),
                     high: ScalarOperand::Register(uniform_register(mode as u8)),
                     selectors: ScalarOperand::Immediate(operand),
                     uniform: true,
@@ -4221,6 +4179,7 @@ impl Instruction {
             }
             0x7223 | 0x7423 | 0x7823
                 if (mode & !0xc1ff == 0 && (opcode != 0x7223 || operand < 256))
+                    || (opcode == 0x7423 && mode & !0xc1ff == 0x800)
                     || (opcode == 0x7823 && mode == 0x08ff) =>
             {
                 let register = ScalarOperand::Register(mode as u8);
@@ -4239,13 +4198,9 @@ impl Instruction {
                     uniform: false,
                     right_uniform: false,
                     addend_uniform: false,
-                    negate_left: mode & 0x100 != 0,
-                    rounding: match (mode >> 14) & 3 {
-                        0 => Round::NearestTiesToEven,
-                        1 => Round::TowardNegative,
-                        2 => Round::TowardPositive,
-                        _ => Round::TowardZero,
-                    },
+                    // A negated register multiplier flips the product sign.
+                    negate_left: (mode & 0x100 != 0) ^ (opcode == 0x7423 && mode & 0x800 != 0),
+                    rounding: fma_rounding(mode),
                 }
             }
             0x7e23 | 0x7c23
@@ -4299,7 +4254,7 @@ impl Instruction {
                 }
             }
             0x722b | 0x742b
-                if mode & !0x9ff == 0
+                if mode & !0xc9ff == 0
                     && dst & 1 == 0
                     && (src & 1 == 0 || src == ZERO_REGISTER)
                     && (opcode == 0x742b
@@ -4309,6 +4264,7 @@ impl Instruction {
             {
                 Self::DoubleMultiplyAdd {
                     dst,
+                    rounding: fma_rounding(mode),
                     left: src,
                     right: if opcode == 0x742b {
                         ScalarOperand::Register(mode as u8)
@@ -4332,13 +4288,14 @@ impl Instruction {
                 }
             }
             0x782b
-                if mode & !0x8ff == 0
+                if mode & !0xc8ff == 0
                     && dst & 1 == 0
                     && (src & 1 == 0 || src == ZERO_REGISTER)
                     && ((mode as u8) & 1 == 0 || mode as u8 == ZERO_REGISTER) =>
             {
                 Self::DoubleMultiplyAdd {
                     dst,
+                    rounding: fma_rounding(mode),
                     left: src,
                     right: ScalarOperand::Immediate(operand),
                     addend: ScalarOperand::Register(mode as u8),
@@ -4350,7 +4307,7 @@ impl Instruction {
                 }
             }
             0x7c2b | 0x7e2b
-                if mode & !0x8ff == 0x0800_0000
+                if mode & !0xc8ff == 0x0800_0000
                     && dst & 1 == 0
                     && src & 1 == 0
                     && operand & !0x8000_003f == 0
@@ -4360,6 +4317,7 @@ impl Instruction {
             {
                 Self::DoubleMultiplyAdd {
                     dst,
+                    rounding: fma_rounding(mode),
                     left: src,
                     right: ScalarOperand::Register(if opcode == 0x7c2b {
                         operand as u8
@@ -4805,7 +4763,7 @@ impl Instruction {
             0x7230
                 if dst < 64 && src < 64
                     && ((operand < 64 && matches!(mode, 0 | 0x0020_0000))
-                        || ((operand & !0x1000_003f == 0x2000_0000 || operand == 0x2000_00ff)
+                        || ((operand & !0x9000_003f == 0x2000_0000 || operand == 0x2000_00ff)
                             && matches!(mode, 0x0800 | 0x0c00 | 0x0020_0800))
                         || (operand & !0x3f == 0x2000_0000 && mode == 0x0020_0000)
                         || (operand == 0xa000_00ff && matches!(mode, 0x0a00 | 0x0d00))) =>
@@ -4813,18 +4771,7 @@ impl Instruction {
                 Self::PackedHalf {
                     dst,
                     left: HalfInput::left(src, mode),
-                    right: HalfInput {
-                        source: HalfSource::Lane(operand as u8),
-                        lanes: if operand & 0x2000_0000 == 0 {
-                            HalfLanes::Pair
-                        } else if operand & 0x1000_0000 != 0 {
-                            HalfLanes::High
-                        } else {
-                            HalfLanes::Low
-                        },
-                        negate: operand & 0x8000_0000 != 0,
-                        absolute: false,
-                    },
+                    right: HalfInput::right(operand),
                     operation: HalfOperation::Add,
                     bfloat: mode & 0x0020_0000 != 0,
                 }
@@ -4861,15 +4808,15 @@ impl Instruction {
                     bfloat: false,
                 }
             }
-            // BF16 projection and conjugation use -0 * 0 plus a modified broadcast addend.
-            0x7231 if src == ZERO_REGISTER && operand == 0x2000_00ff && matches!(mode & !0x3f, 0x0036_0900 | 0x002c_0900) => {
+            // BF16 projection and conjugation use -0 * 0 plus a modified addend.
+            0x7231 if src == ZERO_REGISTER && operand == 0x2000_00ff && matches!(mode & !0x3f, 0x0036_0900 | 0x002c_0900 | 0x0028_0900) => {
                 Self::PackedHalf {
                     dst,
                     left: HalfInput::left(src, mode),
                     right: HalfInput::packed(HalfSource::Lane(ZERO_REGISTER)),
                     operation: HalfOperation::MultiplyAdd(HalfInput {
                         source: HalfSource::Lane(mode as u8),
-                        lanes: if mode & 0x20000 != 0 { HalfLanes::High } else { HalfLanes::Low },
+                        lanes: if mode & 0x40000 == 0 { HalfLanes::Pair } else if mode & 0x20000 != 0 { HalfLanes::High } else { HalfLanes::Low },
                         absolute: mode & 0x80000 != 0,
                         negate: mode & 0x100000 != 0,
                     }),
@@ -5577,6 +5524,15 @@ fn branch_bits(dst: u8, operand: u32, mode: u32) -> u64 {
 fn branch_offset(dst: u8, operand: u32, mode: u32) -> isize {
     let delta = branch_bits(dst, operand, mode) as i64;
     ((delta << 10) >> 10) as isize
+}
+
+fn fma_rounding(mode: u32) -> Round {
+    match (mode >> 14) & 3 {
+        0 => Round::NearestTiesToEven,
+        1 => Round::TowardNegative,
+        2 => Round::TowardPositive,
+        _ => Round::TowardZero,
+    }
 }
 
 fn local_or_shared_width(mode: u32) -> io::Result<usize> {

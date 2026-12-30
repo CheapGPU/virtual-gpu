@@ -2337,6 +2337,7 @@ fn packed_half_result<T: Float>(a: u16, b: u16, op: HalfOperation, addend: u16) 
         } => return 0xffff,
         HalfOperation::Equal { float_result: true } => T::from_u128(1).value,
         HalfOperation::Add => a.add_r(b, Round::NearestTiesToEven).value,
+        HalfOperation::Multiply => a.mul_r(b, Round::NearestTiesToEven).value,
         HalfOperation::MultiplyAdd(_) => {
             a.mul_add_r(
                 b,
@@ -3938,6 +3939,7 @@ impl Lane {
             }
             Instruction::DoubleMultiplyAdd {
                 dst,
+                rounding,
                 left,
                 right,
                 addend,
@@ -3964,7 +3966,7 @@ impl Lane {
                     .mul_add_r(
                         Double::from_bits(u128::from(right)),
                         Double::from_bits(u128::from(addend)),
-                        Round::NearestTiesToEven,
+                        rounding,
                     )
                     .value;
                 set_pair(registers, dst, result.to_bits() as u64)?;
@@ -4267,47 +4269,6 @@ impl Lane {
                 };
                 let low = lane(0, if right_high { 16 } else { 0 });
                 let high = if broadcast { low } else { lane(16, 16) };
-                registers[usize::from(dst)] = low | high << 16;
-            }
-            Instruction::HalfMultiply {
-                dst,
-                left,
-                right,
-                broadcast,
-                left_high,
-                right_broadcast,
-                right_high,
-                bfloat,
-            } => {
-                let left = registers[usize::from(left)];
-                let right = registers[usize::from(right)];
-                let multiply = |left_shift: u32, right_shift: u32| {
-                    let left = (left >> left_shift) as u16;
-                    let right = (right >> right_shift) as u16;
-                    if bfloat {
-                        BFloat::from_bits(u128::from(left))
-                            .mul_r(
-                                BFloat::from_bits(u128::from(right)),
-                                Round::NearestTiesToEven,
-                            )
-                            .value
-                            .to_bits() as u32
-                    } else {
-                        Half::from_bits(u128::from(left))
-                            .mul_r(Half::from_bits(u128::from(right)), Round::NearestTiesToEven)
-                            .value
-                            .to_bits() as u32
-                    }
-                };
-                let low = multiply(
-                    if left_high { 16 } else { 0 },
-                    if right_high { 16 } else { 0 },
-                );
-                let high = if broadcast {
-                    low
-                } else {
-                    multiply(16, if right_broadcast { 0 } else { 16 })
-                };
                 registers[usize::from(dst)] = low | high << 16;
             }
             Instruction::PackedHalf {
@@ -8393,6 +8354,22 @@ mod tests {
         lane.execute_for_test(&register_fma, &memory, &mut StagedWrites::default())
             .unwrap();
         assert_eq!(pair(&lane.registers, 6).unwrap(), 0.3125f64.to_bits());
+        // 1 + 2^-53 lies halfway between two doubles. Negative input
+        // distinguishes round toward zero from round toward minus infinity.
+        for (mode, up, down) in [(0, 0, 0), (0x4000, 0, 1), (0x8000, 1, 0), (0xc000, 0, 0)] {
+            let fma = Instruction::decode(0x0000_0004_0804_722b, mode | 0x0c).unwrap();
+            for (sign, extra) in [(1.0_f64, up), (-1.0, down)] {
+                let mut inputs = Lane::default();
+                set_pair(&mut inputs.registers, 8, (f64::EPSILON / 2.0).to_bits()).unwrap();
+                for reg in [4, 12] {
+                    set_pair(&mut inputs.registers, reg, sign.to_bits()).unwrap();
+                }
+                inputs
+                    .execute_for_test(&fma, &memory, &mut StagedWrites::default())
+                    .unwrap();
+                assert_eq!(pair(&inputs.registers, 4).unwrap(), sign.to_bits() + extra);
+            }
+        }
         let wide_register_fma =
             Instruction::decode(0x0000_0044_0644_722b, 0x0010_6400_0000_0006).unwrap();
         set_pair(&mut lane.registers, 68, 2.0f64.to_bits()).unwrap();
