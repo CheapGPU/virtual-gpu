@@ -179,7 +179,7 @@ class TestOuterVmWait(unittest.TestCase):
         process = Mock()
         process.poll.return_value = None
         wait = runner.GuestWait(
-            process, serial, timer, io.StringIO(), markers=("CX7_RDMA_LISTENING",)
+            process, serial, timer, io.StringIO(), Mock(), markers=("CX7_RDMA_LISTENING",)
         )
         with patch.object(runner.time, "monotonic", side_effect=[1, 2]):
             self.assertFalse(wait.poll())
@@ -197,7 +197,7 @@ class TestOuterVmWait(unittest.TestCase):
         timer = Mock(deadline=1000)
         process = Mock()
         process.poll.return_value = None
-        wait = runner.GuestWait(process, serial, timer, io.StringIO())
+        wait = runner.GuestWait(process, serial, timer, io.StringIO(), Mock())
         with patch.object(runner.time, "monotonic", side_effect=[1, 10, 13]):
             for _ in range(3):
                 self.assertFalse(wait.poll())
@@ -217,22 +217,16 @@ class TestOuterVmWait(unittest.TestCase):
         process.poll.side_effect = [None, None, None, 1]
         timer = Mock(phase="test", deadline=1000)
         timer.durations.return_value = {"test": 90}
-        wait = runner.GuestWait(process, serial, timer, io.StringIO())
-        with tempfile.TemporaryDirectory() as directory:
-            evidence = pathlib.Path(directory) / "first-failure.log"
-            with patch.dict(os.environ, {"VM_FIRST_FAILURE_LOG": str(evidence)}), \
-                    patch.object(runner.time, "monotonic", return_value=90):
-                self.assertFalse(wait.poll())
-                self.assertFalse(wait.poll())
-                self.assertFalse(evidence.exists())
-                self.assertFalse(wait.poll())
-                original = evidence.read_text()
-                self.assertEqual(json.loads(original), {
-                    "role": "inner", "stage": "pci_cycle", "error": error,
-                })
-                with self.assertRaises(subprocess.CalledProcessError):
-                    wait.poll()
-                self.assertEqual(evidence.read_text(), original)
+        wait = runner.GuestWait(process, serial, timer, io.StringIO(), Mock())
+        with patch.object(runner.time, "monotonic", return_value=90):
+            self.assertFalse(wait.poll())
+            self.assertFalse(wait.poll())
+            wait.record_failure.assert_not_called()
+            self.assertFalse(wait.poll())
+            wait.record_failure.assert_called_once_with("inner", "pci_cycle", error)
+            with self.assertRaises(subprocess.CalledProcessError):
+                wait.poll()
+            self.assertEqual(wait.record_failure.call_args_list[0], call("inner", "pci_cycle", error))
 
     def test_passing_script_still_requires_clean_exit_before_deadline(self):
         for status, expected in ((None, runner.GuestPhaseTimeout), (1, subprocess.CalledProcessError)):
@@ -243,7 +237,7 @@ class TestOuterVmWait(unittest.TestCase):
                 timer.durations.return_value = {"shutdown": 90}
                 serial = io.BytesIO(b"GPU_VFIO_TEST_RESULT=0\n")
                 serial.name = "guest.log"
-                wait = runner.GuestWait(process, serial, timer, io.StringIO())
+                wait = runner.GuestWait(process, serial, timer, io.StringIO(), Mock())
                 with (patch.object(runner.time, "monotonic", return_value=100 if status is None else 20),
                       self.assertRaises(expected) as caught):
                     wait.poll()
@@ -445,23 +439,23 @@ class TestActionInputs(unittest.TestCase):
 
 
 class TestGuestResult(unittest.TestCase):
-    def test_failed_guest_readiness_reports_the_right_result_without_running_the_test(self):
+    def test_inner_and_outer_guests_report_distinct_results_and_poweroff(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(runner, "ROOT", pathlib.Path(tmp)):
             work = pathlib.Path(tmp)
             (work / "tests").mkdir()
-            (work / "tests/check.sh").write_text("touch unexpected\n")
-            profiles = {"MASK_APT_TIMERS": ["false"], "CHECK_APT_TIMERS": "exit 7\n"}
-            for marker in ("GPU_VFIO_TEST_RESULT", "GPU_NESTED_CUDA_RESULT"):
-                with self.subTest(marker=marker):
-                    with patch.object(subprocess, "run"):
-                        runner.prepare_seed(work, profiles, "check.sh", [], result_marker=marker)
-                    config = json.loads((work / "user-data").read_text().split("\n", 1)[1])
-                    self.assertEqual(config["bootcmd"], [["false"]])
-                    command = "\n".join(config["runcmd"]).replace("/dev/ttyS0", "serial")
-                    subprocess.run(["sh", "-c", command.replace("/root/", "tests/")],
-                                   cwd=work, check=True, timeout=5)
-                    self.assertEqual((work / "serial").read_text().strip(), f"{marker}=7")
-                    self.assertFalse((work / "unexpected").exists())
+            (work / "tests/check.sh").write_text("exit 0\n")
+            runtime = Mock()
+            runtime.serial_test.return_value = {}
+            for result, started, poweroff in (
+                ("GPU_VFIO_TEST_RESULT", "VM_TEST_STARTED", "VM_POWEROFF_REQUESTED"),
+                ("GPU_NESTED_CUDA_RESULT", None, "VFIO_NESTED_CUDA_POWEROFF_REQUESTED"),
+            ):
+                with self.subTest(result=result):
+                    runner.prepare_seed(work, runtime, "check.sh", [], result_marker=result)
+                    runtime.serial_test.assert_called_with(
+                        "env NVIDIA_DRIVER_BRANCH=620 sh /root/check.sh",
+                        result=result, started=started, poweroff=poweroff,
+                    )
 
     def test_cx7_transfer_accepts_both_serial_prefixes(self):
         transfer = (
