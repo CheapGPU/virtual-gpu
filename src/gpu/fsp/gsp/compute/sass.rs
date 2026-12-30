@@ -729,33 +729,26 @@ impl Grid {
                         let start = dispatch.warp * WARP_THREADS;
                         let lanes = &self.ctas[self.rank].lanes[start..];
                         let mut keys = [0u64; WARP_THREADS];
-                        let mut pending = participants;
-                        while pending != 0 {
-                            let index = pending.trailing_zeros() as usize;
-                            pending &= pending - 1;
-                            let regs = &lanes[index].registers;
-                            keys[index] = if wide {
-                                pair(regs, src)?
+                        for (key, lane) in keys.iter_mut().zip(lanes) {
+                            *key = if wide {
+                                pair(&lane.registers, src)?
                             } else {
-                                u64::from(regs[usize::from(src)])
+                                u64::from(lane.registers[usize::from(src)])
                             };
                         }
-                        let mut remaining = participants;
-                        while remaining != 0 {
-                            let key = keys[remaining.trailing_zeros() as usize];
-                            let mut group = 0;
-                            let mut candidates = remaining;
-                            while candidates != 0 {
-                                let index = candidates.trailing_zeros() as usize;
-                                candidates &= candidates - 1;
-                                if keys[index] == key {
-                                    group |= 1 << index;
-                                }
-                            }
-                            remaining &= !group;
-                            let mut members = group;
+                        let mut pending = participants;
+                        while pending != 0 {
+                            let key = keys[pending.trailing_zeros() as usize];
+                            let mask = keys
+                                .iter()
+                                .enumerate()
+                                .filter(|&(_, &other)| other == key)
+                                .fold(0u32, |mask, (i, _)| mask | (1 << i))
+                                & pending;
+                            pending &= !mask;
+                            let mut members = mask;
                             while members != 0 {
-                                self.shuffle_sources[members.trailing_zeros() as usize] = group;
+                                self.shuffle_sources[members.trailing_zeros() as usize] = mask;
                                 members &= members - 1;
                             }
                         }
