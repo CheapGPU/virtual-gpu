@@ -1,9 +1,9 @@
 {
-  "revision": "088a468d13e1a450dcc7a1c58e5f6eae78ce5d42",
+  "revision": "de028c1f21f71ddc33d3f5aa21c89e4f705a64af",
   "sha256": {
-    "vm-cpu-profiles/vm_test.py": "28de0d2df91fc2dcf022cb0d2bc7059416ed8520ac21469e9c3075963deb754f",
-    "vm-cpu-profiles/vm_cpu_profiles.py": "32e2e0253ed93552325076541beded09183ae8ef1eccc0a098c7cd8ae14ed822",
-    "capture-vm-console/qemu_shutdown.py": "34291256d292338754d6de7ef1511383bf1cab22273808ef06bef9dac5b9c98e",
-    "capture-vm-console/systemd_boot_failure.py": "44678a6b9643accae74c677bcaa0863e9afdd91bf9209a2564d3b5cc1662fe3a"
+    "vm-cpu-profiles/vm_test.py": "aa2d90c84f2cc218b143d30c5982569abedcb90341f4dc1df3e175af4399d9de",
+    "vm-cpu-profiles/vm_cpu_profiles.py": "78ce9cb4893d65109027f07f9c91747fdfbb921dcd8652d4c5fab076f5cca13c",
+    "capture-vm-console/qemu_shutdown.py": "750940fd7ab7c76dfd98ce99d251a5ba7211d349639ff47af820cd9cd8abbc2b",
+    "capture-vm-console/systemd_boot_failure.py": "7508512efa2cbe0c21505909b07b551c490c071a2a9a99bae188209ce27e0124"
   }
 }
