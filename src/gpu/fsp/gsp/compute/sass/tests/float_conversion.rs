@@ -214,6 +214,17 @@ fn host_device_math_preserves_zero_and_canonicalizes_invalid_results() {
             lane.execute_for_test(&op, memory, &mut writes).unwrap();
             assert_eq!(lane.registers[4], expected);
         }
+        let rsq = Instruction::decode(0x8000_0000_0005_7308, 0x0000_1400).unwrap();
+        for (input, expected) in [
+            (-4.0f32, 0.5f32.to_bits()),
+            (0.0, f32::NEG_INFINITY.to_bits()),
+            (f32::from_bits(0x8000_0001), f32::INFINITY.to_bits()),
+            (1.0, 0x7fff_ffff),
+        ] {
+            lane.registers[0] = input.to_bits();
+            lane.execute_for_test(&rsq, memory, &mut writes).unwrap();
+            assert_eq!(lane.registers[5], expected);
+        }
         let pack = Instruction::decode(0x0000_0004_ff04_723e, 0xff).unwrap();
         lane.registers[4] = 0xff80_0001;
         lane.execute_for_test(&pack, memory, &mut writes).unwrap();
@@ -592,28 +603,33 @@ fn blackwell_tensor_division_selection_and_conversions() {
                 .unwrap();
             assert_eq!(lane.registers[5], expected, "F2I {input:08x}");
         }
-        for (input, expected) in [
-            (3.75f32.to_bits(), 3),
-            ((-3.75f32).to_bits(), (-3i32) as u32),
-            (f32::NAN.to_bits(), i32::MIN as u32),
-        ] {
-            lane.registers[4] = input;
-            lane.execute_for_test(&to_signed, memory, &mut writes)
-                .unwrap();
-            assert_eq!(lane.registers[2], expected, "F2I.TRUNC.NTZ {input:08x}");
-        }
-        // R620 JIT emits UF2I.TRUNC.NTZ UR4, UR4 for the same async buffer.
+        // Both signed NTZ forms return zero for NaN on SM120.
         let uniform_to_signed =
             Instruction::decode(0x0000_0004_0004_725c, 0x020f_cc00_0820_f100).unwrap();
         for (input, expected) in [
             (3.75f32.to_bits(), 3),
             ((-3.75f32).to_bits(), (-3i32) as u32),
-            (f32::NAN.to_bits(), i32::MIN as u32),
+            (f32::NAN.to_bits(), 0),
+            (f32::NEG_INFINITY.to_bits(), i32::MIN as u32),
         ] {
+            lane.registers[4] = input;
             lane.uniform[4] = input;
+            lane.execute_for_test(&to_signed, memory, &mut writes)
+                .unwrap();
             lane.execute_for_test(&uniform_to_signed, memory, &mut writes)
                 .unwrap();
+            assert_eq!(lane.registers[2], expected, "F2I.TRUNC.NTZ {input:08x}");
             assert_eq!(lane.uniform[4], expected, "UF2I.TRUNC.NTZ {input:08x}");
+        }
+        for (literal, expected) in [
+            (0x3fde_0652u64, 1),
+            (0xbfde_0652, (-2i32) as u32),
+            (0x8000_0001, u32::MAX),
+            (0x7fc0_0000, 0),
+        ] {
+            let floor = Instruction::decode(literal << 32 | 0x0004_785c, 0x0820_7100).unwrap();
+            lane.execute_for_test(&floor, memory, &mut writes).unwrap();
+            assert_eq!(lane.uniform[4], expected);
         }
         // Released async buffer: F2I.F64.TRUNC R34, R4.
         let double_to_signed =
@@ -1993,10 +2009,10 @@ fn released_pstl_narrow_float_to_signed_truncates_the_source_half() {
         for (mode, bits, expected) in [
             (0x00be_2400_0040_f100, 0x4180, 16u32),
             (0x00be_2400_0040_f100, 0xc180, (-16i32) as u32),
-            (0x00be_2400_0040_f100, 0x7fc0, i32::MIN as u32),
+            (0x00be_2400_0040_f100, 0x7fc0, 0),
             (0x00be_2400_0010_f100, 0x4180, 2u32),
             (0x00be_2400_0010_f100, 0xc180, (-2i32) as u32),
-            (0x00be_2400_0010_f100, 0x7e00, i32::MIN as u32),
+            (0x00be_2400_0010_f100, 0x7e00, 0),
         ] {
             let convert = Instruction::decode(0x0000_001c_0010_7305, mode).unwrap();
             let mut lane = Lane::default();

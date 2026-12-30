@@ -55,6 +55,13 @@ pub(super) enum FloatFormat {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum IntegerLanes {
+    Word,
+    Halfwords,
+    Bytes,
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum IntToFloatFormat {
     U16,
     U32,
@@ -692,6 +699,25 @@ pub(super) enum Instruction {
         uniform_destination: bool,
         signed: bool,
     },
+    SaturatingNarrow {
+        dst: u8,
+        src: u8,
+        signed: bool,
+        halfword: bool,
+    },
+    SaturatingAdd {
+        dst: u8,
+        left: u8,
+        right: u8,
+        subtract: bool,
+    },
+    PackedAdd {
+        dst: u8,
+        left: u8,
+        right: ScalarOperand,
+        lanes: IntegerLanes,
+        subtract: bool,
+    },
     IntegerMinMax {
         dst: u8,
         left: u8,
@@ -700,7 +726,8 @@ pub(super) enum Instruction {
         uniform_right: bool,
         uniform_destination: bool,
         signed: bool,
-        packed_u16: bool,
+        lanes: IntegerLanes,
+        relu: bool,
     },
     Absolute(u8, u8),
     FloatArithmetic {
@@ -822,7 +849,7 @@ pub(super) enum Instruction {
         input: FloatInput,
         uniform: bool,
         signed: bool,
-        nearest: bool,
+        rounding: Round,
         flush_subnormal: bool,
     },
     NarrowFloatToInt {
@@ -846,7 +873,7 @@ pub(super) enum Instruction {
     SquareRoot(u8, u8),
     Exp2(u8, FloatInput),
     Log2(u8, u8),
-    ReciprocalSquareRoot(u8, ScalarOperand, bool),
+    ReciprocalSquareRoot(u8, FloatInput),
     ReciprocalSquareRootDoubleHigh(u8, u8),
     MultiplyHigh {
         carry_in: Option<usize>,
@@ -1141,6 +1168,9 @@ impl Instruction {
                 | Self::AddWide { .. }
                 | Self::AddUniformPair { .. }
                 | Self::AddImmediate(..)
+                | Self::SaturatingNarrow { .. }
+                | Self::SaturatingAdd { .. }
+                | Self::PackedAdd { .. }
                 | Self::FunnelShift { .. }
                 | Self::ShiftLeftHighVariable { .. }
                 | Self::MultiplyAdd { .. }
@@ -1175,7 +1205,7 @@ impl Instruction {
                 | 0x724a | 0x784a     // UVIMNMX
                 | 0x725b              // UF2F
                 | 0x725e | 0x785e     // UI2FP
-                | 0x725c              // UF2I
+                | 0x725c | 0x785c     // UF2I
                 | 0x7253 | 0x7853     // UFSETP
                 | 0x725d | 0x785d     // UFRND
                 | 0x7287 | 0x7887 | 0x7487 | 0x7c87 // USEL
@@ -3553,73 +3583,79 @@ impl Instruction {
                     signed: mode & 0x200 != 0,
                 }
             }
-            0x7248 | 0x7848 | 0x7c48
-                if match opcode {
-                    0x7248 => {
-                        matches!(
-                            mode & !0x0780_0000,
-                            0x007e_0000 | 0x007e_0100 | 0x007e_0200 | 0x007e_0300
-                        ) && operand < 256
-                    }
-                    0x7848 => matches!(
-                        mode & !0x0780_0000,
-                        0x007e_0000 | 0x007e_0100 | 0x007e_0200 | 0x007e_0300
-                    ),
-                    _ => {
-                        matches!(
-                            mode & !0x0780_0000,
-                            0x087e_0000 | 0x087e_0100 | 0x087e_0200 | 0x087e_0300
-                        ) && operand < 64
-                    }
-                } =>
+            0x7238 if src == 0 && operand < 256 && mode & !0x3000 == 0 => {
+                Self::SaturatingNarrow {
+                    dst,
+                    src: operand as u8,
+                    signed: mode & 0x1000 != 0,
+                    halfword: mode & 0x2000 != 0,
+                }
+            }
+            // VIADD.S32.ISAT can negate either operand. Reverse subtraction
+            // keeps INT_MIN intact until the signed result is saturated.
+            0x7236 if (mode == 0x0001_0400 && operand & !0x8000_00ff == 0)
+                || (mode == 0x0001_0500 && operand < 256) =>
             {
-                Self::IntegerMinMax {
+                let reverse = mode & 0x100 != 0;
+                Self::SaturatingAdd {
+                    dst,
+                    left: if reverse { operand as u8 } else { src },
+                    right: if reverse { src } else { operand as u8 },
+                    subtract: reverse || operand & 0x8000_0000 != 0,
+                }
+            }
+            // The signed and unsigned byte forms have the same low eight result bits.
+            0x7236 | 0x7836
+                if (opcode == 0x7236 && operand & !0x8000_00ff == 0
+                    && matches!(mode, 0x200 | 0x800 | 0xa00))
+                    || (opcode == 0x7836 && mode == 0x200) =>
+            {
+                Self::PackedAdd {
                     dst,
                     left: src,
-                    right: if opcode == 0x7848 {
+                    right: if opcode == 0x7836 {
                         ScalarOperand::Immediate(operand)
                     } else {
                         ScalarOperand::Register(operand as u8)
                     },
-                    selector: ((mode >> 23) & 15) as u8,
-                    uniform_right: opcode == 0x7c48,
-                    uniform_destination: false,
-                    signed: mode & 0x100 != 0,
-                    packed_u16: mode & 0x200 != 0,
+                    lanes: if mode == 0x200 { IntegerLanes::Halfwords } else { IntegerLanes::Bytes },
+                    subtract: opcode == 0x7236 && operand & 0x8000_0000 != 0,
                 }
             }
-            0x784a
-                if dst < 64
-                    && src < 64
-                    && matches!(mode, 0x0ffe_0000 | 0x0bfe_0000 | 0x0bfe_0100) =>
-            {
-                // UVIMNMX.U32 UR4, UR6, 0x1, !UPT selects the unsigned maximum.
-                Self::IntegerMinMax {
-                    dst,
-                    left: src,
-                    right: ScalarOperand::Immediate(operand),
-                    selector: ((mode >> 23) & 15) as u8,
-                    uniform_right: false,
-                    uniform_destination: true,
-                    signed: mode & 0x100 != 0,
-                    packed_u16: false,
+            0x7248 | 0x7848 | 0x7c48 | 0x724a | 0x784a => {
+                let uniform = matches!(opcode, 0x724a | 0x784a);
+                let uniform_right = matches!(opcode, 0x7c48 | 0x724a);
+                if (mode & 0x0800_0000 != 0) != (uniform || uniform_right) {
+                    return Err(invalid("Invalid VIMNMX register bank"));
                 }
-            }
-            0x724a
-                if dst < 64
-                    && operand < 64
-                    && ((src < 64 && matches!(mode, 0x0bfe_0000 | 0x0ffe_0000))
-                        || (src == ZERO_REGISTER && mode == 0x0ffe_0100)) =>
-            {
+                let lanes = match mode & !0x0f80_0100 {
+                    0x007e_0000 => IntegerLanes::Word,
+                    0x007e_0200 if !uniform => IntegerLanes::Halfwords,
+                    0x007e_0400 if !uniform => IntegerLanes::Bytes,
+                    0x007e_1000 if !uniform && mode & 0x100 != 0 => IntegerLanes::Word,
+                    0x007e_1200 if !uniform && mode & 0x100 != 0 => IntegerLanes::Halfwords,
+                    _ => return Err(invalid("Invalid VIMNMX mode")),
+                };
+                let right = if matches!(opcode, 0x7848 | 0x784a) {
+                    ScalarOperand::Immediate(operand)
+                } else {
+                    let index = u8::try_from(operand).map_err(|_| invalid("Invalid VIMNMX operand"))?;
+                    ScalarOperand::Register(if uniform_right {
+                        checked_uniform_register(index, false)?
+                    } else {
+                        index
+                    })
+                };
                 Self::IntegerMinMax {
-                    dst,
-                    left: uniform_register(src),
-                    right: ScalarOperand::Register(operand as u8),
+                    dst: if uniform { checked_uniform_register(dst, false)? } else { dst },
+                    left: if uniform { checked_uniform_register(src, false)? } else { src },
+                    right,
                     selector: ((mode >> 23) & 15) as u8,
-                    uniform_right: true,
-                    uniform_destination: true,
+                    uniform_right,
+                    uniform_destination: uniform,
                     signed: mode & 0x100 != 0,
-                    packed_u16: false,
+                    lanes,
+                    relu: mode & 0x1000 != 0,
                 }
             }
             0x7803 if mode == 0 && operand < 256 => {
@@ -4086,15 +4122,15 @@ impl Instruction {
                     bfloat: mode & 0x2000 != 0,
                 }
             }
-            0x7305 | 0x7905 | 0x725c
+            0x7305 | 0x7905 | 0x725c | 0x785c
                 if src == 0
-                    && (mode & 0x0800_0000 != 0) == (opcode == 0x725c)
+                    && (mode & 0x0800_0000 != 0) == matches!(opcode, 0x725c | 0x785c)
                     && matches!(
                         mode & !0x0800_0000,
-                        0x0020_f000 | 0x0021_f000 | 0x0020_3100 | 0x0020_f100
+                        0x0020_f000 | 0x0021_f000 | 0x0020_3100 | 0x0020_7100 | 0x0020_f100
                     ) =>
             {
-                let uniform = opcode == 0x725c;
+                let uniform = matches!(opcode, 0x725c | 0x785c);
                 let source = match opcode {
                     0x7305 => OperandSource::Register,
                     0x725c => OperandSource::Uniform,
@@ -4109,7 +4145,7 @@ impl Instruction {
                     input: FloatInput::second(operand, source)?,
                     uniform,
                     signed: mode & 0x100 != 0,
-                    nearest: mode & 0xc000 == 0,
+                    rounding: arithmetic_rounding(mode),
                     flush_subnormal: mode & 0x10000 != 0,
                 }
             }
@@ -4193,24 +4229,21 @@ impl Instruction {
             0x7908 if mode == 0x1800 && src == 0 => {
                 Self::ReciprocalDoubleHigh(dst, ScalarOperand::Immediate(operand))
             }
-            0x7d08 if mode == 0x0800_1400 && src == 0 && operand < 64 => {
-                Self::ReciprocalSquareRoot(dst, ScalarOperand::Register(operand as u8), true)
-            }
             0x7308 if mode == 0x1c00 && src == 0 && operand < 256 => {
                 Self::ReciprocalSquareRootDoubleHigh(dst, operand as u8)
             }
             0x7308 if mode == 0x2000 && src == 0 && operand < 256 => {
                 Self::SquareRoot(dst, operand as u8)
             }
-            0x7308 | 0x7908
-                if mode == 0x1400 && src == 0 && (opcode == 0x7908 || operand < 256) =>
+            0x7308 | 0x7908 | 0x7d08
+                if src == 0 && mode == if opcode == 0x7d08 { 0x0800_1400 } else { 0x1400 } =>
             {
-                let value = if opcode == 0x7908 {
-                    ScalarOperand::Immediate(operand)
-                } else {
-                    ScalarOperand::Register(operand as u8)
+                let source = match opcode {
+                    0x7308 => OperandSource::Register,
+                    0x7d08 => OperandSource::Uniform,
+                    _ => OperandSource::Immediate,
                 };
-                Self::ReciprocalSquareRoot(dst, value, false)
+                Self::ReciprocalSquareRoot(dst, FloatInput::second(operand, source)?)
             }
             0x7227 | 0x7827 | 0x7c27
                 if (mode & 0x0800_0000 != 0) == (opcode == 0x7c27)
