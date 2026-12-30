@@ -175,6 +175,32 @@ WARP_SHUFFLE = b"""
 """
 
 
+SHARED_ATOMICS = b"""
+.version 8.8
+.target sm_120
+.address_size 64
+.visible .entry shared_atomics(.param .u64 dst) {
+    .reg .b64 %out;
+    .reg .b32 %value, %old<3>, %final;
+    .shared .align 4 .b32 word;
+
+    mov.s32 %value, -5;
+    st.shared.b32 [word], %value;
+    mov.s32 %value, -2;
+    atom.shared.max.s32 %old0, [word], %value;
+    mov.s32 %value, -10;
+    atom.shared.min.s32 %old1, [word], %value;
+    mov.u32 %value, 12;
+    atom.shared.exch.b32 %old2, [word], %value;
+    ld.shared.b32 %final, [word];
+
+    ld.param.u64 %out, [dst];
+    st.global.v4.b32 [%out], {%old0, %old1, %old2, %final};
+    ret;
+}
+"""
+
+
 def target_ptx(ptx, arch):
     ptx = ptx.replace(b"sm_MODEL", f"sm_{arch}".encode())
     if arch == "107":
@@ -321,35 +347,33 @@ def check_launch_coordinates(call, arch, board, report):
                     )
             report(f"CUDA_{board}_LAUNCH_{name}_READY (verified {len(expected)} threads)")
 
-def check_warp_collectives(call, report):
-    words = c.c_uint32 * 32
-    size = c.c_size_t(c.sizeof(words))
-    for name, ptx, expected in (
-        ("AND", WARP_AND, 0),
-        ("SUM", WARP_SUM, 528),
-        ("MIN", WARP_MIN, 1),
-        ("SHUFFLE", WARP_SHUFFLE, [lane ^ 1 for lane in range(32)]),
+def check_gb202_kernels(call, report):
+    for name, ptx, threads, expected in (
+        ("warp_and", WARP_AND, 32, [0] * 32),
+        ("warp_sum", WARP_SUM, 32, [528] * 32),
+        ("warp_min", WARP_MIN, 32, [1] * 32),
+        ("warp_shuffle", WARP_SHUFFLE, 32, [lane ^ 1 for lane in range(32)]),
+        ("shared_atomics", SHARED_ATOMICS, 1, [0xFFFFFFFB, 0xFFFFFFFE, 0xFFFFFFF6, 12]),
     ):
+        words = c.c_uint32 * len(expected)
+        size = c.c_size_t(c.sizeof(words))
         with ExitStack() as resources:
             module = c.c_void_p()
             call("cuModuleLoadData", c.byref(module), c.c_char_p(ptx))
             resources.callback(call, "cuModuleUnload", module)
             kernel = c.c_void_p()
-            call("cuModuleGetFunction", c.byref(kernel), module, f"warp_{name.lower()}".encode())
+            call("cuModuleGetFunction", c.byref(kernel), module, name.encode())
             output_ptr = allocate(call, resources, size)
-            initial = words(*([0xA5A5A5A5] * 32))
+            initial = words(*([0xA5A5A5A5] * len(expected)))
             call("cuMemcpyHtoD_v2", output_ptr, initial, size)
             arguments = (c.c_void_p * 1)(c.addressof(output_ptr))
-            call("cuLaunchKernel", kernel, 1, 1, 1, 32, 1, 1, 0, None, arguments, None)
+            call("cuLaunchKernel", kernel, 1, 1, 1, threads, 1, 1, 0, None, arguments, None)
             call("cuCtxSynchronize")
             output = words()
             call("cuMemcpyDtoH_v2", output, output_ptr, size)
-            wanted = expected if isinstance(expected, list) else [expected] * 32
-            if list(output) != wanted:
-                raise RuntimeError(
-                    f"CUDA warp {name} returned {list(output)} instead of {wanted}"
-                )
-            report(f"CUDA_RTX5090_WARP_{name}_READY")
+            if list(output) != expected:
+                raise RuntimeError(f"CUDA {name} returned {list(output)} instead of {expected}")
+            report(f"CUDA_RTX5090_{name.upper()}_READY")
 
 
 def copy_device_memory(call, report):
@@ -425,7 +449,7 @@ def check_local_cuda(call, device, board, capability, report=print):
     report(f"CUDA_{board}_SHARED_MEMORY_READY")
     check_launch_coordinates(call, arch, board, report)
     if board == "RTX5090":
-        check_warp_collectives(call, report)
+        check_gb202_kernels(call, report)
     copy_device_memory(call, report)
 
 

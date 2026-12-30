@@ -27,7 +27,7 @@ use cluster::{local_shared_range, MAX_CTAS_PER_CLUSTER, SHARED_WINDOW_HIGH};
 use cta::{Cta, Dispatch, WARP_THREADS};
 use instruction::{
     AtomicOperands, ConvergenceRegister, Decoded, FloatComparison, Instruction, IntToFloatFormat,
-    OperandSource, PredicateCombination, ScalarOperand,
+    OperandSource, PredicateCombination, ScalarOperand, SharedAtomicOperation,
 };
 
 const INSTRUCTION_BYTES: u64 = 16;
@@ -5325,6 +5325,48 @@ impl Lane {
                 let previous = AtomicOperation::Add32(value).execute_shared(bytes);
                 registers[usize::from(dst)] = previous as u32;
             }
+            Instruction::AtomicSharedOperation {
+                dst,
+                address,
+                uniform_address,
+                offset,
+                value,
+                operation,
+            } => {
+                let range = local_shared_range(
+                    if uniform_address {
+                        uniform[usize::from(address)]
+                    } else {
+                        registers[usize::from(address)]
+                    },
+                    0,
+                    offset,
+                    4,
+                    inputs.cluster_rank,
+                )?;
+                if !range.start.is_multiple_of(4) {
+                    return Err(invalid("Unaligned shared atomic"));
+                }
+                let bytes = shared
+                    .get_mut(range)
+                    .ok_or_else(|| invalid("CTA atomic exceeds shared allocation"))?;
+                let value = registers[usize::from(value)];
+                let operation = match operation {
+                    SharedAtomicOperation::Extremum32 { signed, minimum } => {
+                        AtomicOperation::Extremum32 {
+                            value,
+                            signed,
+                            minimum,
+                        }
+                    }
+                    SharedAtomicOperation::Exchange32 => AtomicOperation::Exchange32(value),
+                    SharedAtomicOperation::And32 => AtomicOperation::And32(value),
+                };
+                let previous = operation.execute_shared(bytes);
+                if dst != ZERO_REGISTER {
+                    registers[usize::from(dst)] = previous as u32;
+                }
+            }
         }
         registers[usize::from(ZERO_REGISTER)] = 0;
         uniform[UNIFORM_ZERO_REGISTER] = 0;
@@ -7379,7 +7421,7 @@ mod tests {
     }
 
     #[test]
-    fn released_topk_shared_atomics_handle_cas_and_uniform_increment() {
+    fn released_shared_atomics_return_previous_values_and_update_memory() {
         let model = Model::H100_SXM;
         let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
         let bar = Bar2::new(framebuffer, model);
@@ -7423,6 +7465,24 @@ mod tests {
             7
         );
 
+        let returned_wide_cas =
+            Instruction::decode(0x0000_0004_0306_738d, 0x000e_2800_0000_0406).unwrap();
+        let cas_inputs = DispatchInputs {
+            instruction: &returned_wide_cas.instruction,
+            ..inputs
+        };
+        lane.registers[3] = 0x4010;
+        set_pair(&mut lane.registers, 4, 5).unwrap();
+        set_pair(&mut lane.registers, 6, 9).unwrap();
+        shared[0x4010..0x4018].copy_from_slice(&5u64.to_le_bytes());
+        lane.execute(&cas_inputs, 0, &mut writes, &mut shared)
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 6).unwrap(), 5);
+        assert_eq!(
+            u64::from_le_bytes(shared[0x4010..0x4018].try_into().unwrap()),
+            9
+        );
+
         // ATOMS.POPC.INC.32 RZ, [UR4+0x410] discards the previous value.
         let increment = Instruction::decode(0x0004_1000_ffff_7f8c, 0x000f_f400_0d80_0004).unwrap();
         let increment_inputs = DispatchInputs {
@@ -7441,6 +7501,69 @@ mod tests {
             9
         );
         assert_eq!(lane.registers[usize::from(ZERO_REGISTER)], 0);
+
+        // The libcu++ small tests use returned signed extrema and exchange.
+        let atomics = [
+            (
+                0x0000_0003_ff00_798c,
+                0x000e_2800_0900_0204,
+                -2i32,
+                -5i32,
+                -2i32,
+            ),
+            (0x0000_0003_ff00_798c, 0x000e_2800_0880_0204, -10, -2, -10),
+            (0x0000_00ff_ff00_798c, 0x000e_2800_0c00_0004, 0, -10, 0),
+        ];
+        shared[0x1000..0x1004].copy_from_slice(&(-5i32).to_le_bytes());
+        for (low, high, value, expected_previous, expected_shared) in atomics {
+            let decoded = Instruction::decode(low, high).unwrap();
+            let inputs = DispatchInputs {
+                instruction: &decoded.instruction,
+                ..inputs
+            };
+            lane.registers[3] = value as u32;
+            lane.execute(&inputs, 0, &mut writes, &mut shared).unwrap();
+            assert_eq!(lane.registers[0] as i32, expected_previous);
+            assert_eq!(
+                i32::from_le_bytes(shared[0x1000..0x1004].try_into().unwrap()),
+                expected_shared
+            );
+        }
+
+        // Unsigned extrema must compare the same bit pattern differently.
+        for (high, expected_shared) in [
+            (0x000e_2800_0900_0004, u32::MAX - 1),
+            (0x000e_2800_0880_0004, 3),
+        ] {
+            let decoded = Instruction::decode(0x0000_0003_ff00_798c, high).unwrap();
+            let inputs = DispatchInputs {
+                instruction: &decoded.instruction,
+                ..inputs
+            };
+            shared[0x1000..0x1004].copy_from_slice(&(u32::MAX - 1).to_le_bytes());
+            lane.registers[3] = 3;
+            lane.execute(&inputs, 0, &mut writes, &mut shared).unwrap();
+            assert_eq!(lane.registers[0], u32::MAX - 1);
+            assert_eq!(
+                u32::from_le_bytes(shared[0x1000..0x1004].try_into().unwrap()),
+                expected_shared
+            );
+        }
+
+        let and = Instruction::decode(0x0000_0003_04ff_038c, 0x0005_e200_0280_0000).unwrap();
+        let inputs = DispatchInputs {
+            instruction: &and.instruction,
+            ..inputs
+        };
+        lane.registers[4] = 0x1000;
+        lane.registers[3] = 0b1010;
+        shared[0x1000..0x1004].copy_from_slice(&0b1100u32.to_le_bytes());
+        lane.execute(&inputs, 0, &mut writes, &mut shared).unwrap();
+        assert_eq!(lane.registers[usize::from(ZERO_REGISTER)], 0);
+        assert_eq!(
+            u32::from_le_bytes(shared[0x1000..0x1004].try_into().unwrap()),
+            0b1000
+        );
     }
 
     #[test]

@@ -182,7 +182,7 @@ jobs:
             target: *stock_gr100
           - driver_branch: '580'
             target: { model: gr100-nvlink }
-    # Preserve the existing GB202 and larger NCCL job budgets.
+    # Leave ten minutes for setup around the 70-minute B200 R580 two-rank guest (#206).
     uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@258579e21374c3e5ad200b034670846cbcfbc27d
     with:
       runner: ubuntu-26.04
@@ -192,7 +192,7 @@ jobs:
       timeout-minutes: >-
         ${{ matrix.target.model == 'gb202' && (
           github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough && 92 || 80
-        ) || matrix.target.nccl_ranks && 70 || 60 }}
+        ) || (matrix.target.model == 'hgx-b200' && !matrix.target.nccl_ranks && matrix.driver_branch == '580') && 80 || matrix.target.nccl_ranks && 70 || 60 }}
 
   # Reusable jobs have an attempt suffix. Keep the 16 branch-protected
   # R620 checks bound to the successful case's artifact at the tested SHA.
@@ -562,7 +562,8 @@ jobs:
       checkpoint: runner-apt
       scenario: ${{ toJSON(matrix) }}
       build: ${{ toJSON(needs.build-virtual-gpu.outputs) }}
-      timeout-minutes: ${{ matrix.target.model == 'hgx-b200' && matrix.target.nccl_ranks == 4 && matrix.driver_branch == '580' && 110 || matrix.target.model == 'hgx-b200' && matrix.target.nccl_ranks == 2 && matrix.driver_branch == '580' && 80 || matrix.target.nccl_ranks > 2 && 70 || 60 }}
+      # Both B200 drivers exhausted the normal two-rank guest budget during package setup (#206).
+      timeout-minutes: ${{ matrix.target.model == 'hgx-b200' && matrix.target.nccl_ranks == 4 && matrix.driver_branch == '580' && 110 || matrix.target.model == 'hgx-b200' && matrix.target.nccl_ranks == 2 && 80 || matrix.target.nccl_ranks > 2 && 70 || 60 }}
 
   build-ptx-tests:
     name: Build shared ptx_tests

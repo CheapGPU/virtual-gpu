@@ -275,6 +275,14 @@ pub(super) enum Instruction {
         offset: i32,
         value: u8,
     },
+    AtomicSharedOperation {
+        dst: u8,
+        address: u8,
+        uniform_address: bool,
+        offset: i32,
+        value: u8,
+        operation: SharedAtomicOperation,
+    },
     UniformMultiplyAdd {
         dst: u8,
         left: u8,
@@ -1013,6 +1021,13 @@ pub(super) enum AtomicOperands {
     CompareExchange64(u8, u8),
     Exchange32(u8),
     Exchange64(u8),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SharedAtomicOperation {
+    Extremum32 { signed: bool, minimum: bool },
+    Exchange32,
+    And32,
 }
 
 #[derive(Clone, Copy)]
@@ -2024,7 +2039,9 @@ impl Instruction {
                     wide: mode & 0x400 != 0,
                 }
             }
-            0x738d if dst < 64 && src < 64 && operand < 64 && mode < 64 => {
+            0x738d
+                if dst < 64 && src < 64 && operand < 64 && mode & !(0x400 | 0x3f) == 0 =>
+            {
                 // ATOMS.CAS writes the previous shared value to its destination.
                 Self::AtomicSharedCompareSwap {
                     dst: Some(dst),
@@ -2033,7 +2050,7 @@ impl Instruction {
                     compare: operand as u8,
                     value: mode as u8,
                     predicate: None,
-                    wide: false,
+                    wide: mode & 0x400 != 0,
                 }
             }
             // Released PSTL none_of and CUB block reduce use uniform shared
@@ -2049,6 +2066,53 @@ impl Instruction {
                     offset: (operand as i32) >> 8,
                     value: operand as u8,
                     minimum: mode & 0x0080_0000 != 0,
+                }
+            }
+            // libcu++ returns the previous extremum or exchange value
+            // from a uniform-addressed shared-memory atomic.
+            0x798c
+                if dst < 64
+                    && src == ZERO_REGISTER
+                    && matches!(
+                        mode & !0x3f,
+                        0x0900_0200 | 0x0880_0200 | 0x0900_0000 | 0x0880_0000 | 0x0c00_0000
+                    )
+                    && ((operand as u8) < 64 || operand as u8 == ZERO_REGISTER) =>
+            {
+                let operation = match mode & !0x3f {
+                    0x0900_0200 | 0x0900_0000 => SharedAtomicOperation::Extremum32 {
+                        signed: mode & 0x200 != 0,
+                        minimum: false,
+                    },
+                    0x0880_0200 | 0x0880_0000 => SharedAtomicOperation::Extremum32 {
+                        signed: mode & 0x200 != 0,
+                        minimum: true,
+                    },
+                    0x0c00_0000 => SharedAtomicOperation::Exchange32,
+                    _ => unreachable!(),
+                };
+                Self::AtomicSharedOperation {
+                    dst,
+                    address: (mode & 0x3f) as u8,
+                    uniform_address: true,
+                    offset: (operand as i32) >> 8,
+                    value: operand as u8,
+                    operation,
+                }
+            }
+            0x738c
+                if dst == ZERO_REGISTER
+                    && src < 64
+                    && (operand as u8) < 64
+                    && mode == 0x0280_0000 =>
+            {
+                Self::AtomicSharedOperation {
+                    dst,
+                    address: src,
+                    uniform_address: false,
+                    offset: (operand as i32) >> 8,
+                    value: operand as u8,
+                    operation: SharedAtomicOperation::And32,
                 }
             }
             // The released CDP device runtime uses the register-addressed
@@ -2123,7 +2187,10 @@ impl Instruction {
             }
             0x798a | 0x79a8
                 // Signed and unsigned 32-bit add have the same wrapped result.
-                if matches!(mode & !0x000e_003f, 0x0810_b300 | 0x0810_f100 | 0x0810_f300)
+                if matches!(
+                    mode & !0x000e_003f,
+                    0x0810_b100 | 0x0810_b300 | 0x0810_f100 | 0x0810_f300
+                )
                     && operand & 0x8000_0000 != 0 =>
             {
                 Self::Atomic {
@@ -2244,9 +2311,15 @@ impl Instruction {
                     operands: AtomicOperands::Exchange64(operand as u8),
                 }
             }
-            0x79a8 if mode & !0x000e_003f == 0x0c11_5100 && operand & 0x8000_0000 != 0 => {
+            0x798a | 0x79a8
+                if matches!(
+                    mode & !0x000e_003f,
+                    0x0c11_5100 | 0x0c10_f100 | 0x0c10_b100
+                )
+                    && operand & 0x8000_0000 != 0 =>
+            {
                 Self::Atomic {
-                    system: true,
+                    system: mode & 0x10000 != 0,
                     dst,
                     predicate: ((mode >> 17) & 7) as usize,
                     address: src,
@@ -5385,6 +5458,40 @@ mod tests {
                 operands: AtomicOperands::Increment32(7),
             }
         ));
+        assert!(matches!(
+            Instruction::decode(0x8000_0003_04ff_79a8, 0x0004_a400_081e_b104)
+                .unwrap()
+                .instruction,
+            Instruction::Atomic {
+                system: false,
+                dst: ZERO_REGISTER,
+                predicate: TRUE_PREDICATE,
+                address: 4,
+                descriptor: 4,
+                offset: 0,
+                operands: AtomicOperands::Add32(3),
+            }
+        ));
+        for (high, system) in [
+            (0x00ae_e800_0c1f_5104, true),
+            (0x00ae_e800_0c1e_f104, false),
+            (0x00ae_e400_0c1e_b104, false),
+        ] {
+            assert!(matches!(
+                Instruction::decode(0x8000_04ff_1800_798a, high)
+                    .unwrap()
+                    .instruction,
+                Instruction::Atomic {
+                    system: actual_system,
+                    dst: 0,
+                    predicate: TRUE_PREDICATE,
+                    address: 24,
+                    descriptor: 4,
+                    offset: 4,
+                    operands: AtomicOperands::Exchange32(ZERO_REGISTER),
+                } if actual_system == system
+            ));
+        }
         assert!(matches!(
             Instruction::decode(0x004010040300758d, 0x000e240001840406)
                 .unwrap()
