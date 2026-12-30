@@ -65,10 +65,28 @@ const MAX_GLOBAL_LOAD_BYTES: usize = 32;
 const MAX_THREAD_LOCAL_BYTES: usize = 512 * 1024;
 const THREAD_LOCAL_WINDOW_END: usize = 1 << 24;
 const ZERO_REGISTER: u8 = 255;
-const UNIFORM_ZERO_REGISTER: usize = 63;
 // The released SM120 mdspan copy writes UR74 and uses UR74/UR75 as a
 // global-store descriptor. Keep that pair in the warp-uniform register bank.
 const UNIFORM_REGISTERS: usize = 128;
+// Blackwell uses UR63 as an address register and encodes URZ as 0xff.
+// Give the zero operand its own slot outside the addressable register bank.
+const UNIFORM_ZERO_REGISTER: usize = UNIFORM_REGISTERS;
+const UNIFORM_SLOTS: usize = UNIFORM_REGISTERS + 1;
+const HOPPER_URZ: usize = 63;
+
+fn uniform_register(encoded: u8) -> u8 {
+    if encoded == ZERO_REGISTER {
+        UNIFORM_ZERO_REGISTER as u8
+    } else {
+        encoded
+    }
+}
+
+// A pair always starts at an even index. The six-bit zero descriptor
+// used by Hopper cannot designate a pair beginning at UR63.
+fn zero_uniform_pair(index: usize) -> bool {
+    matches!(index, HOPPER_URZ | UNIFORM_ZERO_REGISTER)
+}
 const TRUE_PREDICATE: usize = 7;
 
 #[derive(Clone, Copy)]
@@ -456,7 +474,12 @@ impl Grid {
                             let value = cta.lanes[thread].registers[usize::from(src)];
                             // Uniform registers belong to the warp, including lanes
                             // that did not satisfy the instruction predicate.
-                            cta.broadcast_uniform(dispatch.warp, dst, value);
+                            cta.broadcast_uniform(
+                                dispatch.warp,
+                                dst,
+                                value,
+                                memory.model.is_gh100(),
+                            );
                             cta.keep_uniform_path(dispatch);
                         }
                         decoded.instruction = Instruction::Nop;
@@ -551,7 +574,12 @@ impl Grid {
                             decoded.uniform_predicate,
                         );
                         if enabled != 0 {
-                            cta.broadcast_uniform(dispatch.warp, dst, value);
+                            cta.broadcast_uniform(
+                                dispatch.warp,
+                                dst,
+                                value,
+                                memory.model.is_gh100(),
+                            );
                             if let Some((carry, overflow)) = carry {
                                 cta.broadcast_uniform_predicate(dispatch.warp, carry, overflow);
                             }
@@ -1152,7 +1180,7 @@ impl Grid {
             return false;
         }
         let descriptor_register = usize::from(descriptor);
-        let implicit_descriptor = descriptor_register == UNIFORM_ZERO_REGISTER;
+        let implicit_descriptor = zero_uniform_pair(descriptor_register);
         let unconditional = decoded.predicate == TRUE_PREDICATE && !decoded.inverted;
         for (index, lane) in lanes.iter().enumerate() {
             let expected = raw + (index * width) as u64;
@@ -1903,7 +1931,7 @@ struct Lane {
     optimization_stack: u32,
     return_pc_low: u32,
     registers: [u32; 256],
-    uniform: [u32; UNIFORM_REGISTERS],
+    uniform: [u32; UNIFORM_SLOTS],
     predicates: [bool; 8],
     uniform_predicates: [bool; 8],
     barrier_result: Option<bool>,
@@ -1922,7 +1950,7 @@ impl Default for Lane {
             optimization_stack: 0,
             return_pc_low: 0,
             registers: [0; 256],
-            uniform: [0; UNIFORM_REGISTERS],
+            uniform: [0; UNIFORM_SLOTS],
             predicates: [false, false, false, false, false, false, false, true],
             uniform_predicates: [false, false, false, false, false, false, false, true],
             barrier_result: None,
@@ -2005,7 +2033,7 @@ fn pair(registers: &[u32], index: u8) -> io::Result<u64> {
     let index = usize::from(index);
     // RZ and URZ supply zero for both words of a wide source operand.
     if (registers.len() == 256 && index == usize::from(ZERO_REGISTER))
-        || (registers.len() == UNIFORM_REGISTERS && index == UNIFORM_ZERO_REGISTER)
+        || (registers.len() == UNIFORM_SLOTS && zero_uniform_pair(index))
     {
         return Ok(0);
     }
@@ -2020,7 +2048,7 @@ fn set_pair(registers: &mut [u32], index: u8, value: u64) -> io::Result<()> {
     // A wide result targeting RZ or URZ is discarded, while predicate outputs
     // from the same instruction still take effect.
     if (registers.len() == 256 && index == usize::from(ZERO_REGISTER))
-        || (registers.len() == UNIFORM_REGISTERS && index == UNIFORM_ZERO_REGISTER)
+        || (registers.len() == UNIFORM_SLOTS && zero_uniform_pair(index))
     {
         return Ok(());
     }
@@ -2342,7 +2370,7 @@ impl Lane {
                 signed: _,
             } => {
                 let offset =
-                    uniform[usize::from(index) & UNIFORM_ZERO_REGISTER].wrapping_add_signed(offset);
+                    uniform[usize::from(uniform_register(index))].wrapping_add_signed(offset);
                 let start = usize::from(dst);
                 if width <= 2 {
                     let register = uniform
@@ -2352,7 +2380,7 @@ impl Lane {
                     return Ok(());
                 }
                 let words = width / 4;
-                if start % words != 0 || start + words > uniform.len() {
+                if start % words != 0 || start + words > UNIFORM_REGISTERS {
                     return Err(invalid("Invalid uniform destination register"));
                 }
                 for (register, bytes) in uniform[start..start + words]
@@ -2729,7 +2757,9 @@ impl Lane {
                     } else {
                         product.wrapping_add(addend_value)
                     };
-                    uniform[usize::from(dst)] = result;
+                    uniform[usize::from(dst)] = result.wrapping_add(u32::from(
+                        carry_in.is_some_and(|index| uniform_predicates[index]),
+                    ));
                 }
             }
             Instruction::MultiplyWideMixed {
@@ -3679,10 +3709,8 @@ impl Lane {
                 left,
                 right,
                 addend,
-                wide,
                 uniform_addend,
                 uniform_right,
-                signed,
             } => {
                 let left = registers[usize::from(left)];
                 let right = if uniform_right {
@@ -3690,22 +3718,12 @@ impl Lane {
                 } else {
                     registers[usize::from(right)]
                 };
-                if wide {
-                    let product = if signed {
-                        (i64::from(left as i32) * i64::from(right as i32)) as u64
-                    } else {
-                        u64::from(left) * u64::from(right)
-                    };
-                    let value = product.wrapping_add(pair(registers, addend)?);
-                    set_pair(registers, dst, value)?;
+                let addend = if uniform_addend {
+                    uniform[usize::from(addend)]
                 } else {
-                    let addend = if uniform_addend {
-                        uniform[usize::from(addend)]
-                    } else {
-                        registers[usize::from(addend)]
-                    };
-                    registers[usize::from(dst)] = left.wrapping_mul(right).wrapping_add(addend);
-                }
+                    registers[usize::from(addend)]
+                };
+                registers[usize::from(dst)] = left.wrapping_mul(right).wrapping_add(addend);
             }
             Instruction::ReadClock(dst) => set_pair(registers, dst, gpu_time_ns())?,
             Instruction::ReadClockLow(dst) => {
@@ -5491,6 +5509,9 @@ impl Lane {
         }
         registers[usize::from(ZERO_REGISTER)] = 0;
         uniform[UNIFORM_ZERO_REGISTER] = 0;
+        if inputs.memory.model.is_gh100() {
+            uniform[HOPPER_URZ] = 0;
+        }
         predicates[TRUE_PREDICATE] = true;
         uniform_predicates[TRUE_PREDICATE] = true;
         Ok(())

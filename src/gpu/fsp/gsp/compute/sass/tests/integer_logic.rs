@@ -847,10 +847,12 @@ fn cccl_mdspan_uniform_mask_sets_a_predicate_without_writing_urz() {
     for (value, expected) in [(0, false), (0x10, false), (1, true), (0x1f, true)] {
         let grid = execute(&code, 1, |grid| {
             grid.ctas[0].lanes[0].uniform[6] = value;
+            grid.ctas[0].lanes[0].uniform[63] = 123;
         });
         let lane = &grid.ctas[0].lanes[0];
         assert_eq!(lane.uniform_predicates[0], expected);
-        assert_eq!(lane.uniform[63], 0);
+        assert_eq!(lane.uniform[63], 123);
+        assert_eq!(lane.uniform[UNIFORM_ZERO_REGISTER], 0);
     }
 }
 

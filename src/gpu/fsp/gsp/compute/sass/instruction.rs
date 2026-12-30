@@ -5,7 +5,8 @@ use std::io;
 use rustc_apfloat::{ieee::Half, Float, Round};
 
 use super::{
-    invalid, tensor::TensorInstruction, TRUE_PREDICATE, UNIFORM_ZERO_REGISTER, ZERO_REGISTER,
+    invalid, tensor::TensorInstruction, uniform_register, TRUE_PREDICATE, UNIFORM_ZERO_REGISTER,
+    ZERO_REGISTER,
 };
 
 #[derive(Clone, Copy)]
@@ -663,10 +664,8 @@ pub(super) enum Instruction {
         left: u8,
         right: u8,
         addend: u8,
-        wide: bool,
         uniform_addend: bool,
         uniform_right: bool,
-        signed: bool,
     },
     ReadClock(u8),
     ReadClockLow(u8),
@@ -1357,7 +1356,7 @@ impl Instruction {
                     && mode == 0x0801_0000
                     && (operand < 64 || operand == u32::from(ZERO_REGISTER)) =>
             {
-                Self::MoveUniformPair(dst, operand as u8 & UNIFORM_ZERO_REGISTER as u8)
+                Self::MoveUniformPair(dst, uniform_register(operand as u8))
             }
             0x7c82
                 if dst < 64
@@ -1365,7 +1364,7 @@ impl Instruction {
                     && mode == 0x0800_0000
                     && (operand < 64 || operand == 255) =>
             {
-                Self::MoveUniform(dst, if operand == 255 { 63 } else { operand as u8 })
+                Self::MoveUniform(dst, uniform_register(operand as u8))
             }
             0x7224
                 if (src == ZERO_REGISTER || operand == u32::from(ZERO_REGISTER))
@@ -1496,7 +1495,7 @@ impl Instruction {
                     && (matches!(mode, 0x0ff1_e03f | 0x0fff_e03f | 0x087f_e43f | 0x0ff1_e0ff)
                         || matches!(mode, 0x0ff1_e0ff | 0x087f_e4ff)
                         || mode & !0x000e_0000 == 0x0ff1_e0ff
-                        || mode & !0x000e_00ff == 0x0ff1_e000
+                        || mode & !0x000e_003f == 0x0ff1_e000
                         || mode & !0x0380_0000 == 0x087f_e4ff
                         || (opcode == 0x7290 && mode == 0x0fff_e805)
                         || mode == 0x0fff_e1ff
@@ -1504,14 +1503,14 @@ impl Instruction {
             {
                 let extended = mode & 0x400 != 0;
                 Self::Add3 {
-                    dst: dst & UNIFORM_ZERO_REGISTER as u8,
-                    left: src & UNIFORM_ZERO_REGISTER as u8,
+                    dst: uniform_register(dst),
+                    left: uniform_register(src),
                     right: if opcode == 0x7890 {
                         ScalarOperand::Immediate(operand)
                     } else {
-                        ScalarOperand::Register((operand as u8) & UNIFORM_ZERO_REGISTER as u8)
+                        ScalarOperand::Register(uniform_register(operand as u8))
                     },
-                    third: (mode as u8) & UNIFORM_ZERO_REGISTER as u8,
+                    third: uniform_register(mode as u8),
                     carry_in: if extended {
                         [((mode >> 23) & 15) as u8, ((mode >> 13) & 15) as u8]
                     } else {
@@ -1733,8 +1732,8 @@ impl Instruction {
             {
                 // The released form can discard the result in URZ while retaining UP0.
                 Self::AddUniformPair {
-                    dst: dst & UNIFORM_ZERO_REGISTER as u8,
-                    left: src & UNIFORM_ZERO_REGISTER as u8,
+                    dst: uniform_register(dst),
+                    left: uniform_register(src),
                     right: if opcode == 0x7897 {
                         ScalarOperand::Immediate(operand)
                     } else {
@@ -1806,10 +1805,9 @@ impl Instruction {
                     && (src < 64 || src == ZERO_REGISTER) =>
             {
                 // Blackwell also uses 0xff for URZ in this register form.
-                let register_mask = super::UNIFORM_ZERO_REGISTER as u8;
                 Self::CompareUnsigned {
-                    left: src & register_mask,
-                    right: ScalarOperand::Register((operand as u8) & register_mask),
+                    left: uniform_register(src),
+                    right: ScalarOperand::Register(uniform_register(operand as u8)),
                     destination: ((mode >> 17) & 7) as usize,
                     input: ((mode >> 4) & 7) as usize,
                     extended: mode & 0x100 != 0,
@@ -2174,7 +2172,7 @@ impl Instruction {
             {
                 Self::AtomicSharedIncrement {
                     address: src,
-                    uniform_offset: mode as u8 & UNIFORM_ZERO_REGISTER as u8,
+                    uniform_offset: uniform_register(mode as u8),
                     offset: (operand as i32) >> 8,
                 }
             }
@@ -2428,11 +2426,12 @@ impl Instruction {
             }
             0x72a4 | 0x78a4 | 0x72a5 | 0x78a5
                 if dst < 64
-                    && src < 64
-                    && (matches!(opcode, 0x78a4 | 0x78a5) || operand < 64)
+                    && (src < 64 || src == ZERO_REGISTER)
+                    && (matches!(opcode, 0x78a4 | 0x78a5) || operand < 64 || operand == u32::from(ZERO_REGISTER))
                     && (matches!(opcode, 0x72a4 | 0x78a4)
                         && (mode & !0x3f == 0x0f8e_0200
                             || mode == 0x0f8e_02ff
+                            || mode & !0x0380_003f == 0x080e_0600
                             || (opcode == 0x78a4 && mode == 0x0f8e_0a04))
                         || matches!(opcode, 0x72a5 | 0x78a5)
                             && (matches!(mode & !0x000e_003f, 0x0f80_0000 | 0x0f80_0200)
@@ -2442,16 +2441,15 @@ impl Instruction {
                                 || matches!(mode, 0x0f8e_00ff | 0x0f8e_02ff))) =>
             {
                 // The wide forms can encode URZ as 0x3f or 0xff.
-                // Both encodings use uniform register slot 63.
                 Self::UniformMultiplyAdd {
                     dst,
-                    left: src,
+                    left: uniform_register(src),
                     right: if matches!(opcode, 0x78a4 | 0x78a5) {
                         ScalarOperand::Immediate(operand)
                     } else {
-                        ScalarOperand::Register(operand as u8)
+                        ScalarOperand::Register(uniform_register(operand as u8))
                     },
-                    addend: ScalarOperand::Register((mode & 0x3f) as u8),
+                    addend: ScalarOperand::Register(uniform_register(mode as u8)),
                     negate_addend: mode & 0x800 != 0,
                     wide: matches!(opcode, 0x72a5 | 0x78a5),
                     high: false,
@@ -2481,17 +2479,22 @@ impl Instruction {
                     carry_in: None,
                 }
             }
-            0x7c25
-                if operand < 64
-                    && (mode & !0x000e_00ff == 0x0f80_0000
-                        || mode & !0x000e_00ff == 0x0f80_0200
-                        || mode & !0x0380_00ff == 0x080e_0400) =>
+            // IMAD.WIDE encodes the same carry destination for R and UR multipliers.
+            0x7225 | 0x7c25
+                if (opcode == 0x7225 && operand < 256
+                    && (mode & !0x000e_00ff == 0x0780_0000
+                        || mode & !0xff == 0x078e_0200
+                        || mode & !0x0380_00ff == 0x000e_0400))
+                    || (opcode == 0x7c25 && operand < 64
+                        && (mode & !0x000e_00ff == 0x0f80_0000
+                            || mode & !0x000e_00ff == 0x0f80_0200
+                            || mode & !0x0380_00ff == 0x080e_0400)) =>
             {
                 Self::MultiplyWideMixed {
                     dst,
                     left: src,
                     right: operand as u8,
-                    right_uniform: true,
+                    right_uniform: opcode == 0x7c25,
                     addend: mode as u8,
                     addend_uniform: false,
                     carry_out: (((mode >> 17) & 7) < 7).then_some(((mode >> 17) & 7) as usize),
@@ -2580,7 +2583,7 @@ impl Instruction {
                 // as this logical shift for the admitted 0..31 count.
                 Self::UniformFunnelShiftRight {
                     dst,
-                    low: src & 0x3f,
+                    low: uniform_register(src),
                     high: (mode & 0x3f) as u8,
                     shift: operand,
                     high_result: mode & 0x400 != 0,
@@ -2588,7 +2591,7 @@ impl Instruction {
             }
             0x7899
                 if dst < 64
-                    && src < 64
+                    && (src < 64 || src == ZERO_REGISTER)
                     && operand < 32
                     && (matches!(mode & !0x3f, 0x0800_0600 | 0x0801_0200 | 0x0801_0e00)
                         || mode == 0x0800_06ff) =>
@@ -2596,8 +2599,8 @@ impl Instruction {
                 // Blackwell USHF.L.U32 can encode URZ as 0xff.
                 Self::UniformFunnelShiftLeft {
                     dst,
-                    low: src,
-                    high: (mode & 0x3f) as u8,
+                    low: uniform_register(src),
+                    high: uniform_register(mode as u8),
                     shift: operand,
                     high_result: mode & 0x10000 != 0,
                 }
@@ -2827,7 +2830,7 @@ impl Instruction {
                     && mode & !0x000e_0000 == 0x0f80_c0ff =>
             {
                 Self::UniformBitwiseImmediate {
-                    dst: dst & UNIFORM_ZERO_REGISTER as u8,
+                    dst: uniform_register(dst),
                     src,
                     operand,
                     or: false,
@@ -2845,7 +2848,7 @@ impl Instruction {
                     dst,
                     when_true: ScalarOperand::Register(src),
                     when_false: ScalarOperand::Register(
-                        (operand as u8) & UNIFORM_ZERO_REGISTER as u8,
+                        uniform_register(operand as u8),
                     ),
                     predicate: ((mode >> 23) & 7) as usize,
                     inverted: mode & 0x0400_0000 != 0,
@@ -3279,7 +3282,7 @@ impl Instruction {
                     dst,
                     low: src,
                     // The encoded 0xff operand reads URZ, not register 255.
-                    high: ScalarOperand::Register((mode as u8) & UNIFORM_ZERO_REGISTER as u8),
+                    high: ScalarOperand::Register(uniform_register(mode as u8)),
                     base: ScalarOperand::Register(operand as u8),
                     shift: (mode >> 11) & 31,
                     carry: Some(((mode >> 23) & 7) as usize),
@@ -3449,14 +3452,13 @@ impl Instruction {
                         || operand == u32::from(ZERO_REGISTER)) =>
             {
                 // Blackwell can encode URZ as 0xff in either uniform operand.
-                let register_mask = UNIFORM_ZERO_REGISTER as u8;
                 let (right, source) = if opcode == 0x788c {
                     (operand, OperandSource::Immediate)
                 } else {
-                    (operand & u32::from(register_mask), OperandSource::Uniform)
+                    (u32::from(uniform_register(operand as u8)), OperandSource::Uniform)
                 };
                 Self::Compare {
-                    left: src & register_mask,
+                    left: uniform_register(src),
                     right,
                     target: ((mode >> 17) & 7) as usize,
                     kind: (mode >> 12) & 7,
@@ -3575,7 +3577,7 @@ impl Instruction {
                 Self::AddUniformRegisters {
                     dst,
                     left: src,
-                    right: operand as u8 & UNIFORM_ZERO_REGISTER as u8,
+                    right: uniform_register(operand as u8),
                     negate_left: mode & 0x100 != 0,
                     negate_right: operand & 0x8000_0000 != 0,
                 }
@@ -3616,22 +3618,14 @@ impl Instruction {
             0x7819 if mode & !0xff == 0x0001_1400 && src == ZERO_REGISTER && operand < 32 => {
                 Self::ShiftRightSigned(dst, mode as u8, operand)
             }
-            0x7224 | 0x7225
-                if operand < 256
-                    && matches!(
-                        (opcode, mode & !0xff),
-                        (0x7224, 0x078e_0200) | (0x7225, 0x078e_0000 | 0x078e_0200)
-                    ) =>
-            {
+            0x7224 if operand < 256 && mode & !0xff == 0x078e_0200 => {
                 Self::MultiplyAddRegisters {
                     dst,
                     left: src,
                     right: operand as u8,
                     addend: mode as u8,
-                    wide: opcode == 0x7225,
                     uniform_addend: false,
                     uniform_right: false,
-                    signed: mode & 0x200 != 0,
                 }
             }
             0x7e24 if operand < 64 && matches!(mode & !0xff, 0x0f8e_0000 | 0x0f8e_0200) => {
@@ -3640,10 +3634,8 @@ impl Instruction {
                     left: src,
                     right: mode as u8,
                     addend: operand as u8,
-                    wide: false,
                     uniform_addend: true,
                     uniform_right: false,
-                    signed: false,
                 }
             }
             // IDP.4A multiplies four byte pairs; IDP.2A uses two halfwords
@@ -3672,10 +3664,8 @@ impl Instruction {
                     left: src,
                     right: operand as u8,
                     addend: mode as u8,
-                    wide: false,
                     uniform_addend: false,
                     uniform_right: true,
-                    signed: false,
                 }
             }
             0x72ca if matches!(mode, 0x000e_0000 | 0x008e_0000) && operand == 0 && dst < 128 => {
@@ -3990,15 +3980,13 @@ impl Instruction {
                 Self::SelectPair {
                     dst,
                     left: if matches!(opcode, 0x7487 | 0x7c87) {
-                        src & UNIFORM_ZERO_REGISTER as u8
+                        uniform_register(src)
                     } else {
                         src
                     },
                     right: match opcode {
                         0x7407 | 0x7487 => ScalarOperand::Immediate(operand),
-                        0x7c87 => {
-                            ScalarOperand::Register(operand as u8 & UNIFORM_ZERO_REGISTER as u8)
-                        }
+                        0x7c87 => ScalarOperand::Register(uniform_register(operand as u8)),
                         _ => ScalarOperand::Register(operand as u8),
                     },
                     condition: ((mode >> 23) & 15) as u8,
@@ -4093,7 +4081,7 @@ impl Instruction {
             {
                 Self::IntegerMinMax {
                     dst,
-                    left: src & UNIFORM_ZERO_REGISTER as u8,
+                    left: uniform_register(src),
                     right: ScalarOperand::Register(operand as u8),
                     selector: ((mode >> 23) & 15) as u8,
                     uniform_right: true,
@@ -5333,7 +5321,7 @@ impl Instruction {
                     uniform: if mode & 0x0800_0000 != 0 {
                         operand as u8
                     } else {
-                        63
+                        UNIFORM_ZERO_REGISTER as u8
                     },
                     offset: (operand as i32) >> 8,
                     width,
@@ -5348,7 +5336,7 @@ impl Instruction {
                 Self::StoreShared {
                     src: operand as u8,
                     address: src,
-                    uniform: if mode as u8 == 255 { 63 } else { mode as u8 },
+                    uniform: uniform_register(mode as u8),
                     offset: (operand as i32) >> 8,
                     width: local_or_shared_width(mode & !0x0800_00ff)?,
                 }
@@ -5356,7 +5344,7 @@ impl Instruction {
             0x7388 if dst == 0 => Self::StoreShared {
                 src: operand as u8,
                 address: src,
-                uniform: 63,
+                uniform: UNIFORM_ZERO_REGISTER as u8,
                 offset: (operand as i32) >> 8,
                 width: local_or_shared_width(mode)?,
             },

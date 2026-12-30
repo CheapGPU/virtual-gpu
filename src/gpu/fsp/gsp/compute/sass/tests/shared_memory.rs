@@ -40,19 +40,29 @@ fn cccl_fabric_reads_the_configured_shared_memory_size() {
 }
 
 #[test]
-fn cccl_cub_stores_eight_bytes_with_uniform_zero_base() {
+fn cccl_shared_memory_distinguishes_blackwell_ur63_from_the_zero_base() {
     let code = [
+        // The SM120 block copy uses UR63 for the base and URZ as the third addend.
+        (0x0000_0400_003f_7882, 0x000f_e200_0000_0000), // UMOV UR63, 0x400.
+        (0x0000_2cd8_3f3f_7890, 0x000f_e200_0fff_e0ff), // UIADD3 UR63, UR63, 0x2cd8, URZ.
+        (0x0000_003f_043f_7291, 0x004f_c800_0f8e_c0ff), // ULEA UR63, UR4, UR63, 0x18.
+        (0x0000_083f_1700_7984, 0x000f_2200_0800_0800), // LDS R0, [R23+UR63+0x8].
+        (0x0000_08ff_1700_7988, 0x0003_e200_0800_083f), // STS [R23+UR63+0x8], RZ.
+        // The zero base and omitted base must still address the start of shared memory.
         (0x0000_0002_0500_7988, 0x0023_e400_0800_0aff), // STS.64 [R5+URZ], R2.
         (0x0000_0000_0508_7984, 0x0000_0000_0000_0a00), // LDS.64 R8, [R5].
         control_flow::EXIT,
     ];
     let grid = control_flow::execute(&code, 1, |grid| {
-        grid.ctas[0].shared.resize(32, 0);
+        grid.ctas[0].shared.resize(0x30e4, 0);
+        grid.ctas[0].shared[0x30e0..].copy_from_slice(&12u32.to_le_bytes());
         let lane = &mut grid.ctas[0].lanes[0];
         lane.registers[2] = 0x1122_3344;
         lane.registers[3] = 0x5566_7788;
         lane.registers[5] = 8;
     });
+    assert_eq!(grid.ctas[0].lanes[0].registers[0], 12);
+    assert_eq!(&grid.ctas[0].shared[0x30e0..], &[0; 4]);
     assert_eq!(grid.ctas[0].lanes[0].registers[8], 0x1122_3344);
     assert_eq!(grid.ctas[0].lanes[0].registers[9], 0x5566_7788);
 }
