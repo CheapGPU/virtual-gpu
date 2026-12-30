@@ -546,6 +546,7 @@ pub(super) enum Instruction {
     },
     QueryAddressSpace {
         address: u8,
+        uniform_address: bool,
         offset: i32,
         predicate: usize,
         space: QueriedAddressSpace,
@@ -3773,13 +3774,29 @@ impl Instruction {
                     state: operand as u8,
                 })
             }
-            0x79a7 if mode == 0x0800_00ff => Self::Tensor(TensorInstruction::Arrive {
+            0x79a7 if matches!(mode, 0x0800_00ff | 0x0850_00ff) => Self::Tensor(TensorInstruction::Arrive {
                 dst,
                 address: src,
                 offset: (operand as i32) >> 8,
-                arrival: BarrierArrival::Expect(operand as u8),
+                arrival: if mode == 0x0850_00ff {
+                    BarrierArrival::Count(operand as u8)
+                } else {
+                    BarrierArrival::Expect(operand as u8)
+                },
                 uniform_address: false,
             }),
+            0x79a7 if dst == ZERO_REGISTER && operand == 0xff
+                && (mode == 0x0810_08ff || (src == ZERO_REGISTER && mode & !0x3f == 0x0810_0800)) =>
+            {
+                let uniform_address = mode as u8 != 0xff;
+                Self::Tensor(TensorInstruction::Arrive {
+                    dst,
+                    address: if uniform_address { mode as u8 } else { src },
+                    offset: 0,
+                    arrival: BarrierArrival::Drop,
+                    uniform_address,
+                })
+            }
             0x79a7
                 if mode == 0x0810_00ff
                     && (dst == ZERO_REGISTER || (dst < 64 && dst.is_multiple_of(2)))
@@ -3856,7 +3873,7 @@ impl Instruction {
                     address: (mode & 0x3f) as u8,
                 })
             }
-            0x75a7 if mode & !0x000e_0000 == 0x0800_11ff && ((mode >> 17) & 7) < 7 && dst < 7 => {
+            0x75a7 if matches!(mode & !0x000e_0000, 0x0800_10ff | 0x0800_11ff) && ((mode >> 17) & 7) < 7 && dst < 7 => {
                 Self::Tensor(TensorInstruction::TryWait {
                     dst: ((mode >> 17) & 7) as usize,
                     address: src,
@@ -5362,7 +5379,7 @@ impl Instruction {
             0x7918 if low >> 16 == 0 && mode == 0 => Self::Nop,
             // NANOSLEEP is a scheduling hint; yield this warp so peers can
             // make progress before it resumes.
-            0x735d if operand < 256 && dst == 0 && src == 0 && mode == 0x0380_0000 => {
+            0x735d if operand < 256 && dst == 0 && src == 0 && matches!(mode, 0x0380_0000 | 0x0390_0000) => {
                 Self::NanoSleep
             }
             0x795d if dst == 0 && src == 0 && mode == 0x0380_0000 => Self::NanoSleep,
@@ -5383,12 +5400,13 @@ impl Instruction {
                     signed,
                 }
             }
-            0x73aa
+            0x73aa | 0x79aa
                 if dst == ZERO_REGISTER
-                    && operand as u8 == 0
-                    && matches!(mode & !0x000e_0000, 0x100 | 0x300 | 0x500 | 0x700) =>
+                    && ((opcode == 0x73aa && operand as u8 == 0 && mode & 0x0800_0000 == 0)
+                        || (opcode == 0x79aa && src == ZERO_REGISTER && (operand as u8) < 64 && mode & 0x0800_0000 != 0))
+                    && matches!(mode & !0x080e_0000, 0x100 | 0x300 | 0x500 | 0x700) =>
             {
-                let space = match mode & !0x000e_0000 {
+                let space = match mode & !0x080e_0000 {
                     0x100 => QueriedAddressSpace::Global,
                     0x300 => QueriedAddressSpace::Local,
                     0x500 => QueriedAddressSpace::Shared,
@@ -5396,7 +5414,8 @@ impl Instruction {
                     _ => unreachable!(),
                 };
                 Self::QueryAddressSpace {
-                    address: src,
+                    address: if opcode == 0x79aa { operand as u8 } else { src },
+                    uniform_address: opcode == 0x79aa,
                     offset: (operand as i32) >> 8,
                     predicate: ((mode >> 17) & 7) as usize,
                     space,
@@ -5835,6 +5854,7 @@ mod tests {
             assert!(matches!(
                 Instruction::decode(low, high).unwrap().instruction,
                 Instruction::QueryAddressSpace {
+                    uniform_address: false,
                     address: actual_address,
                     offset: 0,
                     predicate: actual_predicate,
@@ -5847,6 +5867,7 @@ mod tests {
                 .unwrap()
                 .instruction,
             Instruction::QueryAddressSpace {
+                uniform_address: false,
                 address: 16,
                 offset: 0,
                 predicate: 0,

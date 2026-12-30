@@ -4751,28 +4751,36 @@ impl Lane {
             }
             Instruction::QueryAddressSpace {
                 address,
+                uniform_address,
                 offset,
                 predicate,
                 space,
             } => {
-                predicates[predicate] = pair(registers, address)?
-                    .checked_add_signed(i64::from(offset))
-                    .is_some_and(|address| match space {
-                        QueriedAddressSpace::Global => {
-                            !inputs.thread_local_memory.is_local_or_shared(address)
-                        }
-                        QueriedAddressSpace::Local => {
-                            inputs.thread_local_memory.offset(address).is_some()
-                        }
-                        QueriedAddressSpace::Shared => {
-                            (address >> 32) as u32 == SHARED_WINDOW_HIGH
-                                && local_shared_range(address as u32, 0, 0, 1, inputs.cluster_rank)
+                predicates[predicate] =
+                    pair(if uniform_address { uniform } else { registers }, address)?
+                        .checked_add_signed(i64::from(offset))
+                        .is_some_and(|address| match space {
+                            QueriedAddressSpace::Global => {
+                                !inputs.thread_local_memory.is_local_or_shared(address)
+                            }
+                            QueriedAddressSpace::Local => {
+                                inputs.thread_local_memory.offset(address).is_some()
+                            }
+                            QueriedAddressSpace::Shared => {
+                                (address >> 32) as u32 == SHARED_WINDOW_HIGH
+                                    && local_shared_range(
+                                        address as u32,
+                                        0,
+                                        0,
+                                        1,
+                                        inputs.cluster_rank,
+                                    )
                                     .is_ok()
-                        }
-                        QueriedAddressSpace::ClusterShared => {
-                            is_cluster_shared_address(address, inputs.cluster_ctas)
-                        }
-                    });
+                            }
+                            QueriedAddressSpace::ClusterShared => {
+                                is_cluster_shared_address(address, inputs.cluster_ctas)
+                            }
+                        });
             }
             Instruction::StoreThreadLocal {
                 src,

@@ -88,6 +88,7 @@ impl TensorMap {
 #[derive(Clone, Copy)]
 pub(super) enum BarrierArrival {
     One,
+    Drop,
     Expect(u8),
     Count(u8),
 }
@@ -163,6 +164,16 @@ impl TransactionBarrier {
             .ok_or_else(|| invalid("Blackwell tensor barrier has too many arrivals"))?;
         self.update_transactions(i64::from(bytes))?;
         Ok(phase)
+    }
+
+    fn arrive_and_drop(&mut self) -> io::Result<u32> {
+        // OPTOUT counts as one arrival now and reduces the expected
+        // participant count before the next phase can start.
+        if self.pending_arrivals == 0 || self.arrivals == 0 {
+            return Err(invalid("Blackwell tensor barrier has too many arrivals"));
+        }
+        self.arrivals -= 1;
+        self.arrive(1, 0)
     }
 
     fn update_transactions(&mut self, bytes: i64) -> io::Result<()> {
@@ -266,7 +277,7 @@ impl Cta {
                 };
                 // ART0 can read the same register pair that receives the token.
                 let (count, bytes) = match arrival {
-                    BarrierArrival::One => (1, 0),
+                    BarrierArrival::One | BarrierArrival::Drop => (1, 0),
                     BarrierArrival::Expect(reg) => (1, lane.registers[usize::from(reg)]),
                     BarrierArrival::Count(reg) => (lane.registers[usize::from(reg)], 0),
                 };
@@ -278,7 +289,12 @@ impl Cta {
                     .ok_or_else(|| invalid("Blackwell tensor barrier was not initialized"))?;
                 // PHASECHK reads the returned phase parity from bit 31 of
                 // the high result register, including after a phase rollover.
-                let token = u64::from(barrier.arrive(count, bytes)? & 1) << 63;
+                let phase = if matches!(arrival, BarrierArrival::Drop) {
+                    barrier.arrive_and_drop()?
+                } else {
+                    barrier.arrive(count, bytes)?
+                };
+                let token = u64::from(phase & 1) << 63;
                 if bytes != 0 && lane.completed_bulk_copy_bytes == bytes as usize {
                     // The SASS bulk copy is synchronous in this interpreter.
                     // Retire its expected transaction bytes at this arrival.
@@ -457,6 +473,12 @@ mod tests {
         assert!(barrier.arrive(3, 0).is_err());
         assert_eq!(barrier.arrive(2, 0).unwrap(), 2);
         assert_eq!(barrier.phase, 3);
+        assert_eq!(barrier.arrive(1, 128).unwrap(), 3);
+        assert_eq!(barrier.arrive_and_drop().unwrap(), 3);
+        assert!(barrier.arrive_and_drop().is_err());
+        barrier.update_transactions(-128).unwrap();
+        assert_eq!(barrier.arrive(1, 0).unwrap(), 4);
+        assert_eq!(barrier.phase, 5);
     }
 
     #[test]
