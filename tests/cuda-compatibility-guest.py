@@ -14,13 +14,15 @@ import time
 from collections import Counter
 from xml.etree import ElementTree
 
-
 from cuda_compatibility_cases import (
-    CASE_SECONDS, CLUSTER_CASE, CLUSTER_WIDTHS, FABRIC_ATTRIBUTES, STANDALONE,
+    CASE_SECONDS,
+    CLUSTER_CASE,
+    CLUSTER_WIDTHS,
+    FABRIC_ATTRIBUTES,
+    STANDALONE,
     cases,
 )
 from cuda_peer_cases import gpu_pci_address
-
 
 PTX_MAX_INPUTS = 1024
 
@@ -28,7 +30,10 @@ PTX_MAX_INPUTS = 1024
 def read_cluster_status(result, mig):
     if result.returncode != 0:
         return "fail"
-    widths = [int(width) for width in re.findall(r"^CUDA cluster width (\d+) passed$", result.stdout, re.M)]
+    widths = [
+        int(width)
+        for width in re.findall(r"^CUDA cluster width (\d+) passed$", result.stdout, re.M)
+    ]
     if not mig:
         return "pass" if widths == list(CLUSTER_WIDTHS) else "fail"
 
@@ -71,15 +76,22 @@ def read_status(family, name, result, report, *, mig):
     tests = xml.findall(".//TestCase")
     assertions = xml.find("OverallResults")
     totals = xml.find("OverallResultsCases")
-    if (len(tests) != 1 or not tests[0].get("name", "").startswith(f'"{name}"(')
-            or assertions is None or totals is None):
+    if (
+        len(tests) != 1
+        or not tests[0].get("name", "").startswith(f'"{name}"(')
+        or assertions is None
+        or totals is None
+    ):
         return "error"
     if totals.get("failures") == "1":
         return "fail"
     if totals.get("skips") == "1":
         return "skip"
-    if (result.returncode == 0 and totals.get("successes") == "1"
-            and int(assertions.get("successes", 0)) > 0):
+    if (
+        result.returncode == 0
+        and totals.get("successes") == "1"
+        and int(assertions.get("successes", 0)) > 0
+    ):
         return "pass"
     return "error"
 
@@ -94,9 +106,17 @@ def run_case(suite, env, device, family, name, command, *, mig):
     print(f"{prefix}_START\t{identity}", flush=True)
     start = time.monotonic()
     try:
-        result = subprocess.run(command, cwd=suite, env=env, timeout=CASE_SECONDS,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                encoding="utf-8", errors="replace", check=False)
+        result = subprocess.run(
+            command,
+            cwd=suite,
+            env=env,
+            timeout=CASE_SECONDS,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
     except subprocess.TimeoutExpired as error:
         print((error.stdout or b"").decode("utf-8", errors="replace"), end="")
         status = "timeout"
@@ -108,8 +128,7 @@ def run_case(suite, env, device, family, name, command, *, mig):
         status = read_status(family, name, result, report, mig=mig)
         if family == "cub" and status != "pass" and report.is_file():
             print(report.read_text(errors="replace"), end="")
-    print(f"\n{prefix}_RESULT\t{identity}\t{status}\t{time.monotonic() - start:.1f}",
-          flush=True)
+    print(f"\n{prefix}_RESULT\t{identity}\t{status}\t{time.monotonic() - start:.1f}", flush=True)
     return status
 
 
@@ -127,7 +146,9 @@ def verify_visible_gpu(expected_pci):
     count = c.c_int()
     call("cuDeviceGetCount", c.byref(count))
     if count.value != 1:
-        raise RuntimeError(f"{expected_pci}: expected exactly one visible CUDA GPU, got {count.value}")
+        raise RuntimeError(
+            f"{expected_pci}: expected exactly one visible CUDA GPU, got {count.value}"
+        )
     device = c.c_int()
     call("cuDeviceGet", c.byref(device), 0)
     pci = c.create_string_buffer(32)
@@ -140,7 +161,9 @@ def verify_visible_gpu(expected_pci):
         value = c.c_int()
         call("cuDeviceGetAttribute", c.byref(value), attribute, device)
         if value.value not in (0, 1):
-            raise RuntimeError(f"{expected_pci}: expected a Boolean {name} attribute, got {value.value}")
+            raise RuntimeError(
+                f"{expected_pci}: expected a Boolean {name} attribute, got {value.value}"
+            )
         attributes[name] = value.value
     return attributes
 
@@ -154,7 +177,10 @@ def run_suite(suite, env, device, *, mig=False):
         counts[status] += 1
     if mig:
         statuses = ("pass", "fail", "skip", "timeout", "error")
-        print("MIG_CUDA_COMPAT_COMPLETE\t" + "\t".join(f"{key}={counts[key]}" for key in statuses), flush=True)
+        print(
+            "MIG_CUDA_COMPAT_COMPLETE\t" + "\t".join(f"{key}={counts[key]}" for key in statuses),
+            flush=True,
+        )
     else:
         print(f"CUDA_COMPAT_COMPLETE\t{device}", flush=True)
     return failed
@@ -170,7 +196,9 @@ def main():
     if args.verify_pci:
         print(json.dumps(verify_visible_gpu(args.verify_pci)))
         return 0
-    if args.fabric_gpus is not None and (min(args.fabric_gpus) < 0 or len(set(args.fabric_gpus)) != len(args.fabric_gpus)):
+    if args.fabric_gpus is not None and (
+        min(args.fabric_gpus) < 0 or len(set(args.fabric_gpus)) != len(args.fabric_gpus)
+    ):
         parser.error("--fabric-gpus must contain distinct, nonnegative CUDA ordinals")
 
     with tempfile.TemporaryDirectory(prefix="cuda-compatibility-") as work:
@@ -180,13 +208,20 @@ def main():
         suite.mkdir()
         subprocess.run(["mount", "-o", "ro", "/dev/disk/by-label/cidata", seed], check=True)
         try:
-            subprocess.run(["tar", "-xzf", seed / "cuda-compatibility.tar.gz", "-C", suite], check=True)
+            subprocess.run(
+                ["tar", "-xzf", seed / "cuda-compatibility.tar.gz", "-C", suite], check=True
+            )
         finally:
             subprocess.run(["umount", seed], check=True)
 
-        env = dict(os.environ, LC_ALL="C", LD_LIBRARY_PATH=str(suite / "lib"),
-                   PYTHONPATH=str(suite / "python"), PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
-                   PTX_TEST_MAX_INPUTS=str(PTX_MAX_INPUTS))
+        env = dict(
+            os.environ,
+            LC_ALL="C",
+            LD_LIBRARY_PATH=str(suite / "lib"),
+            PYTHONPATH=str(suite / "python"),
+            PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+            PTX_TEST_MAX_INPUTS=str(PTX_MAX_INPUTS),
+        )
         if args.fabric_gpus is None:
             return int(run_suite(suite, env, STANDALONE, mig=args.mig))
 
@@ -197,16 +232,26 @@ def main():
             # visibility mask selects the module wired to this guest root port.
             device_env = dict(env, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=str(module))
             try:
-                verified = subprocess.run([sys.executable, __file__, "--verify-pci", address],
-                                          env=device_env, timeout=CASE_SECONDS, check=True,
-                                          stdout=subprocess.PIPE, text=True)
+                verified = subprocess.run(
+                    [sys.executable, __file__, "--verify-pci", address],
+                    env=device_env,
+                    timeout=CASE_SECONDS,
+                    check=True,
+                    stdout=subprocess.PIPE,
+                    text=True,
+                )
                 attributes = json.loads(verified.stdout)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
-                print(f"CUDA compatibility GPU verification failed at {address}: {error}", flush=True)
+                print(
+                    f"CUDA compatibility GPU verification failed at {address}: {error}", flush=True
+                )
                 failed = True
                 continue
-            print(f"CUDA_COMPAT_GPU_VERIFIED\t{address}\tmanaged_memory={attributes['managed_memory']}"
-                  f"\tmemory_pools={attributes['memory_pools']}", flush=True)
+            print(
+                f"CUDA_COMPAT_GPU_VERIFIED\t{address}\tmanaged_memory={attributes['managed_memory']}"
+                f"\tmemory_pools={attributes['memory_pools']}",
+                flush=True,
+            )
             failed |= 0 in attributes.values()
             failed |= run_suite(suite, device_env, address)
         return int(failed)

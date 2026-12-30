@@ -2,10 +2,10 @@
 
 import argparse
 import os
-from pathlib import Path
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 
 class FirstPciTimeout(RuntimeError):
@@ -43,19 +43,31 @@ def report_domain_stats(domain, timeout):
     """Log the pre-destroy snapshot and verify VIR_DOMAIN_RUNNING."""
     try:
         stats = subprocess.check_output(
-            ["virsh", "domstats", "--state", "--vcpu", domain], text=True, timeout=timeout,
+            ["virsh", "domstats", "--state", "--vcpu", domain],
+            text=True,
+            timeout=timeout,
         )
     except (subprocess.SubprocessError, OSError) as error:
         print(f"Could not confirm domain state before cleanup: {error}", file=sys.stderr)
         return False
     print(stats, end="", file=sys.stderr)
     # state.state is the numeric virDomainState, independent of vCPU states.
-    states = [line.strip() for line in stats.splitlines() if line.lstrip().startswith("state.state=")]
+    states = [
+        line.strip() for line in stats.splitlines() if line.lstrip().startswith("state.state=")
+    ]
     return states == ["state.state=1"]
 
 
-def wait_for_domain(domain, console, deadline, exit_timeout, *, cycle=None, detect_boot_failure=None,
-                    first_pci_seconds=None):
+def wait_for_domain(
+    domain,
+    console,
+    deadline,
+    exit_timeout,
+    *,
+    cycle=None,
+    detect_boot_failure=None,
+    first_pci_seconds=None,
+):
     started = uptime()
     # Only the shared VFIO workflow supplies this checkpoint. The original
     # scenario budget can expire first, in which case retrying is inappropriate.
@@ -68,8 +80,12 @@ def wait_for_domain(domain, console, deadline, exit_timeout, *, cycle=None, dete
     try:
         while (remaining := wait_until - uptime()) > 0:
             result = subprocess.run(
-                ["virsh", "domstate", domain, "--reason"], check=True, text=True,
-                stdout=subprocess.PIPE, timeout=remaining, env={**os.environ, "LC_ALL": "C"},
+                ["virsh", "domstate", domain, "--reason"],
+                check=True,
+                text=True,
+                stdout=subprocess.PIPE,
+                timeout=remaining,
+                env={**os.environ, "LC_ALL": "C"},
             )
             observed = uptime()
             if observed >= wait_until:
@@ -78,7 +94,11 @@ def wait_for_domain(domain, console, deadline, exit_timeout, *, cycle=None, dete
                 break
             if poweroff is None:
                 phase = guest_phase(console, detect_boot_failure)
-                if phase in {"boot mount failed", "required filesystem failed", "systemd manager startup failed"}:
+                if phase in {
+                    "boot mount failed",
+                    "required filesystem failed",
+                    "systemd manager startup failed",
+                }:
                     state = phase
                     break
                 if phase == "poweroff_requested":
@@ -130,9 +150,9 @@ def wait_for_domain(domain, console, deadline, exit_timeout, *, cycle=None, dete
 
 def main():
     # These verified public helpers are installed with the outer VM's seed.
-    from qemu_shutdown import QEMU_EXIT_TIMEOUT_SECONDS
     import vm_cpu_profiles
     import vm_test
+    from qemu_shutdown import QEMU_EXIT_TIMEOUT_SECONDS
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("domain")
@@ -143,16 +163,23 @@ def main():
     scenario.add_argument("--pci-cycle", type=int, choices=(1, 2))
     scenario.add_argument("--cuda-timeout", type=int)
     args = parser.parse_args()
+
     def virsh(*arguments):
-        return subprocess.check_output(["virsh", *arguments], text=True, env={**os.environ, "LC_ALL": "C"})
+        return subprocess.check_output(
+            ["virsh", *arguments], text=True, env={**os.environ, "LC_ALL": "C"}
+        )
 
     if args.cuda_timeout:
-        vm_test.overlay(args.directory / "cuda-base.qcow2", args.directory / "cuda.qcow2", size="8G")
+        vm_test.overlay(
+            args.directory / "cuda-base.qcow2", args.directory / "cuda.qcow2", size="8G"
+        )
     # Keep the definition until we have verified the exit reason.
     virsh("define", str(args.directory / "domain.xml"))
     try:
         try:
-            vm_test.start_domain(virsh, args.domain, vm_cpu_profiles.require_domain, args.vcpus, paused=True)
+            vm_test.start_domain(
+                virsh, args.domain, vm_cpu_profiles.require_domain, args.vcpus, paused=True
+            )
         except Exception:
             if args.cuda_timeout:
                 print("VFIO_NESTED_CUDA_STATE=start failed", flush=True)
@@ -179,9 +206,15 @@ def wait_for_scenario(args, exit_timeout):
         detector = detect_boot_failure
         deadline = min(deadline, uptime() + args.cuda_timeout)
     checkpoint = os.environ.get("VIRTUAL_GPU_FIRST_PCI_SECONDS")
-    return wait_for_domain(args.domain, args.console, deadline, exit_timeout,
-                           cycle=args.pci_cycle, detect_boot_failure=detector,
-                           first_pci_seconds=int(checkpoint) if checkpoint else None)
+    return wait_for_domain(
+        args.domain,
+        args.console,
+        deadline,
+        exit_timeout,
+        cycle=args.pci_cycle,
+        detect_boot_failure=detector,
+        first_pci_seconds=int(checkpoint) if checkpoint else None,
+    )
 
 
 if __name__ == "__main__":

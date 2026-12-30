@@ -4,14 +4,12 @@ import argparse
 import ctypes as c
 import json
 from contextlib import ExitStack
-
 from itertools import product
 from math import prod
 from uuid import UUID
 
 from cuda_local_cases import CUDA_MODELS, FABRIC_CUDA_MODELS, LAUNCH_CASES, LOCAL_COPY_LENGTHS
 from cuda_peer_cases import PEER_COPY_LENGTHS, gpu_pci_address, peer_pairs
-
 
 VECTOR_ADD = b"""
 .version 8.8
@@ -298,9 +296,11 @@ def target_ptx(ptx, arch):
 def vector_add_ptx(arch, shared=False):
     ptx = target_ptx(VECTOR_ADD, arch)
     return ptx.replace(
-        b"SHARED_DECLARATIONS", SHARED_DECLARATIONS if shared else b"",
+        b"SHARED_DECLARATIONS",
+        SHARED_DECLARATIONS if shared else b"",
     ).replace(
-        b"RESULT_STORE", SHARED_RESULT_STORE if shared else b"    st.global.u32 [%r3], %v3;",
+        b"RESULT_STORE",
+        SHARED_RESULT_STORE if shared else b"    st.global.u32 [%r3], %v3;",
     )
 
 
@@ -334,7 +334,10 @@ def vector_add(call, ptx, peer_context=None, local_context=None, *, shared=False
         mask = (1 << 32) - 1
         vectors = [
             (words(*(i * 3 for i in range(threads))), words(*(i * i + 5 for i in range(threads)))),
-            (words(*(mask - i for i in range(threads))), words(*(2 * i + 1 for i in range(threads)))),
+            (
+                words(*(mask - i for i in range(threads))),
+                words(*(2 * i + 1 for i in range(threads))),
+            ),
         ]
         if peer_context is not None:
             # Return to the first peer allocation after reading a different
@@ -367,14 +370,20 @@ def vector_add(call, ptx, peer_context=None, local_context=None, *, shared=False
             for offset, (observed, wanted) in enumerate(zip(output, expected)):
                 if observed != wanted:
                     if peer_context is not None:
-                        print("CUDA_PEER_VECTOR_MISMATCH=" + json.dumps({
-                            "case": index + 1,
-                            "index": offset,
-                            "written_peer_input": list(left),
-                            "written_local_input": list(right),
-                            "expected_output": expected,
-                            "observed_output": list(output),
-                        }), flush=True)
+                        print(
+                            "CUDA_PEER_VECTOR_MISMATCH="
+                            + json.dumps(
+                                {
+                                    "case": index + 1,
+                                    "index": offset,
+                                    "written_peer_input": list(left),
+                                    "written_local_input": list(right),
+                                    "expected_output": expected,
+                                    "observed_output": list(output),
+                                }
+                            ),
+                            flush=True,
+                        )
                         # Read back inputs after preserving the failed result.
                         sample = words()
                         try:
@@ -384,7 +393,9 @@ def vector_add(call, ptx, peer_context=None, local_context=None, *, shared=False
                                 restore.callback(call, "cuCtxSetCurrent", local_context)
                                 call("cuCtxSetCurrent", peer_context)
                                 call("cuMemcpyDtoH_v2", sample, left_ptr, size)
-                                print("CUDA_PEER_SOURCE_INPUT=" + json.dumps(list(sample)), flush=True)
+                                print(
+                                    "CUDA_PEER_SOURCE_INPUT=" + json.dumps(list(sample)), flush=True
+                                )
                         except RuntimeError as error:
                             print(f"CUDA_PEER_INPUT_READBACK_ERROR={error}", flush=True)
                     raise RuntimeError(
@@ -434,15 +445,26 @@ def check_launch_coordinates(call, arch, board, report):
                     )
             report(f"CUDA_{board}_LAUNCH_{name}_READY (verified {len(expected)} threads)")
 
+
 def check_gb202_kernels(call, report):
     for name, ptx, threads, expected in (
         ("packed_dot", PACKED_DOT, 2, [10, 1546, 23, 34, 11, 1547, 24, 32]),
         ("warp_and", WARP_AND, 32, [0] * 32),
         ("warp_sum", WARP_SUM, 32, [528] * 32),
         (
-            "hierarchy_rounding", HIERARCHY_ROUNDING, 2,
-            [0x4B800001, 0x4B800002, 50_331_656, 0x4BC00001,
-             0x4B800000, 0x4B800003, 50_331_657, 0x4BC00002],
+            "hierarchy_rounding",
+            HIERARCHY_ROUNDING,
+            2,
+            [
+                0x4B800001,
+                0x4B800002,
+                50_331_656,
+                0x4BC00001,
+                0x4B800000,
+                0x4B800003,
+                50_331_657,
+                0x4BC00002,
+            ],
         ),
         ("warp_min", WARP_MIN, 32, [1] * 32),
         ("warp_shuffle", WARP_SHUFFLE, 32, [lane ^ 1 for lane in range(32)]),
@@ -515,16 +537,23 @@ def copy_peer_memory(call, source_context, destination_context, source_gpu, dest
         for length in PEER_COPY_LENGTHS:
             call("cuMemcpyHtoD_v2", dst, guard, size)
             call(
-                "cuMemcpyPeerAsync", dst, destination_context, src, source_context,
-                c.c_size_t(length), stream,
+                "cuMemcpyPeerAsync",
+                dst,
+                destination_context,
+                src,
+                source_context,
+                c.c_size_t(length),
+                stream,
             )
             call("cuStreamSynchronize", stream)
             call("cuMemcpyDtoH_v2", output, dst, size)
             expected = bytes(source)[:length] + bytes(guard)[length:]
             if bytes(output) != expected:
                 raise RuntimeError(f"CUDA peer copy readback failed for {length} bytes")
-            print(f"CUDA_PEER_COPY_SRC_GPU={source_gpu} CUDA_PEER_COPY_DST_GPU={destination_gpu} "
-                  f"CUDA_PEER_COPY_VERIFIED_BYTES={length}")
+            print(
+                f"CUDA_PEER_COPY_SRC_GPU={source_gpu} CUDA_PEER_COPY_DST_GPU={destination_gpu} "
+                f"CUDA_PEER_COPY_VERIFIED_BYTES={length}"
+            )
 
 
 def check_local_cuda(call, device, board, capability, report=print):
@@ -582,11 +611,17 @@ def check_fabric_cuda(call, model, gpu_count):
         for source, destination in peer_pairs(gpu_count):
             source_context = contexts[source]
             destination_context = contexts[destination]
-            print(f"Checking CUDA peer reads from {gpu_pci_address(source)} on {gpu_pci_address(destination)}")
+            print(
+                f"Checking CUDA peer reads from {gpu_pci_address(source)} on {gpu_pci_address(destination)}"
+            )
             can_access = c.c_int()
-            call("cuDeviceCanAccessPeer", c.byref(can_access), devices[destination], devices[source])
+            call(
+                "cuDeviceCanAccessPeer", c.byref(can_access), devices[destination], devices[source]
+            )
             if can_access.value != 1:
-                raise RuntimeError(f"GPU {destination} cannot access GPU {source} through CUDA peer memory")
+                raise RuntimeError(
+                    f"GPU {destination} cannot access GPU {source} through CUDA peer memory"
+                )
 
             call("cuCtxSetCurrent", destination_context)
             call("cuCtxEnablePeerAccess", source_context, 0)
@@ -649,4 +684,9 @@ if __name__ == "__main__":
     parser.add_argument("--gpu-count", type=int, default=1)
     parser.add_argument("--report-mig-name", action="store_true")
     args = parser.parse_args()
-    main(args.model, args.mig_uuid, expected_count=args.gpu_count, report_mig_name=args.report_mig_name)
+    main(
+        args.model,
+        args.mig_uuid,
+        expected_count=args.gpu_count,
+        report_mig_name=args.report_mig_name,
+    )
