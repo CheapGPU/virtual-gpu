@@ -462,7 +462,10 @@ pub(super) enum Instruction {
         reconvergent: bool,
     },
     Reconverge(usize),
-    BreakReconvergence(usize),
+    BreakReconvergence {
+        id: usize,
+        condition: u8,
+    },
     SynchronizeWarp(Option<u8>, bool),
     Elect {
         target: usize,
@@ -2995,12 +2998,14 @@ impl Instruction {
                 Self::Reconverge(usize::from(dst))
             }
             0x7942
-                if matches!(mode, 0x0180_0100 | 0x0380_0000 | 0x0380_0100)
+                if mode & !0x0780_0100 == 0
                     && dst < 16
                     && src == 0
                     && operand == 0 =>
             {
-                Self::BreakReconvergence(usize::from(dst))
+                // BREAK[.RELIABLE] may have a second predicate, just like
+                // the BRA that follows it on a divergent path.
+                Self::BreakReconvergence { id: usize::from(dst), condition: ((mode >> 23) & 15) as u8 }
             }
             0x7348 if mode == 0x03c0_0000 && dst & 3 == 0 && operand & 3 == 0 => {
                 Self::BeginCollective {

@@ -43,10 +43,32 @@ fn cccl_warp_bitonic_sort_breaks_reconvergence() {
     let decoded = Instruction::decode(0x0000_0000_0000_0942, 0x000f_ea00_0380_0000).unwrap();
     assert!(matches!(
         decoded.instruction,
-        Instruction::BreakReconvergence(0)
+        Instruction::BreakReconvergence {
+            id: 0,
+            condition: 7
+        }
     ));
     assert_eq!(decoded.predicate, 0);
     assert!(!decoded.inverted);
+
+    // All four predicate combinations leave B1 exactly once. If the
+    // first BREAK ignores either predicate a later BREAK leaves twice.
+    for reliable in [0, 0x100] {
+        let code = [
+            (0x0000_0040_0001_7945, 0x0380_0000 | reliable), // BSSY B1
+            (0x0000_0000_0001_0942, 0x0080_0000 | reliable), // @P0 BREAK P1, B1
+            (0x0000_0000_0001_8942, 0x0380_0000 | reliable), // @!P0 BREAK B1
+            (0x0000_0000_0001_0942, 0x0480_0000 | reliable), // @P0 BREAK !P1, B1
+            (0x0000_0000_0001_7941, 0x0380_0000 | reliable),
+            EXIT,
+        ];
+        execute(&code, 4, |grid| {
+            for (i, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+                lane.predicates[0] = i & 1 != 0;
+                lane.predicates[1] = i & 2 != 0;
+            }
+        });
+    }
 }
 
 #[test]

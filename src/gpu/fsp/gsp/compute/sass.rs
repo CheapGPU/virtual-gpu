@@ -832,7 +832,7 @@ impl Grid {
                     | Instruction::LoadClusterShared { .. }
                     | Instruction::StoreClusterShared { .. }
                     | Instruction::Reconverge(_)
-                    | Instruction::BreakReconvergence(_)
+                    | Instruction::BreakReconvergence { .. }
                     | Instruction::BeginCollective { .. }
                     | Instruction::EndCollective
                     | Instruction::SynchronizeWarp(..)
@@ -1026,8 +1026,10 @@ impl Grid {
                             dispatch.pc + 1,
                         )?;
                     }
-                    Instruction::BreakReconvergence(id) => {
-                        self.ctas[self.rank].break_reconvergence(dispatch.warp, bit, id)?;
+                    Instruction::BreakReconvergence { id, condition } => {
+                        if predicate_value(&lane.predicates, condition) {
+                            cta.break_reconvergence(dispatch.warp, bit, id)?;
+                        }
                     }
                     Instruction::BeginCollective { mask, end } => {
                         let mask = lane.registers[usize::from(mask)];
@@ -4860,7 +4862,7 @@ impl Lane {
             | Instruction::LoadClusterShared { .. }
             | Instruction::StoreClusterShared { .. }
             | Instruction::Reconverge(_)
-            | Instruction::BreakReconvergence(_)
+            | Instruction::BreakReconvergence { .. }
             | Instruction::SynchronizeWarp(..)
             | Instruction::Shuffle { .. }
             | Instruction::MatchAny(..)

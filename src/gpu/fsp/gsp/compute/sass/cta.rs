@@ -1081,7 +1081,10 @@ mod tests {
         let released = Instruction::decode(0x0000_0000_0002_1942, 0x000f_ea00_0180_0100).unwrap();
         assert!(matches!(
             released.instruction,
-            Instruction::BreakReconvergence(2)
+            Instruction::BreakReconvergence {
+                id: 2,
+                condition: 3
+            }
         ));
         assert_eq!(released.predicate, 1);
 
@@ -1103,9 +1106,10 @@ mod tests {
         block.synchronize_warp(0, 1, id, 4).unwrap();
         assert_eq!(block.dispatch().unwrap().lanes, 2);
 
-        let Instruction::BreakReconvergence(id) = Instruction::decode(0x0001_8942, 0x0380_0100)
-            .unwrap()
-            .instruction
+        let Instruction::BreakReconvergence { id, condition: 7 } =
+            Instruction::decode(0x0001_8942, 0x0380_0100)
+                .unwrap()
+                .instruction
         else {
             panic!("expected BREAK.RELIABLE");
         };
