@@ -200,6 +200,29 @@ fn cccl_block_reduce_shared_cas_returns_the_previous_value() {
             expected
         );
     }
+    // ATOMS.CAS.128 R8, [R19], R8, R12. A difference in the last
+    // word must prevent the entire exchange even when the first 96 bits match.
+    let code = [
+        (0x0000_0008_1308_738d, 0x000e_2800_0000_080c),
+        control_flow::EXIT,
+    ];
+    for last in [4, 5] {
+        let grid = control_flow::execute(&code, 1, |grid| {
+            grid.ctas[0].shared[16..32]
+                .copy_from_slice(&0x4000000030000000200000001u128.to_le_bytes());
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.registers[19] = 16;
+            lane.registers[8..12].copy_from_slice(&[1, 2, 3, last]);
+            lane.registers[12..16].fill(u32::MAX);
+        });
+        assert_eq!(&grid.ctas[0].lanes[0].registers[8..12], &[1, 2, 3, 4]);
+        let expected = if last == 4 {
+            u128::MAX
+        } else {
+            0x4000000030000000200000001
+        };
+        assert_eq!(&grid.ctas[0].shared[16..32], &expected.to_le_bytes());
+    }
 }
 
 #[test]

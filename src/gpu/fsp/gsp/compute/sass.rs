@@ -5322,59 +5322,6 @@ impl Lane {
                 // The predicate reports execution of the atomic path, including CAS mismatch.
                 predicates[predicate] = true;
             }
-            Instruction::AtomicSharedCompareSwap {
-                dst,
-                address,
-                offset,
-                compare,
-                value,
-                predicate,
-                wide,
-            } => {
-                let width = if wide { 8 } else { 4 };
-                let range = local_shared_range(
-                    registers[usize::from(address)],
-                    0,
-                    offset,
-                    width,
-                    inputs.cluster_rank,
-                )?;
-                if !range.start.is_multiple_of(width) {
-                    return Err(invalid("Unaligned shared compare-and-swap"));
-                }
-                let bytes = shared
-                    .get_mut(range)
-                    .ok_or_else(|| invalid("CTA atomic exceeds shared allocation"))?;
-                let (expected, previous) = if wide {
-                    let expected = pair(registers, compare)?;
-                    let replacement = pair(registers, value)?;
-                    let previous = AtomicOperation::CompareExchange64 {
-                        compare: expected,
-                        value: replacement,
-                    }
-                    .execute_shared(bytes);
-                    (expected, previous)
-                } else {
-                    let expected = u64::from(registers[usize::from(compare)]);
-                    let replacement = registers[usize::from(value)];
-                    let previous = AtomicOperation::CompareExchange32 {
-                        compare: expected as u32,
-                        value: replacement,
-                    }
-                    .execute_shared(bytes);
-                    (expected, previous)
-                };
-                if let Some(dst) = dst {
-                    if wide {
-                        set_pair(registers, dst, previous)?;
-                    } else {
-                        registers[usize::from(dst)] = previous as u32;
-                    }
-                }
-                if let Some(predicate) = predicate {
-                    predicates[predicate] = previous == expected;
-                }
-            }
             Instruction::AtomicSharedIncrement {
                 address,
                 uniform_offset,
@@ -5408,7 +5355,7 @@ impl Lane {
                 operation,
             } => {
                 let width = match operation {
-                    SharedAtomicOperation::Exchange { width } => width,
+                    SharedAtomicOperation::Exchange { width, .. } => width,
                     _ => 4,
                 };
                 for register in [value, dst] {
@@ -5433,36 +5380,52 @@ impl Lane {
                 let bytes = shared
                     .get_mut(range)
                     .ok_or_else(|| invalid("CTA atomic exceeds shared allocation"))?;
-                if matches!(operation, SharedAtomicOperation::Exchange { .. }) {
-                    // This worker exclusively owns CTA shared memory. Snapshot
-                    // the entire group before replacing an aliased destination.
-                    let mut replacement = [0; 16];
-                    store_register_bytes(registers, value, &mut replacement[..width]);
-                    if dst != ZERO_REGISTER {
-                        load_register_bytes(&mut registers[usize::from(dst)..], bytes, false);
-                    }
-                    bytes.copy_from_slice(&replacement[..width]);
-                } else {
-                    let value = if value == ZERO_REGISTER {
-                        0
-                    } else {
-                        registers[usize::from(value)]
-                    };
-                    let operation = match operation {
-                        SharedAtomicOperation::Extremum32 { signed, minimum } => {
-                            AtomicOperation::Extremum32 {
-                                value,
-                                signed,
-                                minimum,
+                let source = registers[usize::from(value)];
+                let update = match operation {
+                    // This worker exclusively owns CTA shared memory. Snapshot both
+                    // inputs before writing a potentially aliased result group.
+                    SharedAtomicOperation::Exchange {
+                        compare, predicate, ..
+                    } => {
+                        let matched = if let Some(compare) = compare {
+                            if compare != ZERO_REGISTER && !valid_load_destination(compare, width) {
+                                return Err(invalid(
+                                    "Invalid shared atomic compare register group",
+                                ));
                             }
+                            let mut expected = [0; 16];
+                            store_register_bytes(registers, compare, &mut expected[..width]);
+                            *bytes == expected[..width]
+                        } else {
+                            true
+                        };
+                        let mut replacement = [0; 16];
+                        store_register_bytes(registers, value, &mut replacement[..width]);
+                        if dst != ZERO_REGISTER {
+                            load_register_bytes(&mut registers[usize::from(dst)..], bytes, false);
                         }
-                        SharedAtomicOperation::Add32 => AtomicOperation::Add32(value),
-                        SharedAtomicOperation::And32 => AtomicOperation::And32(value),
-                        SharedAtomicOperation::Or32 => AtomicOperation::Or32(value),
-                        SharedAtomicOperation::Xor32 => AtomicOperation::Xor32(value),
-                        SharedAtomicOperation::Exchange { .. } => unreachable!(),
-                    };
-                    let previous = operation.execute_shared(bytes);
+                        if matched {
+                            bytes.copy_from_slice(&replacement[..width]);
+                        }
+                        if let Some(predicate) = predicate {
+                            predicates[predicate] = matched;
+                        }
+                        None
+                    }
+                    SharedAtomicOperation::Extremum32 { signed, minimum } => {
+                        Some(AtomicOperation::Extremum32 {
+                            value: source,
+                            signed,
+                            minimum,
+                        })
+                    }
+                    SharedAtomicOperation::Add32 => Some(AtomicOperation::Add32(source)),
+                    SharedAtomicOperation::And32 => Some(AtomicOperation::And32(source)),
+                    SharedAtomicOperation::Or32 => Some(AtomicOperation::Or32(source)),
+                    SharedAtomicOperation::Xor32 => Some(AtomicOperation::Xor32(source)),
+                };
+                if let Some(update) = update {
+                    let previous = update.execute_shared(bytes);
                     if dst != ZERO_REGISTER {
                         registers[usize::from(dst)] = previous as u32;
                     }

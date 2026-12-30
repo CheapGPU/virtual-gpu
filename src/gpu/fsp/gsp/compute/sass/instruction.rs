@@ -305,15 +305,6 @@ pub(super) enum Instruction {
         offset: i32,
         operands: AtomicOperands,
     },
-    AtomicSharedCompareSwap {
-        dst: Option<u8>,
-        address: u8,
-        offset: i32,
-        compare: u8,
-        value: u8,
-        predicate: Option<usize>,
-        wide: bool,
-    },
     AtomicSharedIncrement {
         address: u8,
         uniform_offset: u8,
@@ -1090,8 +1081,15 @@ pub(super) enum AtomicOperands {
 
 #[derive(Clone, Copy)]
 pub(super) enum SharedAtomicOperation {
-    Extremum32 { signed: bool, minimum: bool },
-    Exchange { width: usize },
+    Extremum32 {
+        signed: bool,
+        minimum: bool,
+    },
+    Exchange {
+        width: usize,
+        compare: Option<u8>,
+        predicate: Option<usize>,
+    },
     Add32,
     And32,
     Or32,
@@ -1897,6 +1895,28 @@ impl Instruction {
                     address: src,
                 }
             }
+            // Descriptor-free generic pointers use the flat address space.
+            0x7980 if mode == 0x0010_0b00 && operand == 0 => Self::LoadGlobal {
+                dst,
+                second_destination: None,
+                address: src,
+                descriptor: UNIFORM_ZERO_REGISTER as u8,
+                offset: 0,
+                width: 8,
+                generic: true,
+                signed: false,
+            },
+            0x7385 if mode & !0xff == 0x0010_0b00 && operand == 0 && dst == 0 => Self::StoreGlobal {
+                src: mode as u8,
+                second_source: None,
+                word_mask: 0xff,
+                address: src,
+                descriptor: UNIFORM_ZERO_REGISTER as u8,
+                offset: 0,
+                width: 8,
+                system: false,
+                generic: true,
+            },
             // ENL2 names two four-register halves of a 256-bit transfer.
             0x797e
                 if operand & !0x3ff == 0xfe00_0000
@@ -2113,28 +2133,31 @@ impl Instruction {
                         0x0180_0000 | 0x0180_0400
                     ) =>
             {
-                Self::AtomicSharedCompareSwap {
-                    dst: None,
+                Self::AtomicSharedOperation {
+                    dst: ZERO_REGISTER,
                     address: src,
+                    uniform_address: false,
                     offset: (operand as i32) >> 8,
-                    compare: operand as u8,
                     value: mode as u8,
-                    predicate: Some(((mode >> 17) & 7) as usize),
-                    wide: mode & 0x400 != 0,
+                    operation: SharedAtomicOperation::Exchange {
+                        width: if mode & 0x400 == 0 { 4 } else { 8 },
+                        compare: Some(operand as u8),
+                        predicate: Some(((mode >> 17) & 7) as usize),
+                    },
                 }
             }
-            0x738d
-                if dst < 64 && src < 64 && operand < 64 && mode & !(0x400 | 0x3f) == 0 =>
-            {
-                // ATOMS.CAS writes the previous shared value to its destination.
-                Self::AtomicSharedCompareSwap {
-                    dst: Some(dst),
+            0x738d if matches!(mode & !0xff, 0 | 0x400 | 0x800) => {
+                Self::AtomicSharedOperation {
+                    dst,
                     address: src,
+                    uniform_address: false,
                     offset: (operand as i32) >> 8,
-                    compare: operand as u8,
                     value: mode as u8,
-                    predicate: None,
-                    wide: mode & 0x400 != 0,
+                    operation: SharedAtomicOperation::Exchange {
+                        width: 4 << ((mode >> 10) & 3),
+                        compare: Some(operand as u8),
+                        predicate: None,
+                    },
                 }
             }
             // The uniform-address form carries the base in the low six
@@ -2158,6 +2181,7 @@ impl Instruction {
                     0x0380_0000 => SharedAtomicOperation::Xor32,
                     0x0400_0000 | 0x0400_0400 | 0x0400_0800 => SharedAtomicOperation::Exchange {
                         width: 4 << ((kind >> 10) & 3),
+                        compare: None, predicate: None,
                     },
                     _ => return Err(invalid("Unsupported shared atomic operation")),
                 };
@@ -2184,19 +2208,13 @@ impl Instruction {
                     offset: (operand as i32) >> 8,
                 }
             }
-            0x738b | 0x73a9 if mode & !0x000e_00ff == 0x0010_a100 => Self::Atomic {
-                system: false,
-                dst,
-                predicate: ((mode >> 17) & 7) as usize,
-                address: src,
-                descriptor: UNIFORM_ZERO_REGISTER as u8,
-                offset: (operand as i32) >> 8,
-                operands: AtomicOperands::CompareExchange32(operand as u8, mode as u8),
-            },
+            // CAST.SPIN with PT discards the success predicate. The atomic
+            // update still returns the old word or pair to the lane.
             0x738b | 0x73a9
-                if matches!(
+                if (opcode == 0x738b && matches!(mode & !0xff, 0x019e_a100 | 0x019e_a500))
+                    || matches!(
                     mode & !0x000e_00ff,
-                    0x0010_e100 | 0x0010_e500 | 0x0011_4100 | 0x0011_4500
+                    0x0010_a100 | 0x0010_a500 | 0x0010_e100 | 0x0010_e500 | 0x0011_4100 | 0x0011_4500
                 ) =>
             {
                 let compare = operand as u8;
@@ -2267,85 +2285,40 @@ impl Instruction {
                     operands: AtomicOperands::Increment32(operand as u8),
                 }
             }
-            0x798a if mode & !0x3f == 0x0a9e_f100 && operand & 0x8000_0000 != 0 => Self::Atomic {
-                system: false,
-                dst,
-                predicate: TRUE_PREDICATE,
-                address: src,
-                descriptor: (mode & 0x3f) as u8,
-                offset: ((operand << 1) as i32) >> 9,
-                operands: AtomicOperands::And32(operand as u8),
-            },
-            0x79a8
-                if matches!(
+            // ATOM and ATOMG share bitwise operations. Width, scope and
+            // predicate are independent of the operation and displacement.
+            0x798a | 0x79a8
+                if operand & 0x8000_0000 != 0 && matches!(
                     mode & !0x000e_003f,
-                    0x0a90_f100 | 0x0a90_f500 | 0x0b10_f100 | 0x0b10_f500 | 0x0c10_f500
-                ) && operand & 0x8000_0000 != 0 =>
+                    0x0a90_f100 | 0x0a90_f500 | 0x0b10_f100 | 0x0b10_f500
+                    | 0x0b90_f100 | 0x0b90_f500 | 0x0a91_5100 | 0x0a91_5500
+                    | 0x0b11_5100 | 0x0b11_5500 | 0x0b91_5100 | 0x0b91_5500
+                ) =>
             {
-                let operands = match mode & !0x000e_003f {
-                    0x0a90_f100 => AtomicOperands::And32(operand as u8),
-                    0x0a90_f500 => AtomicOperands::And64(operand as u8),
-                    0x0b10_f100 => AtomicOperands::Or32(operand as u8),
-                    0x0b10_f500 => AtomicOperands::Or64(operand as u8),
-                    0x0c10_f500 => AtomicOperands::Exchange64(operand as u8),
+                let value = operand as u8;
+                let operands = match mode & 0x0f80_0400 {
+                    0x0a80_0000 => AtomicOperands::And32(value),
+                    0x0a80_0400 => AtomicOperands::And64(value),
+                    0x0b00_0000 => AtomicOperands::Or32(value),
+                    0x0b00_0400 => AtomicOperands::Or64(value),
+                    0x0b80_0000 => AtomicOperands::Xor32(value),
+                    0x0b80_0400 => AtomicOperands::Xor64(value),
                     _ => unreachable!(),
                 };
                 Self::Atomic {
-                    system: false,
-                    dst,
-                    predicate: TRUE_PREDICATE,
-                    address: src,
-                    descriptor: (mode & 0x3f) as u8,
-                    offset: ((operand << 1) as i32) >> 9,
-                    operands,
-                }
-            }
-            0x79a8
-                if matches!(
-                    mode & !0x000e_003f,
-                    0x0a91_5100
-                        | 0x0a91_5500
-                        | 0x0b11_5100
-                        | 0x0b11_5500
-                        | 0x0b91_5100
-                        | 0x0b91_5500
-                ) && operand & 0x8000_0000 != 0 =>
-            {
-                let operands = match mode & !0x000e_003f {
-                    0x0a91_5100 => AtomicOperands::And32(operand as u8),
-                    0x0a91_5500 => AtomicOperands::And64(operand as u8),
-                    0x0b11_5100 => AtomicOperands::Or32(operand as u8),
-                    0x0b11_5500 => AtomicOperands::Or64(operand as u8),
-                    0x0b91_5100 => AtomicOperands::Xor32(operand as u8),
-                    0x0b91_5500 => AtomicOperands::Xor64(operand as u8),
-                    _ => unreachable!(),
-                };
-                Self::Atomic {
-                    system: true,
+                    system: mode & 0x10000 != 0,
                     dst,
                     predicate: ((mode >> 17) & 7) as usize,
                     address: src,
                     descriptor: (mode & 0x3f) as u8,
                     offset: ((operand << 1) as i32) >> 9,
                     operands,
-                }
-            }
-            0x798a | 0x79a8 if mode & !0x000e_003f == 0x0c11_5500 && operand & 0x8000_0000 != 0 => {
-                Self::Atomic {
-                    system: true,
-                    dst,
-                    predicate: ((mode >> 17) & 7) as usize,
-                    address: src,
-                    descriptor: (mode & 0x3f) as u8,
-                    // Bit 31 tags the extended address form above the signed displacement.
-                    offset: ((operand << 1) as i32) >> 9,
-                    operands: AtomicOperands::Exchange64(operand as u8),
                 }
             }
             0x798a | 0x79a8
                 if matches!(
                     mode & !0x000e_003f,
-                    0x0c11_5100 | 0x0c10_f100 | 0x0c10_b100
+                    0x0c11_5100 | 0x0c10_f100 | 0x0c10_b100 | 0x0c11_5500 | 0x0c10_f500 | 0x0c10_b500
                 )
                     && operand & 0x8000_0000 != 0 =>
             {
@@ -2356,7 +2329,11 @@ impl Instruction {
                     address: src,
                     descriptor: (mode & 0x3f) as u8,
                     offset: ((operand << 1) as i32) >> 9,
-                    operands: AtomicOperands::Exchange32(operand as u8),
+                    operands: if mode & 0x400 == 0 {
+                        AtomicOperands::Exchange32(operand as u8)
+                    } else {
+                        AtomicOperands::Exchange64(operand as u8)
+                    },
                 }
             }
             0x798a | 0x79a8
@@ -2386,7 +2363,7 @@ impl Instruction {
                 }
             }
             0x79a2 | 0x79a3
-                if matches!(mode & !0x000e_003f, 0x0c11_5300 | 0x0c11_5f00)
+                if matches!(mode & !0x000e_003f, 0x0c11_5300 | 0x0c11_5f00 | 0x0c10_f300 | 0x0c10_ff00 | 0x0c10_b300 | 0x0c10_bf00)
                     && operand & 0x8000_0000 != 0 =>
             {
                 let operands = if mode & 0x400 != 0 {
@@ -2395,7 +2372,7 @@ impl Instruction {
                     AtomicOperands::AddFloat32(operand as u8)
                 };
                 Self::Atomic {
-                    system: true,
+                    system: mode & 0x10000 != 0,
                     dst,
                     predicate: ((mode >> 17) & 7) as usize,
                     address: src,
@@ -5803,6 +5780,23 @@ mod tests {
             }
         ));
         for (high, system) in [
+            (0x000a_a800_0b11_5504, true),
+            (0x000a_a800_0b10_f504, false),
+        ] {
+            assert!(matches!(
+                Instruction::decode(0x8000_0804_8204_798a, high).unwrap().instruction,
+                Instruction::Atomic {
+                    system: actual_system,
+                    dst: 4,
+                    predicate: 0,
+                    address: 130,
+                    descriptor: 4,
+                    offset: 8,
+                    operands: AtomicOperands::Or64(4),
+                } if actual_system == system
+            ));
+        }
+        for (high, system) in [
             (0x00ae_e800_0c1f_5104, true),
             (0x00ae_e800_0c1e_f104, false),
             (0x00ae_e400_0c1e_b104, false),
@@ -5826,14 +5820,17 @@ mod tests {
             Instruction::decode(0x004010040300758d, 0x000e240001840406)
                 .unwrap()
                 .instruction,
-            Instruction::AtomicSharedCompareSwap {
-                dst: None,
+            Instruction::AtomicSharedOperation {
+                dst: ZERO_REGISTER,
                 address: 3,
                 offset: 0x4010,
-                compare: 4,
+                uniform_address: false,
                 value: 6,
-                predicate: Some(2),
-                wide: true,
+                operation: SharedAtomicOperation::Exchange {
+                    width: 8,
+                    compare: Some(4),
+                    predicate: Some(2)
+                },
             }
         ));
         assert!(matches!(
