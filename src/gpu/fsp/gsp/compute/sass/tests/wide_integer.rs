@@ -751,3 +751,31 @@ fn division_uses_the_new_uniform_carry_before_replacing_it() {
         assert!(lane.predicates[0]);
     }
 }
+
+#[test]
+fn mul_hi_uses_lane_carry_with_a_uniform_pair_and_both_uniform_carries() {
+    let code = [
+        // IMAD.WIDE.U32.X R18, RZ, RZ, UR6, P0
+        (0x0000_0006_ff12_7e25, 0x000f_ca00_080e_04ff),
+        // UIADD3.X UR5, UPT, UPT, URZ, URZ, UR5, UP1, UP0
+        (0x0000_00ff_ff05_7290, 0x000f_e400_08fe_0405),
+        EXIT,
+    ];
+    for (p0, up0, up1) in [
+        (false, true, false),
+        (true, false, true),
+        (true, true, true),
+        (false, false, false),
+    ] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[5] = 10;
+            lane.uniform[6..8].copy_from_slice(&[u32::MAX, 3]);
+            lane.predicates[0] = p0;
+            lane.uniform_predicates[..2].copy_from_slice(&[up0, up1]);
+        });
+        let lane = &grid.ctas[0].lanes[0];
+        assert_eq!(lane.registers[18..20], words(0x3_ffff_ffff + u64::from(p0)));
+        assert_eq!(lane.uniform[5], 10 + u32::from(up0) + u32::from(up1));
+    }
+}
