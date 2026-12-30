@@ -647,6 +647,17 @@ pub(super) enum Instruction {
     },
     ShiftRightLowImmediate(u8, u8, u8, u32),
     ShiftRightSigned(u8, u8, u32),
+    DotProduct {
+        dst: u8,
+        left: u8,
+        right: u8,
+        uniform_right: bool,
+        addend: u8,
+        signed_left: bool,
+        signed_right: bool,
+        half_words: bool,
+        high_bytes: bool,
+    },
     MultiplyAddRegisters {
         dst: u8,
         left: u8,
@@ -3627,6 +3638,26 @@ impl Instruction {
                     uniform_addend: true,
                     uniform_right: false,
                     signed: false,
+                }
+            }
+            // IDP.4A multiplies four byte pairs; IDP.2A uses two halfwords
+            // and selects either byte pair from its second source.
+            0x7226 | 0x7c26
+                if operand < if opcode == 0x7c26 { 64 } else { 256 }
+                    && mode & !0x0800_36ff == 0
+                    && mode & 0x0800_0000 == if opcode == 0x7c26 { 0x0800_0000 } else { 0 }
+                    && matches!(mode & 0x3000, 0 | 0x1000 | 0x3000) =>
+            {
+                Self::DotProduct {
+                    dst,
+                    left: src,
+                    right: operand as u8,
+                    uniform_right: opcode == 0x7c26,
+                    addend: mode as u8,
+                    signed_left: mode & 0x200 != 0,
+                    signed_right: mode & 0x400 != 0,
+                    half_words: mode & 0x1000 != 0,
+                    high_bytes: mode & 0x2000 != 0,
                 }
             }
             0x7c24 if operand < 64 && matches!(mode & !0xff, 0x0f8e_0000 | 0x0f8e_0200) => {
