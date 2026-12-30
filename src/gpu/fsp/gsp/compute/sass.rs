@@ -45,9 +45,9 @@ const MAX_CTA_THREADS: u32 = 1024;
 // Keep the per-grid bound below to cap total work across threads.
 const MAX_INSTRUCTIONS_PER_THREAD: usize = 1 << 21;
 // A one-thread grid runs the entire serial workload on one lane. The SM120
-// CCCL bitset right_shift kernel reaches EXIT at step 324,146,386 (#728).
-// Keep a finite cap without extending the wait for multi-thread kernels.
-const MAX_SERIAL_INSTRUCTIONS: usize = 1 << 29;
+// shuffle_iterator uniformity kernel passes after more than 3.22 billion
+// instructions. Bound this case independently of multi-thread kernels.
+const MAX_SERIAL_INSTRUCTIONS: usize = 1 << 32;
 // Released CCCL v3.6.1 nvmath transpose's 12,504 x 256 grid exhausted
 // 2^33 instructions after 9,200 blocks, and its 97,969 x 256 grid
 // exhausted 2^34. Both complete with 2^36. Keep a finite grid budget and
@@ -178,6 +178,24 @@ enum CachedInstruction {
     Decoded(Decoded),
 }
 
+impl CachedInstruction {
+    fn lookup<'a>(
+        pc: usize,
+        entry: usize,
+        local: &'a [Option<Self>],
+        external: &'a [Option<(usize, Self)>],
+    ) -> Option<&'a Self> {
+        if let Some(slot) = local.get(pc.wrapping_sub(entry)) {
+            return slot.as_ref();
+        }
+        // Large kernels revisit loops far beyond the entry window. Tag each
+        // external slot with its full PC so later loops can replace cold code
+        // without growing the cache or reusing a colliding instruction.
+        let (address, instruction) = external.get(pc % EXTERNAL_CACHE_INSTRUCTIONS)?.as_ref()?;
+        (*address == pc).then_some(instruction)
+    }
+}
+
 struct LocalLoad {
     address: u64,
     length: usize,
@@ -191,7 +209,7 @@ struct LocalLoad {
 pub(super) struct Grid {
     entry: usize,
     entry_instructions: Vec<Option<CachedInstruction>>,
-    external_instructions: BTreeMap<usize, Decoded>,
+    external_instructions: Vec<Option<(usize, CachedInstruction)>>,
     constants: ConstantBanks,
     blocks: u32,
     grid_dimensions: [u32; 3],
@@ -254,7 +272,7 @@ impl Grid {
         Ok(Self {
             entry,
             entry_instructions: vec![None; ENTRY_CACHE_INSTRUCTIONS],
-            external_instructions: BTreeMap::new(),
+            external_instructions: Vec::new(),
             constants,
             blocks,
             grid_dimensions,
@@ -946,6 +964,46 @@ impl Grid {
                         }
                         selected &= selected - 1;
                     }
+                    // With exactly one thread in the grid there is no other
+                    // lane to schedule between consecutive register operations.
+                    // Keep memory, control flow and warp operations on the normal
+                    // dispatch path, including pending child launches.
+                    if self.blocks == 1
+                        && first_thread == 0
+                        && lanes.len() == 1
+                        && decoded.instruction.is_register_arithmetic()
+                    {
+                        let lane = &mut lanes[0];
+                        let count = (*budget).min(self.remaining).min(lane.remaining);
+                        for _ in 0..count {
+                            let Some(CachedInstruction::Decoded(next)) = CachedInstruction::lookup(
+                                lane.pc,
+                                self.entry,
+                                &self.entry_instructions,
+                                &self.external_instructions,
+                            ) else {
+                                break;
+                            };
+                            if !next.instruction.is_register_arithmetic() {
+                                break;
+                            }
+                            if lane.enabled(*next) {
+                                let inputs = DispatchInputs {
+                                    instruction: &next.instruction,
+                                    ..inputs
+                                };
+                                lane.execute(&inputs, 0, &mut self.writes, &mut cta.shared)
+                                    .inspect_err(|error| {
+                                        let offset = (lane.pc as i128 - self.entry as i128) * i128::from(INSTRUCTION_BYTES);
+                                        log::error!("Shader block {block} thread 0 at offset {offset:#x} failed: {error}");
+                                    })?;
+                            }
+                            lane.pc += 1;
+                            lane.remaining -= 1;
+                            self.remaining -= 1;
+                            *budget -= 1;
+                        }
+                    }
                     dispatch.lanes = selected;
                 }
             }
@@ -1369,14 +1427,13 @@ impl Grid {
         let entry_index = pc
             .checked_sub(self.entry)
             .filter(|&offset| offset < ENTRY_CACHE_INSTRUCTIONS);
-        let cached = match entry_index {
-            Some(offset) => self.entry_instructions[offset],
-            None => self
-                .external_instructions
-                .get(&pc)
-                .copied()
-                .map(CachedInstruction::Decoded),
-        };
+        let cached = CachedInstruction::lookup(
+            pc,
+            self.entry,
+            &self.entry_instructions,
+            &self.external_instructions,
+        )
+        .copied();
         let (low, high) = match cached {
             Some(CachedInstruction::Decoded(instruction)) => return Ok(instruction),
             Some(CachedInstruction::Encoded { low, high }) => (low, high),
@@ -1396,7 +1453,7 @@ impl Grid {
         let inverted = low & 0x8000 != 0;
         let uniform_predicate = Instruction::uses_uniform_predicate(low);
         // A later warp or block may enable this instruction. Retain its
-        // encoding in the entry cache so disabled warps need no new page
+        // encoding in the cache so disabled warps need no new page
         // walk, and defer decoding until a lane actually executes it.
         // An unconditional dispatch cannot be disabled by any lane predicate.
         let enabled = if predicate == TRUE_PREDICATE && !inverted {
@@ -1405,8 +1462,8 @@ impl Grid {
             self.ctas[self.rank].predicated_lanes(dispatch, predicate, inverted, uniform_predicate)
         };
         if enabled == 0 {
-            if let (Some(offset), None) = (entry_index, cached) {
-                self.entry_instructions[offset] = Some(CachedInstruction::Encoded { low, high });
+            if cached.is_none() {
+                self.cache_instruction(pc, entry_index, CachedInstruction::Encoded { low, high });
             }
             return Ok(Decoded {
                 instruction: Instruction::Nop,
@@ -1423,18 +1480,25 @@ impl Grid {
                 );
             })?
             .resolve_constant_load(&self.constants);
-        match entry_index {
-            Some(offset) => {
-                self.entry_instructions[offset] = Some(CachedInstruction::Decoded(instruction))
-            }
-            // A full cache limits retained decoded instructions. The grid's
-            // execution budget also applies to addresses that are not cached.
-            None if self.external_instructions.len() < EXTERNAL_CACHE_INSTRUCTIONS => {
-                self.external_instructions.insert(pc, instruction);
-            }
-            None => {}
-        }
+        self.cache_instruction(pc, entry_index, CachedInstruction::Decoded(instruction));
         Ok(instruction)
+    }
+
+    fn cache_instruction(
+        &mut self,
+        pc: usize,
+        entry_index: Option<usize>,
+        instruction: CachedInstruction,
+    ) {
+        if let Some(offset) = entry_index {
+            self.entry_instructions[offset] = Some(instruction);
+        } else {
+            if self.external_instructions.is_empty() {
+                self.external_instructions
+                    .resize(EXTERNAL_CACHE_INSTRUCTIONS, None);
+            }
+            self.external_instructions[pc % EXTERNAL_CACHE_INSTRUCTIONS] = Some((pc, instruction));
+        }
     }
 
     pub(super) fn validate_writes(
@@ -3484,7 +3548,7 @@ impl Lane {
                 left,
                 right,
                 condition,
-                signed_immediate,
+                negative_immediate,
                 uniform_right,
                 uniform_destination,
             } => {
@@ -3495,11 +3559,13 @@ impl Lane {
                 };
                 let value = if predicate_value(condition_bank, condition) {
                     pair(left_bank, left)?
+                } else if let ScalarOperand::Immediate(low) = right {
+                    // SEL.64 carries a 33-bit literal. Bit 32 supplies the
+                    // entire high word, independently of the low word's sign.
+                    let high = if negative_immediate { u32::MAX } else { 0 };
+                    u64::from(low) | (u64::from(high) << 32)
                 } else {
-                    right.wide_value(
-                        if uniform_right { uniform } else { registers },
-                        signed_immediate,
-                    )?
+                    right.wide_value(if uniform_right { uniform } else { registers }, false)?
                 };
                 let destination = if uniform_destination {
                     &mut uniform[..]
@@ -5218,6 +5284,33 @@ mod tests {
                 assert_eq!(lane.remaining, MAX_INSTRUCTIONS_PER_THREAD);
             }
         }
+
+        // A warm run of register instructions must stop exactly at either
+        // slice or lane exhaustion, even when the middle guard is false.
+        let mut grid = Grid::new(program, Default::default(), [1; 3], [1; 3], 0, [1; 3]).unwrap();
+        for (slot, low) in grid.entry_instructions.iter_mut().zip([
+            0x0000_0001_0008_7802, // MOV R8, 1
+            0x0000_0002_0008_0802, // @P0 MOV R8, 2
+            0x0000_0003_0008_7802, // MOV R8, 3
+            0x0000_0004_0008_7802, // MOV R8, 4
+        ]) {
+            *slot = Some(CachedInstruction::Decoded(
+                Instruction::decode(low, 0x0f00).unwrap(),
+            ));
+        }
+        grid.ctas[0].lanes[0].remaining = 3;
+        let mut slice = 2;
+        assert!(!grid.step(&memory, &mut slice).unwrap());
+        assert_eq!(slice, 0);
+        assert_eq!(grid.ctas[0].lanes[0].registers[8], 1);
+        assert_eq!(grid.ctas[0].lanes[0].remaining, 1);
+        assert_eq!(grid.remaining, MAX_INSTRUCTIONS_PER_GRID - 2);
+        assert_eq!(
+            grid.step(&memory, &mut 2).unwrap_err().to_string(),
+            "shader exceeds the per-thread execution budget"
+        );
+        assert_eq!(grid.ctas[0].lanes[0].registers[8], 3);
+        assert_eq!(grid.remaining, MAX_INSTRUCTIONS_PER_GRID - 3);
     }
 
     #[test]

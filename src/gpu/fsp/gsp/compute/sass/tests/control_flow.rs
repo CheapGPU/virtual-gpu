@@ -210,13 +210,17 @@ fn exit_requires_both_the_instruction_and_source_predicate() {
 }
 
 #[test]
-fn instruction_execution_continues_after_the_external_cache_fills() {
+fn instructions_at_colliding_external_addresses_keep_distinct_guards_and_values() {
     let mut code = vec![(0x7918, 0); ENTRY_CACHE_INSTRUCTIONS + EXTERNAL_CACHE_INSTRUCTIONS];
+    // Both MOVs map to the same cache slot. The disabled instruction in
+    // the adjacent slot must not hide the later EXIT, either.
+    code[ENTRY_CACHE_INSTRUCTIONS] = (0x0000_0011_0009_7802, 0x0f00);
+    code[ENTRY_CACHE_INSTRUCTIONS + 1] = (0x0000_00ff_0009_0802, 0x0f00); // @P0 MOV R9, 0xff
     code.push((0x0000_0022_0008_7802, 0x0f00)); // MOV R8, 0x22.
     code.push(EXIT);
 
     let grid = execute(&code, 1, |_| {});
-    assert_eq!(grid.ctas[0].lanes[0].registers[8], 0x22);
+    assert_eq!(grid.ctas[0].lanes[0].registers[8..10], [0x22, 0x11]);
 }
 
 #[test]

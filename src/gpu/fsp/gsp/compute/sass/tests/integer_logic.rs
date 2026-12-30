@@ -1579,3 +1579,66 @@ fn isetp_uses_signedness_and_combines_predicates_per_lane() {
         assert_eq!(lane.registers[8], u32::from(selected));
     }
 }
+
+#[test]
+fn uniform_logic_compare_and_select_read_the_original_predicate() {
+    let code = [
+        (0x0000_0007_04ff_7292, 0x0800_fcff), // ULOP3.LUT UP0, URZ, UR4, UR7, URZ, 0xfc, UP0
+        (0x0000_0001_ff04_7887, 0x0c00_0000), // USEL UR4, URZ, 1, !UP0
+        (0xfc2f_6fff_0800_788c, 0x0c71_4470), // UISETP.GT.U64.OR UP0, UPT, UR8, -0x3d09001, !UP0
+        (0x0000_0001_ff48_7487, 0x0800_0001), // USEL.64 UR72, URZ, -0xffffffff, UP0
+        (0x8000_0001_ff4a_7487, 0x0800_0000), // USEL.64 UR74, URZ, 0x80000001, UP0
+        EXIT,
+    ];
+    for (initial, word, pair_value, selected, compared) in [
+        (true, 0, 0, true, false),
+        (false, 0, 0, false, true),
+        (false, 1, u64::MAX, true, true),
+        (false, 1, 0xffff_ffff_fc2f_6fff, true, false),
+    ] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform_predicates[0] = initial;
+            lane.predicates[0] = !initial;
+            lane.uniform[7] = word;
+            set_pair(&mut lane.uniform, 8, pair_value).unwrap();
+        });
+        let lane = &grid.ctas[0].lanes[0];
+        assert_eq!(lane.uniform[4], u32::from(selected));
+        assert_eq!(lane.uniform_predicates[0], compared);
+        assert_eq!(
+            pair(&lane.uniform, 72).unwrap(),
+            if compared { 0 } else { 0xffff_ffff_0000_0001 }
+        );
+        assert_eq!(
+            pair(&lane.uniform, 74).unwrap(),
+            if compared { 0 } else { 0x8000_0001 }
+        );
+        assert_eq!(lane.predicates[0], !initial);
+    }
+}
+
+#[test]
+fn fast_modulo_division_conditionally_replaces_the_full_uniform_pair() {
+    let code = [
+        (0x0000_000a_0400_728c, 0x0ff5_4470), // UISETP.GT.U64.OR UP2, UPT, UR4, UR10, !UPT
+        (0x0000_0000_0204_2482, 0x0880_0000), // @UP2 UMOV.64 UR4, 0x8000000000000002
+        EXIT,
+    ];
+    let divisor = 0x7fff_ffff_ffff_fffe;
+    for (input, expected) in [
+        (1, 1),
+        (divisor, divisor),
+        (divisor + 1, 0x8000_0000_0000_0002),
+    ] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.predicates[2] = input <= divisor;
+            set_pair(&mut lane.uniform, 4, input).unwrap();
+            set_pair(&mut lane.uniform, 10, divisor).unwrap();
+        });
+        let lane = &grid.ctas[0].lanes[0];
+        assert_eq!(lane.uniform_predicates[2], input > divisor);
+        assert_eq!(pair(&lane.uniform, 4).unwrap(), expected);
+    }
+}

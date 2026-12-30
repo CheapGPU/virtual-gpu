@@ -779,3 +779,73 @@ fn mul_hi_uses_lane_carry_with_a_uniform_pair_and_both_uniform_carries() {
         assert_eq!(lane.uniform[5], 10 + u32::from(up0) + u32::from(up1));
     }
 }
+
+#[test]
+fn uniform_pair_add_reads_both_carries_before_overwriting_their_predicates() {
+    // UIADD3.64.X UR70, UP0, UP1, UR72, UR74, UR76, UP0, UP1.
+    let code = [(0x0000_004a_4846_7297, 0x0810_244c), EXIT];
+    for (operands, incoming, expected, carries) in [
+        ([u64::MAX; 3], [true, true], u64::MAX, [true, true]),
+        ([u64::MAX, 0, 0], [false, true], 0, [true, false]),
+        ([0, 0, 0], [true, false], 1, [false, false]),
+    ] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            for (pair, input) in lane.uniform[72..78].chunks_exact_mut(2).zip(operands) {
+                pair.copy_from_slice(&words(input));
+            }
+            lane.uniform_predicates[..2].copy_from_slice(&incoming);
+        });
+        let lane = &grid.ctas[0].lanes[0];
+        assert_eq!(lane.uniform[70..72], words(expected));
+        assert_eq!(lane.uniform_predicates[..2], carries);
+    }
+}
+
+#[test]
+fn signed_funnel_shift_and_wrapping_high_word_use_different_count_limits() {
+    let code = [
+        (0x0000_0009_050e_7219, 0x0000_1006), // SHF.R.S64 R14, R5, R9, R6
+        (0x0000_0009_ff0f_7219, 0x0001_1406), // SHF.R.S32.HI R15, RZ, R9, R6
+        (0x0000_0009_ff10_7219, 0x0001_1e06), // SHF.R.W.U32.HI R16, RZ, R9, R6
+        (0xe000_0000_0511_7419, 0x0000_1009), // SHF.R.S64 R17, R5, R9, 0xe0000000
+        EXIT,
+    ];
+    for value in [0x0123_4567_fedc_ba98_i64, -0x1234_5678_9876_5432_i64] {
+        for shift in [0, 1, 31, 32, 33, 63, 64, u32::MAX] {
+            let grid = execute(&code, 1, |grid| {
+                let lane = &mut grid.ctas[0].lanes[0];
+                lane.registers[5..7].copy_from_slice(&words(value as u64));
+                lane.registers[9] = shift;
+            });
+            let r = &grid.ctas[0].lanes[0].registers;
+            assert_eq!(r[14], (value >> shift.min(63)) as u32);
+            assert_eq!(r[15], (value >> (32 + shift.min(31))) as u32);
+            assert_eq!(r[16], r[6] >> (shift % 32));
+            let immediate = (0xe000_0000_0000_0000u64 | u64::from(r[5])) as i64;
+            assert_eq!(r[17], (immediate >> shift.min(63)) as u32);
+        }
+    }
+}
+
+#[test]
+fn high_uniform_words_survive_spill_fill_and_extended_multiplication() {
+    let code = [
+        (0x0000_0047_0002_7c02, 0x0900_0f00), // MOV.SPILL R2, UR71
+        (0x0000_0000_0249_72ca, 0x004e_0000), // R2UR.FILL UR73, R2
+        (0xd2e7_470e_4946_78a5, 0x0a8e_0430), // UIMAD.WIDE.U32.X UR70, UR73, imm, UR48, UP5
+        EXIT,
+    ];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.uniform[71] = 0x8000_0000;
+        lane.uniform[48..50].copy_from_slice(&words(0x1234_ffff_ffff));
+        lane.uniform_predicates[5] = true;
+    });
+    let lane = &grid.ctas[0].lanes[0];
+    assert_eq!(lane.uniform[73], 0x8000_0000);
+    assert_eq!(
+        lane.uniform[70..72],
+        words(0x8000_0000u64 * 0xd2e7_470e + 0x1235_0000_0000)
+    );
+}
