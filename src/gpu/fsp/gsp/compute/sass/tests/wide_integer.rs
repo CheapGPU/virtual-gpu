@@ -21,9 +21,35 @@ fn isclose_wide_immediate_reads_the_uniform_zero_register() {
 }
 
 #[test]
+fn isclose_uniform_multiply_consumes_carry_before_shifting_the_high_word() {
+    // Both the register and immediate UIMAD.X forms add UP0 to UR5.
+    for low in [0x0000_00ff_ff04_72a4, 0xffff_ffff_ff04_78a4] {
+        let code = [
+            (low, 0x000f_c800_080e_0605),
+            (0x0000_0003_ff05_7899, 0x000f_c600_0801_0e04),
+            EXIT,
+        ];
+        for carry in [false, true] {
+            let grid = execute(&code, 1, |grid| {
+                let lane = &mut grid.ctas[0].lanes[0];
+                lane.uniform[5] = u32::MAX;
+                lane.uniform_predicates[0] = carry;
+            });
+            let value = u32::MAX.wrapping_add(u32::from(carry));
+            assert_eq!(grid.ctas[0].lanes[0].uniform[4..6], [value, value << 3]);
+        }
+    }
+}
+
+#[test]
 fn saturating_multiply_register_pair_reports_unsigned_carry() {
     // IMAD.WIDE.U32 R4, P0, R46, R25, R2 on SM120.
-    let code = [(0x0000_0019_2e04_7225, 0x000f_e200_0780_0002), EXIT];
+    let code = [
+        (0x0000_0019_2e04_7225, 0x000f_e200_0780_0002),
+        // IMAD.WIDE.U32.X R8, R47, R25, R4, P0 reads the previous carry.
+        (0x0000_0019_2f08_7225, 0x000f_e200_000e_0404),
+        EXIT,
+    ];
     let product = u64::from(u32::MAX) * 2;
     for addend in [0, u64::MAX - product, u64::MAX - product + 1] {
         let (sum, carry) = product.overflowing_add(addend);
@@ -31,10 +57,15 @@ fn saturating_multiply_register_pair_reports_unsigned_carry() {
             let lane = &mut grid.ctas[0].lanes[0];
             lane.registers[2..4].copy_from_slice(&words(addend));
             lane.registers[46] = u32::MAX;
+            lane.registers[47] = 1;
             lane.registers[25] = 2;
             lane.predicates[0] = !carry;
         });
         let lane = &grid.ctas[0].lanes[0];
+        assert_eq!(
+            lane.registers[8..10],
+            words(sum.wrapping_add(2 + u64::from(carry)))
+        );
         assert_eq!(lane.registers[4..6], words(sum));
         assert_eq!(lane.predicates[0], carry);
     }

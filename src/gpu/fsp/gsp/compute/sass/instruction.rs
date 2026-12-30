@@ -2426,11 +2426,12 @@ impl Instruction {
             }
             0x72a4 | 0x78a4 | 0x72a5 | 0x78a5
                 if dst < 64
-                    && (src < 64 || (opcode == 0x78a5 && src == ZERO_REGISTER))
-                    && (matches!(opcode, 0x78a4 | 0x78a5) || operand < 64)
+                    && (src < 64 || src == ZERO_REGISTER)
+                    && (matches!(opcode, 0x78a4 | 0x78a5) || operand < 64 || operand == u32::from(ZERO_REGISTER))
                     && (matches!(opcode, 0x72a4 | 0x78a4)
                         && (mode & !0x3f == 0x0f8e_0200
                             || mode == 0x0f8e_02ff
+                            || mode & !0x0380_003f == 0x080e_0600
                             || (opcode == 0x78a4 && mode == 0x0f8e_0a04))
                         || matches!(opcode, 0x72a5 | 0x78a5)
                             && (matches!(mode & !0x000e_003f, 0x0f80_0000 | 0x0f80_0200)
@@ -2446,7 +2447,7 @@ impl Instruction {
                     right: if matches!(opcode, 0x78a4 | 0x78a5) {
                         ScalarOperand::Immediate(operand)
                     } else {
-                        ScalarOperand::Register(operand as u8)
+                        ScalarOperand::Register(uniform_register(operand as u8))
                     },
                     addend: ScalarOperand::Register(uniform_register(mode as u8)),
                     negate_addend: mode & 0x800 != 0,
@@ -2481,7 +2482,9 @@ impl Instruction {
             // IMAD.WIDE encodes the same carry destination for R and UR multipliers.
             0x7225 | 0x7c25
                 if (opcode == 0x7225 && operand < 256
-                    && (mode & !0x000e_00ff == 0x0780_0000 || mode & !0xff == 0x078e_0200))
+                    && (mode & !0x000e_00ff == 0x0780_0000
+                        || mode & !0xff == 0x078e_0200
+                        || mode & !0x0380_00ff == 0x000e_0400))
                     || (opcode == 0x7c25 && operand < 64
                         && (mode & !0x000e_00ff == 0x0f80_0000
                             || mode & !0x000e_00ff == 0x0f80_0200
@@ -2588,7 +2591,7 @@ impl Instruction {
             }
             0x7899
                 if dst < 64
-                    && src < 64
+                    && (src < 64 || src == ZERO_REGISTER)
                     && operand < 32
                     && (matches!(mode & !0x3f, 0x0800_0600 | 0x0801_0200 | 0x0801_0e00)
                         || mode == 0x0800_06ff) =>
@@ -2596,7 +2599,7 @@ impl Instruction {
                 // Blackwell USHF.L.U32 can encode URZ as 0xff.
                 Self::UniformFunnelShiftLeft {
                     dst,
-                    low: src,
+                    low: uniform_register(src),
                     high: uniform_register(mode as u8),
                     shift: operand,
                     high_result: mode & 0x10000 != 0,

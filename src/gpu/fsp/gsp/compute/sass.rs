@@ -2757,7 +2757,9 @@ impl Lane {
                     } else {
                         product.wrapping_add(addend_value)
                     };
-                    uniform[usize::from(dst)] = result;
+                    uniform[usize::from(dst)] = result.wrapping_add(u32::from(
+                        carry_in.is_some_and(|index| uniform_predicates[index]),
+                    ));
                 }
             }
             Instruction::MultiplyWideMixed {
