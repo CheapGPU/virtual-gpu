@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::{self, ErrorKind};
+use std::io;
 use std::ops::Bound::{Excluded, Unbounded};
 use std::ops::Range;
 use std::sync::atomic::AtomicU32;
@@ -30,9 +30,9 @@ use cluster::{
 use cta::{Cta, Dispatch, WARP_THREADS};
 use instruction::{
     AtomicOperands, ComparePrecision, ConvergenceRegister, Decoded, DoubleOperation,
-    FloatComparison, FloatInput, FloatOperation, FunnelShiftKind, HalfInput, HalfLanes,
-    HalfOperation, HalfSource, Instruction, IntToFloatFormat, OperandSource, PredicateCombination,
-    QueriedAddressSpace, ScalarOperand, SharedAtomicOperation,
+    FloatComparison, FloatFormat, FloatInput, FloatOperation, FunnelShiftKind, HalfInput,
+    HalfLanes, HalfOperation, HalfSource, Instruction, IntToFloatFormat, OperandSource,
+    PredicateCombination, QueriedAddressSpace, ScalarOperand, SharedAtomicOperation,
 };
 
 const INSTRUCTION_BYTES: u64 = 16;
@@ -885,7 +885,7 @@ impl Grid {
                 decoded.instruction,
                 Instruction::Tensor(_)
                     | Instruction::Yield
-                    | Instruction::NanoSleep
+                    | Instruction::NanoSleep(_)
                     | Instruction::Exit(_)
                     | Instruction::BlockBarrier { .. }
                     | Instruction::BlockBarrierRedOr { .. }
@@ -1042,9 +1042,6 @@ impl Grid {
                 return Ok(false);
             }
             if yielded {
-                if matches!(decoded.instruction, Instruction::NanoSleep) {
-                    return Err(ErrorKind::WouldBlock.into());
-                }
                 // Requeue a cooperative YIELD like the end of a work slice.
                 // Other channels and pending VFIO requests can run before it resumes.
                 return Ok(false);
@@ -1082,7 +1079,11 @@ impl Grid {
 
             if lane.enabled(decoded) {
                 match decoded.instruction {
-                    Instruction::Yield | Instruction::NanoSleep => {
+                    Instruction::NanoSleep(delay) => {
+                        let ns = delay.value(&lane.registers);
+                        cta.sleep_lane(dispatch.warp, bit, gpu_time_ns(), ns);
+                    }
+                    Instruction::Yield => {
                         cta.yield_path(dispatch.warp);
                         yielded = true;
                     }
@@ -2388,6 +2389,18 @@ fn single_result_bits(value: f32) -> u32 {
     }
 }
 
+fn convert_to_integer<T: Float>(input: T, width: usize, signed: bool, rounding: Round) -> u64 {
+    // The wide F2I forms return the top bit for NaN even for unsigned
+    // destinations. APFloat handles saturation of all other inputs.
+    if input.is_nan() {
+        1 << (width - 1)
+    } else if signed {
+        input.to_i128_r(width, rounding, &mut false).value as u64
+    } else {
+        input.to_u128_r(width, rounding, &mut false).value as u64
+    }
+}
+
 fn signed_float_to_int(input: f32) -> u32 {
     // PTX cvt.rzi.s32 maps NaN to MININT, unlike Rust's NaN-to-integer cast.
     if input.is_nan() {
@@ -2529,20 +2542,31 @@ impl FloatInput {
     }
 
     fn double(self, registers: &[u32; 256], uniform: &[u32; UNIFORM_SLOTS]) -> io::Result<Double> {
+        let raw = self.raw_double(registers, uniform)?;
+        Ok(self.modify_double(raw))
+    }
+
+    fn raw_double(
+        self,
+        registers: &[u32; 256],
+        uniform: &[u32; UNIFORM_SLOTS],
+    ) -> io::Result<Double> {
         let bits = match self.value {
             ScalarOperand::Immediate(high) => u64::from(high) << 32,
             ScalarOperand::Register(index) => {
                 pair(if self.uniform { uniform } else { registers }, index)?
             }
         };
-        let magnitude = if self.absolute {
-            bits & !(1 << 63)
+        Ok(Double::from_bits(u128::from(bits)))
+    }
+
+    fn modify_double(self, value: Double) -> Double {
+        let magnitude = if self.absolute { value.abs() } else { value };
+        if self.negate {
+            -magnitude
         } else {
-            bits
-        };
-        Ok(Double::from_bits(u128::from(
-            magnitude ^ (u64::from(self.negate) << 63),
-        )))
+            magnitude
+        }
     }
 }
 
@@ -3856,12 +3880,14 @@ impl Lane {
             }
             Instruction::HalfRound {
                 dst,
+                uniform: uniform_result,
                 input,
                 bfloat,
                 rounding,
             } => {
                 let bits = u128::from(input.read(registers, uniform)[0]);
-                registers[usize::from(dst)] = if bfloat {
+                let bank: &mut [u32] = if uniform_result { uniform } else { registers };
+                bank[usize::from(dst)] = if bfloat {
                     half_bits(BFloat::from_bits(bits).round_to_integral(rounding).value)
                 } else {
                     half_bits(Half::from_bits(bits).round_to_integral(rounding).value)
@@ -4037,20 +4063,23 @@ impl Lane {
                 high,
                 low,
                 bfloat,
+                rounding,
+                uniform: uniform_result,
             } => {
                 let convert = |bits: u32| {
                     let input = Single::from_bits(u128::from(bits));
                     if bfloat {
-                        let value: BFloat = input.convert(&mut false).value;
+                        let value: BFloat = input.convert_r(rounding, &mut false).value;
                         half_bits(value)
                     } else {
-                        let value: Half = input.convert(&mut false).value;
+                        let value: Half = input.convert_r(rounding, &mut false).value;
                         half_bits(value)
                     }
                 };
                 let low = low.single(registers, uniform, false).to_bits();
-                registers[usize::from(dst)] =
-                    (convert(registers[usize::from(high)]) << 16) | convert(low);
+                let bits = (convert(registers[usize::from(high)]) << 16) | convert(low);
+                let bank: &mut [u32] = if uniform_result { uniform } else { registers };
+                bank[usize::from(dst)] = bits;
             }
             Instruction::PackFloatToFp8 { dst, src, e5m2 } => {
                 let value = f32::from_bits(registers[usize::from(src)]);
@@ -4085,45 +4114,31 @@ impl Lane {
             }
             Instruction::IntToFloat {
                 dst,
-                src,
+                source,
                 format,
-                uniform: source_is_uniform,
+                source_uniform,
+                destination,
                 destination_uniform,
                 rounding,
             } => {
-                let source = if source_is_uniform {
-                    &uniform[..]
-                } else {
-                    &registers[..]
+                let value =
+                    format.read(source, if source_uniform { uniform } else { registers })?;
+                let bits = match destination {
+                    FloatFormat::Half => Half::from_i128_r(value, rounding).value.to_bits(),
+                    FloatFormat::BFloat => BFloat::from_i128_r(value, rounding).value.to_bits(),
+                    FloatFormat::Single => Single::from_i128_r(value, rounding).value.to_bits(),
+                    FloatFormat::Double => Double::from_i128_r(value, rounding).value.to_bits(),
                 };
-                let value = format.read(ScalarOperand::Register(src), source)?;
-                let result = Single::from_i128_r(value, rounding);
-                if destination_uniform {
-                    uniform[usize::from(dst)] = result.value.to_bits() as u32;
+                let bank: &mut [u32] = if destination_uniform {
+                    uniform
                 } else {
-                    registers[usize::from(dst)] = result.value.to_bits() as u32;
+                    registers
+                };
+                if matches!(destination, FloatFormat::Double) {
+                    set_pair(bank, dst, bits as u64)?;
+                } else {
+                    bank[usize::from(dst)] = bits as u32;
                 }
-            }
-            Instruction::IntToDouble {
-                dst,
-                src,
-                uniform: source_is_uniform,
-                short,
-                signed,
-            } => {
-                let word = if source_is_uniform {
-                    uniform[usize::from(src)]
-                } else {
-                    registers[usize::from(src)]
-                };
-                let value = match (short, signed) {
-                    (true, true) => i128::from(word as i16),
-                    (true, false) => i128::from(word as u16),
-                    (false, true) => i128::from(word as i32),
-                    (false, false) => i128::from(word),
-                };
-                let result = Double::from_i128_r(value, Round::NearestTiesToEven).value;
-                set_pair(registers, dst, result.to_bits() as u64)?;
             }
             Instruction::FloatToDouble(dst, src) => {
                 let input =
@@ -4132,59 +4147,16 @@ impl Lane {
                 set_pair(registers, dst, result.to_bits() as u64)?;
             }
             Instruction::DoubleToFloat(dst, src) => {
-                let input = Double::from_bits(u128::from(pair(registers, src)?));
+                // SM120 preserves the input NaN sign and quiets the payload.
+                // Apply the encoded sign modifiers only to numeric inputs.
+                let raw = src.raw_double(registers, uniform)?;
+                let input = if raw.is_nan() {
+                    raw
+                } else {
+                    src.modify_double(raw)
+                };
                 let result: Single = input.convert(&mut false).value;
                 registers[usize::from(dst)] = result.to_bits() as u32;
-            }
-            Instruction::SignedWideToDouble(dst, src) => {
-                let value = i128::from(pair(registers, src)? as i64);
-                let result = Double::from_i128_r(value, Round::NearestTiesToEven).value;
-                set_pair(registers, dst, result.to_bits() as u64)?;
-            }
-            Instruction::UnsignedWideToDouble(dst, src) => {
-                let value = pair(registers, src)?;
-                let result = Double::from_u128_r(u128::from(value), Round::NearestTiesToEven).value;
-                set_pair(registers, dst, result.to_bits() as u64)?;
-            }
-            Instruction::UnsignedWideToDoubleUniform(dst, src) => {
-                let value = pair(uniform, src)?;
-                let result = Double::from_u128_r(u128::from(value), Round::NearestTiesToEven).value;
-                set_pair(registers, dst, result.to_bits() as u64)?;
-            }
-            Instruction::IntToNarrowFloat {
-                dst,
-                source,
-                bfloat,
-                source_uniform,
-                destination_uniform,
-                format,
-            } => {
-                let value =
-                    format.read(source, if source_uniform { uniform } else { registers })?;
-                let result = if bfloat {
-                    BFloat::from_i128_r(value, Round::NearestTiesToEven)
-                        .value
-                        .to_bits() as u32
-                } else {
-                    Half::from_i128_r(value, Round::NearestTiesToEven)
-                        .value
-                        .to_bits() as u32
-                };
-                if destination_uniform {
-                    uniform[usize::from(dst)] = result;
-                } else {
-                    registers[usize::from(dst)] = result;
-                }
-            }
-            Instruction::UnsignedToFloat(dst, src, rounding) => {
-                let word = src.value(registers);
-                let value = Single::from_u128_r(u128::from(word), rounding).value;
-                registers[usize::from(dst)] = value.to_bits() as u32;
-            }
-            Instruction::UniformUnsignedToFloatUpward(dst, src) => {
-                let word = uniform[usize::from(src)];
-                let value = Single::from_u128_r(u128::from(word), Round::TowardPositive).value;
-                uniform[usize::from(dst)] = value.to_bits() as u32;
             }
             Instruction::FloatToInt {
                 dst,
@@ -4262,46 +4234,26 @@ impl Lane {
                     _ => unreachable!(),
                 }
             }
-            Instruction::DoubleToSigned {
+            Instruction::WideConversionToInt {
                 dst,
                 input,
+                double,
                 wide,
-                nearest,
+                signed,
+                rounding,
             } => {
-                let value = f64::from_bits(input.double(registers, uniform)?.to_bits() as u64);
-                let value = if nearest {
-                    value.round_ties_even()
+                let width = if wide { 64 } else { 32 };
+                let bits = if double {
+                    convert_to_integer(input.double(registers, uniform)?, width, signed, rounding)
                 } else {
-                    value.trunc()
+                    let bits = input.single(registers, uniform, false).to_bits();
+                    convert_to_integer(Single::from_bits(u128::from(bits)), width, signed, rounding)
                 };
-                // F64 to signed integer conversion saturates and maps NaN to MININT.
                 if wide {
-                    let result = if value.is_nan() {
-                        i64::MIN
-                    } else {
-                        value as i64
-                    };
-                    set_pair(registers, dst, result as u64)?;
+                    set_pair(registers, dst, bits)?;
                 } else {
-                    registers[usize::from(dst)] = if value.is_nan() {
-                        i32::MIN
-                    } else {
-                        value as i32
-                    } as u32;
+                    registers[usize::from(dst)] = bits as u32;
                 }
-            }
-            Instruction::FloatToWideTruncate { dst, src, signed } => {
-                let input = f32::from_bits(registers[usize::from(src)]);
-                let value = if signed {
-                    if input.is_nan() {
-                        i64::MIN as u64
-                    } else {
-                        (input as i64) as u64
-                    }
-                } else {
-                    input as u64
-                };
-                set_pair(registers, dst, value)?;
             }
             Instruction::Elect { target, leader } => {
                 predicates[target] = thread % WARP_THREADS as u32 == leader;
@@ -4646,7 +4598,7 @@ impl Lane {
             | Instruction::ReadClock { .. }
             | Instruction::BranchWarpAny(_)
             | Instruction::Yield
-            | Instruction::NanoSleep
+            | Instruction::NanoSleep(_)
             | Instruction::Exit(_)
             | Instruction::BlockBarrier { .. }
             | Instruction::BlockBarrierRedOr { .. }
@@ -5310,6 +5262,18 @@ mod tests {
                 assert_eq!(lane.remaining, MAX_INSTRUCTIONS_PER_THREAD);
             }
         }
+
+        // Retrying a sleeping lane before its deadline consumes no work.
+        let mut grid = Grid::new(program, Default::default(), [1; 3], [1; 3], 0, [1; 3]).unwrap();
+        grid.ctas[0].sleep_lane(0, 1, u64::MAX / 2, 1);
+        let mut slice = 2;
+        assert_eq!(
+            grid.step(&memory, &mut slice).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(slice, 2);
+        assert_eq!(grid.ctas[0].lanes[0].remaining, MAX_SERIAL_INSTRUCTIONS);
+        assert_eq!(grid.remaining, MAX_INSTRUCTIONS_PER_GRID);
 
         // A warm run of register instructions must stop exactly at either
         // slice or lane exhaustion, even when the middle guard is false.
@@ -6337,7 +6301,7 @@ mod tests {
         assert_eq!(grid.ctas[0].lanes[0].registers[4], 0);
         assert_eq!(grid.ctas[0].lanes[1].registers[4], 17);
         let error = grid.step(&memory, &mut 1).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(error.to_string(), "constant load exceeds its buffer");
     }
 
@@ -8754,7 +8718,7 @@ mod tests {
             if supported {
                 assert!(matches!(active.unwrap().instruction, Instruction::Exit(7)));
             } else {
-                assert_eq!(active.err().unwrap().kind(), ErrorKind::InvalidData);
+                assert_eq!(active.err().unwrap().kind(), io::ErrorKind::InvalidData);
             }
         }
     }

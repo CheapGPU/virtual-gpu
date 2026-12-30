@@ -47,6 +47,14 @@ impl ConvergenceRegister {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum FloatFormat {
+    Half,
+    BFloat,
+    Single,
+    Double,
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum IntToFloatFormat {
     U16,
     U32,
@@ -719,6 +727,7 @@ pub(super) enum Instruction {
     },
     HalfRound {
         dst: u8,
+        uniform: bool,
         input: HalfInput,
         bfloat: bool,
         rounding: Round,
@@ -779,6 +788,8 @@ pub(super) enum Instruction {
     FloatDivideRangeCheck(FloatInput, FloatInput, usize),
     PackFloatPair {
         dst: u8,
+        uniform: bool,
+        rounding: Round,
         high: u8,
         low: FloatInput,
         bfloat: bool,
@@ -791,40 +802,21 @@ pub(super) enum Instruction {
     },
     IntToFloat {
         dst: u8,
-        src: u8,
+        source: ScalarOperand,
         format: IntToFloatFormat,
-        uniform: bool,
+        destination: FloatFormat,
+        source_uniform: bool,
         destination_uniform: bool,
         rounding: Round,
     },
-    IntToDouble {
-        dst: u8,
-        src: u8,
-        uniform: bool,
-        short: bool,
-        signed: bool,
-    },
     FloatToDouble(u8, FloatInput),
-    DoubleToFloat(u8, u8),
-    SignedWideToDouble(u8, u8),
-    UnsignedWideToDouble(u8, u8),
-    UnsignedWideToDoubleUniform(u8, u8),
-    IntToNarrowFloat {
-        dst: u8,
-        source: ScalarOperand,
-        bfloat: bool,
-        source_uniform: bool,
-        destination_uniform: bool,
-        format: IntToFloatFormat,
-    },
+    DoubleToFloat(u8, FloatInput),
     ConvertNarrowFloat {
         dst: u8,
         src: u8,
         double: bool,
         bfloat: bool,
     },
-    UnsignedToFloat(u8, ScalarOperand, Round),
-    UniformUnsignedToFloatUpward(u8, u8),
     FloatToInt {
         dst: u8,
         input: FloatInput,
@@ -841,16 +833,13 @@ pub(super) enum Instruction {
         signed: bool,
         width: u8,
     },
-    DoubleToSigned {
+    WideConversionToInt {
         dst: u8,
         input: FloatInput,
+        double: bool,
         wide: bool,
-        nearest: bool,
-    },
-    FloatToWideTruncate {
-        dst: u8,
-        src: u8,
         signed: bool,
+        rounding: Round,
     },
     Reciprocal(u8, FloatInput),
     ReciprocalDoubleHigh(u8, ScalarOperand),
@@ -910,7 +899,7 @@ pub(super) enum Instruction {
         extra_data: u8,
     },
     Yield,
-    NanoSleep,
+    NanoSleep(ScalarOperand),
     Nop,
     Exit(u8),
     MoveImmediatePair(u8, [u32; 2]),
@@ -1184,6 +1173,8 @@ impl Instruction {
                 | 0x728c | 0x788c     // UISETP
                 | 0x7285              // UIMNMX
                 | 0x724a | 0x784a     // UVIMNMX
+                | 0x725b              // UF2F
+                | 0x725e | 0x785e     // UI2FP
                 | 0x725c              // UF2I
                 | 0x7253 | 0x7853     // UFSETP
                 | 0x725d | 0x785d     // UFRND
@@ -1385,13 +1376,18 @@ impl Instruction {
                     mode: ShuffleMode::Butterfly,
                 }
             }
-            0x7389 if mode & !0x000e_00ff == 0 && operand & !0xff == 0x0800_0000 => Self::Shuffle {
+            0x7389 if mode & !0x000e_00ff == 0
+                && matches!(operand & !0xff, 0x0800_0000 | 0x0c00_0000) => Self::Shuffle {
                 dst,
                 src,
                 lane: ScalarOperand::Register(operand as u8),
                 clamp: ScalarOperand::Register(mode as u8),
                 predicate: ((mode >> 17) & 7) as usize,
-                mode: ShuffleMode::Down,
+                mode: if operand & 0x0400_0000 != 0 {
+                    ShuffleMode::Butterfly
+                } else {
+                    ShuffleMode::Down
+                },
             },
             0x7f89 if mode & !0x000e_0000 == 0 && operand & !0x03ff_ff00 == 0 => Self::Shuffle {
                 dst,
@@ -3844,26 +3840,30 @@ impl Instruction {
                     },
                 }
             }
-            0x7307 | 0x7907
-                if src == 0 && matches!(mode & !0xc000, 0x0010_0800 | 0x0040_2000)
-                    && ((opcode == 0x7307 && operand & !0xc000_00ff == 0) || (opcode == 0x7907 && operand <= 0xffff)) =>
+            0x7307 | 0x7907 | 0x725d
+                if src == 0 && matches!(mode & !0x0800_c000, 0x0010_0800 | 0x0040_2000)
+                    && (mode & 0x0800_0000 != 0) == (opcode == 0x725d)
+                    && if opcode == 0x7907 { operand <= 0xffff } else { operand & !0xc000_00ff == 0 } =>
             {
+                let uniform = opcode == 0x725d;
+                let source = match opcode {
+                    0x725d => HalfSource::Uniform(checked_uniform_register(operand as u8, false)?),
+                    0x7907 => HalfSource::Immediate(operand),
+                    _ => HalfSource::Lane(operand as u8),
+                };
                 Self::HalfRound {
-                    dst,
-                    input: HalfInput::right(operand, if opcode == 0x7307 {
-                        HalfSource::Lane(operand as u8)
-                    } else {
-                        HalfSource::Immediate(operand)
-                    }),
+                    dst: if uniform { checked_uniform_register(dst, false)? } else { dst },
+                    uniform,
+                    input: HalfInput::right(operand, source),
                     bfloat: mode & 0x2000 != 0,
                     rounding: arithmetic_rounding(mode),
                 }
             }
-            0x7307 | 0x7907 | 0x725d | 0x785d | 0x7313 | 0x7913
+            0x7307 | 0x7907 | 0x7d07 | 0x725d | 0x785d | 0x7313 | 0x7913
                 if src == 0
                     && mode & !0xc000
                         == match opcode {
-                            0x725d | 0x785d => 0x0820_1000,
+                            0x725d | 0x785d | 0x7d07 => 0x0820_1000,
                             0x7313 | 0x7913 => 0x0030_1800,
                             _ => 0x0020_1000,
                         } =>
@@ -3872,7 +3872,7 @@ impl Instruction {
                 let uniform = matches!(opcode, 0x725d | 0x785d);
                 let source = match opcode {
                     0x7307 | 0x7313 => OperandSource::Register,
-                    0x725d => OperandSource::Uniform,
+                    0x725d | 0x7d07 => OperandSource::Uniform,
                     _ => OperandSource::Immediate,
                 };
                 if double && !dst.is_multiple_of(2) {
@@ -3904,7 +3904,8 @@ impl Instruction {
                 )
             }
             0x723e | 0x783e | 0x7c3e
-                if mode & !0x1000 == if opcode == 0x7c3e { 0x0800_00ff } else { 0xff } =>
+                if mode & !0x1000 == if opcode == 0x7c3e { 0x0800_00ff } else { 0xff }
+                    || (opcode == 0x783e && mode == 0x0001_90ff) =>
             {
                 let source = match opcode {
                     0x723e => OperandSource::Register,
@@ -3915,15 +3916,25 @@ impl Instruction {
                     dst,
                     high: src,
                     low: FloatInput::second(operand, source)?,
+                    uniform: false,
+                    // F2FP encodes .RZ in bits 16:15, one bit above FRND.
+                    rounding: arithmetic_rounding(mode >> 1),
                     bfloat: mode & 0x1000 != 0,
                 }
             }
-            0x7304 if src == 0 && matches!(mode, 0x0020_2000 | 0x0020_0800) && operand < 256 => {
+            0x7304 | 0x7d04 | 0x725b
+                if src == 0 && matches!(mode & !0x0800_0000, 0x0020_2000 | 0x0020_0800)
+                    && (mode & 0x0800_0000 != 0) == (opcode != 0x7304) =>
+            {
+                let uniform = opcode == 0x725b;
+                let bank = if opcode == 0x7304 { OperandSource::Register } else { OperandSource::Uniform };
                 Self::PackFloatPair {
-                    dst,
+                    dst: if uniform { checked_uniform_register(dst, false)? } else { dst },
+                    uniform,
                     high: ZERO_REGISTER,
-                    low: FloatInput::second(operand, OperandSource::Register)?,
+                    low: FloatInput::second(operand, bank)?,
                     bfloat: mode & 0x2000 != 0,
+                    rounding: Round::NearestTiesToEven,
                 }
             }
             0x723e
@@ -4041,131 +4052,10 @@ impl Instruction {
                     bfloat: mode & 0x0020_0000 != 0,
                 }
             }
-            0x7306 | 0x7d06
-                if src == 0
-                    && match opcode {
-                        0x7d06 => {
-                            matches!(mode, 0x0810_1000 | 0x0820_9000 | 0x0820_9400) && operand < 64
-                        }
-                        _ => {
-                            matches!(
-                                mode,
-                                0x0010_1000 | 0x0010_9000 | 0x0010_d000 | 0x0020_9000 | 0x0020_9400
-                            ) && operand < 256
-                        }
-                    } =>
-            {
-                let format = if mode & !0x0800_c000 == 0x0010_1000 {
-                    IntToFloatFormat::U16
-                } else if mode & 0x400 != 0 {
-                    IntToFloatFormat::S32
-                } else {
-                    IntToFloatFormat::U32
-                };
-                Self::IntToFloat {
-                    dst,
-                    src: operand as u8,
-                    format,
-                    uniform: opcode == 0x7d06,
-                    destination_uniform: false,
-                    rounding: match mode & 0xc000 {
-                        0xc000 => Round::TowardZero,
-                        0x8000 => Round::TowardPositive,
-                        _ => Round::NearestTiesToEven,
-                    },
-                }
-            }
-            0x7d06 if mode == 0x0810_1400 && src == 0 && operand < 64 => Self::IntToFloat {
-                dst,
-                src: operand as u8,
-                format: IntToFloatFormat::S16,
-                uniform: true,
-                destination_uniform: false,
-                rounding: Round::NearestTiesToEven,
-            },
-            0x7d06 if mode == 0x0800_1400 && src == 0 && operand < 64 => Self::IntToFloat {
-                dst,
-                src: operand as u8,
-                format: IntToFloatFormat::S8,
-                uniform: true,
-                destination_uniform: false,
-                rounding: Round::NearestTiesToEven,
-            },
-            0x725a
-                if matches!(mode, 0x0800_1400 | 0x0810_1000 | 0x0810_1400)
-                    && dst < 64
-                    && src == 0
-                    && operand < 64 =>
-            {
-                Self::IntToFloat {
-                    dst,
-                    src: operand as u8,
-                    format: match mode {
-                        0x0800_1400 => IntToFloatFormat::S8,
-                        0x0810_1400 => IntToFloatFormat::S16,
-                        _ => IntToFloatFormat::U16,
-                    },
-                    uniform: true,
-                    destination_uniform: true,
-                    rounding: Round::NearestTiesToEven,
-                }
-            }
-            0x7c45 if mode == 0x0820_1400 && src == 0 && operand < 64 => Self::IntToFloat {
-                dst,
-                src: operand as u8,
-                format: IntToFloatFormat::S32,
-                uniform: true,
-                destination_uniform: false,
-                rounding: Round::NearestTiesToEven,
-            },
-            0x725e if mode == 0x0820_1400 && src == 0 && dst < 64 && operand < 64 => {
-                Self::IntToFloat {
-                    dst,
-                    src: operand as u8,
-                    format: IntToFloatFormat::S32,
-                    uniform: true,
-                    destination_uniform: true,
-                    rounding: Round::NearestTiesToEven,
-                }
-            }
-            0x725e
-                if matches!(mode, 0x0820_1000 | 0x0820_d000)
-                    && src == 0
-                    && dst < 64
-                    && operand < 64 =>
-            {
-                Self::IntToFloat {
-                    dst,
-                    src: operand as u8,
-                    format: IntToFloatFormat::U32,
-                    uniform: true,
-                    destination_uniform: true,
-                    rounding: if mode == 0x0820_d000 {
-                        Round::TowardZero
-                    } else {
-                        Round::NearestTiesToEven
-                    },
-                }
-            }
-            0x7312 | 0x7d12
-                if src == 0
-                    && dst.is_multiple_of(2)
-                    && operand < 256
-                    && (mode & 0x0800_0000 != 0) == (opcode == 0x7d12)
-                    && matches!(mode & !0x0800_0400, 0x0010_1800 | 0x0020_1800) =>
-            {
-                let uniform = opcode == 0x7d12;
-                Self::IntToDouble {
-                    dst,
-                    src: if uniform {
-                        checked_uniform_register(operand as u8, false)?
-                    } else {
-                        operand as u8
-                    },
-                    uniform,
-                    short: mode & 0x0010_0000 != 0,
-                    signed: mode & 0x400 != 0,
-                }
+            0x7306 | 0x7d06 | 0x7906 | 0x725a | 0x785a
+            | 0x7245 | 0x7845 | 0x7c45 | 0x725e | 0x785e
+            | 0x7312 | 0x7d12 | 0x7912 if src == 0 => {
+                Self::int_to_float(opcode, dst, operand, mode)?
             }
             0x7310 | 0x7d10
                 if mode == if opcode == 0x7d10 { 0x0820_1800 } else { 0x0020_1800 }
@@ -4173,137 +4063,9 @@ impl Instruction {
             {
                 let bank = if opcode == 0x7d10 { OperandSource::Uniform } else { OperandSource::Register };
                 Self::FloatToDouble(dst, FloatInput::second(operand, bank)?)
-            } // Released CUB reduction narrows a lane double to a float.
-            0x7310
-                if mode == 0x0030_1000
-                    && src == 0
-                    && operand < 255
-                    && (operand as u8).is_multiple_of(2)
-                    && dst < 255 =>
-            {
-                Self::DoubleToFloat(dst, operand as u8)
             }
-            0x7d12
-                if mode == 0x0830_1800
-                    && src == 0
-                    && operand < 63
-                    && operand & 1 == 0
-                    && dst & 1 == 0 =>
-            {
-                Self::UnsignedWideToDoubleUniform(dst, operand as u8)
-            }
-            0x7312
-                if matches!(mode, 0x0030_1000 | 0x0030_9000)
-                    && src == 0
-                    && operand < 255
-                    && operand.is_multiple_of(2)
-                    && dst < 255 =>
-            {
-                Self::IntToFloat {
-                    dst,
-                    src: operand as u8,
-                    format: IntToFloatFormat::U64,
-                    uniform: false,
-                    destination_uniform: false,
-                    rounding: if mode & 0x8000 != 0 {
-                        Round::TowardPositive
-                    } else {
-                        Round::NearestTiesToEven
-                    },
-                }
-            }
-            0x7d12
-                if mode == 0x0830_1000 && src == 0 && operand < 63 && operand.is_multiple_of(2) =>
-            {
-                Self::IntToFloat {
-                    dst,
-                    src: operand as u8,
-                    format: IntToFloatFormat::U64,
-                    uniform: true,
-                    destination_uniform: false,
-                    rounding: Round::NearestTiesToEven,
-                }
-            }
-            0x7d12
-                if mode == 0x0830_1400 && src == 0 && operand < 63 && operand.is_multiple_of(2) =>
-            {
-                Self::IntToFloat {
-                    dst,
-                    src: operand as u8,
-                    format: IntToFloatFormat::S64,
-                    uniform: true,
-                    destination_uniform: false,
-                    rounding: Round::NearestTiesToEven,
-                }
-            }
-            0x7312
-                if mode == 0x0030_1800
-                    && src == 0
-                    && operand < 255
-                    && operand.is_multiple_of(2)
-                    && dst < 255
-                    && dst.is_multiple_of(2) =>
-            {
-                Self::UnsignedWideToDouble(dst, operand as u8)
-            }
-            0x7312
-                if mode == 0x0030_1c00
-                    && src == 0
-                    && operand < 255
-                    && operand.is_multiple_of(2)
-                    && dst < 255
-                    && dst.is_multiple_of(2) =>
-            {
-                Self::SignedWideToDouble(dst, operand as u8)
-            }
-            // I2F to F16/BF16 encodes source width separately from signedness.
-            0x7306 | 0x7d06 | 0x725a | 0x785a | 0x7906 | 0x7312 | 0x7d12
-                if src == 0
-                    && matches!(mode & 0x3bff, 0x0800 | 0x2000)
-                    && match opcode {
-                        0x7306 => {
-                            operand < 256 && matches!(mode & !0x3c00, 0x0010_0000 | 0x0020_0000)
-                        }
-                        0x7d06 | 0x725a => {
-                            (operand < 64 || (opcode == 0x725a && operand == 0xff))
-                                && (opcode != 0x725a || dst < 64)
-                                && mode & !0x3800 == 0x0820_0400
-                        }
-                        0x785a => dst < 64 && mode & !0x3800 == 0x0820_0400,
-                        0x7906 => mode & !0x3c00 == 0x0020_0000,
-                        0x7312 => {
-                            (operand == 255 || (operand < 254 && operand.is_multiple_of(2)))
-                                && mode & !0x3c00 == 0x0030_0000
-                        }
-                        _ => {
-                            operand < 63
-                                && operand.is_multiple_of(2)
-                                && mode & !0x3c00 == 0x0830_0000
-                        }
-                    } =>
-            {
-                Self::IntToNarrowFloat {
-                    dst,
-                    source: if matches!(opcode, 0x785a | 0x7906) {
-                        ScalarOperand::Immediate(operand)
-                    } else if opcode == 0x725a && operand == 0xff {
-                        ScalarOperand::Immediate(0)
-                    } else {
-                        ScalarOperand::Register(operand as u8)
-                    },
-                    bfloat: mode & 0x2000 != 0,
-                    source_uniform: matches!(opcode, 0x7d06 | 0x725a | 0x7d12),
-                    destination_uniform: matches!(opcode, 0x725a | 0x785a),
-                    format: match (mode >> 20 & 3, mode & 0x400 != 0) {
-                        (1, false) => IntToFloatFormat::U16,
-                        (1, true) => IntToFloatFormat::S16,
-                        (2, false) => IntToFloatFormat::U32,
-                        (2, true) => IntToFloatFormat::S32,
-                        (3, false) => IntToFloatFormat::U64,
-                        (3, true) => IntToFloatFormat::S64,
-                        _ => unreachable!(),
-                    },
-                }
+            0x7310 if mode == 0x0030_1000 && src == 0 && dst != ZERO_REGISTER => {
+                Self::DoubleToFloat(dst, FloatInput::second(operand, OperandSource::Register)?.wide()?)
             }
             0x7304 | 0x7310
                 if src == 0
@@ -4387,35 +4149,22 @@ impl Instruction {
             0x7311 | 0x7d11
                 if src == 0
                     && (mode & 0x0800_0000 != 0) == (opcode == 0x7d11)
-                    && matches!(mode & !0x0800_0800, 0x0030_1100 | 0x0030_d100) =>
+                    && matches!(mode & !0x0800_c100, 0x0030_1000 | 0x0030_1800 | 0x0020_1800) =>
             {
                 let wide = mode & 0x800 != 0;
                 if wide && !dst.is_multiple_of(2) {
                     return Err(invalid("Invalid F2I destination pair"));
                 }
-                let source = if opcode == 0x7311 {
-                    OperandSource::Register
-                } else {
-                    OperandSource::Uniform
-                };
-                Self::DoubleToSigned {
+                let source = if opcode == 0x7311 { OperandSource::Register } else { OperandSource::Uniform };
+                let input = FloatInput::second(operand, source)?;
+                let double = mode & 0x0010_0000 != 0;
+                Self::WideConversionToInt {
                     dst,
-                    input: FloatInput::second(operand, source)?.wide()?,
+                    input: if double { input.wide()? } else { input },
+                    double,
                     wide,
-                    nearest: mode & 0xc000 == 0,
-                }
-            }
-            0x7311
-                if matches!(mode, 0x0020_d800 | 0x0020_d900)
-                    && src == 0
-                    && operand < 256
-                    && dst < 255
-                    && dst.is_multiple_of(2) =>
-            {
-                Self::FloatToWideTruncate {
-                    dst,
-                    src: operand as u8,
                     signed: mode & 0x100 != 0,
+                    rounding: arithmetic_rounding(mode),
                 }
             }
             0x7308 | 0x7908 | 0x7d08
@@ -4462,29 +4211,6 @@ impl Instruction {
                     ScalarOperand::Register(operand as u8)
                 };
                 Self::ReciprocalSquareRoot(dst, value, false)
-            }
-            0x7245 | 0x7845
-                if matches!(mode, 0x0020_1000 | 0x0020_d000)
-                    && src == 0
-                    && (opcode == 0x7845 || operand < 256) =>
-            {
-                let input = if opcode == 0x7845 {
-                    ScalarOperand::Immediate(operand)
-                } else {
-                    ScalarOperand::Register(operand as u8)
-                };
-                Self::UnsignedToFloat(dst, input, arithmetic_rounding(mode))
-            }
-            0x7245 if mode == 0x0020_1400 && src == 0 && operand < 256 => Self::IntToFloat {
-                dst,
-                src: operand as u8,
-                format: IntToFloatFormat::S32,
-                uniform: false,
-                destination_uniform: false,
-                rounding: Round::NearestTiesToEven,
-            },
-            0x725a if mode == 0x0820_9000 && dst < 64 && src == 0 && operand < 64 => {
-                Self::UniformUnsignedToFloatUpward(dst, operand as u8)
             }
             0x7227 | 0x7827 | 0x7c27
                 if (mode & 0x0800_0000 != 0) == (opcode == 0x7c27)
@@ -4564,12 +4290,10 @@ impl Instruction {
                 Self::Nop
             }
             0x7918 if low >> 16 == 0 && mode == 0 => Self::Nop,
-            // NANOSLEEP is a scheduling hint; yield this warp so peers can
-            // make progress before it resumes.
             0x735d if operand < 256 && dst == 0 && src == 0 && matches!(mode, 0x0380_0000 | 0x0390_0000) => {
-                Self::NanoSleep
+                Self::NanoSleep(ScalarOperand::Register(operand as u8))
             }
-            0x795d if dst == 0 && src == 0 && mode == 0x0380_0000 => Self::NanoSleep,
+            0x795d if dst == 0 && src == 0 && mode == 0x0380_0000 => Self::NanoSleep(ScalarOperand::Immediate(operand)),
             0x7946 if low >> 16 == 0 && matches!(mode, 0 | 0x0380_0000) => Self::Yield,
             // LDL.LU adds a last-use cache hint to the same local read.
             0x7983 if mode & !0x0820_0e00 == 0x0010_0000
@@ -4735,6 +4459,114 @@ fn branch_bits(dst: u8, operand: u32, mode: u32) -> u64 {
 fn branch_offset(dst: u8, operand: u32, mode: u32) -> isize {
     let delta = branch_bits(dst, operand, mode) as i64;
     ((delta << 10) >> 10) as isize
+}
+
+impl IntToFloatFormat {
+    fn decode(mode: u32) -> io::Result<Self> {
+        match (mode >> 20 & 3, mode & 0x400 != 0) {
+            (0, true) => Ok(Self::S8),
+            (1, false) => Ok(Self::U16),
+            (1, true) => Ok(Self::S16),
+            (2, false) => Ok(Self::U32),
+            (2, true) => Ok(Self::S32),
+            (3, false) => Ok(Self::U64),
+            (3, true) => Ok(Self::S64),
+            _ => Err(invalid("Invalid integer conversion source format")),
+        }
+    }
+}
+
+impl Instruction {
+    fn int_to_float(opcode: u16, dst: u8, operand: u32, mode: u32) -> io::Result<Self> {
+        // I2F and I2FP use the same widths and rounding field. The opcode
+        // distinguishes the two register banks and full-word literals.
+        let destination_uniform = matches!(opcode, 0x725a | 0x785a | 0x725e | 0x785e);
+        let source_uniform = matches!(opcode, 0x7d06 | 0x7d12 | 0x7c45 | 0x725a | 0x725e);
+        let immediate = matches!(opcode, 0x7906 | 0x7912 | 0x7845 | 0x785a | 0x785e);
+        if (mode & 0x0800_0000 != 0) != (source_uniform || destination_uniform) {
+            return Err(invalid("Invalid integer conversion register bank"));
+        }
+
+        let mode = mode & !0x0800_0000;
+        let destination = match mode & 0x3800 {
+            0x0800 => FloatFormat::Half,
+            0x2000 => FloatFormat::BFloat,
+            0x1000 => FloatFormat::Single,
+            0x1800 => FloatFormat::Double,
+            _ => return Err(invalid("Invalid integer conversion destination format")),
+        };
+        let valid = match destination {
+            FloatFormat::Half | FloatFormat::BFloat => match opcode {
+                0x7306 => matches!(mode & !0x3c00, 0x0010_0000 | 0x0020_0000),
+                0x7d06 | 0x725a | 0x785a => mode & !0x3800 == 0x0020_0400,
+                0x7906 => mode & !0x3c00 == 0x0020_0000,
+                0x7312 | 0x7d12 => mode & !0x3c00 == 0x0030_0000,
+                _ => false,
+            },
+            FloatFormat::Single => match opcode {
+                0x7306 => matches!(
+                    mode,
+                    0x0010_1000 | 0x0010_9000 | 0x0010_d000 | 0x0020_9000 | 0x0020_9400
+                ),
+                0x7d06 => matches!(
+                    mode,
+                    0x0000_1400 | 0x0010_1000 | 0x0010_1400 | 0x0020_9000 | 0x0020_9400
+                ),
+                0x725a => matches!(mode, 0x0000_1400 | 0x0010_1000 | 0x0010_1400 | 0x0020_9000),
+                0x7245 | 0x7845 | 0x7c45 | 0x725e | 0x785e => {
+                    matches!(mode & !0x400, 0x0020_1000 | 0x0020_d000)
+                }
+                0x7312 | 0x7d12 => matches!(
+                    mode,
+                    0x0030_1000 | 0x0030_1400 | 0x0030_9000 | 0x0030_d000 | 0x0030_d400
+                ),
+                _ => false,
+            },
+            FloatFormat::Double => {
+                dst.is_multiple_of(2)
+                    && match opcode {
+                        0x7912 => mode & !0x400 == 0x0020_1800,
+                        0x7312 | 0x7d12 => matches!(
+                            mode & !0x400,
+                            0x0010_1800 | 0x0020_1800 | 0x0030_1800 | 0x0030_d800
+                        ),
+                        _ => false,
+                    }
+            }
+        };
+        if !valid {
+            return Err(invalid("Invalid integer conversion mode"));
+        }
+        let format = IntToFloatFormat::decode(mode)?;
+        let source = if immediate {
+            ScalarOperand::Immediate(operand)
+        } else {
+            let index =
+                u8::try_from(operand).map_err(|_| invalid("Invalid integer conversion source"))?;
+            let wide = matches!(format, IntToFloatFormat::S64 | IntToFloatFormat::U64);
+            let index = if source_uniform {
+                checked_uniform_register(index, wide)?
+            } else if wide && index != ZERO_REGISTER && !index.is_multiple_of(2) {
+                return Err(invalid("Invalid integer conversion source pair"));
+            } else {
+                index
+            };
+            ScalarOperand::Register(index)
+        };
+        Ok(Self::IntToFloat {
+            dst: if destination_uniform {
+                checked_uniform_register(dst, false)?
+            } else {
+                dst
+            },
+            source,
+            format,
+            destination,
+            source_uniform,
+            destination_uniform,
+            rounding: arithmetic_rounding(mode),
+        })
+    }
 }
 
 fn checked_uniform_register(index: u8, wide: bool) -> io::Result<u8> {
