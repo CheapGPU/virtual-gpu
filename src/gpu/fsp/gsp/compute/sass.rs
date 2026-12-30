@@ -29,9 +29,10 @@ use cluster::{
 };
 use cta::{Cta, Dispatch, WARP_THREADS};
 use instruction::{
-    AtomicOperands, ConvergenceRegister, Decoded, FloatComparison, HalfInput, HalfLanes,
-    HalfOperation, HalfSource, Instruction, IntToFloatFormat, OperandSource, PredicateCombination,
-    QueriedAddressSpace, ScalarOperand, SharedAtomicOperation,
+    AtomicOperands, ComparePrecision, ConvergenceRegister, Decoded, DoubleOperation,
+    FloatComparison, FloatInput, HalfInput, HalfLanes, HalfOperation, HalfSource, Instruction,
+    IntToFloatFormat, OperandSource, PredicateCombination, QueriedAddressSpace, ScalarOperand,
+    SharedAtomicOperation,
 };
 
 const INSTRUCTION_BYTES: u64 = 16;
@@ -43,6 +44,10 @@ const MAX_CTA_THREADS: u32 = 1024;
 // instructions in one thread but passes 14,156 assertions at this bound (#454).
 // Keep the per-grid bound below to cap total work across threads.
 const MAX_INSTRUCTIONS_PER_THREAD: usize = 1 << 21;
+// A one-thread grid runs the entire serial workload on one lane. The SM120
+// CCCL bitset right_shift kernel reaches EXIT at step 324,146,386 (#728).
+// Keep a finite cap without extending the wait for multi-thread kernels.
+const MAX_SERIAL_INSTRUCTIONS: usize = 1 << 29;
 // Released CCCL v3.6.1 nvmath transpose's 12,504 x 256 grid exhausted
 // 2^33 instructions after 9,200 blocks, and its 97,969 x 256 grid
 // exhausted 2^34. Both complete with 2^36. Keep a finite grid budget and
@@ -263,6 +268,9 @@ impl Grid {
             ctas: (0..cluster_size)
                 .map(|rank| {
                     let mut cta = Cta::new(threads, shared, entry);
+                    if blocks == 1 && threads == 1 {
+                        cta.lanes[0].remaining = MAX_SERIAL_INSTRUCTIONS;
+                    }
                     cta.coordinates = coordinates(rank, cluster_dimensions);
                     cta
                 })
@@ -703,13 +711,7 @@ impl Grid {
                             _ => unreachable!("not a vote instruction"),
                         };
                     }
-                    let warp_source = match decoded.instruction {
-                        Instruction::Shuffle { src, .. } | Instruction::MatchAny(_, src) => {
-                            Some(src)
-                        }
-                        _ => None,
-                    };
-                    if let Some(src) = warp_source {
+                    if let Instruction::Shuffle { src, .. } = decoded.instruction {
                         // Snapshot inputs once, including across service slices, so an in-place
                         // warp operation can never read a register it has already written.
                         let start = dispatch.warp * WARP_THREADS;
@@ -723,22 +725,40 @@ impl Grid {
                             *value = lane.registers[usize::from(src)];
                         }
                     }
-                    if let Instruction::MatchAny(..) = decoded.instruction {
+                    if let Instruction::MatchAny { src, wide, .. } = decoded.instruction {
                         let participants = self.ctas[self.rank].predicated_lanes(
                             dispatch,
                             decoded.predicate,
                             decoded.inverted,
                             decoded.uniform_predicate,
                         );
-                        let sources = self.shuffle_sources;
-                        for (lane, &value) in sources.iter().enumerate() {
-                            self.shuffle_sources[lane] = sources
+                        // Compute all masks before writing any destinations. A
+                        // matching lane can overwrite either word of its source.
+                        let start = dispatch.warp * WARP_THREADS;
+                        let lanes = &self.ctas[self.rank].lanes[start..];
+                        let mut keys = [0u64; WARP_THREADS];
+                        for (key, lane) in keys.iter_mut().zip(lanes) {
+                            *key = if wide {
+                                pair(&lane.registers, src)?
+                            } else {
+                                u64::from(lane.registers[usize::from(src)])
+                            };
+                        }
+                        let mut pending = participants;
+                        while pending != 0 {
+                            let key = keys[pending.trailing_zeros() as usize];
+                            let mask = keys
                                 .iter()
                                 .enumerate()
-                                .filter(|(other, source)| {
-                                    participants & (1 << other) != 0 && **source == value
-                                })
-                                .fold(0, |mask, (other, _)| mask | (1 << other));
+                                .filter(|&(_, &other)| other == key)
+                                .fold(0u32, |mask, (i, _)| mask | (1 << i))
+                                & pending;
+                            pending &= !mask;
+                            let mut members = mask;
+                            while members != 0 {
+                                self.shuffle_sources[members.trailing_zeros() as usize] = mask;
+                                members &= members - 1;
+                            }
                         }
                     }
                     self.ctas[self.rank].open_reconvergence(dispatch, decoded)?;
@@ -832,12 +852,12 @@ impl Grid {
                     | Instruction::LoadClusterShared { .. }
                     | Instruction::StoreClusterShared { .. }
                     | Instruction::Reconverge(_)
-                    | Instruction::BreakReconvergence(_)
+                    | Instruction::BreakReconvergence { .. }
                     | Instruction::BeginCollective { .. }
                     | Instruction::EndCollective
                     | Instruction::SynchronizeWarp(..)
                     | Instruction::Shuffle { .. }
-                    | Instruction::MatchAny(..)
+                    | Instruction::MatchAny { .. }
                     | Instruction::StoreGlobal { system: true, .. }
             ) {
                 yielded = self.execute_warp_instruction(memory, &mut dispatch, decoded, count)?;
@@ -1026,8 +1046,10 @@ impl Grid {
                             dispatch.pc + 1,
                         )?;
                     }
-                    Instruction::BreakReconvergence(id) => {
-                        self.ctas[self.rank].break_reconvergence(dispatch.warp, bit, id)?;
+                    Instruction::BreakReconvergence { id, condition } => {
+                        if predicate_value(&lane.predicates, condition) {
+                            cta.break_reconvergence(dispatch.warp, bit, id)?;
+                        }
                     }
                     Instruction::BeginCollective { mask, end } => {
                         let mask = lane.registers[usize::from(mask)];
@@ -1048,7 +1070,7 @@ impl Grid {
                             exclusive,
                         )?;
                     }
-                    Instruction::MatchAny(dst, _) => {
+                    Instruction::MatchAny { dst, .. } => {
                         lane.registers[usize::from(dst)] =
                             self.shuffle_sources[lane_index as usize];
                     }
@@ -2337,6 +2359,12 @@ fn packed_half_result<T: Float>(a: u16, b: u16, op: HalfOperation, addend: u16) 
         } => return 0xffff,
         HalfOperation::Equal { float_result: true } => T::from_u128(1).value,
         HalfOperation::Add => a.add_r(b, Round::NearestTiesToEven).value,
+        // Ignore one NaN and preserve the ordering of signed zeros.
+        HalfOperation::Min | HalfOperation::Max if a.is_nan() => b,
+        HalfOperation::Min | HalfOperation::Max if b.is_nan() => a,
+        HalfOperation::Min => a.minimum(b),
+        HalfOperation::Max => a.maximum(b),
+        HalfOperation::Multiply => a.mul_r(b, Round::NearestTiesToEven).value,
         HalfOperation::MultiplyAdd(_) => {
             a.mul_add_r(
                 b,
@@ -2367,6 +2395,50 @@ fn unpack_half(bits: u16, bfloat: bool) -> f32 {
     }
 }
 
+impl PredicateCombination {
+    fn combine(self, compared: bool, input: bool) -> bool {
+        match self {
+            Self::And => compared && input,
+            Self::Or => compared || input,
+            Self::Xor => compared ^ input,
+        }
+    }
+}
+
+impl FloatInput {
+    fn single(self, registers: &[u32; 256], uniform: &[u32; UNIFORM_SLOTS], ftz: bool) -> f32 {
+        let bits = self
+            .value
+            .value(if self.uniform { uniform } else { registers });
+        let magnitude = if self.absolute {
+            bits & !(1 << 31)
+        } else {
+            bits
+        };
+        flush_subnormal(
+            f32::from_bits(magnitude ^ (u32::from(self.negate) << 31)),
+            ftz,
+        )
+    }
+
+    fn double(self, registers: &[u32; 256], uniform: &[u32; UNIFORM_SLOTS]) -> io::Result<Double> {
+        let bits = match self.value {
+            ScalarOperand::Immediate(high) => u64::from(high) << 32,
+            ScalarOperand::Register(index) => {
+                pair(if self.uniform { uniform } else { registers }, index)?
+            }
+        };
+        let magnitude = if self.absolute {
+            bits & !(1 << 63)
+        } else {
+            bits
+        };
+        Ok(Double::from_bits(u128::from(
+            magnitude ^ (u64::from(self.negate) << 63),
+        )))
+    }
+}
+
 fn compare_float<T: PartialOrd>(left: T, right: T, comparison: FloatComparison) -> bool {
     let unordered = left.partial_cmp(&right).is_none();
     match comparison {
@@ -2376,6 +2448,8 @@ fn compare_float<T: PartialOrd>(left: T, right: T, comparison: FloatComparison) 
         FloatComparison::Greater => left > right,
         FloatComparison::Equal => left == right,
         FloatComparison::GreaterOrEqual => left >= right,
+        FloatComparison::LessUnordered => unordered || left < right,
+        FloatComparison::LessOrEqualUnordered => unordered || left <= right,
         FloatComparison::GreaterOrEqualUnordered => unordered || left >= right,
         FloatComparison::GreaterUnordered => unordered || left > right,
         FloatComparison::NotEqual => !unordered && left != right,
@@ -3925,73 +3999,58 @@ impl Lane {
                 bank[usize::from(dst)] =
                     left.mul_add_r(right, addend, rounding).value.to_bits() as u32;
             }
-            Instruction::DoubleMultiplyAdd {
+            Instruction::DoubleArithmetic {
                 dst,
+                rounding,
                 left,
                 right,
-                addend,
-                negate_left,
-                negate_right,
-                negate_addend,
-                right_uniform,
-                addend_uniform,
+                operation,
             } => {
-                let left = pair(registers, left)? ^ (u64::from(negate_left) << 63);
-                let right = match right {
-                    ScalarOperand::Register(index) => {
-                        pair(if right_uniform { uniform } else { registers }, index)?
+                let left = left.double(registers, uniform)?;
+                let right = right.double(registers, uniform)?;
+                let result = match operation {
+                    DoubleOperation::Add => left.add_r(right, rounding),
+                    DoubleOperation::Multiply => left.mul_r(right, rounding),
+                    DoubleOperation::MultiplyAdd(addend) => {
+                        left.mul_add_r(right, addend.double(registers, uniform)?, rounding)
                     }
-                    ScalarOperand::Immediate(high) => u64::from(high) << 32,
-                } ^ (u64::from(negate_right) << 63);
-                let addend = match addend {
-                    ScalarOperand::Register(index) => {
-                        pair(if addend_uniform { uniform } else { registers }, index)?
-                    }
-                    ScalarOperand::Immediate(high) => u64::from(high) << 32,
-                } ^ (u64::from(negate_addend) << 63);
-                let result = Double::from_bits(u128::from(left))
-                    .mul_add_r(
-                        Double::from_bits(u128::from(right)),
-                        Double::from_bits(u128::from(addend)),
-                        Round::NearestTiesToEven,
-                    )
-                    .value;
-                set_pair(registers, dst, result.to_bits() as u64)?;
+                };
+                set_pair(registers, dst, result.value.to_bits() as u64)?;
+            }
+            Instruction::DoubleRound {
+                dst,
+                input,
+                rounding,
+            } => {
+                let value = input.double(registers, uniform)?;
+                let result = value.round_to_integral(rounding);
+                set_pair(registers, dst, result.value.to_bits() as u64)?;
             }
             Instruction::FloatCompare {
                 target,
-                input_predicate,
-                invert_input_predicate,
-                predicate_combination,
-                swap_operands,
+                input,
+                combination,
+                comparison,
                 left,
                 right,
-                uniform_right,
-                comparison,
-                absolute_left,
-                flush_subnormal: ftz,
+                precision,
             } => {
-                let left = flush_subnormal(f32::from_bits(registers[usize::from(left)]), ftz);
-                let mut left = if absolute_left { left.abs() } else { left };
-                let right_word = if uniform_right {
-                    match right {
-                        ScalarOperand::Register(index) => uniform[usize::from(index)],
-                        ScalarOperand::Immediate(_) => unreachable!(),
-                    }
-                } else {
-                    right.value(registers)
+                let compared = match precision {
+                    ComparePrecision::Double => compare_float(
+                        left.double(registers, uniform)?,
+                        right.double(registers, uniform)?,
+                        comparison,
+                    ),
+                    ComparePrecision::Single {
+                        flush_subnormal: ftz,
+                    } => compare_float(
+                        left.single(registers, uniform, ftz),
+                        right.single(registers, uniform, ftz),
+                        comparison,
+                    ),
                 };
-                let mut right = flush_subnormal(f32::from_bits(right_word), ftz);
-                if swap_operands {
-                    std::mem::swap(&mut left, &mut right);
-                }
-                let input = predicates[input_predicate] ^ invert_input_predicate;
-                let compared = compare_float(left, right, comparison);
-                predicates[target] = match predicate_combination {
-                    PredicateCombination::And => compared && input,
-                    PredicateCombination::Or => compared || input,
-                    PredicateCombination::Xor => compared ^ input,
-                };
+                predicates[target] =
+                    combination.combine(compared, predicate_value(predicates, input));
             }
             Instruction::FloatSet {
                 dst,
@@ -4005,75 +4064,15 @@ impl Lane {
                 registers[usize::from(dst)] =
                     f32::from(compare_float(left, right, comparison)).to_bits();
             }
-            Instruction::DoubleCompareImmediate {
-                target,
-                input_predicate,
-                left,
-                right,
-                comparison,
-                absolute_left,
-            } => {
-                let left = f64::from_bits(pair(registers, left)?);
-                let left = if absolute_left { left.abs() } else { left };
-                let right = f64::from_bits(right);
-                let compared = compare_float(left, right, comparison);
-                predicates[target] =
-                    compared && (input_predicate == 7 || predicates[input_predicate]);
-            }
-            Instruction::DoubleCompareUniform {
-                left,
-                right,
-                target,
-                comparison,
-            } => {
-                predicates[target] = compare_float(
-                    f64::from_bits(pair(registers, left)?),
-                    f64::from_bits(pair(uniform, right)?),
-                    comparison,
-                );
-            }
-            Instruction::DoubleNotEqualZero { left, target } => {
-                let value = f64::from_bits(pair(registers, left)?);
-                predicates[target] = !value.is_nan() && value != 0.0;
-            }
-            Instruction::DoubleCompareRegister {
-                left,
-                right,
-                target,
-                input_predicate,
-                invert_input_predicate,
-                swap_operands,
-                predicate_combination,
-                comparison,
-            } => {
-                let mut left = f64::from_bits(pair(registers, left)?);
-                let mut right = f64::from_bits(pair(registers, right)?);
-                if swap_operands {
-                    std::mem::swap(&mut left, &mut right);
-                }
-                let input = predicates[input_predicate] ^ invert_input_predicate;
-                let compared = compare_float(left, right, comparison);
-                predicates[target] = match predicate_combination {
-                    PredicateCombination::And => compared && input,
-                    PredicateCombination::Or => compared || input,
-                    PredicateCombination::Xor => compared ^ input,
-                };
-            }
             Instruction::DoubleMinMaxCompare {
                 left,
                 right,
-                uniform_right,
                 select_left,
                 both_nan,
                 minimum,
             } => {
-                let left = f64::from_bits(pair(registers, left)?);
-                let right = f64::from_bits(match right {
-                    ScalarOperand::Immediate(high) => u64::from(high) << 32,
-                    ScalarOperand::Register(src) => {
-                        pair(if uniform_right { uniform } else { registers }, src)?
-                    }
-                });
+                let left = left.double(registers, uniform)?;
+                let right = right.double(registers, uniform)?;
                 predicates[select_left] = if right.is_nan() {
                     true
                 } else if left.is_nan() {
@@ -4108,80 +4107,6 @@ impl Lane {
                 }
                 .to_bits();
             }
-            Instruction::DoubleAddImmediate(dst, left, right, negate_left) => {
-                let left = pair(registers, left)? ^ (u64::from(negate_left) << 63);
-                let left = Double::from_bits(u128::from(left));
-                let right = Double::from_bits(u128::from(right));
-                let result = left.add_r(right, Round::NearestTiesToEven).value;
-                set_pair(registers, dst, result.to_bits() as u64)?;
-            }
-            Instruction::DoubleAddRegister {
-                dst,
-                left,
-                right,
-                negate_left,
-                absolute_right,
-                negate_right,
-                round_toward_zero,
-            } => {
-                let left = pair(registers, left)? ^ (u64::from(negate_left) << 63);
-                let right = pair(registers, right)?;
-                let right = if absolute_right {
-                    right & !(1u64 << 63)
-                } else {
-                    right
-                } ^ (u64::from(negate_right) << 63);
-                let result = Double::from_bits(u128::from(left))
-                    .add_r(
-                        Double::from_bits(u128::from(right)),
-                        if round_toward_zero {
-                            Round::TowardZero
-                        } else {
-                            Round::NearestTiesToEven
-                        },
-                    )
-                    .value;
-                set_pair(registers, dst, result.to_bits() as u64)?;
-            }
-            Instruction::DoubleAddUniform {
-                dst,
-                left,
-                right,
-                negate_left,
-                negate_right,
-            } => {
-                let left = pair(registers, left)? ^ (u64::from(negate_left) << 63);
-                let right = pair(uniform, right)? ^ (u64::from(negate_right) << 63);
-                let result = Double::from_bits(u128::from(left))
-                    .add_r(
-                        Double::from_bits(u128::from(right)),
-                        Round::NearestTiesToEven,
-                    )
-                    .value;
-                set_pair(registers, dst, result.to_bits() as u64)?;
-            }
-            Instruction::DoubleMultiplyImmediate(dst, left, right) => {
-                let left = Double::from_bits(u128::from(pair(registers, left)?));
-                let right = Double::from_bits(u128::from(right));
-                let result = left.mul_r(right, Round::NearestTiesToEven).value;
-                set_pair(registers, dst, result.to_bits() as u64)?;
-            }
-            Instruction::DoubleMultiplyRegister(dst, left, right, rounding) => {
-                let left = Double::from_bits(u128::from(pair(registers, left)?));
-                let right = Double::from_bits(u128::from(pair(registers, right)?));
-                let result = left.mul_r(right, rounding).value;
-                set_pair(registers, dst, result.to_bits() as u64)?;
-            }
-            Instruction::DoubleMultiplyUniform(dst, left, right) => {
-                let left = Double::from_bits(u128::from(pair(registers, left)?));
-                let right = Double::from_bits(u128::from(pair(uniform, right)?));
-                let result = left.mul_r(right, Round::NearestTiesToEven).value;
-                set_pair(registers, dst, result.to_bits() as u64)?;
-            }
-            Instruction::DoubleRoundTruncate(dst, src) => {
-                let value = f64::from_bits(pair(registers, src)?).trunc();
-                set_pair(registers, dst, value.to_bits())?;
-            }
             Instruction::FloatExtremumImmediate {
                 dst,
                 src,
@@ -4198,157 +4123,29 @@ impl Lane {
                     immediate
                 };
             }
-            Instruction::HalfCompareImmediate {
-                left,
-                right,
-                target,
-                bfloat,
-                comparison,
-            } => {
-                predicates[target] = compare_float(
-                    unpack_half(left.read(registers, uniform)[0], bfloat),
-                    unpack_half(right, bfloat),
-                    comparison,
-                );
-            }
             Instruction::PackedHalfCompare {
                 left,
                 right,
                 bfloat,
-                target,
-                second_target,
-                input_predicate,
-                invert_input_predicate,
-                left_broadcast,
-                left_high,
-                right_uniform,
-                right_broadcast,
-                right_high,
+                targets,
+                input,
+                combination,
                 comparison,
             } => {
-                let decode = |bits: u32| unpack_half(bits as u16, bfloat);
-                let left = if left == ZERO_REGISTER {
-                    0
-                } else {
-                    registers[usize::from(left)]
-                };
-                let right = if right_uniform {
-                    uniform[usize::from(right)]
-                } else if right == ZERO_REGISTER {
-                    0
-                } else {
-                    registers[usize::from(right)]
-                };
-                let first_right = decode(if right_high {
-                    right >> 16
-                } else {
-                    right & 0xffff
-                });
-                let first_left = if left_high { left >> 16 } else { left };
-                let compare = |left, right| compare_float(left, right, comparison);
-                // Read the incoming predicate before writing the result: the
-                // released GEU form uses !P0 as input and P0 as output.
-                let input = predicates[input_predicate] ^ invert_input_predicate;
-                predicates[target] = compare(decode(first_left & 0xffff), first_right) && input;
-                if second_target != 7 {
-                    let second_left = if left_broadcast {
-                        first_left
-                    } else {
-                        left >> 16
-                    };
-                    let second_right = if right_broadcast {
-                        first_right
-                    } else {
-                        decode(right >> 16)
-                    };
-                    predicates[second_target] =
-                        compare(decode(second_left & 0xffff), second_right) && input;
+                // An output can alias the input predicate. Sample it once.
+                let input = predicate_value(predicates, input);
+                let left = left.read(registers, uniform);
+                let right = right.read(registers, uniform);
+                for (i, target) in targets.into_iter().enumerate() {
+                    if target != TRUE_PREDICATE {
+                        let result = compare_float(
+                            unpack_half(left[i], bfloat),
+                            unpack_half(right[i], bfloat),
+                            comparison,
+                        );
+                        predicates[target] = combination.combine(result, input);
+                    }
                 }
-            }
-            Instruction::HalfMinMax {
-                dst,
-                left,
-                right,
-                broadcast,
-                right_high,
-                minimum,
-                bfloat,
-            } => {
-                let decode = |bits: u16| {
-                    if bfloat {
-                        f32::from_bits(u32::from(bits) << 16)
-                    } else {
-                        let half = Half::from_bits(u128::from(bits));
-                        let single: Single = half.convert(&mut false).value;
-                        f32::from_bits(single.to_bits() as u32)
-                    }
-                };
-                let left = registers[usize::from(left)];
-                let right = registers[usize::from(right)];
-                let lane = |left_shift: u32, right_shift: u32| {
-                    let left = decode((left >> left_shift) as u16);
-                    let right = decode((right >> right_shift) as u16);
-                    let result = if minimum {
-                        left.min(right)
-                    } else {
-                        left.max(right)
-                    };
-                    if bfloat {
-                        let narrow: BFloat = Single::from_bits(u128::from(result.to_bits()))
-                            .convert(&mut false)
-                            .value;
-                        narrow.to_bits() as u32
-                    } else {
-                        let narrow: Half = Single::from_bits(u128::from(result.to_bits()))
-                            .convert(&mut false)
-                            .value;
-                        narrow.to_bits() as u32
-                    }
-                };
-                let low = lane(0, if right_high { 16 } else { 0 });
-                let high = if broadcast { low } else { lane(16, 16) };
-                registers[usize::from(dst)] = low | high << 16;
-            }
-            Instruction::HalfMultiply {
-                dst,
-                left,
-                right,
-                broadcast,
-                left_high,
-                right_broadcast,
-                right_high,
-                bfloat,
-            } => {
-                let left = registers[usize::from(left)];
-                let right = registers[usize::from(right)];
-                let multiply = |left_shift: u32, right_shift: u32| {
-                    let left = (left >> left_shift) as u16;
-                    let right = (right >> right_shift) as u16;
-                    if bfloat {
-                        BFloat::from_bits(u128::from(left))
-                            .mul_r(
-                                BFloat::from_bits(u128::from(right)),
-                                Round::NearestTiesToEven,
-                            )
-                            .value
-                            .to_bits() as u32
-                    } else {
-                        Half::from_bits(u128::from(left))
-                            .mul_r(Half::from_bits(u128::from(right)), Round::NearestTiesToEven)
-                            .value
-                            .to_bits() as u32
-                    }
-                };
-                let low = multiply(
-                    if left_high { 16 } else { 0 },
-                    if right_high { 16 } else { 0 },
-                );
-                let high = if broadcast {
-                    low
-                } else {
-                    multiply(16, if right_broadcast { 0 } else { 16 })
-                };
-                registers[usize::from(dst)] = low | high << 16;
             }
             Instruction::PackedHalf {
                 dst,
@@ -4830,28 +4627,36 @@ impl Lane {
             }
             Instruction::QueryAddressSpace {
                 address,
+                uniform_address,
                 offset,
                 predicate,
                 space,
             } => {
-                predicates[predicate] = pair(registers, address)?
-                    .checked_add_signed(i64::from(offset))
-                    .is_some_and(|address| match space {
-                        QueriedAddressSpace::Global => {
-                            !inputs.thread_local_memory.is_local_or_shared(address)
-                        }
-                        QueriedAddressSpace::Local => {
-                            inputs.thread_local_memory.offset(address).is_some()
-                        }
-                        QueriedAddressSpace::Shared => {
-                            (address >> 32) as u32 == SHARED_WINDOW_HIGH
-                                && local_shared_range(address as u32, 0, 0, 1, inputs.cluster_rank)
+                predicates[predicate] =
+                    pair(if uniform_address { uniform } else { registers }, address)?
+                        .checked_add_signed(i64::from(offset))
+                        .is_some_and(|address| match space {
+                            QueriedAddressSpace::Global => {
+                                !inputs.thread_local_memory.is_local_or_shared(address)
+                            }
+                            QueriedAddressSpace::Local => {
+                                inputs.thread_local_memory.offset(address).is_some()
+                            }
+                            QueriedAddressSpace::Shared => {
+                                (address >> 32) as u32 == SHARED_WINDOW_HIGH
+                                    && local_shared_range(
+                                        address as u32,
+                                        0,
+                                        0,
+                                        1,
+                                        inputs.cluster_rank,
+                                    )
                                     .is_ok()
-                        }
-                        QueriedAddressSpace::ClusterShared => {
-                            is_cluster_shared_address(address, inputs.cluster_ctas)
-                        }
-                    });
+                            }
+                            QueriedAddressSpace::ClusterShared => {
+                                is_cluster_shared_address(address, inputs.cluster_ctas)
+                            }
+                        });
             }
             Instruction::StoreThreadLocal {
                 src,
@@ -4998,10 +4803,10 @@ impl Lane {
             | Instruction::LoadClusterShared { .. }
             | Instruction::StoreClusterShared { .. }
             | Instruction::Reconverge(_)
-            | Instruction::BreakReconvergence(_)
+            | Instruction::BreakReconvergence { .. }
             | Instruction::SynchronizeWarp(..)
             | Instruction::Shuffle { .. }
-            | Instruction::MatchAny(..)
+            | Instruction::MatchAny { .. }
             | Instruction::BeginCollective { .. }
             | Instruction::EndCollective
             | Instruction::BranchIfDivergent { .. }
@@ -5063,7 +4868,9 @@ impl Lane {
                     .ok_or_else(|| invalid("Effective shader address wraps"))?;
                 set_pair(registers, dst, address)?;
             }
-            Instruction::BranchRelativeRegister(source, delta) => {
+            Instruction::BranchRelativeRegister(_, _, condition)
+                if !predicate_value(predicates, condition) => {}
+            Instruction::BranchRelativeRegister(source, delta, _) => {
                 // BRX tables load a signed byte offset, extended into the high word.
                 let bytes = pair(registers, source)? as i64;
                 let magnitude = instruction_index(bytes.unsigned_abs())?;
@@ -5360,95 +5167,6 @@ impl Lane {
                 // The predicate reports execution of the atomic path, including CAS mismatch.
                 predicates[predicate] = true;
             }
-            Instruction::AtomicSharedCompareSwap {
-                dst,
-                address,
-                offset,
-                compare,
-                value,
-                predicate,
-                wide,
-            } => {
-                let width = if wide { 8 } else { 4 };
-                let range = local_shared_range(
-                    registers[usize::from(address)],
-                    0,
-                    offset,
-                    width,
-                    inputs.cluster_rank,
-                )?;
-                if !range.start.is_multiple_of(width) {
-                    return Err(invalid("Unaligned shared compare-and-swap"));
-                }
-                let bytes = shared
-                    .get_mut(range)
-                    .ok_or_else(|| invalid("CTA atomic exceeds shared allocation"))?;
-                let (expected, previous) = if wide {
-                    let expected = pair(registers, compare)?;
-                    let replacement = pair(registers, value)?;
-                    let previous = AtomicOperation::CompareExchange64 {
-                        compare: expected,
-                        value: replacement,
-                    }
-                    .execute_shared(bytes);
-                    (expected, previous)
-                } else {
-                    let expected = u64::from(registers[usize::from(compare)]);
-                    let replacement = registers[usize::from(value)];
-                    let previous = AtomicOperation::CompareExchange32 {
-                        compare: expected as u32,
-                        value: replacement,
-                    }
-                    .execute_shared(bytes);
-                    (expected, previous)
-                };
-                if let Some(dst) = dst {
-                    if wide {
-                        set_pair(registers, dst, previous)?;
-                    } else {
-                        registers[usize::from(dst)] = previous as u32;
-                    }
-                }
-                if let Some(predicate) = predicate {
-                    predicates[predicate] = previous == expected;
-                }
-            }
-            Instruction::AtomicSharedReduce {
-                address,
-                uniform_address,
-                offset,
-                value,
-                minimum,
-            } => {
-                let range = local_shared_range(
-                    if uniform_address {
-                        uniform[usize::from(address)]
-                    } else {
-                        registers[usize::from(address)]
-                    },
-                    0,
-                    offset,
-                    4,
-                    inputs.cluster_rank,
-                )?;
-                if !range.start.is_multiple_of(4) {
-                    return Err(invalid("Unaligned shared atomic minimum"));
-                }
-                let bytes = shared
-                    .get_mut(range)
-                    .ok_or_else(|| invalid("CTA atomic exceeds shared allocation"))?;
-                let value = registers[usize::from(value)];
-                let operation = if minimum {
-                    AtomicOperation::Extremum32 {
-                        value,
-                        signed: false,
-                        minimum: true,
-                    }
-                } else {
-                    AtomicOperation::Add32(value)
-                };
-                operation.execute_shared(bytes);
-            }
             Instruction::AtomicSharedIncrement {
                 address,
                 uniform_offset,
@@ -5473,29 +5191,6 @@ impl Lane {
                     .ok_or_else(|| invalid("CTA atomic exceeds shared allocation"))?;
                 AtomicOperation::Add32(1).execute_shared(bytes);
             }
-            Instruction::AtomicSharedAdd {
-                dst,
-                address,
-                offset,
-                value,
-            } => {
-                let range = local_shared_range(
-                    registers[usize::from(address)],
-                    0,
-                    offset,
-                    4,
-                    inputs.cluster_rank,
-                )?;
-                if !range.start.is_multiple_of(4) {
-                    return Err(invalid("Unaligned shared atomic add"));
-                }
-                let value = registers[usize::from(value)];
-                let bytes = shared
-                    .get_mut(range)
-                    .ok_or_else(|| invalid("CTA atomic exceeds shared allocation"))?;
-                let previous = AtomicOperation::Add32(value).execute_shared(bytes);
-                registers[usize::from(dst)] = previous as u32;
-            }
             Instruction::AtomicSharedOperation {
                 dst,
                 address,
@@ -5504,6 +5199,15 @@ impl Lane {
                 value,
                 operation,
             } => {
+                let width = match operation {
+                    SharedAtomicOperation::Exchange { width, .. } => width,
+                    _ => 4,
+                };
+                for register in [value, dst] {
+                    if register != ZERO_REGISTER && !valid_load_destination(register, width) {
+                        return Err(invalid("Invalid shared atomic register group"));
+                    }
+                }
                 let range = local_shared_range(
                     if uniform_address {
                         uniform[usize::from(address)]
@@ -5512,30 +5216,64 @@ impl Lane {
                     },
                     0,
                     offset,
-                    4,
+                    width,
                     inputs.cluster_rank,
                 )?;
-                if !range.start.is_multiple_of(4) {
+                if !range.start.is_multiple_of(width) {
                     return Err(invalid("Unaligned shared atomic"));
                 }
                 let bytes = shared
                     .get_mut(range)
                     .ok_or_else(|| invalid("CTA atomic exceeds shared allocation"))?;
-                let value = registers[usize::from(value)];
-                let operation = match operation {
+                let source = registers[usize::from(value)];
+                let update = match operation {
+                    // This worker exclusively owns CTA shared memory. Snapshot both
+                    // inputs before writing a potentially aliased result group.
+                    SharedAtomicOperation::Exchange {
+                        compare, predicate, ..
+                    } => {
+                        let matched = if let Some(compare) = compare {
+                            if compare != ZERO_REGISTER && !valid_load_destination(compare, width) {
+                                return Err(invalid(
+                                    "Invalid shared atomic compare register group",
+                                ));
+                            }
+                            let mut expected = [0; 16];
+                            store_register_bytes(registers, compare, &mut expected[..width]);
+                            *bytes == expected[..width]
+                        } else {
+                            true
+                        };
+                        let mut replacement = [0; 16];
+                        store_register_bytes(registers, value, &mut replacement[..width]);
+                        if dst != ZERO_REGISTER {
+                            load_register_bytes(&mut registers[usize::from(dst)..], bytes, false);
+                        }
+                        if matched {
+                            bytes.copy_from_slice(&replacement[..width]);
+                        }
+                        if let Some(predicate) = predicate {
+                            predicates[predicate] = matched;
+                        }
+                        None
+                    }
                     SharedAtomicOperation::Extremum32 { signed, minimum } => {
-                        AtomicOperation::Extremum32 {
-                            value,
+                        Some(AtomicOperation::Extremum32 {
+                            value: source,
                             signed,
                             minimum,
-                        }
+                        })
                     }
-                    SharedAtomicOperation::Exchange32 => AtomicOperation::Exchange32(value),
-                    SharedAtomicOperation::And32 => AtomicOperation::And32(value),
+                    SharedAtomicOperation::Add32 => Some(AtomicOperation::Add32(source)),
+                    SharedAtomicOperation::And32 => Some(AtomicOperation::And32(source)),
+                    SharedAtomicOperation::Or32 => Some(AtomicOperation::Or32(source)),
+                    SharedAtomicOperation::Xor32 => Some(AtomicOperation::Xor32(source)),
                 };
-                let previous = operation.execute_shared(bytes);
-                if dst != ZERO_REGISTER {
-                    registers[usize::from(dst)] = previous as u32;
+                if let Some(update) = update {
+                    let previous = update.execute_shared(bytes);
+                    if dst != ZERO_REGISTER {
+                        registers[usize::from(dst)] = previous as u32;
+                    }
                 }
             }
         }
@@ -5671,6 +5409,52 @@ mod tests {
                 [1; 3]
             )
             .is_ok());
+        }
+    }
+
+    #[test]
+    fn only_single_thread_grids_get_extra_work_and_still_stop_across_slices() {
+        let model = Model::RTX_5090;
+        let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+            .unwrap();
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let program = 0x3000;
+        // BRA back to the same instruction.
+        memory
+            .write(program, &0xffff_fffc_00fc_7947u64.to_le_bytes())
+            .unwrap();
+        memory
+            .write(program + 8, &0x0383_ffffu64.to_le_bytes())
+            .unwrap();
+        for (blocks, threads, clusters) in [(1, 1, 1), (1, 2, 1), (2, 1, 1), (1, 1, 2)] {
+            let mut grid = Grid::new(
+                program,
+                Default::default(),
+                [blocks, 1, 1],
+                [threads, 1, 1],
+                0,
+                [clusters, 1, 1],
+            )
+            .unwrap();
+            let lane = &mut grid.ctas[0].lanes[0];
+            if blocks * threads * clusters == 1 {
+                assert!(lane.remaining > MAX_INSTRUCTIONS_PER_THREAD);
+                // Start two instructions from the boundary to exercise the
+                // actual runaway check without spending the full allowance.
+                lane.remaining = 2;
+                assert!(!grid.step(&memory, &mut 1).unwrap());
+                assert!(!grid.step(&memory, &mut 1).unwrap());
+                assert_eq!(
+                    grid.step(&memory, &mut 1).unwrap_err().to_string(),
+                    "shader exceeds the per-thread execution budget"
+                );
+            } else {
+                assert_eq!(lane.remaining, MAX_INSTRUCTIONS_PER_THREAD);
+            }
         }
     }
 
@@ -7832,6 +7616,34 @@ mod tests {
             );
         }
 
+        // A uniform-addressed exchange can return the old value in the
+        // same registers as its replacement, including all four words.
+        for (mode, width) in [(0x0c00_0404, 8), (0x0c00_0804, 16)] {
+            let op = Instruction::decode(0x0000_0004_ff04_798c, mode).unwrap();
+            let exchange = DispatchInputs {
+                instruction: &op.instruction,
+                ..inputs
+            };
+            let old = 0x11223344_55667788_99aabbcc_ddeeff00u128.to_le_bytes();
+            let replacement = 0x01234567_89abcdef_12345678_76543210u128.to_le_bytes();
+            shared[0x1000..0x1010].copy_from_slice(&old);
+            load_register_bytes(&mut lane.registers[4..], &replacement, false);
+            lane.uniform[4] = 0x1004;
+            assert!(lane
+                .execute(&exchange, 0, &mut writes, &mut shared)
+                .is_err());
+            assert_eq!(shared[0x1000..0x1010], old);
+            lane.uniform[4] = 0x1000;
+            lane.execute(&exchange, 0, &mut writes, &mut shared)
+                .unwrap();
+            let mut returned = [0; 16];
+            store_register_bytes(&lane.registers, 4, &mut returned);
+            assert_eq!(returned[..width], old[..width]);
+            assert_eq!(returned[width..], replacement[width..]);
+            assert_eq!(shared[0x1000..0x1000 + width], replacement[..width]);
+            assert_eq!(shared[0x1000 + width..0x1010], old[width..]);
+        }
+
         let and = Instruction::decode(0x0000_0003_04ff_038c, 0x0005_e200_0280_0000).unwrap();
         let inputs = DispatchInputs {
             instruction: &and.instruction,
@@ -8472,6 +8284,22 @@ mod tests {
         lane.execute_for_test(&register_fma, &memory, &mut StagedWrites::default())
             .unwrap();
         assert_eq!(pair(&lane.registers, 6).unwrap(), 0.3125f64.to_bits());
+        // 1 + 2^-53 lies halfway between two doubles. Negative input
+        // distinguishes round toward zero from round toward minus infinity.
+        for (mode, up, down) in [(0, 0, 0), (0x4000, 0, 1), (0x8000, 1, 0), (0xc000, 0, 0)] {
+            let fma = Instruction::decode(0x0000_0004_0804_722b, mode | 0x0c).unwrap();
+            for (sign, extra) in [(1.0_f64, up), (-1.0, down)] {
+                let mut inputs = Lane::default();
+                set_pair(&mut inputs.registers, 8, (f64::EPSILON / 2.0).to_bits()).unwrap();
+                for reg in [4, 12] {
+                    set_pair(&mut inputs.registers, reg, sign.to_bits()).unwrap();
+                }
+                inputs
+                    .execute_for_test(&fma, &memory, &mut StagedWrites::default())
+                    .unwrap();
+                assert_eq!(pair(&inputs.registers, 4).unwrap(), sign.to_bits() + extra);
+            }
+        }
         let wide_register_fma =
             Instruction::decode(0x0000_0044_0644_722b, 0x0010_6400_0000_0006).unwrap();
         set_pair(&mut lane.registers, 68, 2.0f64.to_bits()).unwrap();
@@ -9649,13 +9477,20 @@ mod tests {
             .unwrap();
         assert_eq!(pair(&lane.registers, 4).unwrap(), 2.0f64.to_bits());
 
-        let round_up = Instruction::decode(0x0000_0008_0c08_7228, 0x000e_2400_0000_8000).unwrap();
         let just_above_one = f64::from_bits(1.0f64.to_bits() + 1);
-        set_pair(&mut lane.registers, 12, just_above_one.to_bits()).unwrap();
-        set_pair(&mut lane.registers, 8, just_above_one.to_bits()).unwrap();
-        lane.execute_for_test(&round_up, &memory, &mut StagedWrites::default())
-            .unwrap();
-        assert_eq!(pair(&lane.registers, 8).unwrap(), 1.0f64.to_bits() + 3);
+        for (mode, positive, negative) in
+            [(0, 2, 2), (0x4000, 2, 3), (0x8000, 3, 2), (0xc000, 2, 2)]
+        {
+            let multiply =
+                Instruction::decode(0x0000_0008_0c08_7228, 0x000e_2400_0000_0000 | mode).unwrap();
+            set_pair(&mut lane.registers, 12, just_above_one.to_bits()).unwrap();
+            for (sign, extra) in [(1.0_f64, positive), (-1.0, negative)] {
+                set_pair(&mut lane.registers, 8, (sign * just_above_one).to_bits()).unwrap();
+                lane.execute_for_test(&multiply, &memory, &mut StagedWrites::default())
+                    .unwrap();
+                assert_eq!(pair(&lane.registers, 8).unwrap(), sign.to_bits() + extra);
+            }
+        }
 
         let unordered_ge =
             Instruction::decode(0x0000_00ff_0c00_722a, 0x000f_d800_03f4_e000).unwrap();

@@ -88,6 +88,7 @@ impl TensorMap {
 #[derive(Clone, Copy)]
 pub(super) enum BarrierArrival {
     One,
+    Drop,
     Expect(u8),
     Count(u8),
 }
@@ -108,9 +109,11 @@ pub(super) enum TensorInstruction {
     },
     ExpectAsyncCopy {
         address: u8,
+        offset: i32,
     },
     CompleteTransactions {
         address: u8,
+        offset: i32,
         bytes: Option<u8>,
     },
     TryWait {
@@ -163,6 +166,16 @@ impl TransactionBarrier {
             .ok_or_else(|| invalid("Blackwell tensor barrier has too many arrivals"))?;
         self.update_transactions(i64::from(bytes))?;
         Ok(phase)
+    }
+
+    fn arrive_and_drop(&mut self) -> io::Result<u32> {
+        // OPTOUT counts as one arrival now and reduces the expected
+        // participant count before the next phase can start.
+        if self.pending_arrivals == 0 || self.arrivals == 0 {
+            return Err(invalid("Blackwell tensor barrier has too many arrivals"));
+        }
+        self.arrivals -= 1;
+        self.arrive(1, 0)
     }
 
     fn update_transactions(&mut self, bytes: i64) -> io::Result<()> {
@@ -266,7 +279,7 @@ impl Cta {
                 };
                 // ART0 can read the same register pair that receives the token.
                 let (count, bytes) = match arrival {
-                    BarrierArrival::One => (1, 0),
+                    BarrierArrival::One | BarrierArrival::Drop => (1, 0),
                     BarrierArrival::Expect(reg) => (1, lane.registers[usize::from(reg)]),
                     BarrierArrival::Count(reg) => (lane.registers[usize::from(reg)], 0),
                 };
@@ -278,7 +291,12 @@ impl Cta {
                     .ok_or_else(|| invalid("Blackwell tensor barrier was not initialized"))?;
                 // PHASECHK reads the returned phase parity from bit 31 of
                 // the high result register, including after a phase rollover.
-                let token = u64::from(barrier.arrive(count, bytes)? & 1) << 63;
+                let phase = if matches!(arrival, BarrierArrival::Drop) {
+                    barrier.arrive_and_drop()?
+                } else {
+                    barrier.arrive(count, bytes)?
+                };
+                let token = u64::from(phase & 1) << 63;
                 if bytes != 0 && lane.completed_bulk_copy_bytes == bytes as usize {
                     // The SASS bulk copy is synchronous in this interpreter.
                     // Retire its expected transaction bytes at this arrival.
@@ -289,9 +307,9 @@ impl Cta {
                     set_pair(&mut lane.registers, dst, token)?;
                 }
             }
-            TensorInstruction::ExpectAsyncCopy { address } => {
+            TensorInstruction::ExpectAsyncCopy { address, offset } => {
                 let address = lane.uniform[usize::from(address)];
-                let offset = local_shared_range(address, 0, 0, 8, rank)?.start;
+                let offset = local_shared_range(address, 0, offset, 8, rank)?.start;
                 ensure_transaction_barrier(&mut self.tensor_barriers, &self.shared, offset)?;
                 // A0T1 adds one pending LDGSTS transaction without an arrival.
                 self.tensor_barriers
@@ -299,9 +317,13 @@ impl Cta {
                     .unwrap()
                     .update_transactions(1)?;
             }
-            TensorInstruction::CompleteTransactions { address, bytes } => {
+            TensorInstruction::CompleteTransactions {
+                address,
+                offset,
+                bytes,
+            } => {
                 let address = lane.uniform[usize::from(address)];
-                let offset = local_shared_range(address, 0, 0, 8, rank)?.start;
+                let offset = local_shared_range(address, 0, offset, 8, rank)?.start;
                 ensure_transaction_barrier(&mut self.tensor_barriers, &self.shared, offset)?;
                 // A0TX completes the register count without contributing an arrival.
                 // The LDGSTS completion signal retires one transaction.
@@ -457,6 +479,12 @@ mod tests {
         assert!(barrier.arrive(3, 0).is_err());
         assert_eq!(barrier.arrive(2, 0).unwrap(), 2);
         assert_eq!(barrier.phase, 3);
+        assert_eq!(barrier.arrive(1, 128).unwrap(), 3);
+        assert_eq!(barrier.arrive_and_drop().unwrap(), 3);
+        assert!(barrier.arrive_and_drop().is_err());
+        barrier.update_transactions(-128).unwrap();
+        assert_eq!(barrier.arrive(1, 0).unwrap(), 4);
+        assert_eq!(barrier.phase, 5);
     }
 
     #[test]
@@ -508,11 +536,14 @@ mod tests {
         let mut cta = Cta::new(1, 64, 0);
         let initial = (1u64 << 20) - 1;
         let state = (initial << 43) | (initial << 1);
-        cta.shared[0x10..0x18].copy_from_slice(&state.to_le_bytes());
-        cta.lanes[0].uniform[6] = 0x10;
+        cta.shared[8..16].copy_from_slice(&state.to_le_bytes());
+        cta.shared[16..24].copy_from_slice(&state.to_le_bytes());
+        cta.lanes[0].uniform[6] = 32;
+        cta.lanes[0].registers[0] = 8;
+        // Both uniform operations address the same barrier as [R0+URZ+8].
         for (low, high, pending) in [
-            (0x0000_00ff_ffff_79a7, 0x000f_e200_0820_0406, 1),
-            (0x0000_0000_ff00_79b0, 0x000f_e200_0800_2a06, 0),
+            (0xffff_f0ff_ffff_79a7, 0x000f_e200_0820_0406, 1),
+            (0xffff_f000_ff00_79b0, 0x000f_e200_0800_2a06, 0),
         ] {
             let Instruction::Tensor(instruction) =
                 Instruction::decode(low, high).unwrap().instruction
@@ -531,15 +562,22 @@ mod tests {
             assert_eq!(cta.tensor_barriers[&0x10].pending_bytes, pending);
             assert_eq!(cta.tensor_barriers[&0x10].pending_arrivals, 1);
         }
-        assert_eq!(
-            cta.tensor_barriers
-                .get_mut(&0x10)
+        // SYNCS.ARRIVE.TRANS64.A1T0 RZ, [R0+URZ+8], RZ.
+        let Instruction::Tensor(arrive) =
+            Instruction::decode(0x0000_08ff_00ff_79a7, 0x0003_e200_0810_00ff)
                 .unwrap()
-                .arrive(1, 0)
-                .unwrap(),
-            0
-        );
-        assert_eq!(cta.tensor_barriers[&0x10].phase, 1);
+                .instruction
+        else {
+            panic!("expected a displaced barrier arrival");
+        };
+        for (base, valid) in [(8, true), (9, false), (56, false)] {
+            cta.lanes[0].registers[0] = base;
+            let result =
+                cta.execute_tensor(arrive, 0, true, 0, &memory, &mut StagedWrites::default());
+            assert_eq!(result.is_ok(), valid);
+            assert_eq!(cta.tensor_barriers[&16].phase, 1);
+            assert_eq!(cta.tensor_barriers.len(), 1);
+        }
     }
 
     #[test]

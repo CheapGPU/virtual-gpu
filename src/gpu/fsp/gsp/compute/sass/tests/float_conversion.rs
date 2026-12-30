@@ -321,6 +321,168 @@ fn cccl_pstl_compares_broadcast_packed_halves_unordered() {
 }
 
 #[test]
+fn double_source_modifiers_follow_the_encoded_slot_through_fusion() {
+    with_memory(|memory| {
+        // (1 + 2^-27)(1 - 2^-27) rounds to 1 before subtraction if split.
+        let delta = 2.0_f64.powi(-27);
+        for (low, mode, r2, ur6, r4, expected) in [
+            // DFMA R4, -R2, UR6, -R4. R4 must be read before it is overwritten.
+            (
+                0x0000_0006_0204_7c2b,
+                0x0800_0904,
+                -1.0 - delta,
+                1.0 - delta,
+                1.0_f64,
+                -delta * delta,
+            ),
+            // DFMA R4, |R2|, -UR6, R4.
+            (0x8000_0006_0204_7c2b, 0x0800_0204, -2.0, 3.0, 7.0, 1.0),
+            // DFMA R4, R2, |R4|, -UR6.
+            (0x8000_0006_0204_7e2b, 0x0800_0404, 2.0, 5.0, -3.0, 1.0),
+            // DFMA R4, -R2, -0.25, R4.
+            (0xbfd0_0000_0204_782b, 0x104, 2.0, 0.0, 1.0, 1.5),
+            // DFMA R4, R2, -|R4|, 1.
+            (0x3ff0_0000_0204_742b, 0xc04, 2.0, 0.0, -3.0, -5.0),
+            // DFMA R4, RZ, UR6, R4.
+            (0x0000_0006_ff04_7c2b, 0x0800_0004, 1.0, 9.0, 2.0, 2.0),
+            // DMUL R4, R2, -R6. The low word of R6 is significant.
+            (0x8000_0006_0204_7228, 0, 1.0, 0.0, 0.0, -1.0 - f64::EPSILON),
+            // DMUL R4, |R2|, -UR6.
+            (0x8000_0006_0204_7c28, 0x0800_0200, -0.0, 3.0, 0.0, -0.0),
+            // DADD R4, |R2|, -|R4|.
+            (0x0000_0000_0204_7229, 0xe04, -3.0, 0.0, -1.0, 2.0),
+            (0x0000_0000_0204_7229, 0xe04, f64::NAN, 0.0, -1.0, f64::NAN),
+        ] {
+            let mut lane = Lane::default();
+            set_pair(&mut lane.registers, 2, r2.to_bits()).unwrap();
+            set_pair(&mut lane.registers, 4, r4.to_bits()).unwrap();
+            set_pair(&mut lane.registers, 6, (1.0 + f64::EPSILON).to_bits()).unwrap();
+            set_pair(&mut lane.uniform, 6, ur6.to_bits()).unwrap();
+            let op = Instruction::decode(low, mode).unwrap();
+            lane.execute_for_test(&op, memory, &mut StagedWrites::default())
+                .unwrap();
+            let actual = pair(&lane.registers, 4).unwrap();
+            if expected.is_nan() {
+                assert!(f64::from_bits(actual).is_nan());
+            } else {
+                assert_eq!(actual, expected.to_bits(), "{low:x}/{mode:x}");
+            }
+        }
+        for (low, mode) in [
+            (0x8000_0005_0204_7228, 0),
+            (0x0000_0080_0204_7c2b, 0x0800_0004),
+            (0x0000_0006_0204_7c2b, 4),
+            (0x0000_0006_0204_722b, 5),
+        ] {
+            assert!(Instruction::decode(low, mode).is_err());
+        }
+    });
+}
+
+#[test]
+fn frnd_double_reads_both_words_before_rounding_in_place() {
+    with_memory(|memory| {
+        for (low, mode) in [
+            (0x0000_0002_0002_7313, 0x0030_1800), // FRND.F64 R2, R2
+            (0x4000_0002_0002_7313, 0x0030_d800), // FRND.F64.TRUNC R2, |R2|
+        ] {
+            let op = Instruction::decode(low, mode).unwrap();
+            for value in [
+                0.0,
+                -0.0,
+                -0.5,
+                0.5 + f64::EPSILON,
+                -1.5,
+                2.5,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NAN,
+            ] {
+                let mut lane = Lane::default();
+                set_pair(&mut lane.registers, 2, value.to_bits()).unwrap();
+                lane.execute_for_test(&op, memory, &mut StagedWrites::default())
+                    .unwrap();
+                let actual = f64::from_bits(pair(&lane.registers, 2).unwrap());
+                let expected = if mode == 0x0030_1800 {
+                    value.round_ties_even()
+                } else {
+                    value.abs().trunc()
+                };
+                if expected.is_nan() {
+                    assert!(actual.is_nan());
+                } else {
+                    assert_eq!(actual.to_bits(), expected.to_bits(), "{value} {mode:x}");
+                }
+            }
+        }
+        assert!(Instruction::decode(0x4000_0003_0002_7313, 0x0030_d800).is_err());
+    });
+}
+
+#[test]
+fn double_comparisons_apply_modifiers_before_combining_the_original_predicate() {
+    with_memory(|memory| {
+        for (low, mode, left, right, guard, expected) in [
+            // DSETP.LT.XOR P0, PT, R4, R6, !P0.
+            (0x0000_0006_0400_722a, 0x0470_1800, 1.0, 2.0, false, false),
+            (0x0000_0006_0400_722a, 0x0470_1800, 1.0, 2.0, true, true),
+            // DSETP.GTU.AND P0, PT, R4, -R6, PT.
+            (0x8000_0006_0400_722a, 0x03f0_c000, 1.0, 2.0, false, true),
+            // Only the low word differs. Compare the full absolute uniform pair.
+            (0x4000_0008_0400_7e2a, 0x0bf0_d200, -1.0, 1.0, false, false),
+            (
+                0x4000_0008_0400_7e2a,
+                0x0bf0_d200,
+                1.0,
+                -1.0 - f64::EPSILON,
+                false,
+                true,
+            ),
+            // The immediate is the high word of the double.
+            (0x3ff0_0000_0400_742a, 0x0470_2000, 1.0, 0.0, false, true),
+            (0x3ff0_0000_0400_742a, 0x0470_2000, 1.0, 0.0, true, false),
+            (0x0000_00ff_0400_722a, 0x03f0_2000, -0.0, 1.0, false, true),
+            (
+                0x7ff0_0000_0400_742a,
+                0x03f0_5200,
+                f64::NAN,
+                0.0,
+                false,
+                false,
+            ),
+            (
+                0x3ff0_0000_0400_742a,
+                0x0470_b400,
+                f64::NAN,
+                0.0,
+                true,
+                true,
+            ),
+        ] {
+            let mut lane = Lane::default();
+            set_pair(&mut lane.registers, 4, left.to_bits()).unwrap();
+            set_pair(&mut lane.registers, 6, right.to_bits()).unwrap();
+            set_pair(&mut lane.uniform, 8, right.to_bits()).unwrap();
+            lane.predicates[0] = guard;
+            let op = Instruction::decode(low, mode).unwrap();
+            lane.execute_for_test(&op, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.predicates[0], expected, "{low:x} {mode:x}");
+        }
+        // An unpaired source, reserved boolean operation or unknown second
+        // destination must not turn into an ordinary comparison.
+        for (low, high) in [
+            (0x0000_0005_0400_722a, 0x03f0_2000),
+            (0x0000_0080_0400_7e2a, 0x0bf0_2000),
+            (0x0000_0006_0400_722a, 0x03f0_2c00),
+            (0x0000_0006_0400_722a, 0x0390_2000),
+        ] {
+            assert!(Instruction::decode(low, high).is_err());
+        }
+    });
+}
+
+#[test]
 fn cccl_pstl_compares_double_with_uniform_pair_unordered() {
     with_memory(|memory| {
         for (mode, target) in [(0x001e_2400_0bf0_d000, 0), (0x001e_2400_0bf4_d000, 2)] {
@@ -788,6 +950,16 @@ fn cccl_thread_reduce_selects_each_packed_bfloat_lane() {
             .unwrap();
         assert_eq!(lane.registers[0], 0x4080_4040);
 
+        // In a zero tie min selects -0 and max selects +0, independently
+        // of the source order. Use opposite signs in the two packed halves.
+        for (mode, expected) in [(0x0380_0000, 0x8000_8000), (0x0780_0000, 0)] {
+            let select = Instruction::decode(0x8000_0000_0000_7840, mode).unwrap();
+            lane.registers[0] = 0x0000_8000;
+            lane.execute_for_test(&select, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[0], expected);
+        }
+
         // HMNMX2.BF16_V2 R0, R0.H0_H0, R0.H1_H1, !PT reduces one packed word.
         let reduce_pair =
             Instruction::decode(0x3000_0000_0000_7240, 0x000f_ca00_03a0_0800).unwrap();
@@ -821,6 +993,8 @@ fn cccl_partial_thread_scans_multiply_broadcast_half_values() {
         for (encoding, mode, expected) in [
             (0x2000_0013_0000_7232, 0x0000_0000, 0x4400_4000),
             (0x2000_0013_0019_7232, 0x0000_0c00, 0x4400_4400),
+            (0x3c00_3c00_0000_7832, 0x0000_0800, 0x3c00_3c00),
+            (0x0000_0013_0000_7232, 0x0000_0800, 0x5678_4000),
         ] {
             let instruction = Instruction::decode(encoding, mode).unwrap();
             let mut lane = Lane::default();
@@ -1283,6 +1457,34 @@ fn cccl_mdspan_f2f_f64_f32_widens_the_observed_register_form() {
 }
 
 #[test]
+fn half_predicate_outputs_share_the_original_input_and_select_distinct_immediates() {
+    with_memory(|memory| {
+        let mut lane = Lane::default();
+        let mut writes = StagedWrites::default();
+        lane.registers[3] = 0x4000_4000;
+        lane.predicates[0] = true;
+        // NEU.AND P0,P1,R3,3,2,P0. Updating P0 must not mask P1.
+        let compare = Instruction::decode(0x4200_4000_0300_7434, 0x0010_d000).unwrap();
+        lane.execute_for_test(&compare, memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.predicates[..2], [false, true]);
+        for (mode, prior, expected) in [
+            (0x0470_8820, false, true), // NAN.OR !P0
+            (0x0470_8820, true, false),
+            (0x0070_2840, true, false), // EQ.XOR P0
+            (0x0070_2840, false, true),
+        ] {
+            lane.predicates[0] = prior;
+            let compare = Instruction::decode(0x4000_4000_0300_7434, mode).unwrap();
+            lane.execute_for_test(&compare, memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.predicates[0], expected);
+        }
+        assert!(Instruction::decode(0x2000_00fe_0300_7e34, 0x0bf0_d800).is_err());
+    });
+}
+
+#[test]
 fn packed_half_comparisons_distinguish_ordered_and_unordered_conditions() {
     with_memory(|memory| {
         let gt_half = Instruction::decode(0xc500_c500_1e00_7434, 0x03f0_4800).unwrap();
@@ -1579,9 +1781,9 @@ fn released_pstl_packed_half_comparison_reads_lane_right_operand() {
                 "BF16 GEU {left:04x} {right:04x}"
             );
         }
-        // Released is_sorted_comp: HSETP2.BF16_V2.GT.AND P0, PT,
-        // R8.H0_H0, R5.H0_H0, PT.
-        for mode in [0x03f0_4800, 0x03f0_4802] {
+        // GT interprets the same bits as either half or BF16. 0x7c01
+        // encodes a half NaN but a finite BF16 value.
+        for (mode, ordered) in [(0x03f0_4800, false), (0x03f0_4802, true)] {
             let gt =
                 Instruction::decode(0x2000_0005_0800_7234, 0x004f_da00_0000_0000 | mode).unwrap();
             for (left, right, expected) in [
@@ -1589,6 +1791,7 @@ fn released_pstl_packed_half_comparison_reads_lane_right_operand() {
                 (0x3f80, 0x3f80, false),
                 (0x3f80, 0x4000, false),
                 (0x7fc1, 0x3f80, false),
+                (0x7c01, 0x3f80, ordered),
             ] {
                 let mut lane = Lane::default();
                 lane.registers[8] = left;
@@ -1597,7 +1800,7 @@ fn released_pstl_packed_half_comparison_reads_lane_right_operand() {
                     .unwrap();
                 assert_eq!(
                     lane.predicates[0], expected,
-                    "BF16 GT {left:04x} {right:04x}"
+                    "GT {mode:08x} {left:04x} {right:04x}"
                 );
             }
         }

@@ -56,6 +56,61 @@ fn cccl_block_reduce_shared_add_uses_uniform_address_and_guard() {
 }
 
 #[test]
+fn competing_shared_atomics_return_a_serial_order_even_when_operands_alias() {
+    // Accept either lane order. Each outcome lists both previous
+    // values and the final shared value, including the upper words.
+    let a = 0x1111_2222_3333_4444_5555_6666_7777_0001u128;
+    let b = 0xaaaa_bbbb_cccc_dddd_eeee_ffff_8888_0002u128;
+    let add = [[1, a + 1, a + b + 1], [b + 1, 1, a + b + 1]];
+    let or = [[1, a | 1, a | b | 1], [b | 1, 1, a | b | 1]];
+    let exchange = [[1, a, b], [b, 1, a]];
+    for (low, high, width, src, dst, outcomes) in [
+        // ATOMS.ADD R2, [UR4], R2 and ATOMS.OR R3, [R18], R3.
+        (0x0000_0002_ff02_098c, 0x0800_0004, 4, 2, 2, add),
+        (0x0000_0003_1203_738c, 0x0300_0000, 4, 3, 3, or),
+        // ATOMS.EXCH R0, [R0], R5 aliases the address. The wider
+        // exchanges overwrite the source with the previous value.
+        (0x0000_0005_0000_738c, 0x0400_0000, 4, 5, 0, exchange),
+        (0x0000_0004_ff04_798c, 0x0c00_0404, 8, 4, 4, exchange),
+        (0x0000_0004_ff04_798c, 0x0c00_0804, 16, 4, 4, exchange),
+    ] {
+        let grid = control_flow::execute(&[(low, high), control_flow::EXIT], 2, |grid| {
+            let cta = &mut grid.ctas[0];
+            cta.shared[16] = 1;
+            for (lane, value) in cta.lanes.iter_mut().zip([a, b]) {
+                lane.uniform[4] = 16;
+                lane.registers[18] = 16;
+                lane.registers[0] = 16;
+                lane.predicates[0] = true;
+                load_register_bytes(
+                    &mut lane.registers[src..],
+                    &value.to_le_bytes()[..width],
+                    false,
+                );
+            }
+        });
+        let cta = &grid.ctas[0];
+        let previous = |lane: &Lane| {
+            let mut bytes = [0; 16];
+            store_register_bytes(&lane.registers, dst, &mut bytes[..width]);
+            u128::from_le_bytes(bytes)
+        };
+        let result = [
+            previous(&cta.lanes[0]),
+            previous(&cta.lanes[1]),
+            u128::from_le_bytes(cta.shared[16..32].try_into().unwrap()),
+        ];
+        let mask = u128::MAX >> (8 * (16 - width));
+        assert!(
+            outcomes
+                .into_iter()
+                .any(|order| order.map(|word| word & mask) == result),
+            "{low:x}: {result:x?}"
+        );
+    }
+}
+
+#[test]
 fn cccl_shared_popcount_increment_counts_active_lanes() {
     // Radix sort uses R17/R65+URZ; topk also uses R0+UR40+0x400.
     for (instruction, address_register, base, uniform_register, uniform_value, location) in [
@@ -199,6 +254,29 @@ fn cccl_block_reduce_shared_cas_returns_the_previous_value() {
             u32::from_le_bytes(grid.ctas[0].shared[16..20].try_into().unwrap()),
             expected
         );
+    }
+    // ATOMS.CAS.128 R8, [R19], R8, R12. A difference in the last
+    // word must prevent the entire exchange even when the first 96 bits match.
+    let code = [
+        (0x0000_0008_1308_738d, 0x000e_2800_0000_080c),
+        control_flow::EXIT,
+    ];
+    for last in [4, 5] {
+        let grid = control_flow::execute(&code, 1, |grid| {
+            grid.ctas[0].shared[16..32]
+                .copy_from_slice(&0x4000000030000000200000001u128.to_le_bytes());
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.registers[19] = 16;
+            lane.registers[8..12].copy_from_slice(&[1, 2, 3, last]);
+            lane.registers[12..16].fill(u32::MAX);
+        });
+        assert_eq!(&grid.ctas[0].lanes[0].registers[8..12], &[1, 2, 3, 4]);
+        let expected = if last == 4 {
+            u128::MAX
+        } else {
+            0x4000000030000000200000001
+        };
+        assert_eq!(&grid.ctas[0].shared[16..32], &expected.to_le_bytes());
     }
 }
 
