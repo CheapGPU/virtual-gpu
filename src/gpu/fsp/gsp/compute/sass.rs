@@ -420,12 +420,12 @@ impl Grid {
                                 decoded.inverted,
                                 decoded.uniform_predicate,
                             );
-                            if enabled != 0 {
-                                let thread = dispatch.warp * WARP_THREADS
-                                    + enabled.trailing_zeros() as usize;
-                                let token = cta.lanes[thread].registers[usize::from(src)];
-                                cta.restore_reconvergence(dispatch.warp, id, token, enabled)?;
-                            }
+                            cta.restore_reconvergence_from_register(
+                                dispatch.warp,
+                                id,
+                                src,
+                                enabled,
+                            )?;
                             decoded.instruction = Instruction::Nop;
                         }
                         _ => {}
@@ -4098,6 +4098,7 @@ impl Lane {
                 left_high,
                 right_uniform,
                 right_broadcast,
+                right_high,
                 comparison,
             } => {
                 let decode = |bits: u32| {
@@ -4109,13 +4110,23 @@ impl Lane {
                         f32::from_bits(single.to_bits() as u32)
                     }
                 };
-                let left = registers[usize::from(left)];
+                let left = if left == ZERO_REGISTER {
+                    0
+                } else {
+                    registers[usize::from(left)]
+                };
                 let right = if right_uniform {
                     uniform[usize::from(right)]
+                } else if right == ZERO_REGISTER {
+                    0
                 } else {
                     registers[usize::from(right)]
                 };
-                let first_right = decode(right & 0xffff);
+                let first_right = decode(if right_high {
+                    right >> 16
+                } else {
+                    right & 0xffff
+                });
                 let first_left = if left_high { left >> 16 } else { left };
                 let compare = |value: f32, right: f32| match comparison {
                     FloatComparison::Greater => value > right,
@@ -4198,6 +4209,8 @@ impl Lane {
                 left,
                 right,
                 broadcast,
+                left_high,
+                right_broadcast,
                 right_high,
                 bfloat,
             } => {
@@ -4221,8 +4234,15 @@ impl Lane {
                             .to_bits() as u32
                     }
                 };
-                let low = multiply(0, if right_high { 16 } else { 0 });
-                let high = if broadcast { low } else { multiply(16, 16) };
+                let low = multiply(
+                    if left_high { 16 } else { 0 },
+                    if right_high { 16 } else { 0 },
+                );
+                let high = if broadcast {
+                    low
+                } else {
+                    multiply(16, if right_broadcast { 0 } else { 16 })
+                };
                 registers[usize::from(dst)] = low | high << 16;
             }
             Instruction::PackedHalfAdd {
@@ -4231,14 +4251,21 @@ impl Lane {
                 right,
                 uniform_right,
                 left_broadcast,
+                left_high,
                 right_broadcast,
                 right_high,
                 bfloat,
             } => {
-                let source = registers[usize::from(left)];
+                let source = if left == ZERO_REGISTER {
+                    0
+                } else {
+                    registers[usize::from(left)]
+                };
                 let add = |bits: u16, shift: u32| {
                     let other = if uniform_right {
                         (uniform[usize::from(right)] >> shift) as u16
+                    } else if right == ZERO_REGISTER {
+                        0
                     } else {
                         (registers[usize::from(right)] >> shift) as u16
                     };
@@ -4257,10 +4284,11 @@ impl Lane {
                             .to_bits() as u32
                     }
                 };
-                let low = add(source as u16, if right_high { 16 } else { 0 });
+                let first_left = if left_high { source >> 16 } else { source };
+                let low = add(first_left as u16, if right_high { 16 } else { 0 });
                 let high = add(
                     if left_broadcast {
-                        source as u16
+                        first_left as u16
                     } else {
                         (source >> 16) as u16
                     },
@@ -4729,8 +4757,8 @@ impl Lane {
                     self.pc = branch_target(self.pc, delta)?;
                 }
             }
-            Instruction::BarrierResultPredicate => {
-                predicates[0] = self
+            Instruction::BarrierResultPredicate { target } => {
+                predicates[target] = self
                     .barrier_result
                     .take()
                     .ok_or_else(|| invalid("barrier reduction result is not ready"))?;
@@ -7257,6 +7285,18 @@ mod tests {
         lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
             .unwrap();
         assert_eq!(lane.uniform[4], 0);
+
+        // CUB DeviceFindBound uses an immediate multiplier for the high half.
+        let instruction =
+            Instruction::decode(0x2492_4925_0707_78a6, 0x000f_c600_0f8e_0004).unwrap();
+        lane.uniform[7] = u32::MAX;
+        lane.uniform[4] = 9;
+        lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(
+            lane.uniform[7],
+            ((u64::from(u32::MAX) * 0x2492_4925) >> 32) as u32 + 9
+        );
     }
 
     #[test]
