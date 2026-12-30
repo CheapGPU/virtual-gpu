@@ -270,8 +270,29 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model gr100-nvlink \
 
 ## Run upstream CCCL test artifacts
 
-Use CUDA Toolkit 13.5.79, CMake, Ninja, and LLVM lit on an Ubuntu 26.04 amd64
-build host. Make `lit` available on `PATH` before configuring. The configure
+GPU CI builds a native SM120 C++17 subset once for both stock GB202 drivers.
+Each driver runs the [30 libcu++ tests](../tests/cccl-gb202-lit.txt) and
+[CUB control](../tests/cccl-gb202-ctest.txt) in a direct guest through the
+shared VM workflow. The required check compares the guest reports against
+both lists, including the driver, configuration and every case outcome.
+Missing, duplicate, skipped or unexpected cases fail verification.
+
+CI uses `--cccl-lit-workers 2` for this selection. Other replays default to
+one lit worker so each GPU diagnostic can be traced to one test. CTest
+runs serially in both cases.
+
+With the build tools below installed, run `scripts/build-cccl-gb202.sh` and
+use `build/cccl-gb202.tar.gz` as the suite in the two smoke tests below.
+The CI build uses Ubuntu's `llvm-21-tools` with `/usr/lib/llvm-21/bin` on
+`PATH` and the CUDA 13.5 NVRTC and cuRAND development packages. When
+LLVM's `FileCheck` is available, CUB also requires `cuobjdump` during
+configuration. Install `cuda-cuobjdump-13-5=13.5.76-1` on the build host.
+
+Use CUDA Toolkit 13.5.79, Ubuntu's `cmake` package, Ninja, and LLVM lit on
+an Ubuntu 26.04 amd64 build host. RAPIDS records the absolute CMake path
+in CTest launchers. The configure script uses `/usr/bin/cmake` to match
+the guest even when a hosted runner provides another CMake on `PATH`.
+Make `lit` available on `PATH` before configuring. The configure
 script prints the path to the source and native builds for its pinned CCCL
 release.
 
@@ -286,7 +307,7 @@ counts, not execution results.
 
 ```sh
 cccl=$(scripts/configure-cccl-tests.sh 120)
-cmake --build "$cccl/sm120" --target cub.test cub.example thrust.cpp.cuda.test libcudacxx.test.c2h_all \
+/usr/bin/cmake --build "$cccl/sm120" --target cub.test cub.example thrust.cpp.cuda.test libcudacxx.test.c2h_all \
   thrust.cpp.cuda.example libcudacxx.test.debugging generate_ctest_json
 lit_filter=$(python3 scripts/cccl-lit-runtime-filter.py 17)
 LIBCUDACXX_SITE_CONFIG="$cccl/sm120/libcudacxx/test/libcudacxx/lit.site.cfg" \
@@ -308,6 +329,11 @@ packaging and report build failures separately. For the pinned SM120/C++17 build
 the inventory records 24 CUB CTest selections that match no Catch2 test case
 on physical GB202. Report these selections separately and omit them from the
 applicable execution roster; do not count their CTest exit status as a pass.
+
+The guest installs the compiler used by lit for configuration checks. It
+inspects the packaged ELF dependencies before installing optional CUDA
+runtimes. For example, `cub.test.nvrtc` requires NVRTC, while the GB202
+regression subset needs neither NVRTC nor cuRAND.
 
 Package the build with the same lit filter used to compile it and run it under
 the stock guest driver. The `.` filter includes compile-only, negative-compile,
@@ -337,8 +363,7 @@ Set `VM_CONSOLE_DIR` to an existing directory to keep the nested VM's full
 console with the native failure diagnostics. The host prints its per-case
 results in the main log.
 CTest and lit report their own outcomes. Treat absent, skipped, or empty CTest results,
-unsupported lit cases, and execution failures as incomplete qualification. The upstream
-CCCL run is available on demand. See [#323](https://github.com/CheapGPU/virtual-gpu/issues/323)
+unsupported lit cases, and execution failures as incomplete qualification. The full CCCL matrix remains available on demand. See [#323](https://github.com/CheapGPU/virtual-gpu/issues/323)
 for the expanded qualification.
 
 ## Run NCCL AllReduce on HGX

@@ -1,6 +1,28 @@
 #!/bin/sh
 set -eu
 
+install_cccl_runtimes() {
+    # The pinned CCCL build links optional CUDA libraries directly. Inspect
+    # the selected binaries and their packaged libraries without running them.
+    build_dir="$1/$(cat "$1/cccl-build")"
+    dynamic="$1/cccl-dynamic.txt"
+    LC_ALL=C find "$build_dir" -type f \
+        \( -path "$build_dir/bin/*" -o -name '*.exe' -o -name '*.so*' -o -name generate_ctest_json \) \
+        -exec readelf --wide --dynamic {} + > "$dynamic"
+
+    set --
+    if grep -q '(NEEDED).*\[libnvrtc\.so\.13\]' "$dynamic"; then
+        set -- "$@" cuda-nvrtc-13-5=13.5.79-1
+    fi
+    if grep -q '(NEEDED).*\[libcurand\.so\.10\]' "$dynamic"; then
+        set -- "$@" libcurand-13-5=10.4.5.76-1
+    fi
+    rm "$dynamic"
+    if [ "$#" -gt 0 ]; then
+        apt-get install -qy --no-install-recommends "$@"
+    fi
+}
+
 export DEBIAN_FRONTEND=noninteractive
 if [ ! -f /run/cccl-suite-root ]; then
     seed=$(mktemp -d)
@@ -26,7 +48,7 @@ if [ ! -f /run/cccl-suite-root ]; then
         esac
     done
     sh "$seed/install-upstream-cuda-toolchain.sh"
-    apt-get install -qy --no-install-recommends cuda-nvrtc-13-5=13.5.79-1 libcurand-13-5=10.4.5.76-1
+    install_cccl_runtimes "$root"
     printf '%s\n' "$root" > /run/cccl-suite-root
     umount "$seed"
     rmdir "$seed"
@@ -42,6 +64,9 @@ if [ "$architecture" != "$guest_architecture" ]; then
     exit 2
 fi
 export PATH="/usr/local/cuda-13.5/bin:/usr/lib/llvm-21/bin:$PATH"
+# NVRTC loads its builtins at runtime. The executable's RUNPATH only
+# locates its direct dependencies in the minimal guest.
+export LD_LIBRARY_PATH="/usr/local/cuda-13.5/targets/x86_64-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export LIBCUDACXX_SITE_CONFIG="$build/libcudacxx/test/libcudacxx/lit.site.cfg"
 
 # Released nvmath transpose takes about 900 seconds on a valid GB202 virtual
@@ -59,7 +84,8 @@ if grep -Fxq 'cub.test.block.run_length_decode' "$root/ctest-tests.txt"; then
 fi
 
 run_suite() {
-    printf 'CCCL_SUITE_START %s sm=%s cxx=%s\n' "$1" "$architecture" "$dialect"
+    # Send the configuration through the same serial path as the result markers.
+    printf 'CCCL_SUITE_START %s sm=%s cxx=%s\n' "$1" "$architecture" "$dialect" > /dev/ttyS0
     ctest_status=0
     lit_status=0
     verification_status=0
@@ -73,7 +99,7 @@ run_suite() {
         --output-junit "$report/ctest.xml" || ctest_status=$?
     # The physical libcu++ replay did not need the longer CTest bound.
     lit --verbose -Dtest_executable_mode=replay --filter "$(cat "$root/lit-filter")" \
-        --timeout 120 -j 1 --output "$report/lit.json" \
+        --timeout 120 -j "$VIRTUAL_GPU_CCCL_LIT_WORKERS" --output "$report/lit.json" \
         "$root/source/libcudacxx/test/libcudacxx" || lit_status=$?
 
     # CTest ignores names missing from --tests-from-file. Reconcile its native

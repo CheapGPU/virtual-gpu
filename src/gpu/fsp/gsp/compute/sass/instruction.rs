@@ -1505,14 +1505,17 @@ impl Instruction {
                     && (src < 64 || src == ZERO_REGISTER)
                     && (opcode == 0x7890
                         || operand & !0x8000_003f == 0
-                        || (operand == u32::from(ZERO_REGISTER) && mode == 0x0fff_e0ff)
                         || (operand == u32::from(ZERO_REGISTER)
-                            && (mode == 0x0fff_e1ff || mode & !0x038e_0000 == 0x0871_e4ff)))
+                            && (matches!(mode, 0x0fff_e0ff | 0x0fff_e1ff)
+                                || mode & !0x038e_0000 == 0x0871_e4ff
+                                || mode & !0x0380_e03f == 0x087e_0400)))
                     && (matches!(mode, 0x0ff1_e03f | 0x0fff_e03f | 0x087f_e43f | 0x0ff1_e0ff)
                         || matches!(mode, 0x0ff1_e0ff | 0x087f_e4ff)
                         || mode & !0x000e_0000 == 0x0ff1_e0ff
                         || mode & !0x000e_003f == 0x0ff1_e000
                         || mode & !0x038e_0000 == 0x0871_e4ff
+                        // UIADD3.X with two uniform carry inputs and a third register.
+                        || (opcode == 0x7290 && mode & !0x0380_e03f == 0x087e_0400)
                         || (opcode == 0x7290 && mode == 0x0fff_e805)
                         || mode == 0x0fff_e1ff
                         || (opcode == 0x7290 && matches!(mode, 0x0ff1_e1ff | 0x087f_e5ff))) =>
@@ -2452,9 +2455,9 @@ impl Instruction {
                         || matches!(opcode, 0x72a5 | 0x78a5)
                             && (matches!(mode & !0x000e_003f, 0x0f80_0000 | 0x0f80_0200)
                                 || mode & !0x0380_003f == 0x080e_0400
-                                // The released sm_120 DeviceScan also uses the
-                                // 0x200 form with URZ encoded as 0xff.
-                                || matches!(mode, 0x0f8e_00ff | 0x0f8e_02ff))) =>
+                                // The 0xff URZ addend also permits a carry destination
+                                // (UP0 in SM120 mul_hi, UPT in DeviceScan).
+                                || matches!(mode & !0x000e_0000, 0x0f80_00ff | 0x0f80_02ff))) =>
             {
                 // The wide forms can encode URZ as 0x3f or 0xff.
                 Self::UniformMultiplyAdd {
@@ -2520,7 +2523,8 @@ impl Instruction {
             }
             0x7e25
                 if operand < 64
-                    && matches!(mode & !0xff, 0x0f8e_0000 | 0x0f8e_0200) =>
+                    && (matches!(mode & !0xff, 0x0f8e_0000 | 0x0f8e_0200)
+                        || mode & !0x0380_00ff == 0x080e_0400) =>
             {
                 Self::MultiplyWideMixed {
                     dst,
@@ -2530,7 +2534,7 @@ impl Instruction {
                     addend: operand as u8,
                     addend_uniform: true,
                     carry_out: None,
-                    carry_in: None,
+                    carry_in: (mode & 0x400 != 0).then_some(((mode >> 23) & 7) as u8),
                     signed: mode & 0x200 != 0,
                 }
             }

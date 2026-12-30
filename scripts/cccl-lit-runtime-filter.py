@@ -10,6 +10,7 @@ from pathlib import Path
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cpp_standard", choices=("17", "20"))
+    parser.add_argument("--roster", type=Path, help="restrict the filter to these exact GPU test names")
     args = parser.parse_args()
 
     inventory = json.loads(
@@ -35,6 +36,13 @@ def main():
     selected = {name for name in all_names if re.search(pattern, name)}
     if selected != runtime - unsupported:
         parser.error("the stored inventory does not match the runtime lit filter")
+    if args.roster:
+        names = args.roster.read_text().splitlines()
+        if not names or len(set(names)) != len(names):
+            parser.error("expected a nonempty roster with unique libcu++ tests")
+        if unknown := set(names) - selected:
+            parser.error(f"inapplicable libcu++ GPU tests: {sorted(unknown)}")
+        pattern = "^(?:" + "|".join(map(re.escape, names)) + ")$"
     print(pattern)
 
 

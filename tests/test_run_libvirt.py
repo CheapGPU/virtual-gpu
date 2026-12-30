@@ -40,15 +40,19 @@ def mig_evidence(branch, max_width=2):
 
 
 class TestCcclResults(unittest.TestCase):
-    def test_multiple_visible_gpus_require_a_fabric_cccl_replay(self):
-        command = [sys.executable, ROOT / "tests/run-libvirt.py", "--validate-only", "--cccl-fabric-all-gpus"]
+    def test_cccl_replay_options(self):
+        command = [sys.executable, ROOT / "tests/run-libvirt.py", "--validate-only"]
         archive = ("--cccl-suite", "cccl.tar.gz", "--cccl-minutes", "5")
         for model, inputs, expected in (
-            ("hgx-h100", archive, 0),
-            ("hgx-h100", (), 2),
-            ("gb202", archive, 2),
+            ("hgx-h100", (*archive, "--cccl-fabric-all-gpus"), 0),
+            ("hgx-h100", ("--cccl-fabric-all-gpus",), 2),
+            ("gb202", (*archive, "--cccl-fabric-all-gpus"), 2),
+            ("gb202", (*archive, "--cccl-lit-workers", "2"), 0),
+            ("gb202", ("--cccl-lit-workers", "2"), 2),
+            ("gb202", (*archive, "--cccl-lit-workers", "0"), 2),
+            ("gb202", (*archive, "--cccl-lit-workers", "-1"), 2),
         ):
-            with self.subTest(model=model, has_archive=bool(inputs)):
+            with self.subTest(model=model, inputs=inputs):
                 result = subprocess.run([*command, "--model", model, *inputs],
                                         check=False, text=True, capture_output=True)
                 self.assertEqual(result.returncode, expected, result.stderr)
@@ -763,7 +767,7 @@ class TestCombinedAcceptance(unittest.TestCase):
             args = Namespace(profile="driver-and-vfio", model="gh100", driver_branch="620",
                              nccl_ranks=None, upstream_cuda_test=list(map(pathlib.Path, selected)),
                              cuda_compatibility_suite=suite, cccl_suite=None, cccl_minutes=None,
-                             cccl_fabric_all_gpus=False, cccl_guest_memory_mib=None, mig=True)
+                             cccl_fabric_all_gpus=False, cccl_guest_memory_mib=None, cccl_lit_workers=None, mig=True)
             with (self.subTest(samples=selected, suite=suite),
                   tempfile.TemporaryDirectory() as tmp,
                   patch.object(runner, "run") as run,
@@ -795,7 +799,7 @@ class TestCombinedAcceptance(unittest.TestCase):
         args = Namespace(profile="driver-and-vfio", model="gb202", driver_branch="580",
                          nccl_ranks=None, upstream_cuda_test=[], cuda_compatibility_suite=None,
                          cccl_suite=None, cccl_minutes=None, cccl_fabric_all_gpus=False,
-                         cccl_guest_memory_mib=None, mig=False)
+                         cccl_guest_memory_mib=None, cccl_lit_workers=None, mig=False)
         with (tempfile.TemporaryDirectory() as tmp,
               patch.object(runner, "run", run),
               patch.object(runner, "publish_summary") as summary,
@@ -1149,6 +1153,28 @@ class TestAcceptanceMatrix(unittest.TestCase):
                 verify(release)
             with self.assertRaisesRegex(ValueError, "Missing acceptance:.*vfio-passthrough"):
                 verify([row for row in release if row != nested], include_vfio=True)
+            cccl = [row for row in required if "cccl" in row]
+            self.assertCountEqual([(row["model"], row["driver_branch"]) for row in cccl],
+                                  [("gb202", "580"), ("gb202", "620")])
+            other = [row for row in required if row != cccl[0]]
+            with self.assertRaisesRegex(ValueError, "Missing acceptance:.*cccl"):
+                verify(other)
+            console = directory / "guest.log"
+            lit = [f"CCCL_LIT_CASE\t{name}\tPASS" for name in
+                   (ROOT / "tests/cccl-gb202-lit.txt").read_text().splitlines()]
+
+            def replay(markers):
+                console.write_text("\n".join([
+                    "CCCL_SUITE_START direct sm=120 cxx=17",
+                    "CCCL_CTEST_CASE\tcub.test.block.histogram.bins_32\tpassed",
+                    *markers, "CCCL_SUITE_RESULT direct ctest=0 lit=0 verification=0",
+                ]))
+                return verify([*other, dict(cccl[0], cccl=runner.cccl_evidence(console))])
+
+            self.assertEqual(replay(reversed(lit)), len(required))
+            for markers in (lit[1:], lit + [lit[0]], [lit[0].replace("PASS", "UNSUPPORTED"), *lit[1:]]):
+                with self.assertRaisesRegex(ValueError, "Missing acceptance:.*cccl"):
+                    replay(markers)
             direct_suite = acceptance_matrix.scenario(
                 "gb202", "580", compatibility=acceptance_matrix.required_compatibility_cases("gb202"),
             )

@@ -48,7 +48,9 @@ source_archive dmlc/dlpack refs/tags/v1.2 \
 
 # Select upstream's CUDA device backend for Thrust, with its host reference
 # implementation. Keep separate builds for the C++17 and C++20 GPU presets.
-cmake -S "$work/source" -B "$work/$build" -G Ninja \
+# RAPIDS embeds CMAKE_COMMAND in CTest launchers. Use the Ubuntu package
+# installed by cccl-guest.sh even when the runner shadows it on PATH.
+/usr/bin/cmake -S "$work/source" -B "$work/$build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="$cuda_toolkit/bin/nvcc" \
     -DCMAKE_CUDA_ARCHITECTURES="$architecture-real" \
     -DCMAKE_CUDA_STANDARD="$dialect" -DCMAKE_CXX_STANDARD="$dialect" \
