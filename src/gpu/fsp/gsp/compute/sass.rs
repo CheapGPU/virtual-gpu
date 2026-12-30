@@ -747,7 +747,7 @@ impl Grid {
                             | Instruction::JumpImmediate(_)
                             | Instruction::JumpRegister(_)
                             | Instruction::JumpUniformRegister(_)
-                            | Instruction::ReturnRelative(..)
+                            | Instruction::BranchRelativeRegister(..)
                     ) {
                         self.ctas[self.rank].invalidate_shared_pc(dispatch.warp);
                     }
@@ -3069,15 +3069,18 @@ impl Lane {
                 high,
                 base,
                 shift,
-                carry,
+                carry_in,
+                carry_out,
             } => {
                 let value =
                     u64::from(uniform[usize::from(low)]) | (u64::from(high.value(uniform)) << 32);
-                uniform[usize::from(dst)] = (((value << shift) >> 32) as u32)
-                    .wrapping_add(base.value(uniform))
-                    .wrapping_add(u32::from(
-                        carry.is_some_and(|index| uniform_predicates[index]),
-                    ));
+                let sum = ((value << shift) >> 32)
+                    + u64::from(base.value(uniform))
+                    + u64::from(carry_in.is_some_and(|index| uniform_predicates[index]));
+                uniform[usize::from(dst)] = sum as u32;
+                if carry_out != TRUE_PREDICATE {
+                    uniform_predicates[carry_out] = sum >> 32 != 0;
+                }
             }
             Instruction::CopyGlobalToShared {
                 shared: destination,
@@ -5021,13 +5024,13 @@ impl Lane {
                     .ok_or_else(|| invalid("Effective shader address wraps"))?;
                 set_pair(registers, dst, address)?;
             }
-            Instruction::ReturnRelative(source, delta) => {
+            Instruction::BranchRelativeRegister(source, delta) => {
                 let offset = instruction_index(pair(registers, source)?)?;
                 self.pc = self
                     .pc
                     .checked_add_signed(delta)
                     .and_then(|base| base.checked_add(offset))
-                    .ok_or_else(|| invalid("Shader return target wraps"))?;
+                    .ok_or_else(|| invalid("Relative shader branch target wraps"))?;
             }
             Instruction::Branch(delta, condition) => {
                 if predicate_value(predicates, condition) {

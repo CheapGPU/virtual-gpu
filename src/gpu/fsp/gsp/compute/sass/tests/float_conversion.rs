@@ -1897,3 +1897,71 @@ fn cccl_narrow_rounds_once_from_double_and_preserves_wide_signedness() {
         }
     });
 }
+
+#[test]
+fn isclose_broadcasts_the_low_half_before_adding_each_immediate() {
+    with_memory(|memory| {
+        let mut lane = Lane::default();
+        let mut writes = StagedWrites::default();
+        for (mode, source, expected) in [
+            (0x0000_0800, 0x7fff_3c00, 0x4200_4000),
+            (0x0020_0800, 0x7fff_3f80, 0x4040_3f81),
+        ] {
+            lane.registers[16] = source;
+            let add = Instruction::decode(0x4000_3c00_1000_7430, mode).unwrap();
+            lane.execute_for_test(&add, memory, &mut writes).unwrap();
+            assert_eq!(lane.registers[0], expected);
+        }
+    });
+}
+
+#[test]
+fn isclose_combines_unordered_comparisons_with_the_original_predicate() {
+    with_memory(|memory| {
+        let mut lane = Lane::default();
+        let mut writes = StagedWrites::default();
+        let equal = Instruction::decode(0x7f80_0000_1f00_780b, 0x0470_a600).unwrap();
+        let ordered = Instruction::decode(0x0000_0003_0000_720b, 0x03f2_3200).unwrap();
+        for (input, prior, expected) in [
+            (f32::NEG_INFINITY, true, true),
+            (f32::NAN, true, true),
+            (-1.0, true, false),
+            (-1.0, false, true),
+        ] {
+            lane.registers[31] = input.to_bits();
+            lane.predicates[0] = prior;
+            lane.execute_for_test(&equal, memory, &mut writes).unwrap();
+            assert_eq!(lane.predicates[0], expected);
+            lane.registers[0] = input.to_bits();
+            lane.registers[3] = 1f32.to_bits();
+            lane.execute_for_test(&ordered, memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.predicates[1], input.abs() <= 1.0);
+        }
+    });
+}
+
+#[test]
+fn isclose_uniform_fma_and_ftz_multiply_use_the_encoded_banks() {
+    with_memory(|memory| {
+        let mut lane = Lane::default();
+        let mut writes = StagedWrites::default();
+        lane.uniform[4] = 2f32.to_bits();
+        let square = Instruction::decode(0x3f80_0000_0404_7455, 0x0800_0004).unwrap();
+        lane.execute_for_test(&square, memory, &mut writes).unwrap();
+        assert_eq!(lane.uniform[4], 5f32.to_bits());
+        let subtract = Instruction::decode(0x0000_0004_0203_7e23, 0x0800_0102).unwrap();
+        lane.registers[2] = 3f32.to_bits();
+        lane.execute_for_test(&subtract, memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.registers[3], (-4f32).to_bits());
+        let multiply = Instruction::decode(0x0000_0004_0002_7c20, 0x0841_0000).unwrap();
+        for (left, right) in [(-f32::MIN_POSITIVE, 0.5), (-f32::MIN_POSITIVE / 2.0, 4.0)] {
+            lane.registers[0] = left.to_bits();
+            lane.uniform[4] = f32::to_bits(right);
+            lane.execute_for_test(&multiply, memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.registers[2], (-0f32).to_bits());
+        }
+    });
+}
