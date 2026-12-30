@@ -6,7 +6,6 @@ import sys
 from contextlib import ExitStack
 from time import monotonic
 
-
 NCCL_INT32 = 2
 NCCL_SUM = 0
 ELEMENTS = 128
@@ -111,7 +110,7 @@ def main(model, gpu_count, rank_count):
                 resources.callback(driver, "cuMemFree_v2", pointer)
             resources.callback(driver, "cuCtxSetCurrent", context)
             driver("cuMemcpyHtoD_v2", send, source, size)
-            driver("cuMemsetD32_v2", receive, 0x7fff_ffff, c.c_size_t(ELEMENTS))
+            driver("cuMemsetD32_v2", receive, 0x7FFF_FFFF, c.c_size_t(ELEMENTS))
             registrations.append((context, c.c_void_p(comm), send, receive, stream))
 
         report_phase("BUFFER_SETUP")
@@ -120,8 +119,14 @@ def main(model, gpu_count, rank_count):
         for context, comm, send, receive, stream in registrations:
             driver("cuCtxSetCurrent", context)
             collective(
-                "ncclAllReduce", send, receive, c.c_size_t(ELEMENTS), NCCL_INT32,
-                NCCL_SUM, comm, stream,
+                "ncclAllReduce",
+                send,
+                receive,
+                c.c_size_t(ELEMENTS),
+                NCCL_INT32,
+                NCCL_SUM,
+                comm,
+                stream,
             )
         collective("ncclGroupEnd")
 

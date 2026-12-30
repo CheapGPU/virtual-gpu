@@ -10,7 +10,9 @@ from pathlib import Path
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cpp_standard", choices=("17", "20"))
-    parser.add_argument("--roster", type=Path, help="restrict the filter to these exact GPU test names")
+    parser.add_argument(
+        "--roster", type=Path, help="restrict the filter to these exact GPU test names"
+    )
     args = parser.parse_args()
 
     inventory = json.loads(
@@ -18,7 +20,8 @@ def main():
     )
     lit = inventory["lit"]
     unsupported = {
-        case["name"] for case in lit["unsupported_by_cpp_standard"][args.cpp_standard]["unsupported"]
+        case["name"]
+        for case in lit["unsupported_by_cpp_standard"][args.cpp_standard]["unsupported"]
     }
     groups = lit["groups"]
     runtime = set().union(

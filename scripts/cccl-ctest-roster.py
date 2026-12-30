@@ -18,7 +18,11 @@ def main():
     )
     match = re.fullmatch(r"sm(\d+)-cpp(\d+)", args.configuration)
     architectures = {row["sm"] for row in inventory["scenario_rows_per_cpp_standard"]}
-    if not match or int(match[1]) not in architectures or int(match[2]) not in inventory["cpp_standards"]:
+    if (
+        not match
+        or int(match[1]) not in architectures
+        or int(match[2]) not in inventory["cpp_standards"]
+    ):
         parser.error("configuration is absent from the pinned CCCL inventory")
 
     ctest = inventory["ctest"]
@@ -33,7 +37,11 @@ def main():
     }
     for config, details in exclusions.items():
         names = details["case_names"]
-        if config not in valid_configs or len(names) != len(set(names)) or not set(names) <= candidates:
+        if (
+            config not in valid_configs
+            or len(names) != len(set(names))
+            or not set(names) <= candidates
+        ):
             parser.error(f"invalid unexercised CTest names for {config}")
     unexercised = set(exclusions.get(args.configuration, {}).get("case_names", []))
     selected = unexercised if args.unexercised else candidates - unexercised

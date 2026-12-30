@@ -16,8 +16,14 @@ from unittest.mock import Mock, call, patch
 
 import acceptance_matrix
 import wait_for_domain
-from cuda_compatibility_cases import CLUSTER_CASE, STANDALONE, case_ids, cases as compatibility_cases
-
+from cuda_compatibility_cases import (
+    CLUSTER_CASE,
+    STANDALONE,
+    case_ids,
+)
+from cuda_compatibility_cases import (
+    cases as compatibility_cases,
+)
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("run_libvirt", ROOT / "tests/run-libvirt.py")
@@ -53,8 +59,12 @@ class TestCcclResults(unittest.TestCase):
             ("gb202", (*archive, "--cccl-lit-workers", "-1"), 2),
         ):
             with self.subTest(model=model, inputs=inputs):
-                result = subprocess.run([*command, "--model", model, *inputs],
-                                        check=False, text=True, capture_output=True)
+                result = subprocess.run(
+                    [*command, "--model", model, *inputs],
+                    check=False,
+                    text=True,
+                    capture_output=True,
+                )
                 self.assertEqual(result.returncode, expected, result.stderr)
 
     def test_a_native_success_can_still_leave_workloads_unexercised(self):
@@ -67,40 +77,76 @@ class TestCcclResults(unittest.TestCase):
             lit_roster = work / "lit-tests.txt"
             lit_roster.write_text(f"{name}\n")
             lit = work / "lit.json"
-            command = [sys.executable, ROOT / "tests/cccl-results.py", ctest_roster, ctest, lit_roster, lit]
+            command = [
+                sys.executable,
+                ROOT / "tests/cccl-results.py",
+                ctest_roster,
+                ctest,
+                lit_roster,
+                lit,
+            ]
             for ctest_status, lit_status, device_output, expected_status, expected_lit in (
                 ("run", "PASS", "Exited after the expected device assertion", 0, "PASS"),
-                ("run", "PASS", "CUDA ERROR: cudaErrorNoDevice: no CUDA-capable device is detected", 1, "NO_DEVICE"),
+                (
+                    "run",
+                    "PASS",
+                    "CUDA ERROR: cudaErrorNoDevice: no CUDA-capable device is detected",
+                    1,
+                    "NO_DEVICE",
+                ),
                 ("notrun", "PASS", "Exited after the expected device assertion", 1, "PASS"),
                 ("disabled", "PASS", "Exited after the expected device assertion", 1, "PASS"),
                 ("run", "UNSUPPORTED", "", 1, "UNSUPPORTED"),
                 ("run", "UNRESOLVED", "", 1, "UNRESOLVED"),
             ):
                 with self.subTest(ctest=ctest_status, lit=lit_status):
-                    ctest.write_text(f'<testsuite><testcase name="cub.test.block.scan_api" '
-                                     f'status="{ctest_status}"/></testsuite>')
-                    lit.write_text(json.dumps({"tests": [{"name": name, "code": lit_status, "output": device_output}]}))
+                    ctest.write_text(
+                        f'<testsuite><testcase name="cub.test.block.scan_api" '
+                        f'status="{ctest_status}"/></testsuite>'
+                    )
+                    lit.write_text(
+                        json.dumps(
+                            {"tests": [{"name": name, "code": lit_status, "output": device_output}]}
+                        )
+                    )
                     result = subprocess.run(command, check=False, text=True, capture_output=True)
                     self.assertEqual(result.returncode, expected_status, result.stderr)
                     reported_ctest = "passed" if ctest_status == "run" else ctest_status
-                    self.assertIn(f"CCCL_CTEST_CASE\tcub.test.block.scan_api\t{reported_ctest}", result.stdout)
+                    self.assertIn(
+                        f"CCCL_CTEST_CASE\tcub.test.block.scan_api\t{reported_ctest}", result.stdout
+                    )
                     self.assertIn(f"CCCL_LIT_CASE\t{name}\t{expected_lit}", result.stdout)
             for junit_detail, expected_case, expected_status in (
                 ('<failure message="Assertion failed"/>', "failed", 0),
                 ('<failure message="Timeout"/>', "timeout", 0),
                 ('<error message="Setup failed"/>', "error", 0),
-                ('<skipped/>', "skipped", 1),
-                ('<system-out>cudaErrorNoDevice</system-out>', "no-device", 1),
-                ('<system-out>No tests ran</system-out>', "no-cases", 1),
+                ("<skipped/>", "skipped", 1),
+                ("<system-out>cudaErrorNoDevice</system-out>", "no-device", 1),
+                ("<system-out>No tests ran</system-out>", "no-cases", 1),
             ):
                 with self.subTest(junit_detail=junit_detail):
-                    ctest.write_text(f'<testsuite><testcase name="cub.test.block.scan_api" '
-                                     f'status="run">{junit_detail}</testcase></testsuite>')
-                    lit.write_text(json.dumps({"tests": [{"name": name, "code": "PASS",
-                                                           "output": "Expected device assertion"}]}))
+                    ctest.write_text(
+                        f'<testsuite><testcase name="cub.test.block.scan_api" '
+                        f'status="run">{junit_detail}</testcase></testsuite>'
+                    )
+                    lit.write_text(
+                        json.dumps(
+                            {
+                                "tests": [
+                                    {
+                                        "name": name,
+                                        "code": "PASS",
+                                        "output": "Expected device assertion",
+                                    }
+                                ]
+                            }
+                        )
+                    )
                     result = subprocess.run(command, check=False, text=True, capture_output=True)
                     self.assertEqual(result.returncode, expected_status, result.stderr)
-                    self.assertIn(f"CCCL_CTEST_CASE\tcub.test.block.scan_api\t{expected_case}", result.stdout)
+                    self.assertIn(
+                        f"CCCL_CTEST_CASE\tcub.test.block.scan_api\t{expected_case}", result.stdout
+                    )
 
 
 class TestVmToolLoader(unittest.TestCase):
@@ -118,15 +164,25 @@ class TestVmToolLoader(unittest.TestCase):
             profile.write_bytes(content)
             work = root / "work"
             work.mkdir()
-            with (patch.dict(os.environ, {"GITHUB_ACTIONS": "true",
-                                       "VM_BOOT_FAILURE_DETECTOR": str(detector)}),
-                  patch.object(runner, "VM_TOOLS", {
-                      "revision": "pinned", "sha256": {path: hashlib.sha256(content).hexdigest()}
-                  }),
-                  patch.object(runner.urllib.request, "urlopen",
-                               side_effect=AssertionError("CI fetched the tool again"))):
-                self.assertEqual(runner.load_vm_cpu_profiles(work)["PROFILE_SOURCE"],
-                                 "pinned action checkout")
+            with (
+                patch.dict(
+                    os.environ,
+                    {"GITHUB_ACTIONS": "true", "VM_BOOT_FAILURE_DETECTOR": str(detector)},
+                ),
+                patch.object(
+                    runner,
+                    "VM_TOOLS",
+                    {"revision": "pinned", "sha256": {path: hashlib.sha256(content).hexdigest()}},
+                ),
+                patch.object(
+                    runner.urllib.request,
+                    "urlopen",
+                    side_effect=AssertionError("CI fetched the tool again"),
+                ),
+            ):
+                self.assertEqual(
+                    runner.load_vm_cpu_profiles(work)["PROFILE_SOURCE"], "pinned action checkout"
+                )
                 profile.write_bytes(b"changed after pinning\n")
                 with self.assertRaisesRegex(RuntimeError, "pinned SHA256"):
                     runner.load_vm_cpu_profiles(work)
@@ -146,7 +202,14 @@ class TestQemuTimeout(unittest.TestCase):
             (False, False, False, 0, False, 12),
         )
         with patch.dict(os.environ, {"VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES": "50"}):
-            for driver, nested_cuda, extended_nccl, compatibility_suites, verify_fabric_gpus, minutes in cases:
+            for (
+                driver,
+                nested_cuda,
+                extended_nccl,
+                compatibility_suites,
+                verify_fabric_gpus,
+                minutes,
+            ) in cases:
                 with self.subTest(minutes=minutes):
                     self.assertEqual(
                         runner.qemu_timeout_seconds(
@@ -205,18 +268,29 @@ class TestOuterVmWait(unittest.TestCase):
         with patch.object(runner.time, "monotonic", side_effect=[1, 10, 13]):
             for _ in range(3):
                 self.assertFalse(wait.poll())
-        self.assertEqual(timer.advance.call_args_list, [
-            call("test", 1), call("finalize", 10), call("shutdown", 13),
-        ])
+        self.assertEqual(
+            timer.advance.call_args_list,
+            [
+                call("test", 1),
+                call("finalize", 10),
+                call("shutdown", 13),
+            ],
+        )
 
     def test_first_pci_failure_is_captured_before_a_later_qemu_failure(self):
-        error = ("VFIO_TEST_CARD_WAIT cycle=1 outcome=timed_out last_phase=kernel_boot "
-                 "elapsed_seconds=60.00 shutdown_seconds=unobserved")
+        error = (
+            "VFIO_TEST_CARD_WAIT cycle=1 outcome=timed_out last_phase=kernel_boot "
+            "elapsed_seconds=60.00 shutdown_seconds=unobserved"
+        )
         prefix = b"[ 60.1] cloud-init[12]: [ 16.8] cloud-init[7]: "
         line = prefix + error.encode()
         serial = Mock()
-        serial.read.side_effect = [b"x" * 600, error.encode() + b"\n" + line[:140],
-                                   line[140:] + b"\n", b""]
+        serial.read.side_effect = [
+            b"x" * 600,
+            error.encode() + b"\n" + line[:140],
+            line[140:] + b"\n",
+            b"",
+        ]
         process = Mock(args=["qemu"])
         process.poll.side_effect = [None, None, None, 1]
         timer = Mock(phase="test", deadline=1000)
@@ -230,10 +304,15 @@ class TestOuterVmWait(unittest.TestCase):
             wait.record_failure.assert_called_once_with("inner", "pci_cycle", error)
             with self.assertRaises(subprocess.CalledProcessError):
                 wait.poll()
-            self.assertEqual(wait.record_failure.call_args_list[0], call("inner", "pci_cycle", error))
+            self.assertEqual(
+                wait.record_failure.call_args_list[0], call("inner", "pci_cycle", error)
+            )
 
     def test_passing_script_still_requires_clean_exit_before_deadline(self):
-        for status, expected in ((None, runner.GuestPhaseTimeout), (1, subprocess.CalledProcessError)):
+        for status, expected in (
+            (None, runner.GuestPhaseTimeout),
+            (1, subprocess.CalledProcessError),
+        ):
             with self.subTest(status=status):
                 process = Mock(args=["qemu"])
                 process.poll.return_value = status
@@ -242,11 +321,17 @@ class TestOuterVmWait(unittest.TestCase):
                 serial = io.BytesIO(b"GPU_VFIO_TEST_RESULT=0\n")
                 serial.name = "guest.log"
                 wait = runner.GuestWait(process, serial, timer, io.StringIO(), Mock())
-                with (patch.object(runner.time, "monotonic", return_value=100 if status is None else 20),
-                      self.assertRaises(expected) as caught):
+                with (
+                    patch.object(
+                        runner.time, "monotonic", return_value=100 if status is None else 20
+                    ),
+                    self.assertRaises(expected) as caught,
+                ):
                     wait.poll()
                 if status is None:
-                    self.assertEqual((caught.exception.phase, caught.exception.timeout), ("shutdown", 90))
+                    self.assertEqual(
+                        (caught.exception.phase, caught.exception.timeout), ("shutdown", 90)
+                    )
 
 
 class TestNestedVmWait(unittest.TestCase):
@@ -282,10 +367,14 @@ class TestNestedVmWait(unittest.TestCase):
         self.console.write_bytes(b"Linux version 6.17\n")
         self.query.return_value.stdout = "running"
         with self.assertRaises(wait_for_domain.FirstPciTimeout):
-            wait_for_domain.wait_for_domain("vm", self.console, 720, 90, cycle=1, first_pci_seconds=60)
+            wait_for_domain.wait_for_domain(
+                "vm", self.console, 720, 90, cycle=1, first_pci_seconds=60
+            )
         self.assertEqual(self.now, 260)
-        self.assertIn("cycle=1 outcome=timed_out last_phase=kernel_boot elapsed_seconds=60.00",
-                      self.output.getvalue())
+        self.assertIn(
+            "cycle=1 outcome=timed_out last_phase=kernel_boot elapsed_seconds=60.00",
+            self.output.getvalue(),
+        )
         self.stats.assert_called_once()
 
     def test_poll_timeout_at_first_pci_checkpoint_uses_pre_destroy_state(self):
@@ -295,7 +384,9 @@ class TestNestedVmWait(unittest.TestCase):
 
         self.query.side_effect = query
         with self.assertRaises(wait_for_domain.FirstPciTimeout):
-            wait_for_domain.wait_for_domain("vm", self.console, 720, 90, cycle=1, first_pci_seconds=60)
+            wait_for_domain.wait_for_domain(
+                "vm", self.console, 720, 90, cycle=1, first_pci_seconds=60
+            )
         self.assertEqual(self.now, 60)
         self.stats.assert_called_once()
         self.assertIn("vcpu.0.state=1", self.diagnostics.getvalue())
@@ -306,22 +397,44 @@ class TestNestedVmWait(unittest.TestCase):
             return subprocess.CompletedProcess(command, 0, "shut off (shutdown)")
 
         self.query.side_effect = query
-        self.assertFalse(wait_for_domain.wait_for_domain(
-            "vm", self.console, 720, 90, cycle=1, first_pci_seconds=60,
-        ))
+        self.assertFalse(
+            wait_for_domain.wait_for_domain(
+                "vm",
+                self.console,
+                720,
+                90,
+                cycle=1,
+                first_pci_seconds=60,
+            )
+        )
 
     def test_a_running_poll_cannot_replace_missing_or_nonrunning_pre_destroy_state(self):
         self.query.return_value.stdout = "running"
-        for stats in ("", "vcpu.0.state=1", "state.state=3", "state.state=5", "state.state=6",
-                      "state.state=1\nstate.state=6", "state.state=10",
-                      subprocess.CalledProcessError(1, ["virsh"], output="state.state=1"),
-                      subprocess.TimeoutExpired(["virsh"], 1), OSError()):
+        for stats in (
+            "",
+            "vcpu.0.state=1",
+            "state.state=3",
+            "state.state=5",
+            "state.state=6",
+            "state.state=1\nstate.state=6",
+            "state.state=10",
+            subprocess.CalledProcessError(1, ["virsh"], output="state.state=1"),
+            subprocess.TimeoutExpired(["virsh"], 1),
+            OSError(),
+        ):
             with self.subTest(stats=stats):
                 self.now = 0
                 self.stats.side_effect = [stats]
-                self.assertFalse(wait_for_domain.wait_for_domain(
-                    "vm", self.console, 720, 90, cycle=1, first_pci_seconds=60,
-                ))
+                self.assertFalse(
+                    wait_for_domain.wait_for_domain(
+                        "vm",
+                        self.console,
+                        720,
+                        90,
+                        cycle=1,
+                        first_pci_seconds=60,
+                    )
+                )
 
     def test_first_pci_checkpoint_cannot_extend_the_scenario_deadline(self):
         self.query.return_value.stdout = "running"
@@ -331,9 +444,16 @@ class TestNestedVmWait(unittest.TestCase):
             return "state.state=1"
 
         self.stats.side_effect = stats
-        self.assertFalse(wait_for_domain.wait_for_domain(
-            "vm", self.console, 61, 90, cycle=1, first_pci_seconds=60,
-        ))
+        self.assertFalse(
+            wait_for_domain.wait_for_domain(
+                "vm",
+                self.console,
+                61,
+                90,
+                cycle=1,
+                first_pci_seconds=60,
+            )
+        )
         self.assertEqual(self.now, 61)
 
     def test_other_deadlines_and_libvirt_failures_do_not_request_a_retry(self):
@@ -341,22 +461,42 @@ class TestNestedVmWait(unittest.TestCase):
         for cycle, deadline in ((1, 50), (1, 60), (2, 720), (None, 1800)):
             with self.subTest(cycle=cycle, deadline=deadline):
                 self.now = 0
-                self.assertFalse(wait_for_domain.wait_for_domain(
-                    "vm", self.console, deadline, 90, cycle=cycle, first_pci_seconds=60,
-                ))
+                self.assertFalse(
+                    wait_for_domain.wait_for_domain(
+                        "vm",
+                        self.console,
+                        deadline,
+                        90,
+                        cycle=cycle,
+                        first_pci_seconds=60,
+                    )
+                )
                 self.assertEqual(self.now, deadline)
         self.now = 0
         self.query.side_effect = subprocess.TimeoutExpired(["virsh"], 60)
-        self.assertFalse(wait_for_domain.wait_for_domain(
-            "vm", self.console, 720, 90, cycle=1, first_pci_seconds=60,
-        ))
+        self.assertFalse(
+            wait_for_domain.wait_for_domain(
+                "vm",
+                self.console,
+                720,
+                90,
+                cycle=1,
+                first_pci_seconds=60,
+            )
+        )
 
     def test_poweroff_marker_starts_one_bounded_exit_wait(self):
         self.console.write_bytes(b"VFIO_NESTED_CUDA_POWEROFF_REQUESTED\n")
         self.query.return_value.stdout = "running"
-        self.assertFalse(wait_for_domain.wait_for_domain(
-            "vm", self.console, 300, 90, detect_boot_failure=lambda path: None,
-        ))
+        self.assertFalse(
+            wait_for_domain.wait_for_domain(
+                "vm",
+                self.console,
+                300,
+                90,
+                detect_boot_failure=lambda path: None,
+            )
+        )
         self.assertEqual(self.now, 90)
         self.assertIn("VFIO_NESTED_CUDA_STATE=shutdown timed out", self.output.getvalue())
 
@@ -364,9 +504,15 @@ class TestNestedVmWait(unittest.TestCase):
         self.console.write_bytes(b"booting\n")
         self.query.return_value = subprocess.CompletedProcess([], 0, "running")
         reason = "systemd manager startup failed"
-        self.assertFalse(wait_for_domain.wait_for_domain(
-            "vm", self.console, 1800, 90, detect_boot_failure=lambda path: reason,
-        ))
+        self.assertFalse(
+            wait_for_domain.wait_for_domain(
+                "vm",
+                self.console,
+                1800,
+                90,
+                detect_boot_failure=lambda path: reason,
+            )
+        )
         self.assertEqual(self.now, 0)
         self.assertIn(f"VFIO_NESTED_CUDA_STATE={reason}", self.output.getvalue())
 
@@ -385,9 +531,16 @@ class TestNestedVmWait(unittest.TestCase):
         ]
         for reason in ("unavailable", "crashed"):
             with self.subTest(reason=reason):
-                self.assertFalse(wait_for_domain.wait_for_domain(
-                    "vm", self.console, 720, 90, cycle=1, first_pci_seconds=60,
-                ))
+                self.assertFalse(
+                    wait_for_domain.wait_for_domain(
+                        "vm",
+                        self.console,
+                        720,
+                        90,
+                        cycle=1,
+                        first_pci_seconds=60,
+                    )
+                )
                 self.assertIn(reason, self.output.getvalue())
 
 
@@ -396,7 +549,9 @@ class TestActionInputs(unittest.TestCase):
         env = {**os.environ, "VIRTUAL_GPU_ACTION_INPUTS": json.dumps(inputs)}
         return subprocess.run(
             [sys.executable, str(ROOT / "scripts/action-test.py"), "--validate-only"],
-            env=env, capture_output=True, text=True,
+            env=env,
+            capture_output=True,
+            text=True,
         )
 
     def test_validation_accepts_modes_before_build(self):
@@ -411,8 +566,13 @@ class TestActionInputs(unittest.TestCase):
             {"profile": "vfio-passthrough", "model": "gb202", "driver-branch": "580"},
             {"profile": "driver-and-vfio", "model": "gh100", "driver-branch": "580", "mig": "true"},
             {"profile": "vfio-passthrough", "model": "gr100", "driver-branch": "620"},
-            {"profile": "vfio-passthrough", "model": "pci", "vendor-id": "1002",
-             "device-id": "73bF", "class-code": "030000"},
+            {
+                "profile": "vfio-passthrough",
+                "model": "pci",
+                "vendor-id": "1002",
+                "device-id": "73bF",
+                "class-code": "030000",
+            },
         ):
             with self.subTest(inputs=inputs):
                 result = self.validate(inputs)
@@ -422,19 +582,31 @@ class TestActionInputs(unittest.TestCase):
         for inputs, message in (
             ({"model": "pci"}, "the driver profile requires a stock-driver device model"),
             ({"profile": ""}, "argument --profile: invalid choice"),
-            ({"profile": "driver-and-vfio", "model": "pci"}, "requires a standalone CUDA GPU model"),
+            (
+                {"profile": "driver-and-vfio", "model": "pci"},
+                "requires a standalone CUDA GPU model",
+            ),
             ({"profile": "vfio-passthrough", "model": "hgx-h100"}, "supports the driver profile"),
-            ({"profile": "vfio-passthrough", "model": "gh100", "mig": "true"},
-             "requires a direct driver test"),
-            ({"profile": "vfio-passthrough", "model": "gr100", "driver-branch": "580"},
-             "R580 requires an NVIDIA device"),
+            (
+                {"profile": "vfio-passthrough", "model": "gh100", "mig": "true"},
+                "requires a direct driver test",
+            ),
+            (
+                {"profile": "vfio-passthrough", "model": "gr100", "driver-branch": "580"},
+                "R580 requires an NVIDIA device",
+            ),
             ({"model": "gb202", "nccl-ranks": "4"}, "--nccl-ranks requires a fabric model"),
             ({"model": "gr100", "driver-branch": "580"}, "R580 requires an NVIDIA device"),
             ({"model": "gr100-nvlink", "driver-branch": "580"}, "R580 requires an NVIDIA device"),
             ({"model": "gr100-nvlink", "nccl-ranks": "4"}, "supports at most 2 NCCL ranks"),
-            ({"model": "gb202", "driver-branch": "595"}, "argument --driver-branch: invalid choice"),
-            ({"profile": "vfio-passthrough", "model": "pci", "vendor-id": "100"},
-             "argument --vendor: expected 4 hex digits"),
+            (
+                {"model": "gb202", "driver-branch": "595"},
+                "argument --driver-branch: invalid choice",
+            ),
+            (
+                {"profile": "vfio-passthrough", "model": "pci", "vendor-id": "100"},
+                "argument --vendor: expected 4 hex digits",
+            ),
         ):
             with self.subTest(inputs=inputs):
                 result = self.validate(inputs)
@@ -458,7 +630,9 @@ class TestGuestResult(unittest.TestCase):
                     runner.prepare_seed(work, runtime, "check.sh", [], result_marker=result)
                     runtime.serial_test.assert_called_with(
                         "env NVIDIA_DRIVER_BRANCH=620 sh /root/check.sh",
-                        result=result, started=started, poweroff=poweroff,
+                        result=result,
+                        started=started,
+                        poweroff=poweroff,
                     )
 
     def test_cx7_transfer_accepts_both_serial_prefixes(self):
@@ -486,20 +660,26 @@ class TestGuestResult(unittest.TestCase):
             "virtual-gpu-test login: " + rc + payload + result,
             "unrelated output " + prefix + rc + payload + result,
         ):
-            with self.subTest(transcript=transcript), self.assertRaisesRegex(
-                RuntimeError, "CX7 RC endpoint 2 did not verify its transfer"
+            with (
+                self.subTest(transcript=transcript),
+                self.assertRaisesRegex(
+                    RuntimeError, "CX7 RC endpoint 2 did not verify its transfer"
+                ),
             ):
                 runner.check_cx7_transfer_result(transcript, 2)
         for unsuccessful in ("", "GPU_VFIO_TEST_RESULT=1\n"):
-            with self.subTest(result=unsuccessful), self.assertRaisesRegex(
-                RuntimeError, "guest VM did not report a passing result"
+            with (
+                self.subTest(result=unsuccessful),
+                self.assertRaisesRegex(RuntimeError, "guest VM did not report a passing result"),
             ):
                 runner.check_cx7_transfer_result(prefix + rc + payload + unsuccessful, 2)
 
     def test_retry_requires_first_pci_timeout_and_reattachment_in_outer_log(self):
         result = "GPU_VFIO_TEST_RESULT=75\n"
-        timeout = ("[ 60.1] cloud-init[12]: VFIO_TEST_CARD_WAIT cycle=1 outcome=timed_out "
-                   "last_phase=kernel_boot elapsed_seconds=60.00 shutdown_seconds=unobserved\n")
+        timeout = (
+            "[ 60.1] cloud-init[12]: VFIO_TEST_CARD_WAIT cycle=1 outcome=timed_out "
+            "last_phase=kernel_boot elapsed_seconds=60.00 shutdown_seconds=unobserved\n"
+        )
         released = "[ 60.2] cloud-init[12]: VFIO_TEST_CARD_RELEASED cycle=1\n"
         with self.assertRaises(wait_for_domain.FirstPciTimeout):
             runner.check_guest_result(timeout + result + released, inner_log="")
@@ -507,9 +687,16 @@ class TestGuestResult(unittest.TestCase):
             runner.check_guest_result(timeout + result + released, pci_fixture=True)
         with self.assertRaisesRegex(RuntimeError, "did not report a passing result"):
             runner.check_guest_result(timeout + result + released)
-        for outer in (result + released, timeout + result, timeout + released + "GPU_VFIO_TEST_RESULT=1\n",
-                      timeout.replace("cycle=1", "cycle=2") + result + released):
-            with self.subTest(outer=outer), self.assertRaisesRegex(RuntimeError, "did not report a passing result"):
+        for outer in (
+            result + released,
+            timeout + result,
+            timeout + released + "GPU_VFIO_TEST_RESULT=1\n",
+            timeout.replace("cycle=1", "cycle=2") + result + released,
+        ):
+            with (
+                self.subTest(outer=outer),
+                self.assertRaisesRegex(RuntimeError, "did not report a passing result"),
+            ):
                 runner.check_guest_result(outer, inner_log=timeout + released + result)
 
     def test_nested_guest_requires_success_and_reattachment_results(self):
@@ -527,7 +714,9 @@ class TestGuestResult(unittest.TestCase):
             "CUDA_RTX5090_VECTOR_ADD_READY\nGPU_NESTED_CUDA_RESULT=1\n",
         ):
             with self.subTest(captured=captured):
-                with self.assertRaisesRegex(RuntimeError, "nested CUDA guest did not report a passing result"):
+                with self.assertRaisesRegex(
+                    RuntimeError, "nested CUDA guest did not report a passing result"
+                ):
                     runner.check_guest_result(outer + inner + released, inner_log=captured)
         with self.assertRaisesRegex(RuntimeError, "^guest VM did not report a passing result$"):
             runner.check_guest_result("GPU_VFIO_TEST_RESULT=1\n", inner_log=inner + outer)
@@ -559,50 +748,82 @@ class TestGuestResult(unittest.TestCase):
                 runner.check_fabric_local_cuda_results("\n".join(results), model, gpu_count)
 
         # Two-GPU GR100 output. Every corrupted log retains evidence from GPU 0.
-        first, second = results[:len(cases)], results[len(cases):]
+        first, second = results[: len(cases)], results[len(cases) :]
         for label, incomplete in (
             ("missing GPU", first),
             ("duplicate GPU", first + first),
             ("wrong compute capability", first + [second[0].replace("10.7", "10.3")] + second[1:]),
             ("missing Z launch", first + [line for line in second if "_LAUNCH_Z_" not in line]),
             ("missing short copy", results[:-1]),
-            ("unexpected PCI address", first + [line.replace("0000:02:", "0000:03:") for line in second]),
+            (
+                "unexpected PCI address",
+                first + [line.replace("0000:02:", "0000:03:") for line in second],
+            ),
             ("duplicate copy result", results + [results[-1]]),
         ):
-            with self.subTest(label=label), self.assertRaisesRegex(RuntimeError, "CUDA local results mismatch"):
+            with (
+                self.subTest(label=label),
+                self.assertRaisesRegex(RuntimeError, "CUDA local results mismatch"),
+            ):
                 runner.check_fabric_local_cuda_results("\n".join(incomplete), "gr100-nvlink", 2)
 
     def test_peer_results_require_every_directed_pair_and_both_copy_lengths(self):
         pairs = [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7), (7, 0)]
-        reads = "\n".join(f"CUDA_PEER_READ_SRC_GPU={src} CUDA_PEER_READ_DST_GPU={dst}" for src, dst in pairs)
+        reads = "\n".join(
+            f"CUDA_PEER_READ_SRC_GPU={src} CUDA_PEER_READ_DST_GPU={dst}" for src, dst in pairs
+        )
         guest_copies = "\n".join(
             f"CUDA_PEER_COPY_SRC_GPU={src} CUDA_PEER_COPY_DST_GPU={dst} CUDA_PEER_COPY_VERIFIED_BYTES={length}"
-            for src, dst in pairs for length in (65536, 65532)
+            for src, dst in pairs
+            for length in (65536, 65532)
         )
         device_copies = "\n".join(
             f"NVLINK_COPY_SRC_GPU={src} NVLINK_COPY_DST_GPU={dst} NVLINK_COPY_BYTES={length}"
-            for src, dst in pairs for length in (65536, 65532)
+            for src, dst in pairs
+            for length in (65536, 65532)
         )
         guest = reads + "\n" + guest_copies
         runner.check_cuda_peer_results(guest, device_copies, 8)
         for label, guest_log, device_log, error in (
-            ("missing GPU 7 read", guest.replace("CUDA_PEER_READ_SRC_GPU=7 CUDA_PEER_READ_DST_GPU=0", ""),
-             device_copies, "CUDA peer reads mismatch"),
-            ("missing short copy", guest.replace(
-                "CUDA_PEER_COPY_SRC_GPU=6 CUDA_PEER_COPY_DST_GPU=7 CUDA_PEER_COPY_VERIFIED_BYTES=65532", ""),
-             device_copies, "CUDA peer copies mismatch"),
-            ("swapped device direction", guest, device_copies.replace(
-                "NVLINK_COPY_SRC_GPU=7 NVLINK_COPY_DST_GPU=0", "NVLINK_COPY_SRC_GPU=0 NVLINK_COPY_DST_GPU=7"),
-             "NVLink device copies mismatch"),
-            ("duplicated device result", guest, device_copies + "\n" + device_copies.splitlines()[0],
-             "unexpected or repeated"),
+            (
+                "missing GPU 7 read",
+                guest.replace("CUDA_PEER_READ_SRC_GPU=7 CUDA_PEER_READ_DST_GPU=0", ""),
+                device_copies,
+                "CUDA peer reads mismatch",
+            ),
+            (
+                "missing short copy",
+                guest.replace(
+                    "CUDA_PEER_COPY_SRC_GPU=6 CUDA_PEER_COPY_DST_GPU=7 CUDA_PEER_COPY_VERIFIED_BYTES=65532",
+                    "",
+                ),
+                device_copies,
+                "CUDA peer copies mismatch",
+            ),
+            (
+                "swapped device direction",
+                guest,
+                device_copies.replace(
+                    "NVLINK_COPY_SRC_GPU=7 NVLINK_COPY_DST_GPU=0",
+                    "NVLINK_COPY_SRC_GPU=0 NVLINK_COPY_DST_GPU=7",
+                ),
+                "NVLink device copies mismatch",
+            ),
+            (
+                "duplicated device result",
+                guest,
+                device_copies + "\n" + device_copies.splitlines()[0],
+                "unexpected or repeated",
+            ),
         ):
             with self.subTest(label=label), self.assertRaisesRegex(RuntimeError, error):
                 runner.check_cuda_peer_results(guest_log, device_log, 8)
 
 
 class TestFailureSummary(unittest.TestCase):
-    def report(self, transcript, *, profile="driver", model="hgx-b200", error=None, upstream=(), inner=None):
+    def report(
+        self, transcript, *, profile="driver", model="hgx-b200", error=None, upstream=(), inner=None
+    ):
         error = error or RuntimeError("guest test failed")
 
         def fail(work, *_args, **_kwargs):
@@ -622,8 +843,16 @@ class TestFailureSummary(unittest.TestCase):
             image.touch()
             binary.touch()
             summary = root / "summary.md"
-            argv = ["run-libvirt.py", str(image), "--gpu-binary", str(binary),
-                    "--profile", profile, "--model", model]
+            argv = [
+                "run-libvirt.py",
+                str(image),
+                "--gpu-binary",
+                str(binary),
+                "--profile",
+                profile,
+                "--model",
+                model,
+            ]
             if model.startswith("hgx-"):
                 argv.extend(("--nccl-ranks", "8"))
             for name in upstream:
@@ -660,7 +889,9 @@ class TestFailureSummary(unittest.TestCase):
 
     def test_finalization_timeout_preserves_the_guest_result(self):
         error = runner.GuestPhaseTimeout(
-            Mock(args=["qemu"]), Mock(phase="finalize", starts={"finalize": 100}, deadline=190), None,
+            Mock(args=["qemu"]),
+            Mock(phase="finalize", starts={"finalize": 100}, deadline=190),
+            None,
         )
         report = self.report("GPU_VFIO_TEST_RESULT=0\n", error=error)
         self.assertIn("Guest exit code `0`", report)
@@ -668,8 +899,7 @@ class TestFailureSummary(unittest.TestCase):
 
     def test_single_gpu_reports_the_last_cuda_milestone(self):
         report = self.report(
-            "nvidia-smi -L exit status: 0\nCUDA_RTX5090_VECTOR_ADD_READY\n"
-            "GPU_VFIO_TEST_RESULT=1\n",
+            "nvidia-smi -L exit status: 0\nCUDA_RTX5090_VECTOR_ADD_READY\nGPU_VFIO_TEST_RESULT=1\n",
             model="gb202",
         )
         self.assertIn("CUDA vector addition verified", report)
@@ -679,7 +909,8 @@ class TestFailureSummary(unittest.TestCase):
         report = self.report(
             "UPSTREAM_CUDA_TEST_START=deviceQuery\nUPSTREAM_CUDA_TEST_START=vectorAdd\n"
             "GPU_VFIO_TEST_RESULT=1\n",
-            model="gh100", upstream=("deviceQuery", "vectorAdd"),
+            model="gh100",
+            upstream=("deviceQuery", "vectorAdd"),
         )
         self.assertIn("Upstream CUDA tests `deviceQuery`, `vectorAdd`", report)
 
@@ -687,8 +918,9 @@ class TestFailureSummary(unittest.TestCase):
         report = self.report(
             "VFIO_NESTED_CUDA_STARTED\nGPU_NESTED_CUDA_RESULT=0\n",
             inner="[ 4.200] cloud-init[20]: GPU_NESTED_CUDA_RESULT=137\n"
-                  "GPU_VFIO_TEST_RESULT=0\nsample password=synthetic-secret\n",
-            profile="vfio-passthrough", model="gb202",
+            "GPU_VFIO_TEST_RESULT=0\nsample password=synthetic-secret\n",
+            profile="vfio-passthrough",
+            model="gb202",
             error=subprocess.TimeoutExpired(["qemu-system-x86_64"], 1800),
         )
         self.assertIn("Nested CUDA guest exited", report)
@@ -704,9 +936,12 @@ class TestFailureSummary(unittest.TestCase):
             "GPU_VFIO_TEST_RESULT=1\n"
             "[ 90.10] cloud-init[12]: VFIO_NESTED_CUDA_STATE=shut off (crashed)\n",
             inner="[ 33.20] cloud-init[20]: GB202_GUEST_UPTIME packages-start 30.00\n",
-            profile="vfio-passthrough", model="gb202",
+            profile="vfio-passthrough",
+            model="gb202",
         )
-        self.assertIn("Last stage **Nested CUDA guest booted and began NVIDIA package installation**", report)
+        self.assertIn(
+            "Last stage **Nested CUDA guest booted and began NVIDIA package installation**", report
+        )
         self.assertIn("Nested CUDA domain state `shut off (crashed)`", report)
         self.assertIn("Nested CUDA guest exit code `unavailable`", report)
         self.assertIn("Guest exit code `1`", report)
@@ -721,7 +956,8 @@ class TestFailureSummary(unittest.TestCase):
                     f"VFIO_NESTED_CUDA_STARTED\nVFIO_NESTED_CUDA_STATE={reason}\n"
                     "VFIO_NESTED_CUDA_RELEASED\nGPU_VFIO_TEST_RESULT=1\n",
                     inner="[ 3.0] Linux version 7.0.0-test\n",
-                    profile="vfio-passthrough", model="gb202",
+                    profile="vfio-passthrough",
+                    model="gb202",
                 )
                 self.assertIn(f"Last stage **Nested CUDA guest {detail}**", report)
                 self.assertIn(f"Nested CUDA domain state `{reason}`", report)
@@ -732,7 +968,8 @@ class TestFailureSummary(unittest.TestCase):
             "[ 720.11] cloud-init[12]: VFIO_TEST_CARD_WAIT cycle=2 outcome=timed_out "
             "last_phase=kernel_boot elapsed_seconds=254.21 shutdown_seconds=unobserved\r\n"
             "GPU_VFIO_TEST_RESULT=1\n",
-            profile="vfio-passthrough", model="gb202",
+            profile="vfio-passthrough",
+            model="gb202",
         )
         self.assertIn("PCI cycle 2 timed out after 254.21 s (kernel_boot)", report)
         self.assertNotIn("Nested CUDA domain state", report)
@@ -753,8 +990,10 @@ class TestCombinedAcceptance(unittest.TestCase):
         evidence = mig_evidence("620")
         outcomes = {STANDALONE: dict.fromkeys(case_ids(), "pass")}
         compatibility = [
-            dict(acceptance_matrix.scenario("gh100", "620", compatibility=outcomes, mig=True),
-                 mig_compatibility=evidence),
+            dict(
+                acceptance_matrix.scenario("gh100", "620", compatibility=outcomes, mig=True),
+                mig_compatibility=evidence,
+            ),
             acceptance_matrix.scenario("gh100", "620", "vfio-passthrough", compatibility=outcomes),
         ]
         archive = pathlib.Path("cuda-compatibility.tar.gz")
@@ -764,20 +1003,35 @@ class TestCombinedAcceptance(unittest.TestCase):
             ((), archive, compatibility),
             (samples, archive, upstream + compatibility),
         ):
-            args = Namespace(profile="driver-and-vfio", model="gh100", driver_branch="620",
-                             nccl_ranks=None, upstream_cuda_test=list(map(pathlib.Path, selected)),
-                             cuda_compatibility_suite=suite, cccl_suite=None, cccl_minutes=None,
-                             cccl_fabric_all_gpus=False, cccl_guest_memory_mib=None, cccl_lit_workers=None, mig=True)
-            with (self.subTest(samples=selected, suite=suite),
-                  tempfile.TemporaryDirectory() as tmp,
-                  patch.object(runner, "run") as run,
-                  patch.object(runner, "publish_summary"),
-                  patch.object(runner, "report_cuda_compatibility", return_value=outcomes),
-                  patch.object(runner, "report_mig_cuda_compatibility", return_value=evidence),
-                  contextlib.redirect_stdout(io.StringIO())):
+            args = Namespace(
+                profile="driver-and-vfio",
+                model="gh100",
+                driver_branch="620",
+                nccl_ranks=None,
+                upstream_cuda_test=list(map(pathlib.Path, selected)),
+                cuda_compatibility_suite=suite,
+                cccl_suite=None,
+                cccl_minutes=None,
+                cccl_fabric_all_gpus=False,
+                cccl_guest_memory_mib=None,
+                cccl_lit_workers=None,
+                mig=True,
+            )
+            with (
+                self.subTest(samples=selected, suite=suite),
+                tempfile.TemporaryDirectory() as tmp,
+                patch.object(runner, "run") as run,
+                patch.object(runner, "publish_summary"),
+                patch.object(runner, "report_cuda_compatibility", return_value=outcomes),
+                patch.object(runner, "report_mig_cuda_compatibility", return_value=evidence),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
                 results = runner.run_driver_and_vfio(
-                    args, pathlib.Path("image"), pathlib.Path("device"),
-                    ("10de", "2330", "030200"), pathlib.Path(tmp),
+                    args,
+                    pathlib.Path("image"),
+                    pathlib.Path("device"),
+                    ("10de", "2330", "030200"),
+                    pathlib.Path(tmp),
                 )
                 self.assertCountEqual(
                     [(call.args[5], call.kwargs["check_mig"]) for call in run.call_args_list],
@@ -796,25 +1050,47 @@ class TestCombinedAcceptance(unittest.TestCase):
             if driver:
                 raise RuntimeError("direct driver failed")
 
-        args = Namespace(profile="driver-and-vfio", model="gb202", driver_branch="580",
-                         nccl_ranks=None, upstream_cuda_test=[], cuda_compatibility_suite=None,
-                         cccl_suite=None, cccl_minutes=None, cccl_fabric_all_gpus=False,
-                         cccl_guest_memory_mib=None, cccl_lit_workers=None, mig=False)
-        with (tempfile.TemporaryDirectory() as tmp,
-              patch.object(runner, "run", run),
-              patch.object(runner, "publish_summary") as summary,
-              contextlib.redirect_stdout(io.StringIO()) as output,
-              contextlib.redirect_stderr(io.StringIO()),
-              self.assertRaisesRegex(RuntimeError, "GB202 acceptance failed: driver")):
-            runner.run_driver_and_vfio(args, pathlib.Path("image"), pathlib.Path("device"),
-                                       ("10de", "2b85", "030000"), pathlib.Path(tmp))
+        args = Namespace(
+            profile="driver-and-vfio",
+            model="gb202",
+            driver_branch="580",
+            nccl_ranks=None,
+            upstream_cuda_test=[],
+            cuda_compatibility_suite=None,
+            cccl_suite=None,
+            cccl_minutes=None,
+            cccl_fabric_all_gpus=False,
+            cccl_guest_memory_mib=None,
+            cccl_lit_workers=None,
+            mig=False,
+        )
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(runner, "run", run),
+            patch.object(runner, "publish_summary") as summary,
+            contextlib.redirect_stdout(io.StringIO()) as output,
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(RuntimeError, "GB202 acceptance failed: driver"),
+        ):
+            runner.run_driver_and_vfio(
+                args,
+                pathlib.Path("image"),
+                pathlib.Path("device"),
+                ("10de", "2b85", "030000"),
+                pathlib.Path(tmp),
+            )
         self.assertNotEqual(workdirs[True], workdirs[False])
         self.assertIn("GB202 driver", output.getvalue())
         self.assertIn("GB202 vfio-passthrough", output.getvalue())
-        self.assertTrue(any("GB202 nested CUDA guest" in call.args[0] for call in summary.call_args_list))
+        self.assertTrue(
+            any("GB202 nested CUDA guest" in call.args[0] for call in summary.call_args_list)
+        )
 
     def test_nested_timing_uses_inner_uptime_and_reports_unfinished_phases(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(runner, "publish_summary") as summary:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(runner, "publish_summary") as summary,
+        ):
             console = pathlib.Path(tmp) / "guest.log"
             console.write_text(
                 "[ 256.00] cloud-init[22]: [ 120.00] cloud-init[65]: GB202_GUEST_UPTIME packages-start 120.00\n"
@@ -832,9 +1108,13 @@ class TestCombinedAcceptance(unittest.TestCase):
 class TestCudaCompatibilitySummary(unittest.TestCase):
     @staticmethod
     def transcript(cases, *, device=STANDALONE, failed=None, omit_footer=False, managed_memory=1):
-        lines = [] if device == STANDALONE else [
-            f"CUDA_COMPAT_GPU_VERIFIED\t{device}\tmanaged_memory={managed_memory}\tmemory_pools=1",
-        ]
+        lines = (
+            []
+            if device == STANDALONE
+            else [
+                f"CUDA_COMPAT_GPU_VERIFIED\t{device}\tmanaged_memory={managed_memory}\tmemory_pools=1",
+            ]
+        )
         for family, name in cases:
             status = "skip" if name == failed else "pass"
             lines.append(f"CUDA_COMPAT_RESULT\t{device}\t{family}\t{name}\t{status}\t3.1")
@@ -850,22 +1130,36 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
             ("complete", transcript(required), True, "Completed all cases."),
             ("skip", transcript(required, failed=first_name), False, "| skip |"),
             ("missing", transcript(required[1:]), False, f"driver/{first_name}"),
-            ("substituted", transcript([("driver", "unrelated"), *required[1:]]),
-             False, "Unexpected cases"),
-            ("missing footer", transcript(required, omit_footer=True), False, "did not complete the suite"),
+            (
+                "substituted",
+                transcript([("driver", "unrelated"), *required[1:]]),
+                False,
+                "Unexpected cases",
+            ),
+            (
+                "missing footer",
+                transcript(required, omit_footer=True),
+                False,
+                "did not complete the suite",
+            ),
         ):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
                 console = pathlib.Path(tmp) / "guest.log"
                 console.write_bytes(log.encode())
                 with patch.object(runner, "publish_summary") as summary:
-                    self.assertEqual(bool(runner.report_cuda_compatibility(console, "gh100", "driver")), passed)
+                    self.assertEqual(
+                        bool(runner.report_cuda_compatibility(console, "gh100", "driver")), passed
+                    )
                 self.assertIn(message, summary.call_args.args[0])
                 # A complete roster on the outer console cannot fill missing inner cases.
                 console.write_bytes(transcript(required).encode())
                 nested = pathlib.Path(tmp) / "inner.log"
                 nested.write_bytes(log.encode())
                 with patch.object(runner, "publish_summary") as summary:
-                    self.assertEqual(bool(runner.report_cuda_compatibility(nested, "gh100", "vfio-passthrough")), passed)
+                    self.assertEqual(
+                        bool(runner.report_cuda_compatibility(nested, "gh100", "vfio-passthrough")),
+                        passed,
+                    )
                 self.assertIn(message, summary.call_args.args[0])
 
     def test_fabric_requires_every_case_on_every_verified_gpu(self):
@@ -874,8 +1168,12 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
         first_log = self.transcript(cases, device=first)
         second_log = self.transcript(cases, device=second)
         expected = {f"{family}/{name}": "pass" for family, name in cases}
-        wrong_pci = second_log.replace(f"CUDA_COMPAT_GPU_VERIFIED\t{second}", f"CUDA_COMPAT_GPU_VERIFIED\t{first}")
-        managed_skip = self.transcript(cases, device=second, failed="test_cuda_pointer_attr", managed_memory=0)
+        wrong_pci = second_log.replace(
+            f"CUDA_COMPAT_GPU_VERIFIED\t{second}", f"CUDA_COMPAT_GPU_VERIFIED\t{first}"
+        )
+        managed_skip = self.transcript(
+            cases, device=second, failed="test_cuda_pointer_attr", managed_memory=0
+        )
         supported_skip = managed_skip.replace("managed_memory=0", "managed_memory=1")
         with tempfile.TemporaryDirectory() as tmp, patch.object(runner, "publish_summary"):
             serial = pathlib.Path(tmp) / "fabric.log"
@@ -884,27 +1182,48 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
                 ("omitted GPU", first_log, None),
                 ("repeated GPU", first_log + first_log, None),
                 ("missing case", first_log + self.transcript(cases[1:], device=second), None),
-                ("repeated case", first_log + self.transcript([cases[0], *cases], device=second), None),
+                (
+                    "repeated case",
+                    first_log + self.transcript([cases[0], *cases], device=second),
+                    None,
+                ),
                 ("wrong visible GPU", first_log + wrong_pci, None),
-                ("skip", first_log + self.transcript(cases, device=second, failed=cases[0][1]), None),
+                (
+                    "skip",
+                    first_log + self.transcript(cases, device=second, failed=cases[0][1]),
+                    None,
+                ),
                 ("managed memory unavailable", first_log + managed_skip, None),
-                ("memory pools unavailable", first_log + second_log.replace("memory_pools=1", "memory_pools=0"), None),
+                (
+                    "memory pools unavailable",
+                    first_log + second_log.replace("memory_pools=1", "memory_pools=0"),
+                    None,
+                ),
                 ("skip despite support", first_log + supported_skip, None),
-                ("unrelated skip without managed memory",
-                 first_log + self.transcript(cases, device=second, failed=cases[0][1], managed_memory=0), None),
+                (
+                    "unrelated skip without managed memory",
+                    first_log
+                    + self.transcript(cases, device=second, failed=cases[0][1], managed_memory=0),
+                    None,
+                ),
             ):
                 with self.subTest(label=label):
                     serial.write_text(log)
-                    self.assertEqual(runner.report_cuda_compatibility(serial, "gr100-nvlink", "driver"), evidence)
+                    self.assertEqual(
+                        runner.report_cuda_compatibility(serial, "gr100-nvlink", "driver"), evidence
+                    )
 
     def test_mig_requires_the_instance_identity_and_its_own_complete_case_results(self):
         roster = [(family, name) for family, name, _ in compatibility_cases()]
         evidence = mig_evidence("580", max_width=0)
         device = "MIG_CUDA_COMPAT_DEVICE\t" + "\t".join(
-            evidence[key] for key in ("mig_uuid", "parent_uuid", "parent_pci_address", "driver_version")
+            evidence[key]
+            for key in ("mig_uuid", "parent_uuid", "parent_pci_address", "driver_version")
         )
         capability = "MIG_CUDA_COMPAT_CLUSTER\t0"
-        results = [f"MIG_CUDA_COMPAT_RESULT\t{family}\t{name}\tpass\t0.1" for family, name in roster]
+        results = [
+            f"MIG_CUDA_COMPAT_RESULT\t{family}\t{name}\tpass\t0.1" for family, name in roster
+        ]
         footer = f"MIG_CUDA_COMPAT_COMPLETE\tpass={len(roster)}\tfail=0\tskip=0\ttimeout=0\terror=0"
         whole = self.transcript(roster).splitlines()
         valid = [device, capability, *results, footer]
@@ -919,22 +1238,33 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
                 ([*whole, *valid, device], None),
             ):
                 with self.subTest(lines=len(lines), expected=expected is not None):
-                    console.write_text("".join(f"[ 44.00] cloud-init[210]: {line}\n" for line in lines))
+                    console.write_text(
+                        "".join(f"[ 44.00] cloud-init[210]: {line}\n" for line in lines)
+                    )
                     self.assertEqual(
-                        runner.report_mig_cuda_compatibility(console, "gh100", "driver", "580"), expected,
+                        runner.report_mig_cuda_compatibility(console, "gh100", "driver", "580"),
+                        expected,
                     )
 
     def test_mig_cluster_probe_verifies_all_widths_supported_by_the_instance(self):
         guest_spec = importlib.util.spec_from_file_location(
-            "cuda_compatibility_guest", ROOT / "tests/cuda-compatibility-guest.py",
+            "cuda_compatibility_guest",
+            ROOT / "tests/cuda-compatibility-guest.py",
         )
         guest = importlib.util.module_from_spec(guest_spec)
         guest_spec.loader.exec_module(guest)
         for maximum, widths, status in (
-            (0, (), "pass"), (1, (1,), "pass"), (8, (1, 2), "pass"),
-            (0, (1,), "fail"), (1, (1, 2), "fail"), (8, (1,), "fail"),
+            (0, (), "pass"),
+            (1, (1,), "pass"),
+            (8, (1, 2), "pass"),
+            (0, (1,), "fail"),
+            (1, (1, 2), "fail"),
+            (8, (1,), "fail"),
         ):
-            with self.subTest(maximum=maximum, widths=widths), contextlib.redirect_stdout(io.StringIO()):
+            with (
+                self.subTest(maximum=maximum, widths=widths),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
                 output = [f"CUDA MIG cluster maximum: {maximum}"]
                 output.extend(f"CUDA cluster width {width} passed" for width in widths)
                 result = subprocess.CompletedProcess([], 0, "\n".join(output))
@@ -948,7 +1278,10 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
         )
         runner.check_standalone_cuda_results(log)
         for missing in ("CUDA_H100PCIe_VECTOR_ADD_READY", "CUDA_DTO_D_VERIFIED_BYTES=65532"):
-            with self.subTest(missing=missing), self.assertRaisesRegex(RuntimeError, "guest did not verify CUDA"):
+            with (
+                self.subTest(missing=missing),
+                self.assertRaisesRegex(RuntimeError, "guest did not verify CUDA"),
+            ):
                 runner.check_standalone_cuda_results(log.replace(missing, ""))
 
     def test_upstream_start_does_not_satisfy_a_required_result(self):
@@ -960,7 +1293,9 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
         outer = "UPSTREAM_CUDA_TEST_PASSED=vectorAdd\nGPU_VFIO_TEST_RESULT=0\nVFIO_NESTED_CUDA_RELEASED\n"
         inner = log + "GPU_NESTED_CUDA_RESULT=0\n"
         with self.assertRaisesRegex(RuntimeError, "vectorAdd"):
-            runner.check_upstream_results(runner.check_guest_result(outer, inner_log=inner), selected, 2)
+            runner.check_upstream_results(
+                runner.check_guest_result(outer, inner_log=inner), selected, 2
+            )
 
     def test_mig_results_require_both_samples_inside_the_verified_instance(self):
         selected = ("deviceQuery", "vectorAdd")
@@ -971,8 +1306,11 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
         query, vector = (f"UPSTREAM_CUDA_TEST_PASSED={name}\n" for name in selected)
         whole_gpu = query + vector
         runner.check_upstream_results(
-            runner.check_mig_upstream_results(whole_gpu + start + query + vector + end, selected, "580"),
-            selected, 2,
+            runner.check_mig_upstream_results(
+                whole_gpu + start + query + vector + end, selected, "580"
+            ),
+            selected,
+            2,
         )
         with self.assertRaisesRegex(RuntimeError, "Expected passing upstream CUDA tests"):
             runner.check_mig_upstream_results(whole_gpu + start + query + end, selected, "580")
@@ -981,7 +1319,8 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Expected passing upstream CUDA tests"):
             runner.check_upstream_results(
                 runner.check_mig_upstream_results(start + query + vector + end, selected, "580"),
-                selected, 2,
+                selected,
+                2,
             )
         for invalid_start, invalid_end in (
             (start.replace("driver=580", "driver=620"), end),
@@ -989,7 +1328,9 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
             (start, end.replace(mig, parent)),
         ):
             with self.assertRaisesRegex(RuntimeError, "identity or driver mismatch"):
-                runner.check_mig_upstream_results(invalid_start + whole_gpu + invalid_end, selected, "580")
+                runner.check_mig_upstream_results(
+                    invalid_start + whole_gpu + invalid_end, selected, "580"
+                )
 
     def test_each_upstream_nccl_test_requires_its_own_distinct_gpus_and_verified_output(self):
         ranks = [
@@ -1005,7 +1346,9 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
 
         good_output = "".join(ranks) + result
         prefix = section("all_reduce_perf", good_output) + section("all_gather_perf", good_output)
-        runner.check_upstream_results(prefix + section("reduce_scatter_perf", good_output), selected, 4)
+        runner.check_upstream_results(
+            prefix + section("reduce_scatter_perf", good_output), selected, 4
+        )
         for log, error in (
             ("".join(ranks[:2]) + result, "4 reduce_scatter_perf ranks"),
             ("".join(ranks).replace("[0000:04:00]", "[0000:01:00]") + result, "distinct GPUs"),
@@ -1013,26 +1356,41 @@ class TestCudaCompatibilitySummary(unittest.TestCase):
             ("".join(ranks) + result.replace("0 OK", "1 FAILED"), "zero incorrect values"),
         ):
             with self.subTest(error=error), self.assertRaisesRegex(RuntimeError, error):
-                runner.check_upstream_results(prefix + section("reduce_scatter_perf", log), selected, 4)
+                runner.check_upstream_results(
+                    prefix + section("reduce_scatter_perf", log), selected, 4
+                )
 
     def test_fabric_upstream_samples_require_both_results_on_each_expected_gpu(self):
         def sample(name, gpu, *output):
             return "".join(
                 f"[  12.25] cloud-init[210]: {line}\r\n"
-                for line in (f"UPSTREAM_CUDA_TEST_START={name} gpu={gpu}", *output,
-                             f"UPSTREAM_CUDA_TEST_PASSED={name} gpu={gpu}")
+                for line in (
+                    f"UPSTREAM_CUDA_TEST_START={name} gpu={gpu}",
+                    *output,
+                    f"UPSTREAM_CUDA_TEST_PASSED={name} gpu={gpu}",
+                )
             )
 
         transcript = "".join(
-            sample("deviceQuery", gpu, f"  Device PCI Domain ID / Bus ID / location ID:   0 / {gpu + 1} / 0",
-                   "Result = PASS") + sample("vectorAdd", gpu, "Test PASSED")
+            sample(
+                "deviceQuery",
+                gpu,
+                f"  Device PCI Domain ID / Bus ID / location ID:   0 / {gpu + 1} / 0",
+                "Result = PASS",
+            )
+            + sample("vectorAdd", gpu, "Test PASSED")
             for gpu in range(2)
         )
-        self.assertEqual(runner.check_fabric_upstream_samples(transcript, 2), ["0000:01:00.0", "0000:02:00.0"])
+        self.assertEqual(
+            runner.check_fabric_upstream_samples(transcript, 2), ["0000:01:00.0", "0000:02:00.0"]
+        )
         for log, error in (
             (transcript.replace("vectorAdd gpu=1", "vectorAdd gpu=0"), "unexpected or repeated"),
             (transcript.replace("UPSTREAM_CUDA_TEST_PASSED=vectorAdd gpu=1", ""), "missing"),
-            (transcript.replace("0 / 2 / 0", "0 / 1 / 0"), "deviceQuery to pass on GPU 0000:02:00.0"),
+            (
+                transcript.replace("0 / 2 / 0", "0 / 1 / 0"),
+                "deviceQuery to pass on GPU 0000:02:00.0",
+            ),
             (transcript.replace("Test PASSED", "Done"), "vectorAdd to pass"),
         ):
             with self.subTest(error=error), self.assertRaisesRegex(RuntimeError, error):
@@ -1045,14 +1403,18 @@ class TestAcceptanceMatrix(unittest.TestCase):
         release = list(acceptance_matrix.required_scenarios(include_vfio=True))
         nested = acceptance_matrix.scenario("gh100", "580", "vfio-passthrough")
         hgx = acceptance_matrix.scenario("hgx-b300", "620", ranks=8)
-        upstream = acceptance_matrix.scenario("hgx-b300", "620", ranks=8, upstream=("all_reduce_perf",))
+        upstream = acceptance_matrix.scenario(
+            "hgx-b300", "620", ranks=8, upstream=("all_reduce_perf",)
+        )
         mig = acceptance_matrix.scenario("gh100", "620", mig=True)
         self.assertIn(hgx, required)
         for branch in ("580", "620"):
             for ranks in (2, 4, 8):
                 self.assertIn(acceptance_matrix.scenario("hgx-h200", branch, ranks=ranks), required)
             self.assertIn(
-                acceptance_matrix.scenario("hgx-h200", branch, ranks=2, upstream=("all_reduce_perf",)),
+                acceptance_matrix.scenario(
+                    "hgx-h200", branch, ranks=2, upstream=("all_reduce_perf",)
+                ),
                 required,
             )
         rubin = acceptance_matrix.scenario("gr100-nvlink", "620", ranks=2)
@@ -1062,70 +1424,137 @@ class TestAcceptanceMatrix(unittest.TestCase):
             for test in collectives
         ]
         rubin_compatibility = acceptance_matrix.scenario(
-            "gr100-nvlink", "620", ranks=2,
+            "gr100-nvlink",
+            "620",
+            ranks=2,
             compatibility=acceptance_matrix.required_compatibility_cases("gr100-nvlink"),
         )
         self.assertEqual(
-            [row for row in required if row["model"] == "gr100-nvlink" and "upstream_gpu" not in row],
+            [
+                row
+                for row in required
+                if row["model"] == "gr100-nvlink" and "upstream_gpu" not in row
+            ],
             [rubin, *rubin_upstream, rubin_compatibility],
         )
         self.assertEqual(
-            {(row["model"], row["driver_branch"], row["profile"], row["nccl_ranks"],
-              len(row["cuda_compatibility"])) for row in required
-             if row["model"] in acceptance_matrix.FABRIC_MODELS and row["cuda_compatibility"]},
-            {(model, branch, "driver", 2, 8)
-             for model in ("hgx-h100", "hgx-h200", "hgx-b200", "hgx-b300") for branch in ("580", "620")}
+            {
+                (
+                    row["model"],
+                    row["driver_branch"],
+                    row["profile"],
+                    row["nccl_ranks"],
+                    len(row["cuda_compatibility"]),
+                )
+                for row in required
+                if row["model"] in acceptance_matrix.FABRIC_MODELS and row["cuda_compatibility"]
+            },
+            {
+                (model, branch, "driver", 2, 8)
+                for model in ("hgx-h100", "hgx-h200", "hgx-b200", "hgx-b300")
+                for branch in ("580", "620")
+            }
             | {("gr100-nvlink", "620", "driver", 2, 2)},
         )
         samples = ("deviceQuery", "vectorAdd")
         fabric_cases = (
-            *((model, ("580", "620"), 8) for model in ("hgx-h100", "hgx-h200", "hgx-b200", "hgx-b300")),
+            *(
+                (model, ("580", "620"), 8)
+                for model in ("hgx-h100", "hgx-h200", "hgx-b200", "hgx-b300")
+            ),
             ("gr100-nvlink", ("620",), 2),
         )
         self.assertCountEqual(
-            [row for row in required if row["model"] in acceptance_matrix.FABRIC_MODELS
-             and set(row["upstream"]).intersection(samples)],
-            [acceptance_matrix.scenario(model, branch, upstream=samples, upstream_gpu=f"0000:{bus:02x}:00.0")
-             for model, branches, gpu_count in fabric_cases for branch in branches for bus in range(1, gpu_count + 1)],
+            [
+                row
+                for row in required
+                if row["model"] in acceptance_matrix.FABRIC_MODELS
+                and set(row["upstream"]).intersection(samples)
+            ],
+            [
+                acceptance_matrix.scenario(
+                    model, branch, upstream=samples, upstream_gpu=f"0000:{bus:02x}:00.0"
+                )
+                for model, branches, gpu_count in fabric_cases
+                for branch in branches
+                for bus in range(1, gpu_count + 1)
+            ],
         )
         mig_compat = acceptance_matrix.scenario(
-            "gr100", "620", compatibility=acceptance_matrix.required_compatibility_cases("gr100"), mig=True,
+            "gr100",
+            "620",
+            compatibility=acceptance_matrix.required_compatibility_cases("gr100"),
+            mig=True,
         )
         self.assertIn(mig_compat, required)
         self.assertEqual(
-            {(row["model"], row["driver_branch"]) for row in required if row["mig"] and row["cuda_compatibility"]},
-            {(model, branch) for model in acceptance_matrix.MIG_MODELS
-             for branch in acceptance_matrix.driver_branches(model)},
+            {
+                (row["model"], row["driver_branch"])
+                for row in required
+                if row["mig"] and row["cuda_compatibility"]
+            },
+            {
+                (model, branch)
+                for model in acceptance_matrix.MIG_MODELS
+                for branch in acceptance_matrix.driver_branches(model)
+            },
         )
         for model in acceptance_matrix.STANDALONE_GPU_MODELS:
             for branch in acceptance_matrix.driver_branches(model):
-                self.assertIn(acceptance_matrix.scenario(
-                    model, branch, upstream=("deviceQuery", "vectorAdd"),
-                ), required)
-                self.assertIn(acceptance_matrix.scenario(
-                    model, branch, compatibility=acceptance_matrix.required_compatibility_cases(model),
-                    mig=model in acceptance_matrix.MIG_MODELS,
-                ), required)
+                self.assertIn(
+                    acceptance_matrix.scenario(
+                        model,
+                        branch,
+                        upstream=("deviceQuery", "vectorAdd"),
+                    ),
+                    required,
+                )
+                self.assertIn(
+                    acceptance_matrix.scenario(
+                        model,
+                        branch,
+                        compatibility=acceptance_matrix.required_compatibility_cases(model),
+                        mig=model in acceptance_matrix.MIG_MODELS,
+                    ),
+                    required,
+                )
         self.assertCountEqual(
             release,
-            required + [acceptance_matrix.scenario(model, branch, "vfio-passthrough")
-                        for model in acceptance_matrix.STANDALONE_GPU_MODELS
-                        for branch in acceptance_matrix.driver_branches(model)],
+            required
+            + [
+                acceptance_matrix.scenario(model, branch, "vfio-passthrough")
+                for model in acceptance_matrix.STANDALONE_GPU_MODELS
+                for branch in acceptance_matrix.driver_branches(model)
+            ],
         )
-        self.assertFalse(any(row["model"] == "gr100" and row["driver_branch"] == "580" for row in required))
-        self.assertEqual(
-            {(row["model"], row["driver_branch"], row["profile"], tuple(row["upstream"]))
-             for row in required if row["mig"] and row["upstream"]},
-            {(model, branch, "driver", ("deviceQuery", "vectorAdd"))
-             for model in acceptance_matrix.MIG_MODELS
-             for branch in acceptance_matrix.driver_branches(model)},
+        self.assertFalse(
+            any(row["model"] == "gr100" and row["driver_branch"] == "580" for row in required)
         )
         self.assertEqual(
-            {(model, branch, ranks, (test,))
-             for model in ("hgx-h100", "hgx-h200", "hgx-b200", "hgx-b300")
-             for branch in ("580", "620") for ranks in (2, 4, 8) for test in collectives},
-            {(row["model"], row["driver_branch"], row["nccl_ranks"], tuple(row["upstream"]))
-             for row in required if row["model"].startswith("hgx-") and row["nccl_ranks"] and row["upstream"]},
+            {
+                (row["model"], row["driver_branch"], row["profile"], tuple(row["upstream"]))
+                for row in required
+                if row["mig"] and row["upstream"]
+            },
+            {
+                (model, branch, "driver", ("deviceQuery", "vectorAdd"))
+                for model in acceptance_matrix.MIG_MODELS
+                for branch in acceptance_matrix.driver_branches(model)
+            },
+        )
+        self.assertEqual(
+            {
+                (model, branch, ranks, (test,))
+                for model in ("hgx-h100", "hgx-h200", "hgx-b200", "hgx-b300")
+                for branch in ("580", "620")
+                for ranks in (2, 4, 8)
+                for test in collectives
+            },
+            {
+                (row["model"], row["driver_branch"], row["nccl_ranks"], tuple(row["upstream"]))
+                for row in required
+                if row["model"].startswith("hgx-") and row["nccl_ranks"] and row["upstream"]
+            },
         )
         with tempfile.TemporaryDirectory() as tmp:
             directory = pathlib.Path(tmp)
@@ -1138,60 +1567,92 @@ class TestAcceptanceMatrix(unittest.TestCase):
                 for row in rows:
                     roster = row["cuda_compatibility"]
                     if roster is not None:
-                        outcomes = {device: dict.fromkeys(cases, "pass") if isinstance(cases, list) else cases
-                                    for device, cases in roster.items()}
+                        outcomes = {
+                            device: dict.fromkeys(cases, "pass")
+                            if isinstance(cases, list)
+                            else cases
+                            for device, cases in roster.items()
+                        }
                         row = dict(row, cuda_compatibility=outcomes)
                         if row["mig"] and "mig_compatibility" not in row:
                             row["mig_compatibility"] = mig_evidence(row["driver_branch"])
                     observed.append(row)
                 result.write_text(json.dumps({"revision": revision, "scenarios": observed}))
-                return acceptance_matrix.verify_results(directory, "candidate", include_vfio=include_vfio)
+                return acceptance_matrix.verify_results(
+                    directory, "candidate", include_vfio=include_vfio
+                )
 
             self.assertEqual(verify(required), len(required))
             self.assertEqual(verify(release, include_vfio=True), len(release))
-            with self.assertRaisesRegex(ValueError, "Unexpected or duplicate acceptance:.*vfio-passthrough"):
+            with self.assertRaisesRegex(
+                ValueError, "Unexpected or duplicate acceptance:.*vfio-passthrough"
+            ):
                 verify(release)
             with self.assertRaisesRegex(ValueError, "Missing acceptance:.*vfio-passthrough"):
                 verify([row for row in release if row != nested], include_vfio=True)
             cccl = [row for row in required if "cccl" in row]
-            self.assertCountEqual([(row["model"], row["driver_branch"]) for row in cccl],
-                                  [("gb202", "580"), ("gb202", "620")])
+            self.assertCountEqual(
+                [(row["model"], row["driver_branch"]) for row in cccl],
+                [("gb202", "580"), ("gb202", "620")],
+            )
             other = [row for row in required if row != cccl[0]]
             with self.assertRaisesRegex(ValueError, "Missing acceptance:.*cccl"):
                 verify(other)
             console = directory / "guest.log"
-            lit = [f"CCCL_LIT_CASE\t{name}\tPASS" for name in
-                   (ROOT / "tests/cccl-gb202-lit.txt").read_text().splitlines()]
+            lit = [
+                f"CCCL_LIT_CASE\t{name}\tPASS"
+                for name in (ROOT / "tests/cccl-gb202-lit.txt").read_text().splitlines()
+            ]
 
             def replay(markers):
-                console.write_text("\n".join([
-                    "CCCL_SUITE_START direct sm=120 cxx=17",
-                    "CCCL_CTEST_CASE\tcub.test.block.histogram.bins_32\tpassed",
-                    *markers, "CCCL_SUITE_RESULT direct ctest=0 lit=0 verification=0",
-                ]))
+                console.write_text(
+                    "\n".join(
+                        [
+                            "CCCL_SUITE_START direct sm=120 cxx=17",
+                            "CCCL_CTEST_CASE\tcub.test.block.histogram.bins_32\tpassed",
+                            *markers,
+                            "CCCL_SUITE_RESULT direct ctest=0 lit=0 verification=0",
+                        ]
+                    )
+                )
                 return verify([*other, dict(cccl[0], cccl=runner.cccl_evidence(console))])
 
             self.assertEqual(replay(reversed(lit)), len(required))
-            for markers in (lit[1:], lit + [lit[0]], [lit[0].replace("PASS", "UNSUPPORTED"), *lit[1:]]):
+            for markers in (
+                lit[1:],
+                lit + [lit[0]],
+                [lit[0].replace("PASS", "UNSUPPORTED"), *lit[1:]],
+            ):
                 with self.assertRaisesRegex(ValueError, "Missing acceptance:.*cccl"):
                     replay(markers)
             direct_suite = acceptance_matrix.scenario(
-                "gb202", "580", compatibility=acceptance_matrix.required_compatibility_cases("gb202"),
+                "gb202",
+                "580",
+                compatibility=acceptance_matrix.required_compatibility_cases("gb202"),
             )
             with self.assertRaisesRegex(ValueError, 'Missing acceptance:.*"profile": "driver"'):
-                verify([row for row in required if row != direct_suite]
-                       + [dict(direct_suite, profile="vfio-passthrough")])
+                verify(
+                    [row for row in required if row != direct_suite]
+                    + [dict(direct_suite, profile="vfio-passthrough")]
+                )
             hgx_r580 = acceptance_matrix.scenario(
-                "hgx-h100", "580", ranks=2,
+                "hgx-h100",
+                "580",
+                ranks=2,
                 compatibility=acceptance_matrix.required_compatibility_cases("hgx-h100"),
             )
             shards = [
-                dict(hgx_r580, cuda_compatibility=acceptance_matrix.required_compatibility_cases("hgx-h100", modules))
+                dict(
+                    hgx_r580,
+                    cuda_compatibility=acceptance_matrix.required_compatibility_cases(
+                        "hgx-h100", modules
+                    ),
+                )
                 for modules in (range(0, 2), range(2, 4), range(4, 6), range(6, 8))
             ]
             without_hgx_compatibility = [row for row in required if row != hgx_r580]
             self.assertEqual(verify([*without_hgx_compatibility, *shards]), len(required))
-            with self.assertRaisesRegex(ValueError, 'Missing acceptance:.*0000:08:00.0'):
+            with self.assertRaisesRegex(ValueError, "Missing acceptance:.*0000:08:00.0"):
                 verify([*without_hgx_compatibility, *shards[:-1]])
             with self.assertRaisesRegex(ValueError, "duplicate CUDA compatibility evidence"):
                 verify([*without_hgx_compatibility, *shards[:-1], shards[0]])
@@ -1202,9 +1663,13 @@ class TestAcceptanceMatrix(unittest.TestCase):
                 {key: cases for key, cases in compatibility.items() if key != device},
                 dict(compatibility, **{device: compatibility[device][1:]}),
             ):
-                with self.assertRaisesRegex(ValueError, 'Missing acceptance:.*"model": "gr100-nvlink"'):
-                    verify([row for row in required if row != rubin_compatibility]
-                           + [dict(rubin_compatibility, cuda_compatibility=incomplete)])
+                with self.assertRaisesRegex(
+                    ValueError, 'Missing acceptance:.*"model": "gr100-nvlink"'
+                ):
+                    verify(
+                        [row for row in required if row != rubin_compatibility]
+                        + [dict(rubin_compatibility, cuda_compatibility=incomplete)]
+                    )
             failed_dispositions = dict.fromkeys(compatibility[device], "pass")
             outcomes = dict(compatibility, **{device: failed_dispositions})
             others = [row for row in required if row != rubin_compatibility]
@@ -1215,11 +1680,17 @@ class TestAcceptanceMatrix(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Missing acceptance:.*nccl_ranks"):
                 verify([row for row in required if row != hgx] + [dict(hgx, nccl_ranks=2)])
             with self.assertRaisesRegex(ValueError, "Missing acceptance:.*all_reduce_perf"):
-                verify([row for row in required if row != upstream] + [dict(upstream, nccl_ranks=2)])
+                verify(
+                    [row for row in required if row != upstream] + [dict(upstream, nccl_ranks=2)]
+                )
             for row in rubin_upstream:
-                with self.assertRaisesRegex(ValueError, f"Missing acceptance:.*gr100-nvlink.*{row['upstream'][0]}"):
+                with self.assertRaisesRegex(
+                    ValueError, f"Missing acceptance:.*gr100-nvlink.*{row['upstream'][0]}"
+                ):
                     verify([result for result in required if result != row])
-            gpu_sample = acceptance_matrix.scenario("hgx-b300", "620", upstream=samples, upstream_gpu="0000:08:00.0")
+            gpu_sample = acceptance_matrix.scenario(
+                "hgx-b300", "620", upstream=samples, upstream_gpu="0000:08:00.0"
+            )
             without_gpu = [row for row in required if row != gpu_sample]
             for replacement in ([], [dict(gpu_sample, upstream_gpu="0000:01:00.0")]):
                 with self.assertRaisesRegex(ValueError, "Missing acceptance:.*0000:08:00.0"):
@@ -1227,26 +1698,48 @@ class TestAcceptanceMatrix(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Missing acceptance:.*"mig": true'):
                 verify([row for row in required if row != mig] + [dict(mig, mig=False)])
             with self.assertRaisesRegex(ValueError, 'Missing acceptance:.*"mig": true'):
-                verify([row for row in required if row != mig_compat] + [dict(mig_compat, mig=False)])
+                verify(
+                    [row for row in required if row != mig_compat] + [dict(mig_compat, mig=False)]
+                )
             other_rows = [row for row in required if row != mig_compat]
             self.assertEqual(
-                verify([*other_rows, dict(mig_compat, mig_compatibility=mig_evidence("620", max_width=0))]),
+                verify(
+                    [
+                        *other_rows,
+                        dict(mig_compat, mig_compatibility=mig_evidence("620", max_width=0)),
+                    ]
+                ),
                 len(required),
             )
             for evidence, message in (
                 (None, "Missing MIG CUDA compatibility evidence"),
                 (mig_evidence("580"), "driver_version"),
-                (dict(mig_evidence("620"), mig_uuid=mig_evidence("620")["parent_uuid"]), "mig_uuid"),
-                (dict(mig_evidence("620"), passed_cases=mig_evidence("620")["passed_cases"][:-1]), "case IDs"),
+                (
+                    dict(mig_evidence("620"), mig_uuid=mig_evidence("620")["parent_uuid"]),
+                    "mig_uuid",
+                ),
+                (
+                    dict(
+                        mig_evidence("620"), passed_cases=mig_evidence("620")["passed_cases"][:-1]
+                    ),
+                    "case IDs",
+                ),
                 (dict(mig_evidence("620"), cluster_max_width=0), "case IDs"),
             ):
                 with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                     verify([*other_rows, dict(mig_compat, mig_compatibility=evidence)])
             mig_samples = acceptance_matrix.scenario(
-                "gh100", "580", upstream=("deviceQuery", "vectorAdd"), mig=True,
+                "gh100",
+                "580",
+                upstream=("deviceQuery", "vectorAdd"),
+                mig=True,
             )
-            with self.assertRaisesRegex(ValueError, 'Missing acceptance:.*"mig": true.*deviceQuery'):
-                verify([row for row in required if row != mig_samples] + [dict(mig_samples, mig=False)])
+            with self.assertRaisesRegex(
+                ValueError, 'Missing acceptance:.*"mig": true.*deviceQuery'
+            ):
+                verify(
+                    [row for row in required if row != mig_samples] + [dict(mig_samples, mig=False)]
+                )
             with self.assertRaisesRegex(ValueError, "Unexpected or duplicate acceptance"):
                 verify([*required, nested])
             with self.assertRaisesRegex(ValueError, "expected results for candidate"):
@@ -1276,7 +1769,10 @@ class TestUpstreamCudaInputs(unittest.TestCase):
                 with self.subTest(args=args):
                     result = subprocess.run(
                         ["sh", str(ROOT / "tests/upstream-cuda-guest.sh"), *args],
-                        env=env, capture_output=True, text=True, check=True,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=True,
                     )
                     self.assertIn(seconds, result.stdout.splitlines())
 
@@ -1284,14 +1780,23 @@ class TestUpstreamCudaInputs(unittest.TestCase):
         env = {name: value for name, value in os.environ.items() if name != "NVIDIA_DRIVER_BRANCH"}
         result = subprocess.run(
             [str(ROOT / "scripts/build-upstream-cuda-tests.sh"), "unused", "invalid"],
-            env=env, capture_output=True, text=True,
+            env=env,
+            capture_output=True,
+            text=True,
         )
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("Unsupported CUDA sample target: invalid", result.stderr)
 
     def validate(self, model, profile, *names, suite=False):
-        command = [sys.executable, str(ROOT / "tests/run-libvirt.py"), "--validate-only",
-                   "--profile", profile, "--model", model]
+        command = [
+            sys.executable,
+            str(ROOT / "tests/run-libvirt.py"),
+            "--validate-only",
+            "--profile",
+            profile,
+            "--model",
+            model,
+        ]
         for name in names:
             command.extend(("--upstream-cuda-test", name))
         if suite:
@@ -1322,7 +1827,9 @@ class TestUpstreamCudaInputs(unittest.TestCase):
     def test_fabric_samples_require_the_paired_identity_check(self):
         for model in ("hgx-h100", "hgx-h200", "hgx-b200", "hgx-b300", "gr100-nvlink"):
             with self.subTest(model=model):
-                result = self.validate(model, "driver", "deviceQuery", "vectorAdd", "all_reduce_perf")
+                result = self.validate(
+                    model, "driver", "deviceQuery", "vectorAdd", "all_reduce_perf"
+                )
                 self.assertEqual(result.returncode, 0, result.stderr)
         result = self.validate("hgx-h100", "driver", "vectorAdd")
         self.assertEqual(result.returncode, 2, result.stderr)
@@ -1359,7 +1866,8 @@ class TestUpstreamCudaInputs(unittest.TestCase):
             with self.subTest(model=model, branch=branch, options=options):
                 result = subprocess.run(
                     [*base, "--model", model, "--driver-branch", branch, *shard, *options],
-                    capture_output=True, text=True,
+                    capture_output=True,
+                    text=True,
                 )
                 self.assertEqual(result.returncode, expected, result.stderr)
 
@@ -1373,9 +1881,18 @@ class TestUpstreamCudaInputs(unittest.TestCase):
         ):
             with self.subTest(model=model, branch=branch):
                 result = subprocess.run(
-                    [sys.executable, str(ROOT / "tests/run-libvirt.py"), "--validate-only",
-                     "--model", model, "--driver-branch", branch, "--mig"],
-                    capture_output=True, text=True,
+                    [
+                        sys.executable,
+                        str(ROOT / "tests/run-libvirt.py"),
+                        "--validate-only",
+                        "--model",
+                        model,
+                        "--driver-branch",
+                        branch,
+                        "--mig",
+                    ],
+                    capture_output=True,
+                    text=True,
                 )
                 self.assertEqual(result.returncode, status, result.stderr)
 

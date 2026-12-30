@@ -1,9 +1,9 @@
 """Check native CCCL reports against the expected workload inventory."""
 
-from collections import Counter
 import json
-from pathlib import Path
 import sys
+from collections import Counter
+from pathlib import Path
 from xml.etree import ElementTree
 
 MAX_CTEST_DIAGNOSTIC_BYTES = 32 * 1024
@@ -50,8 +50,11 @@ for test in ElementTree.parse(ctest).getroot().iter("testcase"):
         if outcome in ("failed", "error", "timeout", "no-cases", "no-device") and output:
             # Keep the first error and final summary without replaying a large
             # CTest failure body over the VM's serial console (#499).
-            excerpt = (output[:4096] + "\n...[truncated]...\n" + output[-4096:]
-                       if len(output) > 8192 else output)
+            excerpt = (
+                output[:4096] + "\n...[truncated]...\n" + output[-4096:]
+                if len(output) > 8192
+                else output
+            )
             diagnostic = f"CCCL_CTEST_DIAGNOSTIC\t{name}\t{json.dumps(excerpt)}"
             size = len((diagnostic + "\n").encode("utf-8"))
             # Hundreds of failures otherwise fill the serial stream before
@@ -73,8 +76,10 @@ results = [test for test in json.loads(lit.read_text())["tests"] if test["code"]
 expected_lit = Counter(lit_roster.read_text().splitlines())
 actual_lit = Counter(test["name"] for test in results)
 if not expected_lit or expected_lit != actual_lit:
-    sys.exit(f"Incomplete libcu++ lit results: missing {dict(expected_lit - actual_lit)}, "
-             f"unexpected {dict(actual_lit - expected_lit)}")
+    sys.exit(
+        f"Incomplete libcu++ lit results: missing {dict(expected_lit - actual_lit)}, "
+        f"unexpected {dict(actual_lit - expected_lit)}"
+    )
 for test in results:
     outcome = test["code"]
     # A lit runfail case can otherwise pass just because the previous

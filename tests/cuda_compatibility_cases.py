@@ -2,7 +2,6 @@
 
 import sys
 
-
 CASE_SECONDS = 35
 STANDALONE = "standalone"
 CLUSTER_CASE = ("runtime", "thread_block_clusters")
@@ -73,8 +72,19 @@ def cases():
     for family, tests in BINDINGS_CASES.items():
         file = "test_cuda.py" if family == "driver" else "test_cudart.py"
         for name in tests:
-            yield family, name, [sys.executable, "-m", "pytest", "-q", "-rs",
-                                 "--junitxml=result.xml", f"bindings-tests/{file}::{name}"]
+            yield (
+                family,
+                name,
+                [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    "-q",
+                    "-rs",
+                    "--junitxml=result.xml",
+                    f"bindings-tests/{file}::{name}",
+                ],
+            )
     yield (*CLUSTER_CASE, ["bin/cuda_clusters"])
     for binary, tests in CUB_CASES.items():
         for name in tests:

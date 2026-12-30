@@ -12,7 +12,7 @@ from pyverbs.device import Context
 from pyverbs.mr import MR
 from pyverbs.pd import PD
 from pyverbs.qp import QP, QPAttr, QPCap, QPInitAttr
-from pyverbs.wr import RecvWR, SendWR, SGE
+from pyverbs.wr import SGE, RecvWR, SendWR
 
 CONTROL_PORT = 18516
 SIZE = 8192
@@ -27,8 +27,9 @@ def verify(sock, device, lid):
     with Context(name=device) as ctx, PD(ctx) as pd, CQ(ctx, 4) as cq:
         access = verbs.ibv_access_flags.IBV_ACCESS_LOCAL_WRITE
         with MR(pd, SIZE, access) as tx, MR(pd, SIZE, access) as rx:
-            qia = QPInitAttr(qp_type=verbs.ibv_qp_type.IBV_QPT_RC, scq=cq, rcq=cq,
-                             cap=QPCap(max_recv_wr=1))
+            qia = QPInitAttr(
+                qp_type=verbs.ibv_qp_type.IBV_QPT_RC, scq=cq, rcq=cq, cap=QPCap(max_recv_wr=1)
+            )
             with QP(pd, qia) as qp, sock.makefile("rb") as control:
                 psn = 1000 * lid
                 sock.sendall(QPN_LID_PSN.pack(qp.qp_num, lid, psn))
@@ -57,8 +58,10 @@ def verify(sock, device, lid):
                 while pending:
                     _, completions = cq.poll(2)
                     for wc in completions:
-                        if (wc.status != verbs.ibv_wc_status.IBV_WC_SUCCESS
-                                or wc.opcode != pending.pop(wc.wr_id, None)):
+                        if (
+                            wc.status != verbs.ibv_wc_status.IBV_WC_SUCCESS
+                            or wc.opcode != pending.pop(wc.wr_id, None)
+                        ):
                             raise RuntimeError(f"Unexpected RC completion {wc}")
                         if wc.wr_id == 1 and wc.byte_len != SIZE:
                             raise RuntimeError(f"Received {wc.byte_len} bytes, expected {SIZE}")
