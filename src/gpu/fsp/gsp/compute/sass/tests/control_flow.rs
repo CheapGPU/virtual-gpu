@@ -337,24 +337,38 @@ fn effective_pc_supplies_an_absolute_return_address() {
 }
 
 #[test]
-fn predicated_branch_and_relative_return_select_each_lanes_result() {
-    let code = [
-        (0x0000_0000_0008_7947, 0), // BRA P0, +2 instructions from the successor.
-        (0x0000_0011_0008_7802, 0xf00), // MOV R8, 0x11.
-        EXIT,
-        (0xffff_fffc_02fc_7950, 0x03c3_ffff), // RET.REL R2, -1 instruction from the successor.
-        EXIT,
-        EXIT,
-        (0x0000_0022_0008_7802, 0xf00), // MOV R8, 0x22.
-        EXIT,
-    ];
-    let grid = execute(&code, 2, |grid| {
-        grid.ctas[0].lanes[1].predicates[0] = true;
-        // The return adds the byte address from R2:R3, equivalent to three instructions.
-        grid.ctas[0].lanes[1].registers[2] = (3 * INSTRUCTION_BYTES) as u32;
-    });
-    assert_eq!(grid.ctas[0].lanes[0].registers[8], 0x11);
-    assert_eq!(grid.ctas[0].lanes[1].registers[8], 0x22);
+fn register_relative_branches_use_the_displaced_successor_and_signed_lane_offsets() {
+    for branch in [
+        (0xffff_fffc_02fc_7950, 0x03c3_ffff), // RET.REL R2, -0x10
+        (0xffff_fffc_02fc_7949, 0x0383_ffff), // BRX R2, -0x10
+    ] {
+        let code = [
+            (0x0000_0000_0008_7947, 0), // BRA P0, +2 instructions from the successor.
+            (0x0000_0011_0008_7802, 0xf00), // MOV R8, 0x11.
+            EXIT,
+            branch,
+            EXIT,
+            EXIT,
+            (0x0000_0022_0008_7802, 0xf00), // MOV R8, 0x22.
+            EXIT,
+        ];
+        let grid = execute(&code, 3, |grid| {
+            grid.ctas[0].lanes[1].predicates[0] = true;
+            // The branch adds the byte offset from R2:R3, equivalent to three instructions.
+            grid.ctas[0].lanes[1].registers[2] = (3 * INSTRUCTION_BYTES) as u32;
+            let backward = &mut grid.ctas[0].lanes[2];
+            backward.predicates[0] = true;
+            set_pair(
+                &mut backward.registers,
+                2,
+                (2 * INSTRUCTION_BYTES).wrapping_neg(),
+            )
+            .unwrap();
+        });
+        assert_eq!(grid.ctas[0].lanes[0].registers[8], 0x11);
+        assert_eq!(grid.ctas[0].lanes[1].registers[8], 0x22);
+        assert_eq!(grid.ctas[0].lanes[2].registers[8], 0x11);
+    }
 }
 
 #[test]

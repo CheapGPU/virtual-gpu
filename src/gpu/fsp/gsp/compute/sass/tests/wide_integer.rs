@@ -721,3 +721,26 @@ fn saturating_division_shifts_and_permutes_immediate_high_words() {
     assert_eq!(lane.registers[10], 0xffff_fffe);
     assert_eq!(lane.registers[4], 0xff3f_1234);
 }
+
+#[test]
+fn division_uses_the_new_uniform_carry_before_replacing_it() {
+    let code = [
+        // ULEA.HI UR4, UP0, UR6, 0xffffffff, URZ, 1
+        (0xffff_ffff_0604_7891, 0x0f81_08ff),
+        // UIADD3.X UR4, UP0, UPT, URZ, UR4, URZ, UP0, !UPT
+        (0x0000_0004_ff04_7290, 0x0871_e4ff),
+        EXIT,
+    ];
+    for (source, result) in [(0, u32::MAX), (0x8000_0000, 1)] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[6] = source;
+            lane.uniform_predicates[0] = source == 0;
+            lane.predicates[0] = true;
+        });
+        let lane = &grid.ctas[0].lanes[0];
+        assert_eq!(lane.uniform[4], result);
+        assert!(!lane.uniform_predicates[0]);
+        assert!(lane.predicates[0]);
+    }
+}

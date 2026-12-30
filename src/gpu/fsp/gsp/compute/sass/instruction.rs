@@ -3051,7 +3051,8 @@ impl Instruction {
             // register pair to the displaced successor PC.
             0x7949 | 0x7950
                 if mode & !0x3ffff == if opcode == 0x7949 { 0x0380_0000 } else { 0x03c0_0000 }
-                    && operand & 3 == 0 && dst & 3 == 0 =>
+                    && operand & 3 == 0
+                    && dst & 3 == 0 =>
             {
                 Self::BranchRelativeRegister(src, branch_offset(dst, operand, mode))
             }
@@ -3324,7 +3325,8 @@ impl Instruction {
                 }
             }
             0x7891
-                if dst < 64 && (src < 64 || src == ZERO_REGISTER)
+                if dst < 64
+                    && (src < 64 || src == ZERO_REGISTER)
                     && mode & !0x000e_f800 == 0x0f81_00ff =>
             {
                 // The immediate is added to the shifted high word. Released
@@ -4244,7 +4246,9 @@ impl Instruction {
                     left: src,
                     right,
                     addend,
-                    uniform: false, right_uniform: false, addend_uniform: false,
+                    uniform: false,
+                    right_uniform: false,
+                    addend_uniform: false,
                     negate_left: mode & 0x100 != 0,
                     rounding: match (mode >> 14) & 3 {
                         0 => Round::NearestTiesToEven,

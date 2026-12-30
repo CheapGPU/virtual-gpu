@@ -5025,12 +5025,15 @@ impl Lane {
                 set_pair(registers, dst, address)?;
             }
             Instruction::BranchRelativeRegister(source, delta) => {
-                let offset = instruction_index(pair(registers, source)?)?;
-                self.pc = self
-                    .pc
-                    .checked_add_signed(delta)
-                    .and_then(|base| base.checked_add(offset))
+                // BRX tables load a signed byte offset, extended into the high word.
+                let bytes = pair(registers, source)? as i64;
+                let magnitude = instruction_index(bytes.unsigned_abs())?;
+                let offset = isize::try_from(magnitude)
+                    .map_err(|_| invalid("Relative shader branch exceeds the address space"))?;
+                let total = delta
+                    .checked_add(if bytes < 0 { -offset } else { offset })
                     .ok_or_else(|| invalid("Relative shader branch target wraps"))?;
+                self.pc = branch_target(self.pc, total)?;
             }
             Instruction::Branch(delta, condition) => {
                 if predicate_value(predicates, condition) {
