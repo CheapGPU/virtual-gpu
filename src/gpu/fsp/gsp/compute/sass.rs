@@ -548,6 +548,7 @@ impl Grid {
                             }
                         }
                         Instruction::UniformAddressAddCarry {
+                            negate_base,
                             dst,
                             src,
                             base,
@@ -567,9 +568,8 @@ impl Grid {
                                 let thread = dispatch.warp * WARP_THREADS
                                     + enabled.trailing_zeros() as usize;
                                 let uniform = &cta.lanes[thread].uniform;
-                                let shifted = uniform[usize::from(src)].wrapping_shl(shift);
                                 let (value, overflow) =
-                                    shifted.overflowing_add(uniform[usize::from(base)]);
+                                    uniform_address_add(uniform, src, base, shift, negate_base);
                                 Some((dst, value, Some((carry, overflow))))
                             }
                         }
@@ -2302,6 +2302,18 @@ fn signed_float_to_int(input: f32) -> u32 {
     }
 }
 
+fn uniform_address_add(
+    uniform: &[u32],
+    src: u8,
+    base: u8,
+    shift: u32,
+    negate_base: bool,
+) -> (u32, bool) {
+    let shifted = uniform[usize::from(src)].wrapping_shl(shift);
+    let sum = u64::from(shifted) + integer_addend(uniform[usize::from(base)], negate_base, false);
+    (sum as u32, sum > u64::from(u32::MAX))
+}
+
 fn integer_addend(word: u32, negated: bool, extended: bool) -> u64 {
     if negated {
         // IADD3.X takes the complement and uses the carry from the preceding word.
@@ -2846,7 +2858,7 @@ impl Lane {
                 carry_in,
             } => {
                 let value = u64::from(uniform[usize::from(left)]) * u64::from(right.value(uniform));
-                if wide {
+                if wide || (high && carry_in.is_some()) {
                     let addend = match addend {
                         ScalarOperand::Register(register) => pair(uniform, register)?,
                         ScalarOperand::Immediate(value) => u64::from(value),
@@ -2855,7 +2867,11 @@ impl Lane {
                     let (value, extra_carry) = value.overflowing_add(u64::from(
                         carry_in.is_some_and(|index| uniform_predicates[index]),
                     ));
-                    set_pair(uniform, dst, value)?;
+                    if high {
+                        uniform[usize::from(dst)] = (value >> 32) as u32;
+                    } else {
+                        set_pair(uniform, dst, value)?;
+                    }
                     if carry_out < TRUE_PREDICATE {
                         uniform_predicates[carry_out] = carry || extra_carry;
                     }
@@ -2912,9 +2928,6 @@ impl Lane {
                     predicates[target] = carry || extra_carry;
                 }
             }
-            Instruction::UniformAndNotImmediate(dst, src, mask) => {
-                uniform[usize::from(dst)] = !uniform[usize::from(src)] & mask;
-            }
             Instruction::UniformFunnelShiftLeft {
                 dst,
                 low,
@@ -2930,51 +2943,6 @@ impl Lane {
             }
             Instruction::UniformExtractUnsigned(dst, src, width) => {
                 uniform[usize::from(dst)] = uniform[usize::from(src)] & ((1u32 << width) - 1);
-            }
-            Instruction::UniformBitwiseImmediate {
-                dst,
-                src,
-                operand,
-                or,
-                masked_rhs,
-                predicate,
-            } => {
-                let value = uniform[usize::from(src)];
-                let result = if let Some(register) = masked_rhs {
-                    value | (operand & uniform[usize::from(register)])
-                } else if or {
-                    value | operand
-                } else {
-                    value & operand
-                };
-                if usize::from(dst) != UNIFORM_ZERO_REGISTER {
-                    uniform[usize::from(dst)] = result;
-                }
-                if let Some((target, input)) = predicate {
-                    uniform_predicates[target] =
-                        result != 0 || predicate_value(uniform_predicates, input);
-                }
-            }
-            Instruction::UniformSelect {
-                dst,
-                when_true,
-                when_false,
-                predicate,
-                inverted,
-            } => {
-                let src = if uniform_predicates[predicate] != inverted {
-                    when_true
-                } else {
-                    when_false
-                };
-                uniform[usize::from(dst)] = src.value(uniform);
-            }
-            Instruction::UniformSelectAllOnes(dst, src) => {
-                uniform[usize::from(dst)] = if uniform_predicates[0] {
-                    uniform[usize::from(src)]
-                } else {
-                    u32::MAX
-                };
             }
             Instruction::AddressAdd {
                 dst,
@@ -3105,14 +3073,14 @@ impl Lane {
                     (uniform[usize::from(src)] << shift).wrapping_add(base.value(uniform));
             }
             Instruction::UniformAddressAddCarry {
+                negate_base,
                 dst,
                 src,
                 base,
                 shift,
                 carry,
             } => {
-                let shifted = uniform[usize::from(src)].wrapping_shl(shift);
-                let (value, overflow) = shifted.overflowing_add(uniform[usize::from(base)]);
+                let (value, overflow) = uniform_address_add(uniform, src, base, shift, negate_base);
                 uniform[usize::from(dst)] = value;
                 uniform_predicates[carry] = overflow;
             }
@@ -3263,42 +3231,6 @@ impl Lane {
                     }
                 }
             }
-            Instruction::UniformNot(dst, src) => {
-                uniform[usize::from(dst)] = !uniform[usize::from(src)];
-            }
-            Instruction::UniformXor(dst, left, right) => {
-                uniform[usize::from(dst)] =
-                    uniform[usize::from(left)] ^ uniform[usize::from(right)];
-            }
-            Instruction::UniformXorImmediate(dst, src, immediate) => {
-                uniform[usize::from(dst)] = uniform[usize::from(src)] ^ immediate;
-            }
-            Instruction::UniformAndXorImmediate(dst, src, immediate, rhs) => {
-                uniform[usize::from(dst)] =
-                    uniform[usize::from(src)] & (immediate ^ uniform[usize::from(rhs)]);
-            }
-            Instruction::UniformXor3(dst, left, right, third) => {
-                uniform[usize::from(dst)] = uniform[usize::from(left)]
-                    ^ uniform[usize::from(right)]
-                    ^ uniform[usize::from(third)];
-            }
-            Instruction::UniformAnd(dst, left, right) => {
-                uniform[usize::from(dst)] =
-                    uniform[usize::from(left)] & uniform[usize::from(right)];
-            }
-            Instruction::UniformOr(dst, left, right) => {
-                uniform[usize::from(dst)] =
-                    uniform[usize::from(left)] | uniform[usize::from(right)];
-            }
-            Instruction::UniformOr3(dst, left, right, third) => {
-                uniform[usize::from(dst)] = uniform[usize::from(left)]
-                    | uniform[usize::from(right)]
-                    | uniform[usize::from(third)];
-            }
-            Instruction::UniformPredicateOr { src, target } => {
-                uniform_predicates[target] =
-                    uniform[usize::from(src)] != 0 || uniform_predicates[0];
-            }
             Instruction::Logic {
                 dst,
                 left,
@@ -3308,14 +3240,20 @@ impl Lane {
                 truth,
                 predicate,
                 predicate_input,
+                uniform: uniform_result,
             } => {
-                let a = registers[usize::from(left)];
                 let b = match source {
                     OperandSource::Immediate => right,
                     OperandSource::Register => registers[right as usize],
                     OperandSource::Uniform => uniform[right as usize],
                 };
-                let c = registers[usize::from(third)];
+                let (bank, predicates): (&mut [u32], _) = if uniform_result {
+                    (&mut uniform[..], &mut *uniform_predicates)
+                } else {
+                    (&mut registers[..], &mut *predicates)
+                };
+                let a = bank[usize::from(left)];
+                let c = bank[usize::from(third)];
                 let mut result = 0;
                 for index in 0..8 {
                     if truth & (1 << index) != 0 {
@@ -3325,7 +3263,7 @@ impl Lane {
                         result |= a & b & c;
                     }
                 }
-                registers[usize::from(dst)] = result;
+                bank[usize::from(dst)] = result;
                 predicates[predicate] = result != 0 || predicate_value(predicates, predicate_input);
             }
             Instruction::PredicateLogic {
@@ -3525,28 +3463,28 @@ impl Lane {
                 left,
                 right,
                 condition,
-                uniform_right,
-                absolute_left,
-                negate_left,
-                absolute_right,
-                negate_right,
+                uniform: uniform_result,
             } => {
-                registers[usize::from(dst)] = if predicate_value(predicates, condition) {
-                    (registers[usize::from(left)] & !(u32::from(absolute_left) << 31))
-                        ^ (u32::from(negate_left) << 31)
-                } else if uniform_right {
-                    (right.value(uniform) & !(u32::from(absolute_right) << 31))
-                        ^ (u32::from(negate_right) << 31)
+                let predicates = if uniform_result {
+                    &*uniform_predicates
                 } else {
-                    (right.value(registers) & !(u32::from(absolute_right) << 31))
-                        ^ (u32::from(negate_right) << 31)
+                    &*predicates
                 };
+                let selected = if predicate_value(predicates, condition) {
+                    left
+                } else {
+                    right
+                };
+                let bits = selected.single(registers, uniform, false).to_bits();
+                let bank: &mut [u32] = if uniform_result { uniform } else { registers };
+                bank[usize::from(dst)] = bits;
             }
             Instruction::SelectPair {
                 dst,
                 left,
                 right,
                 condition,
+                signed_immediate,
                 uniform_right,
                 uniform_destination,
             } => {
@@ -3558,7 +3496,10 @@ impl Lane {
                 let value = if predicate_value(condition_bank, condition) {
                     pair(left_bank, left)?
                 } else {
-                    right.wide_value(if uniform_right { uniform } else { registers }, true)?
+                    right.wide_value(
+                        if uniform_right { uniform } else { registers },
+                        signed_immediate,
+                    )?
                 };
                 let destination = if uniform_destination {
                     &mut uniform[..]
@@ -3736,6 +3677,7 @@ impl Lane {
                 registers[usize::from(dst)] = result;
             }
             Instruction::MultiplyAddRegisters {
+                carry_in,
                 dst,
                 left,
                 right,
@@ -3754,7 +3696,10 @@ impl Lane {
                 } else {
                     registers[usize::from(addend)]
                 };
-                registers[usize::from(dst)] = left.wrapping_mul(right).wrapping_add(addend);
+                registers[usize::from(dst)] = left
+                    .wrapping_mul(right)
+                    .wrapping_add(addend)
+                    .wrapping_add(u32::from(carry_in.is_some_and(|p| predicates[p])));
             }
             Instruction::ReadClock(dst) => set_pair(registers, dst, gpu_time_ns())?,
             Instruction::ReadClockLow(dst) => {
@@ -3830,16 +3775,26 @@ impl Lane {
                 };
                 set_pair(registers, dst, result.value.to_bits() as u64)?;
             }
-            Instruction::DoubleRound {
+            Instruction::FloatRound {
                 dst,
                 input,
                 rounding,
+                double,
+                uniform: uniform_result,
             } => {
-                let value = input.double(registers, uniform)?;
-                let result = value.round_to_integral(rounding);
-                set_pair(registers, dst, result.value.to_bits() as u64)?;
+                if double {
+                    let value = input.double(registers, uniform)?;
+                    let result = value.round_to_integral(rounding);
+                    set_pair(registers, dst, result.value.to_bits() as u64)?;
+                } else {
+                    let bits = input.single(registers, uniform, false).to_bits();
+                    let result = Single::from_bits(u128::from(bits)).round_to_integral(rounding);
+                    let bank: &mut [u32] = if uniform_result { uniform } else { registers };
+                    bank[usize::from(dst)] = result.value.to_bits() as u32;
+                }
             }
             Instruction::FloatCompare {
+                uniform: uniform_result,
                 target,
                 input,
                 combination,
@@ -3861,6 +3816,11 @@ impl Lane {
                         right.single(registers, uniform, ftz),
                         comparison,
                     ),
+                };
+                let predicates = if uniform_result {
+                    &mut *uniform_predicates
+                } else {
+                    &mut *predicates
                 };
                 predicates[target] =
                     combination.combine(compared, predicate_value(predicates, input));
@@ -3903,37 +3863,21 @@ impl Lane {
                 dst,
                 left,
                 right,
-                uniform_right,
                 minimum,
-                absolute_left,
-                absolute_right,
+                propagate_nan,
             } => {
-                let left = f32::from_bits(registers[usize::from(left)]);
-                let right =
-                    f32::from_bits(right.value(if uniform_right { uniform } else { registers }));
-                let left = if absolute_left { left.abs() } else { left };
-                let right = if absolute_right { right.abs() } else { right };
-                registers[usize::from(dst)] = if minimum {
-                    left.min(right)
-                } else {
-                    left.max(right)
-                }
-                .to_bits();
-            }
-            Instruction::FloatExtremumImmediate {
-                dst,
-                src,
-                immediate,
-                minimum,
-            } => {
-                let left = f32::from_bits(registers[usize::from(src)]);
-                let right = f32::from_bits(immediate);
-                registers[usize::from(dst)] = if left.is_nan() || right.is_nan() {
+                let left = left.single(registers, uniform, false);
+                let right = right.single(registers, uniform, false);
+                let minimum = predicate_value(predicates, minimum);
+                registers[usize::from(dst)] = if propagate_nan && (left.is_nan() || right.is_nan())
+                {
                     0x7fff_ffff
-                } else if left.total_cmp(&right).is_lt() == predicate_value(predicates, minimum) {
+                } else if left.is_nan() || right.is_nan() {
+                    left.min(right).to_bits()
+                } else if left.total_cmp(&right).is_lt() == minimum {
                     left.to_bits()
                 } else {
-                    immediate
+                    right.to_bits()
                 };
             }
             Instruction::PackedHalfCompare {
@@ -3983,8 +3927,8 @@ impl Lane {
                 registers[usize::from(dst)] = low | (high << 16);
             }
             Instruction::FloatDivideRangeCheck(left, right, target) => {
-                let numerator = f32::from_bits(registers[usize::from(left)]);
-                let denominator = f32::from_bits(registers[usize::from(right)]);
+                let numerator = left.single(registers, uniform, false);
+                let denominator = right.single(registers, uniform, false);
                 // The FMA correction is near one ulp of the numerator. Leave a
                 // full significand of exponent headroom so that correction can
                 // stay normal, even when the final quotient is already normal.
@@ -3995,29 +3939,25 @@ impl Lane {
                     || !denominator.recip().is_normal()
                     || !(numerator / denominator).is_normal();
             }
-            Instruction::PackFloatToHalf(dst, high, low) => {
-                let high = Single::from_bits(u128::from(registers[usize::from(high)]));
-                let low = Single::from_bits(u128::from(registers[usize::from(low)]));
-                let high: Half = high.convert(&mut false).value;
-                let low: Half = low.convert(&mut false).value;
-                registers[usize::from(dst)] = (half_bits(high) << 16) | half_bits(low);
-            }
-            Instruction::PackBfloatFromFloat(dst, high, low) => {
-                let high = if high == ZERO_REGISTER {
-                    0
-                } else {
-                    registers[usize::from(high)]
+            Instruction::PackFloatPair {
+                dst,
+                high,
+                low,
+                bfloat,
+            } => {
+                let convert = |bits: u32| {
+                    let input = Single::from_bits(u128::from(bits));
+                    if bfloat {
+                        let value: BFloat = input.convert(&mut false).value;
+                        half_bits(value)
+                    } else {
+                        let value: Half = input.convert(&mut false).value;
+                        half_bits(value)
+                    }
                 };
-                let low = match low {
-                    ScalarOperand::Immediate(value) => value,
-                    ScalarOperand::Register(source) if source == ZERO_REGISTER => 0,
-                    ScalarOperand::Register(source) => registers[usize::from(source)],
-                };
-                let high = Single::from_bits(u128::from(high));
-                let low = Single::from_bits(u128::from(low));
-                let high: BFloat = high.convert(&mut false).value;
-                let low: BFloat = low.convert(&mut false).value;
-                registers[usize::from(dst)] = (half_bits(high) << 16) | half_bits(low);
+                let low = low.single(registers, uniform, false).to_bits();
+                registers[usize::from(dst)] =
+                    (convert(registers[usize::from(high)]) << 16) | convert(low);
             }
             Instruction::PackFloatToFp8 { dst, src, e5m2 } => {
                 let value = f32::from_bits(registers[usize::from(src)]);
@@ -4038,10 +3978,15 @@ impl Lane {
                 };
                 registers[usize::from(dst)] = u32::from(bits);
             }
-            Instruction::HalfToFloat { dst, src, high } => {
+            Instruction::HalfToFloat {
+                dst,
+                src,
+                high,
+                negate,
+            } => {
                 let word = registers[usize::from(src)];
                 let bits = if high { word >> 16 } else { word & 0xffff };
-                let half = Half::from_bits(u128::from(bits));
+                let half = Half::from_bits(u128::from(bits ^ (u32::from(negate) << 15)));
                 let single: Single = half.convert(&mut false).value;
                 registers[usize::from(dst)] = single.to_bits() as u32;
             }
@@ -4071,22 +4016,25 @@ impl Lane {
                 src,
                 uniform: source_is_uniform,
                 short,
+                signed,
             } => {
                 let word = if source_is_uniform {
                     uniform[usize::from(src)]
                 } else {
                     registers[usize::from(src)]
                 };
-                let value = if short {
-                    i128::from(word as i16)
-                } else {
-                    i128::from(word as i32)
+                let value = match (short, signed) {
+                    (true, true) => i128::from(word as i16),
+                    (true, false) => i128::from(word as u16),
+                    (false, true) => i128::from(word as i32),
+                    (false, false) => i128::from(word),
                 };
                 let result = Double::from_i128_r(value, Round::NearestTiesToEven).value;
                 set_pair(registers, dst, result.to_bits() as u64)?;
             }
             Instruction::FloatToDouble(dst, src) => {
-                let input = Single::from_bits(u128::from(registers[usize::from(src)]));
+                let input =
+                    Single::from_bits(u128::from(src.single(registers, uniform, false).to_bits()));
                 let result: Double = input.convert(&mut false).value;
                 set_pair(registers, dst, result.to_bits() as u64)?;
             }
@@ -4136,7 +4084,7 @@ impl Lane {
                 }
             }
             Instruction::UnsignedToFloat(dst, src, rounding) => {
-                let word = registers[usize::from(src)];
+                let word = src.value(registers);
                 let value = Single::from_u128_r(u128::from(word), rounding).value;
                 registers[usize::from(dst)] = value.to_bits() as u32;
             }
@@ -4145,17 +4093,23 @@ impl Lane {
                 let value = Single::from_u128_r(u128::from(word), Round::TowardPositive).value;
                 uniform[usize::from(dst)] = value.to_bits() as u32;
             }
-            Instruction::FloatToUnsigned(dst, src) => {
-                registers[usize::from(dst)] = f32::from_bits(registers[usize::from(src)]) as u32;
-            }
-            Instruction::FloatToSignedNearest(dst, src) => {
-                // F2I.NTZ rounds to nearest even, saturates and maps NaN to zero.
-                let input = f32::from_bits(registers[usize::from(src)]);
-                registers[usize::from(dst)] = input.round_ties_even() as i32 as u32;
-            }
-            Instruction::FloatToSigned(dst, src) => {
-                let input = f32::from_bits(registers[usize::from(src)]);
-                registers[usize::from(dst)] = signed_float_to_int(input);
+            Instruction::FloatToInt {
+                dst,
+                input,
+                uniform: uniform_result,
+                signed,
+                nearest,
+                flush_subnormal: ftz,
+            } => {
+                let input = input.single(registers, uniform, ftz);
+                let bank: &mut [u32] = if uniform_result { uniform } else { registers };
+                bank[usize::from(dst)] = if nearest {
+                    input.round_ties_even() as i32 as u32
+                } else if signed {
+                    signed_float_to_int(input)
+                } else {
+                    input as u32
+                };
             }
             Instruction::ConvertNarrowFloat {
                 dst,
@@ -4215,26 +4169,33 @@ impl Lane {
                     _ => unreachable!(),
                 }
             }
-            Instruction::UniformFloatToSigned(dst, src) => {
-                let input = f32::from_bits(uniform[usize::from(src)]);
-                uniform[usize::from(dst)] = signed_float_to_int(input);
-            }
-            Instruction::UniformFloatToUnsigned(dst, src) => {
-                let input = f32::from_bits(uniform[usize::from(src)]);
-                uniform[usize::from(dst)] = input as u32;
-            }
-            Instruction::SignedDoubleToSignedTruncate {
+            Instruction::DoubleToSigned {
                 dst,
-                src,
-                uniform_source,
+                input,
+                wide,
+                nearest,
             } => {
-                let input =
-                    f64::from_bits(pair(if uniform_source { uniform } else { registers }, src)?);
-                registers[usize::from(dst)] = if input.is_nan() {
-                    i32::MIN as u32
+                let value = f64::from_bits(input.double(registers, uniform)?.to_bits() as u64);
+                let value = if nearest {
+                    value.round_ties_even()
                 } else {
-                    (input as i32) as u32
+                    value.trunc()
                 };
+                // F64 to signed integer conversion saturates and maps NaN to MININT.
+                if wide {
+                    let result = if value.is_nan() {
+                        i64::MIN
+                    } else {
+                        value as i64
+                    };
+                    set_pair(registers, dst, result as u64)?;
+                } else {
+                    registers[usize::from(dst)] = if value.is_nan() {
+                        i32::MIN
+                    } else {
+                        value as i32
+                    } as u32;
+                }
             }
             Instruction::FloatToWideTruncate { dst, src, signed } => {
                 let input = f32::from_bits(registers[usize::from(src)]);
@@ -4249,27 +4210,12 @@ impl Lane {
                 };
                 set_pair(registers, dst, value)?;
             }
-            Instruction::SignedDoubleToWideTruncate(dst, src) => {
-                let input = f64::from_bits(pair(registers, src)?);
-                // PTX cvt.rzi.s64.f64 saturates out-of-range values and maps NaN to MININT.
-                let value = if input.is_nan() {
-                    i64::MIN
-                } else {
-                    input as i64
-                };
-                set_pair(registers, dst, value as u64)?;
-            }
             Instruction::Elect { target, leader } => {
                 predicates[target] = thread % WARP_THREADS as u32 == leader;
             }
-            Instruction::Reciprocal(dst, src, uniform_source) => {
-                let source = if uniform_source {
-                    &uniform[..]
-                } else {
-                    &registers[..]
-                };
+            Instruction::Reciprocal(dst, input) => {
                 registers[usize::from(dst)] =
-                    f32::from_bits(source[usize::from(src)]).recip().to_bits();
+                    input.single(registers, uniform, false).recip().to_bits();
             }
             Instruction::ReciprocalDoubleHigh(dst, src) => {
                 let high = src.value(registers);
@@ -4280,9 +4226,8 @@ impl Lane {
                 registers[usize::from(dst)] =
                     mufu_bits(f32::from_bits(registers[usize::from(src)]).sqrt());
             }
-            Instruction::Exp2(dst, src) => {
-                registers[usize::from(dst)] =
-                    mufu::exp2(f32::from_bits(registers[usize::from(src)]));
+            Instruction::Exp2(dst, input) => {
+                registers[usize::from(dst)] = mufu::exp2(input.single(registers, uniform, false));
             }
             Instruction::Log2(dst, src) => {
                 registers[usize::from(dst)] =
@@ -4301,6 +4246,7 @@ impl Lane {
                         .to_bits();
             }
             Instruction::MultiplyHigh {
+                carry_in,
                 dst,
                 carry_out,
                 left,
@@ -4319,6 +4265,9 @@ impl Lane {
                 // IMAD.HI adds a 64-bit register pair before selecting
                 // the high word, including any carry from its low word.
                 let (sum, carry) = product.overflowing_add(pair(registers, addend)?);
+                let (sum, extra) =
+                    sum.overflowing_add(u64::from(carry_in.is_some_and(|p| predicates[p])));
+                let carry = carry || extra;
                 registers[usize::from(dst)] = (sum >> 32) as u32;
                 if carry_out != TRUE_PREDICATE {
                     predicates[carry_out] = carry;
@@ -8551,8 +8500,8 @@ mod tests {
                 .unwrap();
             assert_eq!(lane.uniform[8], expected);
         }
-        assert!(Instruction::decode(0x0000_000c_0b08_7292, 0x000f_e200_0f8e_33ff).is_err());
-        assert!(Instruction::decode(0x0000_000c_ff08_7292, 0x000f_e200_0f8e_32ff).is_err());
+        assert!(Instruction::decode(0x0000_000c_8008_7292, 0x000f_e200_0f8e_33ff).is_err());
+        assert!(Instruction::decode(0x0000_010c_ff08_7292, 0x000f_e200_0f8e_32ff).is_err());
 
         let forward = Instruction::decode(0x0000_0018_1711_0216, 0x084f_e200_0000_0100).unwrap();
         for (selector, expected) in [
