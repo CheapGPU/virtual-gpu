@@ -679,3 +679,68 @@ fn gb202_uniform_left_shift_accepts_the_zero_source() {
         [0x0246_8ace, 0x1a2b_3800]
     );
 }
+
+#[test]
+fn saturating_division_high_product_includes_low_carry_and_sets_predicate() {
+    // IMAD.HI.U32 R9, P1, R15, R10, R20 from the SM120 division sequence.
+    let code = [(0x0000_000a_0f09_7227, 0x000f_c800_0782_0014), EXIT];
+    for (addend, high, carry) in [
+        (1, 0, false),
+        (2, 1, false),
+        (0xffff_ffff_0000_0001, u32::MAX, false),
+        (0xffff_ffff_0000_0002, 0, true),
+    ] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.registers[15] = 0x7fff_ffff;
+            lane.registers[10] = 2;
+            lane.registers[20..22].copy_from_slice(&words(addend));
+            lane.predicates[1] = !carry;
+        });
+        let lane = &grid.ctas[0].lanes[0];
+        assert_eq!((lane.registers[9], lane.predicates[1]), (high, carry));
+    }
+}
+
+#[test]
+fn saturating_division_shifts_and_permutes_immediate_high_words() {
+    let code = [
+        // SHF.L.W.U32.HI R10, R18, R9, 0xffffffff
+        (0xffff_ffff_120a_7419, 0x0001_0e09),
+        // PRMT R4, R0, R9, 0x3f
+        (0x0000_003f_0004_7416, 0x0000_0009),
+        EXIT,
+    ];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.registers[0] = 0x8012_3456;
+        lane.registers[9] = 0xb421;
+        lane.registers[18] = 0;
+    });
+    let lane = &grid.ctas[0].lanes[0];
+    assert_eq!(lane.registers[10], 0xffff_fffe);
+    assert_eq!(lane.registers[4], 0xff3f_1234);
+}
+
+#[test]
+fn division_uses_the_new_uniform_carry_before_replacing_it() {
+    let code = [
+        // ULEA.HI UR4, UP0, UR6, 0xffffffff, URZ, 1
+        (0xffff_ffff_0604_7891, 0x0f81_08ff),
+        // UIADD3.X UR4, UP0, UPT, URZ, UR4, URZ, UP0, !UPT
+        (0x0000_0004_ff04_7290, 0x0871_e4ff),
+        EXIT,
+    ];
+    for (source, result) in [(0, u32::MAX), (0x8000_0000, 1)] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[6] = source;
+            lane.uniform_predicates[0] = source == 0;
+            lane.predicates[0] = true;
+        });
+        let lane = &grid.ctas[0].lanes[0];
+        assert_eq!(lane.uniform[4], result);
+        assert!(!lane.uniform_predicates[0]);
+        assert!(lane.predicates[0]);
+    }
+}
