@@ -400,6 +400,11 @@ The same first-cycle limit applies to the configurable PCI fixture. The
 second PCI cycle and CUDA keep their existing deadlines. Local runs and
 individual composite steps do not request fresh runners.
 
+Every disposable Ubuntu guest uses the shared VM profile to stop and mask
+scheduled APT timers at boot. This covers direct and outer guests as well as
+the nested Ubuntu CUDA guest. The guest reports a failed result if either
+timer is still enabled or active. Explicit driver installation still runs.
+
 The PCI and CUDA guests request their own poweroff. Once the controller sees
 that request, it allows up to 90 seconds for a clean libvirt shutdown, using
 the [shared QEMU exit limit](https://github.com/CheapGPU/github-actions/blob/2818b7536638791dd389f45cb94ed344cfd9bdc4/actions/capture-vm-console/qemu_shutdown.py).

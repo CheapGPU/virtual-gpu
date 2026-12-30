@@ -445,6 +445,24 @@ class TestActionInputs(unittest.TestCase):
 
 
 class TestGuestResult(unittest.TestCase):
+    def test_failed_guest_readiness_reports_the_right_result_without_running_the_test(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(runner, "ROOT", pathlib.Path(tmp)):
+            work = pathlib.Path(tmp)
+            (work / "tests").mkdir()
+            (work / "tests/check.sh").write_text("touch unexpected\n")
+            profiles = {"MASK_APT_TIMERS": ["false"], "CHECK_APT_TIMERS": "exit 7\n"}
+            for marker in ("GPU_VFIO_TEST_RESULT", "GPU_NESTED_CUDA_RESULT"):
+                with self.subTest(marker=marker):
+                    with patch.object(subprocess, "run"):
+                        runner.prepare_seed(work, profiles, "check.sh", [], result_marker=marker)
+                    config = json.loads((work / "user-data").read_text().split("\n", 1)[1])
+                    self.assertEqual(config["bootcmd"], [["false"]])
+                    command = "\n".join(config["runcmd"]).replace("/dev/ttyS0", "serial")
+                    subprocess.run(["sh", "-c", command.replace("/root/", "tests/")],
+                                   cwd=work, check=True, timeout=5)
+                    self.assertEqual((work / "serial").read_text().strip(), f"{marker}=7")
+                    self.assertFalse((work / "unexpected").exists())
+
     def test_cx7_transfer_accepts_both_serial_prefixes(self):
         transfer = (
             "[   13.727593] cloud-init[226]: CX7_RDMA_RC_VERIFIED endpoint=2 bytes=262144\n"

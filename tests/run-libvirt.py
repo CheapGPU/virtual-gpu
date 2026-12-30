@@ -95,7 +95,7 @@ def start_device(stack, work, gpu_binary, sockets, arguments, stderr=None, env=N
         time.sleep(0.05)
 
 
-def prepare_seed(work, script, arguments, extra_files=(), seed_files=(), *,
+def prepare_seed(work, profiles, script, arguments, extra_files=(), seed_files=(), *,
                  name="seed.iso", result_marker="GPU_VFIO_TEST_RESULT", driver_branch="620",
                  guest_env=()):
     script_path = f"/root/{script}"
@@ -104,6 +104,7 @@ def prepare_seed(work, script, arguments, extra_files=(), seed_files=(), *,
     ])
     mirror = [{"arches": ["default"], "uri": UBUNTU_ARCHIVE}]
     config = {
+        "bootcmd": [profiles["MASK_APT_TIMERS"]],
         "apt": {
             "primary": mirror,
             "security": mirror,
@@ -115,7 +116,10 @@ def prepare_seed(work, script, arguments, extra_files=(), seed_files=(), *,
             for file in (script, *extra_files)
         ],
         "runcmd": [
-            f'{command}; rc=$?; printf "\\n{result_marker}=%s\\n" "$rc" > /dev/ttyS0',
+            # Contain a failed readiness check so both VM levels still report
+            # the original guest result and follow cloud-init's shutdown path.
+            f'(\n{profiles["CHECK_APT_TIMERS"]}exec {command}\n); rc=$?; '
+            f'printf "\\n{result_marker}=%s\\n" "$rc" > /dev/ttyS0',
         ],
         # Let cloud-init deliver its final-stage socket reply before shutting down (#5).
         "power_state": {"mode": "poweroff"},
@@ -145,7 +149,7 @@ def prepare_seed(work, script, arguments, extra_files=(), seed_files=(), *,
     )
 
 
-def prepare_disks(work, image, script, arguments, extra_files=(), seed_files=(), *,
+def prepare_disks(work, profiles, image, script, arguments, extra_files=(), seed_files=(), *,
                   driver_branch="620", guest_env=()):
     subprocess.run(
         ["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2",
@@ -153,7 +157,7 @@ def prepare_disks(work, image, script, arguments, extra_files=(), seed_files=(),
         cwd=work,
         check=True,
     )
-    prepare_seed(work, script, arguments, extra_files, seed_files,
+    prepare_seed(work, profiles, script, arguments, extra_files, seed_files,
                  driver_branch=driver_branch, guest_env=guest_env)
 
 
@@ -325,7 +329,7 @@ def run_cx7_pair(work, image, gpu_binary, driver_branch, output, deadline, phase
     guests = [work / f"rdma-{endpoint}" for endpoint in endpoints]
     for endpoint, guest in zip(endpoints, guests):
         guest.mkdir()
-        prepare_disks(guest, image, "cx7-rdma-guest.sh", [str(endpoint)],
+        prepare_disks(guest, profiles, image, "cx7-rdma-guest.sh", [str(endpoint)],
                       ("cx7-rdma-verify.py",), driver_branch=driver_branch)
     try:
         with contextlib.ExitStack() as stack:
@@ -466,31 +470,31 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
             modules = "all" if cccl_fabric_all_gpus else " ".join(map(str, compatibility_modules))
             guest_env.append(f"VIRTUAL_GPU_FABRIC_CCCL_GPUS={modules}")
         prepare_disks(
-            work, image, "nvidia-fabric-guest.sh",
+            work, profiles, image, "nvidia-fabric-guest.sh",
             [model, str(nccl_ranks), str(nccl_seconds), *test_arguments], extra_files,
             seed_files, driver_branch=driver_branch,
             guest_env=guest_env,
         )
     elif model == "cx7-bridge":
-        prepare_disks(work, image, "cx7-bridge-guest.sh", [],
+        prepare_disks(work, profiles, image, "cx7-bridge-guest.sh", [],
                       (*nvidia_packages, "install-nvlsm-guest.sh"), driver_branch=driver_branch)
     elif model == "ls10":
-        prepare_disks(work, image, "nvidia-nvswitch-guest.sh", [], nvidia_packages,
+        prepare_disks(work, profiles, image, "nvidia-nvswitch-guest.sh", [], nvidia_packages,
                       driver_branch=driver_branch)
     elif driver:
         guest_env = (f"VIRTUAL_GPU_MIG_UPSTREAM={' '.join(upstream_names)}",) if mig_upstream else ()
-        prepare_disks(work, image, "nvidia-driver-guest.sh", [model, *test_arguments],
+        prepare_disks(work, profiles, image, "nvidia-driver-guest.sh", [model, *test_arguments],
                       driver_and_cuda, seed_files, driver_branch=driver_branch, guest_env=guest_env)
     elif nested_cuda:
         detector = load_vm_tool(work, "capture-vm-console/systemd_boot_failure.py")
-        prepare_seed(work, "nvidia-driver-guest.sh", [model, *test_arguments],
+        prepare_seed(work, profiles, "nvidia-driver-guest.sh", [model, *test_arguments],
                      driver_and_cuda, seed_files, name="inner-seed.iso",
                      result_marker="GPU_NESTED_CUDA_RESULT", driver_branch=driver_branch)
         inner_timeout = timeout_seconds - OUTER_SETUP_SECONDS
-        prepare_disks(work, image, "libvirt-guest.sh", [*identity, model, str(inner_timeout)],
+        prepare_disks(work, profiles, image, "libvirt-guest.sh", [*identity, model, str(inner_timeout)],
                       (*vm_scripts, detector), seed_files=("inner-seed.iso",), guest_env=kvm_env)
     else:
-        prepare_disks(work, image, "libvirt-guest.sh", [*identity, model],
+        prepare_disks(work, profiles, image, "libvirt-guest.sh", [*identity, model],
                       vm_scripts, guest_env=kvm_env)
 
     # Each GPU in a fabric guest boots a separate GSP instance.
