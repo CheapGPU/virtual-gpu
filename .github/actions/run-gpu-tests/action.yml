@@ -114,10 +114,10 @@ runs:
         options=()
         case "$SUITE" in
           upstream)
-            # R580 B200 needs additional guest package setup time (#206).
+            # Both two-rank B200 drivers and four-rank R580 need extra guest setup time (#206).
             if [[ "$GPU_MODEL:$DRIVER_BRANCH:$NCCL_RANKS" == hgx-b200:580:4 ]]; then
               export VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES=90
-            elif [[ "$GPU_MODEL:$DRIVER_BRANCH:$NCCL_RANKS" == hgx-b200:580:2 ]]; then
+            elif [[ "$GPU_MODEL:$NCCL_RANKS" == hgx-b200:2 ]]; then
               export VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES=70
             fi
             bin="$PWD/build/upstream-cuda"
@@ -171,6 +171,10 @@ runs:
             fi
             ;;
           '')
+            # The stock B200 R580 guest spent its 50-minute window on firmware (#206).
+            if [[ "$GPU_MODEL:$DRIVER_BRANCH:$GPU_PROFILE:$NCCL_RANKS" == hgx-b200:580:driver: && "$VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES" == 50 ]]; then
+              export VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES=70
+            fi
             options+=(--profile "$GPU_PROFILE")
             if [[ -n "$NCCL_RANKS" ]]; then options+=(--nccl-ranks "$NCCL_RANKS"); fi
             ;;
