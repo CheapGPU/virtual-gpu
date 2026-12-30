@@ -64,6 +64,9 @@ if [ "$architecture" != "$guest_architecture" ]; then
     exit 2
 fi
 export PATH="/usr/local/cuda-13.5/bin:/usr/lib/llvm-21/bin:$PATH"
+# NVRTC loads its builtins at runtime. The executable's RUNPATH only
+# locates its direct dependencies in the minimal guest.
+export LD_LIBRARY_PATH="/usr/local/cuda-13.5/targets/x86_64-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export LIBCUDACXX_SITE_CONFIG="$build/libcudacxx/test/libcudacxx/lit.site.cfg"
 
 # Released nvmath transpose takes about 900 seconds on a valid GB202 virtual
