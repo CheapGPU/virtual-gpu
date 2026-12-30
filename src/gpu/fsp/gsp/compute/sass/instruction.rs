@@ -4568,12 +4568,21 @@ impl Instruction {
                 }
             }
             // Half broadcast, duplicated immediate, PT input and a single output.
+            0x7234 if dst == 0 && operand == 0x2000_00ff && mode & !0x000e_0000 == 0x03f0_4a00 => {
+                Self::HalfCompareImmediate {
+                    left: HalfInput::left(src, mode),
+                    right: 0,
+                    target: ((mode >> 17) & 7) as usize,
+                    bfloat: false,
+                    comparison: FloatComparison::Greater,
+                }
+            }
             0x7434
                 if dst == 0
                     && operand as u16 == (operand >> 16) as u16
                     && matches!(
                         mode & !0x000e_0002,
-                        0x03f0_4800 | 0x03f0_c800 | 0x03f0_d800 | 0x03f0_d900 | 0x03f0_dd00 | 0x03f0_e800
+                        0x03f0_4800 | 0x03f0_c800 | 0x03f0_d800 | 0x03f0_d900 | 0x03f0_dc00 | 0x03f0_dd00 | 0x03f0_e800 | 0x03f0_ea00
                     ) =>
             {
                 Self::HalfCompareImmediate {
@@ -4604,7 +4613,8 @@ impl Instruction {
                             && operand < 256
                             && matches!(mode & !0x007e_0002, 0x0380_e000 | 0x0380_4000)))
                     && ((opcode == 0x7e34
-                        && matches!(mode & !0x007e_0800, 0x0b80_d000 | 0x0b80_d002))
+                        && (matches!(mode & !0x007e_0800, 0x0b80_d000 | 0x0b80_d002)
+                        || mode & !0x000e_0002 == 0x0bf0_dc00))
                         || (opcode == 0x7234
                             && matches!(
                                 mode & !0x000e_0000,
@@ -4879,7 +4889,10 @@ impl Instruction {
             0x783e if mode == 0x10ff => {
                 Self::PackBfloatFromFloat(dst, src, ScalarOperand::Immediate(operand))
             }
-            0x723e if mode == 0x10ff && src == ZERO_REGISTER && operand < 256 => {
+            0x7304 if src == 0 && mode == 0x0020_2000 && operand < 256 => {
+                Self::PackBfloatFromFloat(dst, ZERO_REGISTER, ScalarOperand::Register(operand as u8))
+            }
+            0x723e if mode == 0x10ff && operand < 256 => {
                 Self::PackBfloatFromFloat(dst, src, ScalarOperand::Register(operand as u8))
             }
             0x723e
@@ -4914,13 +4927,14 @@ impl Instruction {
             },
             0x7e30
                 if matches!(mode & !0x0020_0800, 0x0800_0000)
-                    && operand & !0x3f == 0x2000_0000 =>
+                    && operand & !0x8000_003f == 0x2000_0000 =>
             {
                 Self::PackedHalf {
                     dst,
                     left: HalfInput::left(src, mode),
                     right: HalfInput {
                         lanes: HalfLanes::Low,
+                        negate: operand & 0x8000_0000 != 0,
                         ..HalfInput::packed(HalfSource::Uniform(operand as u8))
                     },
                     operation: HalfOperation::Add,
@@ -4933,7 +4947,7 @@ impl Instruction {
                         || ((operand & !0x1000_003f == 0x2000_0000 || operand == 0x2000_00ff)
                             && matches!(mode, 0x0800 | 0x0c00 | 0x0020_0800))
                         || (operand & !0x3f == 0x2000_0000 && mode == 0x0020_0000)
-                        || (operand == 0xa000_00ff && mode == 0x0d00)) =>
+                        || (operand == 0xa000_00ff && matches!(mode, 0x0a00 | 0x0d00))) =>
             {
                 Self::PackedHalf {
                     dst,
@@ -4956,7 +4970,7 @@ impl Instruction {
             }
             // HSET2.EQ with PT returns either an all-ones mask or a floating one per lane.
             0x7233 | 0x7433
-                if (opcode == 0x7433 || operand < 256)
+                if (opcode == 0x7433 || operand < 256 || (operand == 0x2000_00ff && mode == 0x0380_2800))
                 && matches!(mode, 0x0380_2000 | 0x0380_2800 | 0x0380_2082 | 0x0380_2880 | 0x0380_2a80) =>
             {
                 Self::PackedHalf {
@@ -4986,17 +5000,17 @@ impl Instruction {
                     bfloat: false,
                 }
             }
-            // BF16 conjugation uses -0 * 0 plus a negated, broadcast high half.
-            0x7231 if src == ZERO_REGISTER && operand == 0x2000_00ff && mode & !0x3f == 0x0036_0900 => {
+            // BF16 projection and conjugation use -0 * 0 plus a modified broadcast addend.
+            0x7231 if src == ZERO_REGISTER && operand == 0x2000_00ff && matches!(mode & !0x3f, 0x0036_0900 | 0x002c_0900) => {
                 Self::PackedHalf {
                     dst,
                     left: HalfInput::left(src, mode),
                     right: HalfInput::packed(HalfSource::Lane(ZERO_REGISTER)),
                     operation: HalfOperation::MultiplyAdd(HalfInput {
                         source: HalfSource::Lane(mode as u8),
-                        lanes: HalfLanes::High,
-                        absolute: false,
-                        negate: true,
+                        lanes: if mode & 0x20000 != 0 { HalfLanes::High } else { HalfLanes::Low },
+                        absolute: mode & 0x80000 != 0,
+                        negate: mode & 0x100000 != 0,
                     }),
                     bfloat: true,
                 }

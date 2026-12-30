@@ -1956,6 +1956,13 @@ fn packed_half_add_preserves_lane_selection_and_operand_signs() {
             assert_eq!(lane.registers[0], expected);
         }
 
+        lane.uniform[4] = 0x7e00_3c00;
+        lane.registers[16] = 0x4200_4000;
+        let subtract = Instruction::decode(0xa000_0004_1011_7e30, 0x0800_0000).unwrap();
+        lane.execute_for_test(&subtract, memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.registers[17], 0x4000_3c00);
+
         // Conjugating a positive zero preserves the negative sign on both lanes.
         lane.registers[0] = 0x0000_3c00;
         lane.registers[ZERO_REGISTER as usize] = u32::MAX;
@@ -1985,6 +1992,14 @@ fn packed_half_equality_encodes_each_lane_as_mask_or_floating_one() {
             lane.execute_for_test(&op, memory, &mut writes).unwrap();
             assert_eq!(lane.registers[0], expected);
         }
+        let positive = Instruction::decode(0x2000_00ff_0600_7234, 0x03f2_4a00).unwrap();
+        for (src, nonzero) in [(0xbc00, true), (0x8000, false), (0xfe00, false)] {
+            lane.registers[6] = 0x4000_0000 | src;
+            lane.execute_for_test(&positive, memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.predicates[1], nonzero);
+        }
+
         // The negated high half must be compared before writing P6.
         let compare = Instruction::decode(0xc090_c090_1100_7434, 0x03fc_dd02).unwrap();
         for (high, different) in [(0x4090, false), (0x7fc0, true)] {
