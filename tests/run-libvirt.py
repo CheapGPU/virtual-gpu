@@ -328,7 +328,7 @@ def run_cx7_pair(work, image, gpu_binary, driver_branch, output, deadline, phase
 def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_cuda_tests=(),
         cuda_compatibility_suite=None, *, driver_branch="620", check_mig=False, output=None,
         inner_console=None, compatibility_modules=(), cccl_suite=None, cccl_minutes=0,
-        cccl_fabric_all_gpus=False, cccl_guest_memory_mib=None):
+        cccl_fabric_all_gpus=False, cccl_guest_memory_mib=None, cccl_lit_workers=None):
     started = time.monotonic()
     fabric = FABRIC_MODELS.get(model)
     nested_cuda = not driver and model in NESTED_CUDA_PCI_IDS
@@ -350,7 +350,10 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
         seed_files += (suite,)
         driver_and_cuda += ("cuda-compatibility-guest.py", "cuda_compatibility_cases.py")
         test_arguments.append(suite)
+    cccl_env = ()
     if cccl_suite:
+        # Default to one worker so GPU diagnostics can be attributed to a single test.
+        cccl_env = (f"VIRTUAL_GPU_CCCL_LIT_WORKERS={cccl_lit_workers or 1}",)
         suite = "cccl-suite.tar.gz"
         installer = "install-upstream-cuda-toolchain.sh"
         shutil.copy2(cccl_suite, work / suite)
@@ -410,7 +413,7 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
     if fabric is not None:
         extra_files = (*driver_and_cuda, "nccl-packages.sh", "nvidia-nccl-guest.py", "install-nvlsm-guest.sh")
         nccl_seconds = 1200 if extended_nccl else 600
-        guest_env = [f"VIRTUAL_GPU_FABRIC_GPU_COUNT={fabric.gpus}"]
+        guest_env = [f"VIRTUAL_GPU_FABRIC_GPU_COUNT={fabric.gpus}", *cccl_env]
         if cuda_compatibility_suite:
             modules = ",".join(map(str, compatibility_modules))
             guest_env.append(f"VIRTUAL_GPU_FABRIC_COMPATIBILITY_GPUS={modules}")
@@ -432,12 +435,12 @@ def run(work, image, gpu_binary, identity, model, driver, nccl_ranks, upstream_c
     elif driver:
         guest_env = (f"VIRTUAL_GPU_MIG_UPSTREAM={' '.join(upstream_names)}",) if mig_upstream else ()
         prepare_disks(work, runtime, image, "nvidia-driver-guest.sh", [model, *test_arguments],
-                      driver_and_cuda, seed_files, driver_branch=driver_branch, guest_env=guest_env)
+                      driver_and_cuda, seed_files, driver_branch=driver_branch, guest_env=guest_env + cccl_env)
     elif nested_cuda:
         detector = load_vm_tool(work, "capture-vm-console/systemd_boot_failure.py")
         prepare_seed(work, runtime, "nvidia-driver-guest.sh", [model, *test_arguments],
                      driver_and_cuda, seed_files, name="inner-seed.iso",
-                     result_marker="GPU_NESTED_CUDA_RESULT", driver_branch=driver_branch)
+                     result_marker="GPU_NESTED_CUDA_RESULT", driver_branch=driver_branch, guest_env=cccl_env)
         inner_timeout = timeout_seconds - OUTER_SETUP_SECONDS
         prepare_disks(work, runtime, image, "libvirt-guest.sh", [*identity, model, str(inner_timeout)],
                       (*vm_scripts, detector), seed_files=("inner-seed.iso",), guest_env=kvm_env)
@@ -1099,6 +1102,7 @@ def run_scenario(args, image, gpu_binary, identity, scratch, output=None):
                 cccl_suite=args.cccl_suite, cccl_minutes=args.cccl_minutes or 0,
                 cccl_fabric_all_gpus=args.cccl_fabric_all_gpus,
                 cccl_guest_memory_mib=args.cccl_guest_memory_mib,
+                cccl_lit_workers=args.cccl_lit_workers,
             )
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             if isinstance(error, GuestPhaseTimeout):
@@ -1231,6 +1235,8 @@ def main():
                         help="additional VM time in minutes per CCCL replay")
     parser.add_argument("--cccl-guest-memory-mib", type=int,
                         help="system RAM in MiB for a CCCL replay guest")
+    parser.add_argument("--cccl-lit-workers", type=int,
+                        help="parallel libcu++ lit workers per CCCL replay (default: 1)")
     parser.add_argument("--cccl-fabric-all-gpus", action="store_true",
                         help="run the CCCL archive once with all fabric GPUs visible")
     parser.add_argument("--cuda-compatibility-shard", type=int, choices=range(1, FABRIC_COMPATIBILITY_SHARDS + 1),
@@ -1285,10 +1291,14 @@ def main():
             parser.error("--cccl-suite requires a positive --cccl-minutes")
         if args.cccl_guest_memory_mib is not None and args.cccl_guest_memory_mib <= 0:
             parser.error("--cccl-guest-memory-mib must be positive")
+        if args.cccl_lit_workers is not None and args.cccl_lit_workers <= 0:
+            parser.error("--cccl-lit-workers must be positive")
     elif args.cccl_minutes is not None:
         parser.error("--cccl-minutes requires --cccl-suite")
     elif args.cccl_guest_memory_mib is not None:
         parser.error("--cccl-guest-memory-mib requires --cccl-suite")
+    elif args.cccl_lit_workers is not None:
+        parser.error("--cccl-lit-workers requires --cccl-suite")
     if args.cccl_fabric_all_gpus and (not args.cccl_suite or args.model not in FABRIC_MODELS):
         parser.error("--cccl-fabric-all-gpus requires --cccl-suite on a fabric model")
     if args.cuda_compatibility_shard is not None and (

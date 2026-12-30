@@ -277,6 +277,10 @@ shared VM workflow. The required check compares the guest reports against
 both lists, including the driver, configuration and every case outcome.
 Missing, duplicate, skipped or unexpected cases fail verification.
 
+CI uses `--cccl-lit-workers 2` for this selection. Other replays default to
+one lit worker so each GPU diagnostic can be traced to one test. CTest
+runs serially in both cases.
+
 With the build tools below installed, run `scripts/build-cccl-gb202.sh` and
 use `build/cccl-gb202.tar.gz` as the suite in the two smoke tests below.
 The CI build uses Ubuntu's `llvm-21-tools` with `/usr/lib/llvm-21/bin` on

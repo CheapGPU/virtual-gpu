@@ -99,7 +99,7 @@ run_suite() {
         --output-junit "$report/ctest.xml" || ctest_status=$?
     # The physical libcu++ replay did not need the longer CTest bound.
     lit --verbose -Dtest_executable_mode=replay --filter "$(cat "$root/lit-filter")" \
-        --timeout 120 -j 1 --output "$report/lit.json" \
+        --timeout 120 -j "$VIRTUAL_GPU_CCCL_LIT_WORKERS" --output "$report/lit.json" \
         "$root/source/libcudacxx/test/libcudacxx" || lit_status=$?
 
     # CTest ignores names missing from --tests-from-file. Reconcile its native
