@@ -1,0 +1,220 @@
+name: Run GPU tests
+description: Restore the verified build, run a single GPU case and retain its evidence.
+inputs:
+  scenario:
+    description: GPU acceptance matrix entry.
+    required: true
+  build:
+    description: Verified executable IDs and digests from the build job.
+    required: true
+  checkpoint-seconds:
+    description: First GPU PCI cycle limit supplied by the nested VFIO workflow.
+    required: false
+outputs:
+  result:
+    description: Passed or eligible for a fresh runner after the first GPU PCI cycle.
+    value: ${{ steps.test.outputs.result }}
+runs:
+  using: composite
+  steps:
+    - name: Select the coverage executable and result names
+      id: case
+      shell: bash
+      env:
+        MODEL: ${{ fromJSON(inputs.scenario).target.model }}
+        DRIVER: ${{ fromJSON(inputs.scenario).driver_branch }}
+        PROFILE: ${{ fromJSON(inputs.scenario).profile }}
+        SUITE: ${{ fromJSON(inputs.scenario).suite }}
+        TARGET: ${{ toJSON(fromJSON(inputs.scenario).target) }}
+      run: |
+        case "$SUITE" in
+          '')
+            [[ "$PROFILE" == driver || "$PROFILE" == vfio-passthrough ]]
+            ranks=$(jq -r '.nccl_ranks // "default"' <<< "$TARGET")
+            coverage=$(jq -r 'has("coverage_source")' <<< "$TARGET")
+            result="stock-$MODEL-$ranks-$DRIVER-$PROFILE"
+            profiles="$MODEL-$DRIVER-$PROFILE"
+            ;;
+          upstream)
+            ranks=$(jq -r '.nccl_ranks // "default"' <<< "$TARGET")
+            shard=$(jq -r '.nccl_shard // empty' <<< "$TARGET")
+            coverage=false
+            result="upstream-$MODEL-$ranks-$DRIVER${shard:+-$shard}-driver"
+            ;;
+          compatibility)
+            shard=$(jq -r '.shard // empty' <<< "$TARGET")
+            coverage=false
+            if [[ "$MODEL" == gb202 ]]; then coverage=true; fi
+            result="compatibility-$MODEL-$DRIVER${shard:+-shard-$shard}-driver"
+            profiles="compatibility-$MODEL-$DRIVER-driver"
+            ;;
+          *) exit 2 ;;
+        esac
+        echo "coverage=$coverage" >> "$GITHUB_OUTPUT"
+        echo "result=$result" >> "$GITHUB_OUTPUT"
+        if [[ "$coverage" == true ]]; then echo "profiles=$profiles" >> "$GITHUB_OUTPUT"; fi
+    - name: Enable KVM on the GitHub-hosted runner
+      shell: sh
+      run: sh .github/configure-kvm-access.sh
+    - name: Restore the verified Virtual GPU executable
+      uses: ./.github/actions/restore-virtual-gpu
+      with:
+        executable-artifact-id: ${{ fromJSON(inputs.build)[steps.case.outputs.coverage == 'true' && 'coverage-artifact-id' || 'executable-artifact-id'] }}
+        executable-sha256: ${{ fromJSON(inputs.build)[steps.case.outputs.coverage == 'true' && 'coverage-sha256' || 'executable-sha256'] }}
+    - name: Set up VM console redaction
+      id: redaction
+      uses: CheapGPU/github-actions/actions/setup-diagnostic-redaction@258579e21374c3e5ad200b034670846cbcfbc27d
+    - name: Set up VM timing and console capture
+      uses: CheapGPU/github-actions/actions/capture-vm-console@258579e21374c3e5ad200b034670846cbcfbc27d
+      with:
+        redactor: ${{ steps.redaction.outputs.script }}
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      if: fromJSON(inputs.scenario).suite == 'upstream'
+      with:
+        name: upstream-cuda-tests
+        path: build/upstream-cuda
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      if: fromJSON(inputs.scenario).suite == 'compatibility'
+      with:
+        name: cuda-compatibility-suite-${{ (fromJSON(inputs.scenario).target.model == 'gr100' || fromJSON(inputs.scenario).target.model == 'gr100-nvlink') && 'gr100' || 'standard' }}
+        path: build
+    - name: Enable QEMU acceptance coverage
+      if: steps.case.outputs.coverage == 'true'
+      shell: bash
+      run: |
+        profiles=$(mktemp -d "$RUNNER_TEMP/qemu-profiles.XXXXXX")
+        {
+          printf 'QEMU_COVERAGE_PROFILES=%s\n' "$profiles"
+          printf 'LLVM_PROFILE_FILE=%s/device-%%p%%c.profraw\n' "$profiles"
+        } >> "$GITHUB_ENV"
+    - name: Test the selected GPU
+      id: test
+      shell: bash
+      env:
+        VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.redaction.outputs.script }}
+        VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
+        VIRTUAL_GPU_FIRST_PCI_SECONDS: ${{ inputs.checkpoint-seconds }}
+        # Record FSP boot milestones and error kinds for stock GB202 (#92).
+        RUST_LOG: ${{ !fromJSON(inputs.scenario).suite && fromJSON(inputs.scenario).target.model == 'gb202' && 'virtual_gpu::fsp_boot=debug' || '' }}
+        GPU_MODEL: ${{ fromJSON(inputs.scenario).target.model }}
+        GPU_PROFILE: ${{ fromJSON(inputs.scenario).profile }}
+        DRIVER_BRANCH: ${{ fromJSON(inputs.scenario).driver_branch }}
+        PCI_VENDOR: ${{ fromJSON(inputs.scenario).target.vendor-id }}
+        PCI_DEVICE: ${{ fromJSON(inputs.scenario).target.device-id }}
+        PCI_CLASS: ${{ fromJSON(inputs.scenario).target.class-code }}
+        EXTRA_PCI: ${{ fromJSON(inputs.scenario).target.coverage_source && fromJSON(inputs.scenario).target.model == 'gb202' && fromJSON(inputs.scenario).driver_branch == '620' && fromJSON(inputs.scenario).profile == 'vfio-passthrough' && github.event.inputs.vfio_passthrough == 'true' }}
+        NCCL_RANKS: ${{ fromJSON(inputs.scenario).target.nccl_ranks }}
+        CHECK_MIG: ${{ fromJSON(inputs.scenario).profile != 'vfio-passthrough' && fromJSON(inputs.scenario).target.mig == true }}
+        SUITE: ${{ fromJSON(inputs.scenario).suite }}
+        NCCL_SHARD: ${{ fromJSON(inputs.scenario).target.nccl_shard }}
+        CUDA_COMPATIBILITY_SHARD: ${{ fromJSON(inputs.scenario).target.shard }}
+        # The CI driver budget includes the HGX B300 package setup (#217).
+        VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES: ${{ fromJSON(inputs.build).revision && '20' || '50' }}
+      run: |
+        options=()
+        case "$SUITE" in
+          upstream)
+            # R580 B200 needs additional guest package setup time (#206).
+            if [[ "$GPU_MODEL:$DRIVER_BRANCH:$NCCL_RANKS" == hgx-b200:580:4 ]]; then
+              export VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES=90
+            elif [[ "$GPU_MODEL:$DRIVER_BRANCH:$NCCL_RANKS" == hgx-b200:580:2 ]]; then
+              export VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES=70
+            fi
+            bin="$PWD/build/upstream-cuda"
+            # Artifact extraction resets executable permissions.
+            chmod +x "$bin/deviceQuery" "$bin/vectorAdd" "$bin/all_reduce_perf" \
+              "$bin/all_gather_perf" "$bin/reduce_scatter_perf"
+            case "$GPU_MODEL" in
+              gr100)
+                chmod +x "$bin/gr100/deviceQuery" "$bin/gr100/vectorAdd"
+                set -- --upstream-cuda-test "$bin/gr100/deviceQuery" --upstream-cuda-test "$bin/gr100/vectorAdd"
+                ;;
+              gh100|h100-pcie|h200-sxm|gb100|gb102|gb202|rtx-pro-6000-server|rtx-pro-6000-workstation)
+                set -- --upstream-cuda-test "$bin/deviceQuery" --upstream-cuda-test "$bin/vectorAdd"
+                ;;
+              hgx-h100|hgx-h200|hgx-b200|hgx-b300|gr100-nvlink)
+                set -- --nccl-ranks "$NCCL_RANKS"
+                case "$NCCL_SHARD" in
+                  '')
+                    set -- "$@" --upstream-cuda-test "$bin/all_reduce_perf" \
+                      --upstream-cuda-test "$bin/all_gather_perf" \
+                      --upstream-cuda-test "$bin/reduce_scatter_perf"
+                    ;;
+                  all-reduce)
+                    set -- "$@" --upstream-cuda-test "$bin/all_reduce_perf"
+                    ;;
+                  gather-scatter)
+                    set -- "$@" --upstream-cuda-test "$bin/all_gather_perf" \
+                      --upstream-cuda-test "$bin/reduce_scatter_perf"
+                    ;;
+                  *) printf 'Unknown NCCL shard: %s\n' "$NCCL_SHARD" >&2; exit 2 ;;
+                esac
+                # The two-rank NCCL job boots the full board. Run the per-GPU
+                # samples once per model and driver, independently of NCCL ranks.
+                if [ "$NCCL_RANKS" = 2 ]; then
+                  samples="$bin"
+                  if [ "$GPU_MODEL" = gr100-nvlink ]; then
+                    samples="$bin/gr100"
+                    chmod +x "$samples/deviceQuery" "$samples/vectorAdd"
+                  fi
+                  set -- "$@" --upstream-cuda-test "$samples/deviceQuery" --upstream-cuda-test "$samples/vectorAdd"
+                fi
+                ;;
+              *) exit 2 ;;
+            esac
+            options+=("$@")
+            ;;
+          compatibility)
+            options+=(--cuda-compatibility-suite build/cuda-compatibility.tar.gz)
+            if [[ -n "$CUDA_COMPATIBILITY_SHARD" ]]; then
+              options+=(--cuda-compatibility-shard "$CUDA_COMPATIBILITY_SHARD")
+            fi
+            ;;
+          '')
+            options+=(--profile "$GPU_PROFILE")
+            if [[ -n "$NCCL_RANKS" ]]; then options+=(--nccl-ranks "$NCCL_RANKS"); fi
+            ;;
+          *) exit 2 ;;
+        esac
+        if [[ "$CHECK_MIG" == true ]]; then options+=(--mig); fi
+        if [[ -n "$PCI_VENDOR" ]]; then options+=(--vendor "$PCI_VENDOR"); fi
+        if [[ -n "$PCI_DEVICE" ]]; then options+=(--device "$PCI_DEVICE"); fi
+        if [[ -n "$PCI_CLASS" ]]; then options+=(--class-code "$PCI_CLASS"); fi
+        run_acceptance() {
+          local status=0
+          scripts/smoke-test.sh --gpu-binary build/virtual-gpu "$@" || status=$?
+          if (( status != 0 )); then
+            if [[ "$GPU_PROFILE" == vfio-passthrough && "$status" == 75 ]] &&
+               grep -Fxq 'result=first-pci-timeout' "$GITHUB_OUTPUT"; then
+              exit 0
+            fi
+            exit "$status"
+          fi
+        }
+        run_acceptance --model "$GPU_MODEL" --driver-branch "$DRIVER_BRANCH" "${options[@]}"
+        if [[ "$EXTRA_PCI" == true ]]; then
+          # Collect the separate PCI fixture's coverage in the same successful attempt.
+          VIRTUAL_GPU_ACCEPTANCE_RESULT='' LLVM_PROFILE_FILE="$QEMU_COVERAGE_PROFILES/pci-%p%c.profraw" \
+            run_acceptance --profile vfio-passthrough --model pci
+        fi
+        echo 'result=passed' >> "$GITHUB_OUTPUT"
+    - name: Record the executable used for QEMU coverage
+      if: steps.test.outputs.result == 'passed' && steps.case.outputs.coverage == 'true'
+      shell: bash
+      run: sha256sum build/virtual-gpu | cut -d ' ' -f 1 > "$QEMU_COVERAGE_PROFILES/executable.sha256"
+    - name: Retain the QEMU acceptance profiles
+      if: steps.test.outputs.result == 'passed' && steps.case.outputs.coverage == 'true'
+      uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+      with:
+        name: qemu-profiles-${{ steps.case.outputs.profiles }}
+        path: ${{ env.QEMU_COVERAGE_PROFILES }}/
+        if-no-files-found: error
+        overwrite: true
+    - name: Upload GPU acceptance results
+      if: steps.test.outputs.result == 'passed' && !fromJSON(inputs.build).revision
+      uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+      with:
+        name: acceptance-result-${{ steps.case.outputs.result }}
+        path: build/acceptance.json
+        if-no-files-found: error
+        overwrite: true

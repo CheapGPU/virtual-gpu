@@ -21,11 +21,6 @@ on:
 permissions:
   contents: read
 
-env:
-  # The HGX B300 guest in PR #217 spent 16 minutes fetching 85.7 MB before
-  # starting another 145 MB of driver downloads.
-  VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES: '50'
-
 jobs:
   rust-quality:
     name: Rust formatting and lint
@@ -48,10 +43,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify shared VM tools and action versions
-        uses: CheapGPU/github-actions/actions/check-tool-versions@970a75da8bfb2def983737545b9ffb65ee5cf297
+        uses: CheapGPU/github-actions/actions/check-tool-versions@258579e21374c3e5ad200b034670846cbcfbc27d
       - name: Determine GPU acceptance scope
         id: scope
-        uses: CheapGPU/github-actions/actions/ci-scope@970a75da8bfb2def983737545b9ffb65ee5cf297
+        uses: CheapGPU/github-actions/actions/ci-scope@258579e21374c3e5ad200b034670846cbcfbc27d
       - name: Set up Rust and restore quality caches
         uses: tonypottera24/github-actions/actions/setup-rust@fd53035a0c4a60d633e6fb088fdabba173a9facc
         with:
@@ -103,13 +98,8 @@ jobs:
 
   acceptance:
     needs: [rust-quality, build-virtual-gpu]
-    if: >-
-      ${{ !cancelled() && needs.rust-quality.result == 'success' &&
-        (needs.rust-quality.outputs.docs-only == 'true' || needs.build-virtual-gpu.result == 'success') }}
+    if: needs.rust-quality.outputs.docs-only != 'true'
     name: acceptance (${{ matrix.target.model }}${{ matrix.target.nccl_ranks && format(', {0} ranks', matrix.target.nccl_ranks) || '' }}${{ matrix.driver_branch == '580' && ', R580' || '' }})
-    runs-on: ubuntu-26.04
-    env:
-      RUN_GPU_ACCEPTANCE: ${{ needs.rust-quality.outputs.docs-only != 'true' }}
     strategy:
       # Collect the driver result for every model.
       fail-fast: false
@@ -158,25 +148,34 @@ jobs:
             model: cx7-bridge
             coverage_source: src/cx7/command.rs
             coverage_line_minimum: 80 # R580 and R620 each measured 85.43%.
-          - model: hgx-h100
-          - model: hgx-h100
+          - &stock_hgx_h100_2
+            model: hgx-h100
+          - &stock_hgx_h100_4
+            model: hgx-h100
             nccl_ranks: '4'
-          - model: hgx-h100
+          - &stock_hgx_h100_8
+            model: hgx-h100
             nccl_ranks: '8'
           - model: hgx-h200
           - model: hgx-h200
             nccl_ranks: '4'
           - model: hgx-h200
             nccl_ranks: '8'
-          - model: hgx-b200
-          - model: hgx-b200
+          - &stock_hgx_b200_2
+            model: hgx-b200
+          - &stock_hgx_b200_4
+            model: hgx-b200
             nccl_ranks: '4'
-          - model: hgx-b200
+          - &stock_hgx_b200_8
+            model: hgx-b200
             nccl_ranks: '8'
-          - model: hgx-b300
-          - model: hgx-b300
+          - &stock_hgx_b300_2
+            model: hgx-b300
+          - &stock_hgx_b300_4
+            model: hgx-b300
             nccl_ranks: '4'
-          - model: hgx-b300
+          - &stock_hgx_b300_8
+            model: hgx-b300
             nccl_ranks: '8'
         exclude:
           # The Rubin GR100 fixtures use R620.
@@ -186,25 +185,66 @@ jobs:
           - driver_branch: '580'
             target: { model: gr100-nvlink }
     # Preserve the existing GB202 and larger NCCL job budgets.
-    timeout-minutes: >-
-      ${{ matrix.target.model == 'gb202' && (
-        github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough && 92 || 80
-      ) || matrix.target.nccl_ranks && 70 || 60 }}
-    # Keep every required matrix check. A job-level condition runs before matrix expansion.
+    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@258579e21374c3e5ad200b034670846cbcfbc27d
+    with:
+      runner: ubuntu-26.04
+      checkpoint: runner-apt
+      scenario: ${{ toJSON(matrix) }}
+      build: ${{ toJSON(needs.build-virtual-gpu.outputs) }}
+      timeout-minutes: >-
+        ${{ matrix.target.model == 'gb202' && (
+          github.event_name == 'workflow_dispatch' && inputs.vfio_passthrough && 92 || 80
+        ) || matrix.target.nccl_ranks && 70 || 60 }}
+
+  # Reusable jobs have an attempt suffix. Keep the 16 branch-protected
+  # R620 checks bound to the successful case's artifact at the tested SHA.
+  stock-check:
+    name: acceptance (${{ matrix.target.model }}${{ matrix.target.nccl_ranks && format(', {0} ranks', matrix.target.nccl_ranks) || '' }})
+    needs: [rust-quality, acceptance]
+    if: ${{ !cancelled() && needs.rust-quality.result == 'success' }}
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - *stock_cx7_bridge
+          - *stock_gb100
+          - *stock_gb102
+          - *stock_gb202
+          - *stock_gh100
+          - *stock_gr100
+          - *stock_ls10
+          - *stock_hgx_h100_2
+          - *stock_hgx_h100_4
+          - *stock_hgx_h100_8
+          - *stock_hgx_b200_2
+          - *stock_hgx_b200_4
+          - *stock_hgx_b200_8
+          - *stock_hgx_b300_2
+          - *stock_hgx_b300_4
+          - *stock_hgx_b300_8
     steps:
       - name: Report documentation-only scope
-        if: env.RUN_GPU_ACCEPTANCE == 'false'
+        if: needs.rust-quality.outputs.docs-only == 'true'
         run: echo 'GPU acceptance skipped for documentation-only changes.'
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: env.RUN_GPU_ACCEPTANCE == 'true'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: needs.rust-quality.outputs.docs-only != 'true'
         with:
-          persist-credentials: false
-      - name: Run direct GPU acceptance
-        if: env.RUN_GPU_ACCEPTANCE == 'true'
-        uses: ./.github/actions/run-vm-acceptance
-        with:
-          scenario: ${{ toJSON(matrix) }}
-          build: ${{ toJSON(needs.build-virtual-gpu.outputs) }}
+          name: acceptance-result-stock-${{ matrix.target.model }}-${{ matrix.target.nccl_ranks || 'default' }}-620-driver
+          digest-mismatch: error
+      - name: Check the stock driver result
+        if: needs.rust-quality.outputs.docs-only != 'true'
+        env:
+          TARGET: ${{ toJSON(matrix.target) }}
+        run: |
+          jq -e --arg sha "$GITHUB_SHA" --argjson target "$TARGET" '
+            .revision == $sha and (.scenarios | length == 1) and
+            (.scenarios[0] | .model == $target.model and .driver_branch == "620" and
+              .profile == "driver" and .mig == ($target.mig // false) and
+              .nccl_ranks == (if (.model | startswith("hgx-")) then
+                (($target.nccl_ranks // 2) | tonumber) else null end) and
+              .upstream == [] and .cuda_compatibility == null)
+          ' acceptance.json
 
   vfio-acceptance:
     name: acceptance (${{ matrix.target.model }}${{ matrix.driver_branch == '580' && ', R580' || '' }}, VFIO)
@@ -227,7 +267,7 @@ jobs:
           - *stock_gr100
         exclude:
           - *skip_gr100_580
-    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@970a75da8bfb2def983737545b9ffb65ee5cf297
+    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@258579e21374c3e5ad200b034670846cbcfbc27d
     with:
       runner: ubuntu-26.04
       checkpoint: first-pci
@@ -476,16 +516,15 @@ jobs:
   upstream-cuda:
     name: Upstream CUDA (${{ matrix.target.model }}${{ matrix.target.nccl_ranks && format(', {0} ranks', matrix.target.nccl_ranks) || '' }}${{ matrix.driver_branch == '580' && ', R580' || '' }}${{ matrix.target.nccl_shard && format(', {0}', matrix.target.nccl_shard) || '' }})
     needs: [build-upstream-cuda-tests, build-virtual-gpu]
-    runs-on: ubuntu-26.04
     # Allow 50 minutes for the guest plus 10 minutes for runner setup and the build.
     # Four- and eight-rank HGX guests have the same additional window as stock acceptance (#56).
     # R580 B200 four-rank was still fetching its 76 MB firmware package at
     # the 60-minute VM deadline in job 162390806704 (#206).
     # Reserve the longer window only for that measured slow-download shard.
-    timeout-minutes: ${{ matrix.target.model == 'hgx-b200' && matrix.target.nccl_ranks == 4 && matrix.driver_branch == '580' && 110 || matrix.target.model == 'hgx-b200' && matrix.target.nccl_ranks == 2 && matrix.driver_branch == '580' && 80 || matrix.target.nccl_ranks > 2 && 70 || 60 }}
     strategy:
       fail-fast: false
       matrix:
+        suite: [upstream]
         driver_branch: ['620', '580']
         target:
           - { model: gh100, mig: true }
@@ -519,87 +558,13 @@ jobs:
             target: { model: gr100, mig: true }
           - driver_branch: '580'
             target: { model: gr100-nvlink, nccl_ranks: 2 }
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: upstream-cuda-tests
-          path: build/upstream-cuda
-      - name: Prepare GPU acceptance
-        id: preparation
-        uses: ./.github/actions/prepare-gpu-acceptance
-        with:
-          executable-artifact-id: ${{ needs.build-virtual-gpu.outputs.executable-artifact-id }}
-          executable-sha256: ${{ needs.build-virtual-gpu.outputs.executable-sha256 }}
-      - name: Run NVIDIA's upstream CUDA tests
-        env:
-          # R580 B200 two-rank spent 45 minutes downloading driver packages
-          # (#206); the four-rank shard still downloaded at its 60-minute VM
-          # deadline in job 162390806704. Keep other shards' measured budgets.
-          VIRTUAL_GPU_DRIVER_TIMEOUT_MINUTES: ${{ matrix.target.model == 'hgx-b200' && matrix.target.nccl_ranks == 4 && matrix.driver_branch == '580' && '90' || matrix.target.model == 'hgx-b200' && matrix.target.nccl_ranks == 2 && matrix.driver_branch == '580' && '70' || '50' }}
-          VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.preparation.outputs.redactor }}
-          VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
-          GPU_MODEL: ${{ matrix.target.model }}
-          DRIVER_BRANCH: ${{ matrix.driver_branch }}
-          NCCL_RANKS: ${{ matrix.target.nccl_ranks }}
-          NCCL_SHARD: ${{ matrix.target.nccl_shard }}
-          RUN_MIG: ${{ matrix.target.mig == true }}
-        run: |
-          bin="$PWD/build/upstream-cuda"
-          # Artifact extraction resets executable permissions.
-          chmod +x "$bin/deviceQuery" "$bin/vectorAdd" "$bin/all_reduce_perf" \
-            "$bin/all_gather_perf" "$bin/reduce_scatter_perf"
-          case "$GPU_MODEL" in
-            gr100)
-              chmod +x "$bin/gr100/deviceQuery" "$bin/gr100/vectorAdd"
-              set -- --upstream-cuda-test "$bin/gr100/deviceQuery" --upstream-cuda-test "$bin/gr100/vectorAdd"
-              ;;
-            gh100|h100-pcie|h200-sxm|gb100|gb102|gb202|rtx-pro-6000-server|rtx-pro-6000-workstation)
-              set -- --upstream-cuda-test "$bin/deviceQuery" --upstream-cuda-test "$bin/vectorAdd"
-              ;;
-            hgx-h100|hgx-h200|hgx-b200|hgx-b300|gr100-nvlink)
-              set -- --nccl-ranks "$NCCL_RANKS"
-              case "$NCCL_SHARD" in
-                '')
-                  set -- "$@" --upstream-cuda-test "$bin/all_reduce_perf" \
-                    --upstream-cuda-test "$bin/all_gather_perf" \
-                    --upstream-cuda-test "$bin/reduce_scatter_perf"
-                  ;;
-                all-reduce)
-                  set -- "$@" --upstream-cuda-test "$bin/all_reduce_perf"
-                  ;;
-                gather-scatter)
-                  set -- "$@" --upstream-cuda-test "$bin/all_gather_perf" \
-                    --upstream-cuda-test "$bin/reduce_scatter_perf"
-                  ;;
-                *) printf 'Unknown NCCL shard: %s\n' "$NCCL_SHARD" >&2; exit 2 ;;
-              esac
-              # The two-rank NCCL job boots the full board. Run the per-GPU
-              # samples once per model and driver, independently of NCCL ranks.
-              if [ "$NCCL_RANKS" = 2 ]; then
-                samples="$bin"
-                if [ "$GPU_MODEL" = gr100-nvlink ]; then
-                  samples="$bin/gr100"
-                  chmod +x "$samples/deviceQuery" "$samples/vectorAdd"
-                fi
-                set -- "$@" --upstream-cuda-test "$samples/deviceQuery" --upstream-cuda-test "$samples/vectorAdd"
-              fi
-              ;;
-            *) exit 2 ;;
-          esac
-          if [ "$RUN_MIG" = true ]; then
-            set -- "$@" --mig
-          fi
-          scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" --driver-branch "$DRIVER_BRANCH" "$@"
-      - name: Upload upstream CUDA acceptance results
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
-        with:
-          name: acceptance-result-upstream-${{ matrix.target.model }}-${{ matrix.target.nccl_ranks || 'default' }}-${{ matrix.driver_branch }}${{ matrix.target.nccl_shard && format('-{0}', matrix.target.nccl_shard) || '' }}-driver
-          path: build/acceptance.json
-          if-no-files-found: error
-          overwrite: true
+    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@258579e21374c3e5ad200b034670846cbcfbc27d
+    with:
+      runner: ubuntu-26.04
+      checkpoint: runner-apt
+      scenario: ${{ toJSON(matrix) }}
+      build: ${{ toJSON(needs.build-virtual-gpu.outputs) }}
+      timeout-minutes: ${{ matrix.target.model == 'hgx-b200' && matrix.target.nccl_ranks == 4 && matrix.driver_branch == '580' && 110 || matrix.target.model == 'hgx-b200' && matrix.target.nccl_ranks == 2 && matrix.driver_branch == '580' && 80 || matrix.target.nccl_ranks > 2 && 70 || 60 }}
 
   build-ptx-tests:
     name: Build shared ptx_tests
@@ -698,13 +663,12 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || inputs.release_tag != ''
     name: &compatibility_name CUDA compatibility (${{ matrix.target.model }}${{ matrix.driver_branch == '580' && ', R580' || '' }}${{ matrix.target.shard && format(', shard {0}', matrix.target.shard) || '' }})
     needs: &compatibility_builds [build-cuda-compatibility, build-virtual-gpu]
-    runs-on: ubuntu-26.04
     # Add the sequential probe bound to the 60-minute job budget. The
     # runner allows 17 minutes per GPU for 28 cases and fabric PCI verification.
-    timeout-minutes: ${{ matrix.target.timeout_minutes || 94 }}
     strategy:
       fail-fast: false
       matrix:
+        suite: [compatibility]
         driver_branch: *stock_drivers
         target:
           - { model: gh100, mig: true }
@@ -730,96 +694,55 @@ jobs:
           - { driver_branch: '580', target: { model: hgx-b200, fabric: true, timeout_minutes: 196 } }
           - { driver_branch: '580', target: { model: hgx-b300, fabric: true, timeout_minutes: 196 } }
         include:
-          - { driver_branch: '580', target: { model: hgx-h100, fabric: true, timeout_minutes: 94, shard: 1 } }
-          - { driver_branch: '580', target: { model: hgx-h100, fabric: true, timeout_minutes: 94, shard: 2 } }
-          - { driver_branch: '580', target: { model: hgx-h100, fabric: true, timeout_minutes: 94, shard: 3 } }
-          - { driver_branch: '580', target: { model: hgx-h100, fabric: true, timeout_minutes: 94, shard: 4 } }
-          - { driver_branch: '580', target: { model: hgx-h200, fabric: true, timeout_minutes: 94, shard: 1 } }
-          - { driver_branch: '580', target: { model: hgx-h200, fabric: true, timeout_minutes: 94, shard: 2 } }
-          - { driver_branch: '580', target: { model: hgx-h200, fabric: true, timeout_minutes: 94, shard: 3 } }
-          - { driver_branch: '580', target: { model: hgx-h200, fabric: true, timeout_minutes: 94, shard: 4 } }
-          - { driver_branch: '580', target: { model: hgx-b200, fabric: true, timeout_minutes: 94, shard: 1 } }
-          - { driver_branch: '580', target: { model: hgx-b200, fabric: true, timeout_minutes: 94, shard: 2 } }
-          - { driver_branch: '580', target: { model: hgx-b200, fabric: true, timeout_minutes: 94, shard: 3 } }
-          - { driver_branch: '580', target: { model: hgx-b200, fabric: true, timeout_minutes: 94, shard: 4 } }
-          - { driver_branch: '580', target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 1 } }
-          - { driver_branch: '580', target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 2 } }
-          - { driver_branch: '580', target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 3 } }
-          - { driver_branch: '580', target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 4 } }
-    steps: &compatibility_steps
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: cuda-compatibility-suite-${{ (matrix.target.model == 'gr100' || matrix.target.model == 'gr100-nvlink') && 'gr100' || 'standard' }}
-          path: build
-      - name: Prepare GPU acceptance
-        id: preparation
-        uses: ./.github/actions/prepare-gpu-acceptance
-        with:
-          # Reuse the same instrumented executable as the stock GB202 coverage job.
-          executable-artifact-id: ${{ needs.build-virtual-gpu.outputs[matrix.target.model == 'gb202' && 'coverage-artifact-id' || 'executable-artifact-id'] }}
-          executable-sha256: ${{ needs.build-virtual-gpu.outputs[matrix.target.model == 'gb202' && 'coverage-sha256' || 'executable-sha256'] }}
-      - name: Enable CUDA compatibility QEMU coverage
-        if: matrix.target.model == 'gb202'
-        run: |
-          mkdir -p build/qemu-profiles
-          printf 'LLVM_PROFILE_FILE=%s/build/qemu-profiles/device-%%p%%c.profraw\n' "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
-      - name: Run CUDA compatibility probes
-        env:
-          VIRTUAL_GPU_DIAGNOSTIC_REDACTOR: ${{ steps.preparation.outputs.redactor }}
-          VIRTUAL_GPU_ACCEPTANCE_RESULT: build/acceptance.json
-          GPU_MODEL: ${{ matrix.target.model }}
-          CUDA_COMPATIBILITY_SHARD: ${{ matrix.target.shard }}
-          DRIVER_BRANCH: ${{ matrix.driver_branch }}
-          CHECK_MIG: ${{ matrix.target.mig == true }}
-        shell: bash
-        run: |
-          options=()
-          if [[ "$CHECK_MIG" == true ]]; then options+=(--mig); fi
-          if [[ -n "$CUDA_COMPATIBILITY_SHARD" ]]; then
-            options+=(--cuda-compatibility-shard "$CUDA_COMPATIBILITY_SHARD")
-          fi
-          scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model "$GPU_MODEL" --driver-branch "$DRIVER_BRANCH" \
-            --cuda-compatibility-suite build/cuda-compatibility.tar.gz "${options[@]}"
-      - name: Retain CUDA compatibility QEMU coverage profiles
-        if: matrix.target.model == 'gb202'
-        run: sha256sum build/virtual-gpu | cut -d ' ' -f 1 > build/qemu-profiles/executable.sha256
-      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
-        if: matrix.target.model == 'gb202'
-        with:
-          name: qemu-profiles-compatibility-gb202-${{ matrix.driver_branch }}-driver
-          path: build/qemu-profiles/
-          if-no-files-found: error
-          overwrite: true
-      - name: Upload CUDA compatibility acceptance results
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
-        with:
-          name: acceptance-result-compatibility-${{ matrix.target.model }}-${{ matrix.driver_branch }}${{ matrix.target.shard && format('-shard-{0}', matrix.target.shard) || '' }}-driver
-          path: build/acceptance.json
-          if-no-files-found: error
-          overwrite: true
+          - { suite: compatibility, driver_branch: '580', target: { model: hgx-h100, fabric: true, timeout_minutes: 94, shard: 1 } }
+          - { suite: compatibility, driver_branch: '580', target: { model: hgx-h100, fabric: true, timeout_minutes: 94, shard: 2 } }
+          - { suite: compatibility, driver_branch: '580', target: { model: hgx-h100, fabric: true, timeout_minutes: 94, shard: 3 } }
+          - { suite: compatibility, driver_branch: '580', target: { model: hgx-h100, fabric: true, timeout_minutes: 94, shard: 4 } }
+          - { suite: compatibility, driver_branch: '580', target: { model: hgx-h200, fabric: true, timeout_minutes: 94, shard: 1 } }
+          - { suite: compatibility, driver_branch: '580', target: { model: hgx-h200, fabric: true, timeout_minutes: 94, shard: 2 } }
+          - { suite: compatibility, driver_branch: '580', target: { model: hgx-h200, fabric: true, timeout_minutes: 94, shard: 3 } }
+          - { suite: compatibility, driver_branch: '580', target: { model: hgx-h200, fabric: true, timeout_minutes: 94, shard: 4 } }
+          - { suite: compatibility, driver_branch: '580', target: { model: hgx-b200, fabric: true, timeout_minutes: 94, shard: 1 } }
+          - { suite: compatibility, driver_branch: '580', target: { model: hgx-b200, fabric: true, timeout_minutes: 94, shard: 2 } }
+          - { suite: compatibility, driver_branch: '580', target: { model: hgx-b200, fabric: true, timeout_minutes: 94, shard: 3 } }
+          - { suite: compatibility, driver_branch: '580', target: { model: hgx-b200, fabric: true, timeout_minutes: 94, shard: 4 } }
+          - { suite: compatibility, driver_branch: '580', target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 1 } }
+          - { suite: compatibility, driver_branch: '580', target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 2 } }
+          - { suite: compatibility, driver_branch: '580', target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 3 } }
+          - { suite: compatibility, driver_branch: '580', target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 4 } }
+    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@258579e21374c3e5ad200b034670846cbcfbc27d
+    with:
+      runner: ubuntu-26.04
+      checkpoint: runner-apt
+      scenario: ${{ toJSON(matrix) }}
+      build: ${{ toJSON(needs.build-virtual-gpu.outputs) }}
+      timeout-minutes: ${{ matrix.target.timeout_minutes || 94 }}
 
   # Every GB202 coverage report needs these profiles, including manual VFIO runs.
   cuda-compatibility-gb202:
     name: *compatibility_name
     needs: *compatibility_builds
-    runs-on: ubuntu-26.04
     # GB202 needs one 17-minute probe budget on top of the 60-minute base.
-    timeout-minutes: 77
     strategy:
       fail-fast: false
       matrix:
+        suite: [compatibility]
         driver_branch: *stock_drivers
         target: [{ model: gb202, mig: false, shard: '' }]
-    steps: *compatibility_steps
+    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@258579e21374c3e5ad200b034670846cbcfbc27d
+    with:
+      runner: ubuntu-26.04
+      checkpoint: runner-apt
+      scenario: ${{ toJSON(matrix) }}
+      build: ${{ toJSON(needs.build-virtual-gpu.outputs) }}
+      timeout-minutes: 77
 
   cuda-compatibility-required:
     name: CUDA compatibility required
     needs:
       - rust-quality
       - acceptance
+      - stock-check
       - vfio-acceptance
       - qemu-acceptance-coverage
       - build-virtual-gpu
@@ -840,6 +763,7 @@ jobs:
           DOCS_ONLY: ${{ needs.rust-quality.outputs.docs-only }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           STOCK_RESULT: ${{ needs.acceptance.result }}
+          STOCK_CHECKS: ${{ needs.stock-check.result }}
           VFIO_RESULT: ${{ needs.vfio-acceptance.result }}
           QEMU_COVERAGE_RESULT: ${{ needs.qemu-acceptance-coverage.result }}
           GPU_BUILD_RESULT: ${{ needs.build-virtual-gpu.result }}
@@ -855,8 +779,12 @@ jobs:
             echo "Release requires successful nested VFIO acceptance (got $VFIO_RESULT)." >&2
             exit 1
           fi
+          if [[ "$STOCK_CHECKS" != success ]]; then
+            echo 'Required stock checks did not pass.' >&2
+            exit 1
+          fi
           case "$SCOPE_RESULT/$DOCS_ONLY/$STOCK_RESULT/$QEMU_COVERAGE_RESULT/$GPU_BUILD_RESULT/$UPSTREAM_BUILD_RESULT/$UPSTREAM_RESULT/$PTX_BUILD_RESULT/$CUDA_COMPONENTS_RESULT/$COMPAT_BUILD_RESULT/$COMPAT_RESULT/$GB202_RESULT" in
-            success/true/success/skipped/skipped/skipped/skipped/skipped/skipped/skipped/skipped/skipped)
+            success/true/skipped/skipped/skipped/skipped/skipped/skipped/skipped/skipped/skipped/skipped)
               if [[ -n "$RELEASE_TAG" ]]; then
                 printf 'A release requires full acceptance.\n' >&2
                 exit 1
