@@ -77,21 +77,18 @@ jobs:
   direct:
     if: inputs.profile == 'driver-and-vfio'
     needs: build
-    runs-on: ubuntu-26.04
-    timeout-minutes: 80
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: CheapGPU/virtual-gpu
-          ref: ${{ needs.build.outputs.revision }}
-          persist-credentials: false
-      - uses: ./.github/actions/run-vm-acceptance
-        with:
-          scenario: ${{ needs.build.outputs.direct }}
-          build: ${{ toJSON(needs.build.outputs) }}
+    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@258579e21374c3e5ad200b034670846cbcfbc27d
+    with:
+      runner: ubuntu-26.04
+      timeout-minutes: 80
+      virtual-gpu: true
+      revision: ${{ needs.build.outputs.revision }}
+      checkpoint: runner-apt
+      scenario: ${{ needs.build.outputs.direct }}
+      build: ${{ toJSON(needs.build.outputs) }}
   nested:
     needs: build
-    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@970a75da8bfb2def983737545b9ffb65ee5cf297
+    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@258579e21374c3e5ad200b034670846cbcfbc27d
     with:
       runner: ubuntu-26.04
       timeout-minutes: 80
