@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::{self, ErrorKind};
+use std::io;
 use std::ops::Bound::{Excluded, Unbounded};
 use std::ops::Range;
 use std::sync::atomic::AtomicU32;
@@ -885,7 +885,7 @@ impl Grid {
                 decoded.instruction,
                 Instruction::Tensor(_)
                     | Instruction::Yield
-                    | Instruction::NanoSleep
+                    | Instruction::NanoSleep(_)
                     | Instruction::Exit(_)
                     | Instruction::BlockBarrier { .. }
                     | Instruction::BlockBarrierRedOr { .. }
@@ -1042,9 +1042,6 @@ impl Grid {
                 return Ok(false);
             }
             if yielded {
-                if matches!(decoded.instruction, Instruction::NanoSleep) {
-                    return Err(ErrorKind::WouldBlock.into());
-                }
                 // Requeue a cooperative YIELD like the end of a work slice.
                 // Other channels and pending VFIO requests can run before it resumes.
                 return Ok(false);
@@ -1082,7 +1079,11 @@ impl Grid {
 
             if lane.enabled(decoded) {
                 match decoded.instruction {
-                    Instruction::Yield | Instruction::NanoSleep => {
+                    Instruction::NanoSleep(delay) => {
+                        let ns = delay.value(&lane.registers);
+                        cta.sleep_lane(dispatch.warp, bit, gpu_time_ns(), ns);
+                    }
+                    Instruction::Yield => {
                         cta.yield_path(dispatch.warp);
                         yielded = true;
                     }
@@ -4597,7 +4598,7 @@ impl Lane {
             | Instruction::ReadClock { .. }
             | Instruction::BranchWarpAny(_)
             | Instruction::Yield
-            | Instruction::NanoSleep
+            | Instruction::NanoSleep(_)
             | Instruction::Exit(_)
             | Instruction::BlockBarrier { .. }
             | Instruction::BlockBarrierRedOr { .. }
@@ -5261,6 +5262,18 @@ mod tests {
                 assert_eq!(lane.remaining, MAX_INSTRUCTIONS_PER_THREAD);
             }
         }
+
+        // Retrying a sleeping lane before its deadline consumes no work.
+        let mut grid = Grid::new(program, Default::default(), [1; 3], [1; 3], 0, [1; 3]).unwrap();
+        grid.ctas[0].sleep_lane(0, 1, u64::MAX / 2, 1);
+        let mut slice = 2;
+        assert_eq!(
+            grid.step(&memory, &mut slice).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(slice, 2);
+        assert_eq!(grid.ctas[0].lanes[0].remaining, MAX_SERIAL_INSTRUCTIONS);
+        assert_eq!(grid.remaining, MAX_INSTRUCTIONS_PER_GRID);
 
         // A warm run of register instructions must stop exactly at either
         // slice or lane exhaustion, even when the middle guard is false.
@@ -6288,7 +6301,7 @@ mod tests {
         assert_eq!(grid.ctas[0].lanes[0].registers[4], 0);
         assert_eq!(grid.ctas[0].lanes[1].registers[4], 17);
         let error = grid.step(&memory, &mut 1).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(error.to_string(), "constant load exceeds its buffer");
     }
 
@@ -8705,7 +8718,7 @@ mod tests {
             if supported {
                 assert!(matches!(active.unwrap().instruction, Instruction::Exit(7)));
             } else {
-                assert_eq!(active.err().unwrap().kind(), ErrorKind::InvalidData);
+                assert_eq!(active.err().unwrap().kind(), io::ErrorKind::InvalidData);
             }
         }
     }

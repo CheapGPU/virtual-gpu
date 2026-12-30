@@ -899,7 +899,7 @@ pub(super) enum Instruction {
         extra_data: u8,
     },
     Yield,
-    NanoSleep,
+    NanoSleep(ScalarOperand),
     Nop,
     Exit(u8),
     MoveImmediatePair(u8, [u32; 2]),
@@ -4290,12 +4290,10 @@ impl Instruction {
                 Self::Nop
             }
             0x7918 if low >> 16 == 0 && mode == 0 => Self::Nop,
-            // NANOSLEEP is a scheduling hint; yield this warp so peers can
-            // make progress before it resumes.
             0x735d if operand < 256 && dst == 0 && src == 0 && matches!(mode, 0x0380_0000 | 0x0390_0000) => {
-                Self::NanoSleep
+                Self::NanoSleep(ScalarOperand::Register(operand as u8))
             }
-            0x795d if dst == 0 && src == 0 && mode == 0x0380_0000 => Self::NanoSleep,
+            0x795d if dst == 0 && src == 0 && mode == 0x0380_0000 => Self::NanoSleep(ScalarOperand::Immediate(operand)),
             0x7946 if low >> 16 == 0 && matches!(mode, 0 | 0x0380_0000) => Self::Yield,
             // LDL.LU adds a last-use cache hint to the same local read.
             0x7983 if mode & !0x0820_0e00 == 0x0010_0000

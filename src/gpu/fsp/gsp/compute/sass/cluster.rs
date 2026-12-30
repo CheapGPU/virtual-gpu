@@ -83,9 +83,12 @@ impl Grid {
         }
         for _ in 0..self.ctas.len() {
             self.rank = (self.rank + 1) % self.ctas.len();
-            if self.ctas[self.rank].has_runnable_lanes() {
-                return self.ctas[self.rank].dispatch();
+            if let Some(dispatch) = self.ctas[self.rank].try_dispatch(super::gpu_time_ns) {
+                return Ok(dispatch);
             }
+        }
+        if self.ctas.iter().any(|cta| cta.has_sleeping_lanes()) {
+            return Err(io::ErrorKind::WouldBlock.into());
         }
         Err(invalid("Cluster has no runnable lanes"))
     }
@@ -209,6 +212,21 @@ mod tests {
     fn initial_barrier() -> [u8; 8] {
         let initial = (1u64 << 20) - 1;
         ((initial << 43) | (initial << 1)).to_le_bytes()
+    }
+
+    #[test]
+    fn a_sleeping_cta_only_blocks_the_grid_when_no_peer_can_run() {
+        let mut grid = Grid::new(0, Default::default(), [1; 3], [1; 3], 0, [2, 1, 1]).unwrap();
+        // Keep the wake time beyond this test regardless of host scheduling.
+        let future = u64::MAX / 2;
+        grid.ctas[1].sleep_lane(0, 1, future, 1);
+        assert_eq!(grid.next_dispatch().unwrap().lanes, 1);
+        assert_eq!(grid.rank, 0);
+        grid.ctas[0].sleep_lane(0, 1, future, 1);
+        assert_eq!(
+            grid.next_dispatch().err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]

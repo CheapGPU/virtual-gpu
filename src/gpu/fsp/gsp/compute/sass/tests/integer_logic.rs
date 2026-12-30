@@ -705,19 +705,17 @@ fn cccl_mdspan_selects_uniform_or_all_ones() {
 }
 
 #[test]
-fn cccl_barrier_sleep_encodings_yield() {
+fn cccl_barrier_sleep_encodings_read_the_delay_in_nanoseconds() {
     use super::super::instruction::Instruction;
-    for (low, high) in [
-        (0x0000_0002_0000_735d, 0x000f_ea00_0380_0000),
-        (0x000f_4240_0000_795d, 0x000f_ea00_0380_0000),
+    for (low, expected) in [
+        (0x0000_0002_0000_735d, 91),
+        (0x000f_4240_0000_795d, 1_000_000),
     ] {
-        assert!(matches!(
-            Instruction::decode(low, high),
-            Ok(super::super::instruction::Decoded {
-                instruction: Instruction::NanoSleep,
-                ..
-            })
-        ));
+        let decoded = Instruction::decode(low, 0x000f_ea00_0380_0000).unwrap();
+        let Instruction::NanoSleep(delay) = decoded.instruction else {
+            panic!("expected NANOSLEEP");
+        };
+        assert_eq!(delay.value(&[0, 0, 91]), expected);
     }
 }
 

@@ -52,6 +52,8 @@ struct WarpCollective {
 #[derive(Default)]
 struct Warp {
     ready: u32,
+    sleeping: u32,
+    wake_ns: u64,
     live: u32,
     next_lane: u32,
     sequential_path: Option<(u32, usize)>,
@@ -170,8 +172,21 @@ impl Cta {
         self.live == 0
     }
 
-    pub fn has_runnable_lanes(&self) -> bool {
-        self.warps.iter().any(|warp| warp.ready != 0)
+    pub fn has_sleeping_lanes(&self) -> bool {
+        self.warps.iter().any(|warp| warp.sleeping != 0)
+    }
+
+    pub fn sleep_lane(&mut self, warp: usize, bit: u32, now: u64, ns: u32) {
+        let warp = &mut self.warps[warp];
+        warp.sequential_path = None;
+        // PTX nanosleep caps the delay at 1 ms and allows sleeping lanes
+        // in a warp to wake together at the earliest requested deadline.
+        let deadline = now + u64::from(ns.min(1_000_000));
+        if warp.sleeping == 0 || deadline < warp.wake_ns {
+            warp.wake_ns = deadline;
+        }
+        warp.ready &= !bit;
+        warp.sleeping |= bit;
     }
 
     pub fn arrive_cluster(&mut self, warp: usize, bit: u32) {
@@ -199,9 +214,23 @@ impl Cta {
     }
 
     pub fn dispatch(&mut self) -> io::Result<Dispatch> {
+        self.try_dispatch(super::gpu_time_ns).ok_or_else(|| {
+            if self.has_sleeping_lanes() {
+                io::ErrorKind::WouldBlock.into()
+            } else {
+                invalid("thread block has no runnable lanes")
+            }
+        })
+    }
+
+    pub fn try_dispatch(&mut self, now: impl Fn() -> u64) -> Option<Dispatch> {
         for _ in 0..self.warps.len() {
             self.next_warp = (self.next_warp + 1) % self.warps.len();
             let warp = &mut self.warps[self.next_warp];
+            if warp.sleeping != 0 && now() >= warp.wake_ns {
+                warp.ready |= std::mem::take(&mut warp.sleeping);
+                warp.shared_pc = false;
+            }
             if warp.ready == 0 {
                 continue;
             }
@@ -257,14 +286,14 @@ impl Cta {
                     }
                 }
             }
-            return Ok(Dispatch {
+            return Some(Dispatch {
                 warp: self.next_warp,
                 pc,
                 lanes: selected,
                 first_lane: selected.trailing_zeros(),
             });
         }
-        Err(invalid("thread block has no runnable lanes"))
+        None
     }
 
     // Sequential execution preserves a common PC across ready lanes.
@@ -982,6 +1011,26 @@ impl Cta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sleeping_lanes_leave_peers_runnable_and_wake_at_the_first_deadline() {
+        let mut block = Cta::new(3, 0, 0);
+        block.sleep_lane(0, 1, 10, u32::MAX);
+        block.sleep_lane(0, 2, 20, 40);
+        block.lanes[2].pc = 1;
+        assert_eq!(block.try_dispatch(|| 59).unwrap().lanes, 4);
+        block.sleep_lane(0, 4, 59, 100);
+        assert!(block.try_dispatch(|| 59).is_none());
+        assert_eq!(block.try_dispatch(|| 60).unwrap().lanes, 3);
+        block.lanes[0].pc += 1;
+        block.lanes[1].pc += 1;
+        assert_eq!(block.try_dispatch(|| 60).unwrap().lanes, 7);
+
+        let mut single = Cta::new(1, 0, 0);
+        single.sleep_lane(0, 1, 10, u32::MAX);
+        assert!(single.try_dispatch(|| 1_000_009).is_none());
+        assert_eq!(single.try_dispatch(|| 1_000_010).unwrap().lanes, 1);
+    }
 
     #[test]
     fn divergent_polling_path_does_not_starve_another_ready_path() {
