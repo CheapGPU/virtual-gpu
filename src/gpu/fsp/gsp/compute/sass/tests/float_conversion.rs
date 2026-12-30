@@ -321,6 +321,69 @@ fn cccl_pstl_compares_broadcast_packed_halves_unordered() {
 }
 
 #[test]
+fn double_comparisons_apply_modifiers_before_combining_the_original_predicate() {
+    with_memory(|memory| {
+        for (low, mode, left, right, guard, expected) in [
+            // DSETP.LT.XOR P0, PT, R4, R6, !P0.
+            (0x0000_0006_0400_722a, 0x0470_1800, 1.0, 2.0, false, false),
+            (0x0000_0006_0400_722a, 0x0470_1800, 1.0, 2.0, true, true),
+            // DSETP.GTU.AND P0, PT, R4, -R6, PT.
+            (0x8000_0006_0400_722a, 0x03f0_c000, 1.0, 2.0, false, true),
+            // Only the low word differs. Compare the full absolute uniform pair.
+            (0x4000_0008_0400_7e2a, 0x0bf0_d200, -1.0, 1.0, false, false),
+            (
+                0x4000_0008_0400_7e2a,
+                0x0bf0_d200,
+                1.0,
+                -1.0 - f64::EPSILON,
+                false,
+                true,
+            ),
+            // The immediate is the high word of the double.
+            (0x3ff0_0000_0400_742a, 0x0470_2000, 1.0, 0.0, false, true),
+            (0x3ff0_0000_0400_742a, 0x0470_2000, 1.0, 0.0, true, false),
+            (0x0000_00ff_0400_722a, 0x03f0_2000, -0.0, 1.0, false, true),
+            (
+                0x7ff0_0000_0400_742a,
+                0x03f0_5200,
+                f64::NAN,
+                0.0,
+                false,
+                false,
+            ),
+            (
+                0x3ff0_0000_0400_742a,
+                0x0470_b400,
+                f64::NAN,
+                0.0,
+                true,
+                true,
+            ),
+        ] {
+            let mut lane = Lane::default();
+            set_pair(&mut lane.registers, 4, left.to_bits()).unwrap();
+            set_pair(&mut lane.registers, 6, right.to_bits()).unwrap();
+            set_pair(&mut lane.uniform, 8, right.to_bits()).unwrap();
+            lane.predicates[0] = guard;
+            let op = Instruction::decode(low, mode).unwrap();
+            lane.execute_for_test(&op, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.predicates[0], expected, "{low:x} {mode:x}");
+        }
+        // An unpaired source, reserved boolean operation or unknown second
+        // destination must not turn into an ordinary comparison.
+        for (low, high) in [
+            (0x0000_0005_0400_722a, 0x03f0_2000),
+            (0x0000_0080_0400_7e2a, 0x0bf0_2000),
+            (0x0000_0006_0400_722a, 0x03f0_2c00),
+            (0x0000_0006_0400_722a, 0x0390_2000),
+        ] {
+            assert!(Instruction::decode(low, high).is_err());
+        }
+    });
+}
+
+#[test]
 fn cccl_pstl_compares_double_with_uniform_pair_unordered() {
     with_memory(|memory| {
         for (mode, target) in [(0x001e_2400_0bf0_d000, 0), (0x001e_2400_0bf4_d000, 2)] {

@@ -821,16 +821,12 @@ pub(super) enum Instruction {
     },
     FloatCompare {
         target: usize,
-        input_predicate: usize,
-        invert_input_predicate: bool,
-        predicate_combination: PredicateCombination,
-        swap_operands: bool,
-        left: u8,
-        right: ScalarOperand,
-        uniform_right: bool,
+        input: u8,
+        combination: PredicateCombination,
         comparison: FloatComparison,
-        absolute_left: bool,
-        flush_subnormal: bool,
+        left: FloatInput,
+        right: FloatInput,
+        precision: ComparePrecision,
     },
     FloatSet {
         dst: u8,
@@ -838,38 +834,9 @@ pub(super) enum Instruction {
         right: u8,
         comparison: FloatComparison,
     },
-    DoubleCompareImmediate {
-        target: usize,
-        input_predicate: usize,
-        left: u8,
-        right: u64,
-        comparison: FloatComparison,
-        absolute_left: bool,
-    },
-    DoubleCompareUniform {
-        comparison: FloatComparison,
-        left: u8,
-        right: u8,
-        target: usize,
-    },
-    DoubleNotEqualZero {
-        left: u8,
-        target: usize,
-    },
-    DoubleCompareRegister {
-        left: u8,
-        right: u8,
-        target: usize,
-        input_predicate: usize,
-        invert_input_predicate: bool,
-        swap_operands: bool,
-        predicate_combination: PredicateCombination,
-        comparison: FloatComparison,
-    },
     DoubleMinMaxCompare {
-        left: u8,
-        right: ScalarOperand,
-        uniform_right: bool,
+        left: FloatInput,
+        right: FloatInput,
         select_left: usize,
         both_nan: usize,
         minimum: bool,
@@ -1122,6 +1089,20 @@ pub(super) enum OperandSource {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum ComparePrecision {
+    Single { flush_subnormal: bool },
+    Double,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct FloatInput {
+    pub(super) value: ScalarOperand,
+    pub(super) uniform: bool,
+    pub(super) absolute: bool,
+    pub(super) negate: bool,
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum FloatComparison {
     Less,
     LessOrEqual,
@@ -1129,6 +1110,7 @@ pub(super) enum FloatComparison {
     Greater,
     Equal,
     GreaterOrEqual,
+    LessUnordered,
     LessOrEqualUnordered,
     GreaterOrEqualUnordered,
     GreaterUnordered,
@@ -1136,6 +1118,29 @@ pub(super) enum FloatComparison {
     NotEqualUnordered,
     EqualUnordered,
     Nan,
+}
+
+impl FloatComparison {
+    // FSETP, DSETP and HSETP2 share the four-bit comparison selector.
+    fn decode(mode: u32) -> io::Result<Self> {
+        Ok(match (mode >> 12) & 15 {
+            1 => Self::Less,
+            2 => Self::Equal,
+            3 => Self::LessOrEqual,
+            4 => Self::Greater,
+            5 => Self::NotEqual,
+            6 => Self::GreaterOrEqual,
+            7 => Self::Number,
+            8 => Self::Nan,
+            9 => Self::LessUnordered,
+            10 => Self::EqualUnordered,
+            11 => Self::LessOrEqualUnordered,
+            12 => Self::GreaterUnordered,
+            13 => Self::NotEqualUnordered,
+            14 => Self::GreaterOrEqualUnordered,
+            _ => return Err(invalid("Unsupported floating-point comparison")),
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -4350,83 +4355,71 @@ impl Instruction {
                     },
                 }
             }
-            0x720b | 0x780b | 0x7c0b
-                if dst == 0
-                    && (opcode == 0x780b
-                        || operand < if opcode == 0x7c0b { 64 } else { 256 }
-                        || (opcode == 0x720b
-                            && mode & 0xf000 == 0x8000
-                            && operand & !0x4000_00ff == 0))
-                    && (mode & 0x0800_0000 != 0) == (opcode == 0x7c0b)
-                    && matches!(
-                        mode & !(0x080e_0200 | 0x0380_0000),
-                        0x0070_1000
-                            | 0x0070_2000
-                            | 0x0070_3000
-                            | 0x0070_6000
-                            | 0x0070_7000
-                            | 0x0070_c400
-                            | 0x0470_2000
-                            | 0x0470_a400
-                            | 0x0071_e000
-                            | 0x0070_1400
-                            | 0x0070_1800
-                            | 0x0070_4000
-                            | 0x0070_4800
-                            | 0x0070_5000
-                            | 0x0070_8000
-                            | 0x0070_a400
-                            | 0x0070_b000
-                            | 0x0070_c000
-                            | 0x0070_d000
-                            | 0x0070_e000
-                            | 0x0070_e800
-                            | 0x0470_b000
-                            | 0x0470_e000
-                            | 0x0470_1000
-                            | 0x0470_1800
-                            | 0x0470_2400
-                            | 0x0470_5000
-                            | 0x0470_e800
-                            | 0x0071_c000
-                            | 0x0071_d000
-                    ) =>
+            // The register, immediate and uniform forms differ only in the
+            // second source. An immediate supplies all 32 bits, including
+            // its own sign. For a double these are the high word.
+            0x720b | 0x780b | 0x7c0b | 0x722a | 0x742a | 0x7e2a
+                if dst == 0 && mode & 0xf000_00ff == 0 =>
             {
-                let right = if opcode == 0x780b {
-                    ScalarOperand::Immediate(operand)
-                } else {
-                    ScalarOperand::Register(operand as u8)
+                let double = matches!(opcode, 0x722a | 0x742a | 0x7e2a);
+                let immediate = matches!(opcode, 0x780b | 0x742a);
+                let uniform = matches!(opcode, 0x7c0b | 0x7e2a);
+                let index = operand as u8;
+                if (mode & 0x0800_0000 != 0) != uniform
+                    || (double && (mode & 0x10000 != 0 || (src != ZERO_REGISTER && src & 1 != 0)))
+                    || (!immediate && (operand & 0x3fff_ff00 != 0
+                        || (uniform && index != ZERO_REGISTER && usize::from(index) >= UNIFORM_ZERO_REGISTER)
+                        || (double && index != ZERO_REGISTER && index & 1 != 0)))
+                {
+                    return Err(invalid("Invalid floating-point comparison operand"));
+                }
+                let left = FloatInput {
+                    value: ScalarOperand::Register(src),
+                    uniform: false,
+                    absolute: mode & 0x200 != 0,
+                    negate: mode & 0x100 != 0,
                 };
-                Self::FloatCompare {
-                    target: ((mode >> 17) & 7) as usize,
-                    input_predicate: ((mode >> 23) & 7) as usize,
-                    invert_input_predicate: mode & 0x0400_0000 != 0,
-                    predicate_combination: match mode & 0xc00 {
-                        0x400 => PredicateCombination::Or,
-                        0x800 => PredicateCombination::Xor,
-                        _ => PredicateCombination::And,
+                let right = FloatInput {
+                    value: if immediate {
+                        ScalarOperand::Immediate(operand)
+                    } else if uniform {
+                        ScalarOperand::Register(uniform_register(index))
+                    } else {
+                        ScalarOperand::Register(index)
                     },
-                    swap_operands: mode & 0xf000 == 0xb000,
-                    left: src,
-                    right,
-                    uniform_right: opcode == 0x7c0b,
-                    comparison: match mode & 0xf000 {
-                        0x1000 => FloatComparison::Less,
-                        0x2000 => FloatComparison::Equal,
-                        0x3000 => FloatComparison::LessOrEqual,
-                        0x6000 => FloatComparison::GreaterOrEqual,
-                        0x7000 => FloatComparison::Number,
-                        0x4000 => FloatComparison::Greater,
-                        0x5000 => FloatComparison::NotEqual,
-                        // Absolute value of the right operand does not change NaN detection.
-                        0x8000 => FloatComparison::Nan,
-                        0xa000 => FloatComparison::EqualUnordered,
-                        0xb000 | 0xe000 => FloatComparison::GreaterOrEqualUnordered,
-                        0xc000 => FloatComparison::GreaterUnordered,
-                        _ => FloatComparison::NotEqualUnordered,
-                    },
-                    absolute_left: mode & 0x200 != 0,
-                    flush_subnormal: mode & 0x10000 != 0,
+                    uniform,
+                    absolute: !immediate && operand & 0x4000_0000 != 0,
+                    negate: !immediate && operand & 0x8000_0000 != 0,
+                };
+                let target = ((mode >> 17) & 7) as usize;
+                let second = ((mode >> 20) & 7) as usize;
+                let input = ((mode >> 23) & 15) as u8;
+                // DSETP.MIN/MAX additionally reports whether both operands are NaN.
+                if double && matches!(mode & 0xfc00, 0 | 0xf000) && input == TRUE_PREDICATE as u8 {
+                    Self::DoubleMinMaxCompare {
+                        left,
+                        right,
+                        select_left: target,
+                        both_nan: second,
+                        minimum: mode & 0xf000 == 0,
+                    }
+                } else {
+                    if second != TRUE_PREDICATE {
+                        return Err(invalid("Unsupported second comparison predicate"));
+                    }
+                    Self::FloatCompare {
+                        target, input, left, right,
+                        precision: if double { ComparePrecision::Double } else {
+                            ComparePrecision::Single { flush_subnormal: mode & 0x10000 != 0 }
+                        },
+                        combination: match mode & 0xc00 {
+                            0 => PredicateCombination::And,
+                            0x400 => PredicateCombination::Or,
+                            0x800 => PredicateCombination::Xor,
+                            _ => return Err(invalid("Invalid floating-point predicate combination")),
+                        },
+                        comparison: FloatComparison::decode(mode)?,
+                    }
                 }
             }
             // HSETP2 applies one comparison and boolean operation to both
@@ -4456,48 +4449,7 @@ impl Instruction {
                         0x40 => PredicateCombination::Xor,
                         _ => return Err(invalid("Invalid HSETP2 predicate combination")),
                     },
-                    comparison: match mode & 0xf000 {
-                        0x1000 => FloatComparison::Less,
-                        0x2000 => FloatComparison::Equal,
-                        0x4000 => FloatComparison::Greater,
-                        0x6000 => FloatComparison::GreaterOrEqual,
-                        0x7000 => FloatComparison::Number,
-                        0x8000 => FloatComparison::Nan,
-                        0xb000 => FloatComparison::LessOrEqualUnordered,
-                        0xc000 => FloatComparison::GreaterUnordered,
-                        0xd000 => FloatComparison::NotEqualUnordered,
-                        0xe000 => FloatComparison::GreaterOrEqualUnordered,
-                        _ => return Err(invalid("Unsupported HSETP2 comparison")),
-                    },
-                }
-            }
-            0x742a
-                if dst == 0
-                    && matches!(
-                        mode & !0x038e_0000,
-                        0x0070_4000
-                            | 0x0070_6000
-                            | 0x0070_4200
-                            | 0x0070_c000
-                            | 0x0070_c200
-                            | 0x0070_d000
-                            | 0x0070_d200
-                            | 0x0070_e000
-                    ) =>
-            {
-                Self::DoubleCompareImmediate {
-                    target: ((mode >> 17) & 7) as usize,
-                    input_predicate: ((mode >> 23) & 7) as usize,
-                    left: src,
-                    right: u64::from(operand) << 32,
-                    comparison: match mode & 0xf000 {
-                        0x4000 => FloatComparison::Greater,
-                        0x6000 => FloatComparison::GreaterOrEqual,
-                        0xc000 => FloatComparison::GreaterUnordered,
-                        0xe000 => FloatComparison::GreaterOrEqualUnordered,
-                        _ => FloatComparison::NotEqualUnordered,
-                    },
-                    absolute_left: mode & 0x200 != 0,
+                    comparison: FloatComparison::decode(mode)?,
                 }
             }
             0x7429 if matches!(mode, 0 | 0x100) => {
@@ -4539,87 +4491,6 @@ impl Instruction {
                     negate_right: operand & 0x8000_0000 != 0,
                 }
             }
-            0x722a
-                if dst == 0
-                    && src & 1 == 0
-                    && operand == u32::from(ZERO_REGISTER)
-                    && mode & !0x000e_0000 == 0x03f0_5000 =>
-            {
-                Self::DoubleNotEqualZero {
-                    left: src,
-                    target: ((mode >> 17) & 7) as usize,
-                }
-            }
-            0x722a | 0x742a | 0x7e2a
-                if dst == 0
-                    && (src & 1 == 0 || src == ZERO_REGISTER)
-                    && (opcode == 0x742a
-                        || (operand & 1 == 0
-                            && operand < if opcode == 0x7e2a { 63 } else { 255 }))
-                    && (opcode == 0x7e2a) == (mode & 0x0800_0000 != 0)
-                    && matches!(mode & !0x087e_0000, 0x0380_0000 | 0x0380_f000) =>
-            {
-                Self::DoubleMinMaxCompare {
-                    left: src,
-                    right: if opcode == 0x742a {
-                        ScalarOperand::Immediate(operand)
-                    } else {
-                        ScalarOperand::Register(operand as u8)
-                    },
-                    uniform_right: opcode == 0x7e2a,
-                    select_left: ((mode >> 17) & 7) as usize,
-                    both_nan: ((mode >> 20) & 7) as usize,
-                    minimum: mode & 0xf000 == 0,
-                }
-            }
-            0x722a
-                if dst == 0
-                    && src & 1 == 0
-                    && (operand == u32::from(ZERO_REGISTER)
-                        || (operand & !0x4000_00ff == 0
-                            && operand as u8 != ZERO_REGISTER
-                            && operand & 1 == 0
-                            && (operand & 0x4000_0000 == 0 || mode & 0xf000 == 0x8000)))
-                    && (matches!(
-                        mode & !0x000e_0000,
-                        0x03f0_4000
-                            | 0x03f0_6000
-                            | 0x03f0_8000
-                            | 0x03f0_8200
-                            | 0x03f0_c000
-                            | 0x03f0_d000
-                            | 0x03f0_e000
-                            | 0x0470_b000
-                            | 0x0470_e000
-                            | 0x0070_1400
-                            | 0x0070_e000
-                            | 0x00f0_1400
-                            | 0x00f0_e000
-                    ) || mode & !0x038e_0000 == 0x0070_4800) =>
-            {
-                Self::DoubleCompareRegister {
-                    left: src,
-                    right: operand as u8,
-                    target: ((mode >> 17) & 7) as usize,
-                    input_predicate: ((mode >> 23) & 7) as usize,
-                    invert_input_predicate: mode & 0x0400_0000 != 0,
-                    swap_operands: mode & 0xf000 == 0xb000,
-                    predicate_combination: match mode & 0xc00 {
-                        0x400 => PredicateCombination::Or,
-                        0x800 => PredicateCombination::Xor,
-                        _ => PredicateCombination::And,
-                    },
-                    comparison: match mode & 0xf000 {
-                        0x1000 => FloatComparison::Less,
-                        0x4000 => FloatComparison::Greater,
-                        0x6000 => FloatComparison::GreaterOrEqual,
-                        0x8000 => FloatComparison::Nan,
-                        0xc000 => FloatComparison::GreaterUnordered,
-                        0xb000 | 0xe000 => FloatComparison::GreaterOrEqualUnordered,
-                        _ => FloatComparison::NotEqualUnordered,
-                    },
-                }
-            }
             0x7828 if mode == 0 && dst & 1 == 0 && src & 1 == 0 => {
                 Self::DoubleMultiplyImmediate(dst, src, u64::from(operand) << 32)
             }
@@ -4649,22 +4520,6 @@ impl Instruction {
                     && operand & 1 == 0 =>
             {
                 Self::DoubleRoundTruncate(dst, operand as u8)
-            }
-            0x7e2a
-                if dst == 0
-                    && operand < 64
-                    && matches!(mode & !0x000e_0000, 0x0bf0_d000 | 0x0bf0_6000) =>
-            {
-                Self::DoubleCompareUniform {
-                    comparison: if mode & 0xf000 == 0x6000 {
-                        FloatComparison::GreaterOrEqual
-                    } else {
-                        FloatComparison::NotEqualUnordered
-                    },
-                    left: src,
-                    right: operand as u8,
-                    target: ((mode >> 17) & 7) as usize,
-                }
             }
             0x7809 if mode & !0x0780_0000 == 0x0002_0000 => Self::FloatExtremumImmediate {
                 dst,

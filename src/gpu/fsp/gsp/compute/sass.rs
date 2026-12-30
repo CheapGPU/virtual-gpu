@@ -29,9 +29,9 @@ use cluster::{
 };
 use cta::{Cta, Dispatch, WARP_THREADS};
 use instruction::{
-    AtomicOperands, ConvergenceRegister, Decoded, FloatComparison, HalfInput, HalfLanes,
-    HalfOperation, HalfSource, Instruction, IntToFloatFormat, OperandSource, PredicateCombination,
-    QueriedAddressSpace, ScalarOperand, SharedAtomicOperation,
+    AtomicOperands, ComparePrecision, ConvergenceRegister, Decoded, FloatComparison, FloatInput,
+    HalfInput, HalfLanes, HalfOperation, HalfSource, Instruction, IntToFloatFormat, OperandSource,
+    PredicateCombination, QueriedAddressSpace, ScalarOperand, SharedAtomicOperation,
 };
 
 const INSTRUCTION_BYTES: u64 = 16;
@@ -2383,6 +2383,38 @@ impl PredicateCombination {
     }
 }
 
+impl FloatInput {
+    fn single(self, registers: &[u32; 256], uniform: &[u32; UNIFORM_SLOTS], ftz: bool) -> f32 {
+        let bits = self
+            .value
+            .value(if self.uniform { uniform } else { registers });
+        let magnitude = if self.absolute {
+            bits & !(1 << 31)
+        } else {
+            bits
+        };
+        flush_subnormal(
+            f32::from_bits(magnitude ^ (u32::from(self.negate) << 31)),
+            ftz,
+        )
+    }
+
+    fn double(self, registers: &[u32; 256], uniform: &[u32; UNIFORM_SLOTS]) -> io::Result<f64> {
+        let bits = match self.value {
+            ScalarOperand::Immediate(high) => u64::from(high) << 32,
+            ScalarOperand::Register(index) => {
+                pair(if self.uniform { uniform } else { registers }, index)?
+            }
+        };
+        let magnitude = if self.absolute {
+            bits & !(1 << 63)
+        } else {
+            bits
+        };
+        Ok(f64::from_bits(magnitude ^ (u64::from(self.negate) << 63)))
+    }
+}
+
 fn compare_float<T: PartialOrd>(left: T, right: T, comparison: FloatComparison) -> bool {
     let unordered = left.partial_cmp(&right).is_none();
     match comparison {
@@ -2392,6 +2424,7 @@ fn compare_float<T: PartialOrd>(left: T, right: T, comparison: FloatComparison) 
         FloatComparison::Greater => left > right,
         FloatComparison::Equal => left == right,
         FloatComparison::GreaterOrEqual => left >= right,
+        FloatComparison::LessUnordered => unordered || left < right,
         FloatComparison::LessOrEqualUnordered => unordered || left <= right,
         FloatComparison::GreaterOrEqualUnordered => unordered || left >= right,
         FloatComparison::GreaterUnordered => unordered || left > right,
@@ -3978,34 +4011,29 @@ impl Lane {
             }
             Instruction::FloatCompare {
                 target,
-                input_predicate,
-                invert_input_predicate,
-                predicate_combination,
-                swap_operands,
+                input,
+                combination,
+                comparison,
                 left,
                 right,
-                uniform_right,
-                comparison,
-                absolute_left,
-                flush_subnormal: ftz,
+                precision,
             } => {
-                let left = flush_subnormal(f32::from_bits(registers[usize::from(left)]), ftz);
-                let mut left = if absolute_left { left.abs() } else { left };
-                let right_word = if uniform_right {
-                    match right {
-                        ScalarOperand::Register(index) => uniform[usize::from(index)],
-                        ScalarOperand::Immediate(_) => unreachable!(),
-                    }
-                } else {
-                    right.value(registers)
+                let compared = match precision {
+                    ComparePrecision::Double => compare_float(
+                        left.double(registers, uniform)?,
+                        right.double(registers, uniform)?,
+                        comparison,
+                    ),
+                    ComparePrecision::Single {
+                        flush_subnormal: ftz,
+                    } => compare_float(
+                        left.single(registers, uniform, ftz),
+                        right.single(registers, uniform, ftz),
+                        comparison,
+                    ),
                 };
-                let mut right = flush_subnormal(f32::from_bits(right_word), ftz);
-                if swap_operands {
-                    std::mem::swap(&mut left, &mut right);
-                }
-                let input = predicates[input_predicate] ^ invert_input_predicate;
-                let compared = compare_float(left, right, comparison);
-                predicates[target] = predicate_combination.combine(compared, input);
+                predicates[target] =
+                    combination.combine(compared, predicate_value(predicates, input));
             }
             Instruction::FloatSet {
                 dst,
@@ -4019,71 +4047,15 @@ impl Lane {
                 registers[usize::from(dst)] =
                     f32::from(compare_float(left, right, comparison)).to_bits();
             }
-            Instruction::DoubleCompareImmediate {
-                target,
-                input_predicate,
-                left,
-                right,
-                comparison,
-                absolute_left,
-            } => {
-                let left = f64::from_bits(pair(registers, left)?);
-                let left = if absolute_left { left.abs() } else { left };
-                let right = f64::from_bits(right);
-                let compared = compare_float(left, right, comparison);
-                predicates[target] =
-                    compared && (input_predicate == 7 || predicates[input_predicate]);
-            }
-            Instruction::DoubleCompareUniform {
-                left,
-                right,
-                target,
-                comparison,
-            } => {
-                predicates[target] = compare_float(
-                    f64::from_bits(pair(registers, left)?),
-                    f64::from_bits(pair(uniform, right)?),
-                    comparison,
-                );
-            }
-            Instruction::DoubleNotEqualZero { left, target } => {
-                let value = f64::from_bits(pair(registers, left)?);
-                predicates[target] = !value.is_nan() && value != 0.0;
-            }
-            Instruction::DoubleCompareRegister {
-                left,
-                right,
-                target,
-                input_predicate,
-                invert_input_predicate,
-                swap_operands,
-                predicate_combination,
-                comparison,
-            } => {
-                let mut left = f64::from_bits(pair(registers, left)?);
-                let mut right = f64::from_bits(pair(registers, right)?);
-                if swap_operands {
-                    std::mem::swap(&mut left, &mut right);
-                }
-                let input = predicates[input_predicate] ^ invert_input_predicate;
-                let compared = compare_float(left, right, comparison);
-                predicates[target] = predicate_combination.combine(compared, input);
-            }
             Instruction::DoubleMinMaxCompare {
                 left,
                 right,
-                uniform_right,
                 select_left,
                 both_nan,
                 minimum,
             } => {
-                let left = f64::from_bits(pair(registers, left)?);
-                let right = f64::from_bits(match right {
-                    ScalarOperand::Immediate(high) => u64::from(high) << 32,
-                    ScalarOperand::Register(src) => {
-                        pair(if uniform_right { uniform } else { registers }, src)?
-                    }
-                });
+                let left = left.double(registers, uniform)?;
+                let right = right.double(registers, uniform)?;
                 predicates[select_left] = if right.is_nan() {
                     true
                 } else if left.is_nan() {
