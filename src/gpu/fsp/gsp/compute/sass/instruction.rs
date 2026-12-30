@@ -314,23 +314,10 @@ pub(super) enum Instruction {
         predicate: Option<usize>,
         wide: bool,
     },
-    AtomicSharedReduce {
-        address: u8,
-        uniform_address: bool,
-        offset: i32,
-        value: u8,
-        minimum: bool,
-    },
     AtomicSharedIncrement {
         address: u8,
         uniform_offset: u8,
         offset: i32,
-    },
-    AtomicSharedAdd {
-        dst: u8,
-        address: u8,
-        offset: i32,
-        value: u8,
     },
     AtomicSharedOperation {
         dst: u8,
@@ -1104,8 +1091,11 @@ pub(super) enum AtomicOperands {
 #[derive(Clone, Copy)]
 pub(super) enum SharedAtomicOperation {
     Extremum32 { signed: bool, minimum: bool },
-    Exchange32,
+    Exchange { width: usize },
+    Add32,
     And32,
+    Or32,
+    Xor32,
 }
 
 #[derive(Clone, Copy)]
@@ -2147,82 +2137,37 @@ impl Instruction {
                     wide: mode & 0x400 != 0,
                 }
             }
-            // Released PSTL none_of and CUB block reduce use uniform shared
-            // addresses for ATOMS.MIN and ATOMS.ADD respectively.
-            0x798c
-                if dst == ZERO_REGISTER
-                    && src == ZERO_REGISTER
-                    && matches!(mode & !0x3f, 0x0880_0000 | 0x0800_0000) =>
+            // The uniform-address form carries the base in the low six
+            // mode bits. Both address forms share the operation and width.
+            0x738c | 0x798c
+                if (opcode == 0x738c && src != ZERO_REGISTER && mode & 0x3f == 0)
+                    || (opcode == 0x798c && src == ZERO_REGISTER && mode & 0x0800_0000 != 0) =>
             {
-                Self::AtomicSharedReduce {
-                    address: (mode & 0x3f) as u8,
-                    uniform_address: true,
-                    offset: (operand as i32) >> 8,
-                    value: operand as u8,
-                    minimum: mode & 0x0080_0000 != 0,
-                }
-            }
-            // libcu++ returns the previous extremum or exchange value
-            // from a uniform-addressed shared-memory atomic.
-            0x798c
-                if dst < 64
-                    && src == ZERO_REGISTER
-                    && matches!(
-                        mode & !0x3f,
-                        0x0900_0200 | 0x0880_0200 | 0x0900_0000 | 0x0880_0000 | 0x0c00_0000
-                    )
-                    && ((operand as u8) < 64 || operand as u8 == ZERO_REGISTER) =>
-            {
-                let operation = match mode & !0x3f {
-                    0x0900_0200 | 0x0900_0000 => SharedAtomicOperation::Extremum32 {
-                        signed: mode & 0x200 != 0,
-                        minimum: false,
+                let uniform_address = opcode == 0x798c;
+                let kind = if uniform_address { mode & !0x0800_003f } else { mode };
+                let operation = match kind {
+                    0 => SharedAtomicOperation::Add32,
+                    0x0100_0200 | 0x0080_0200 | 0x0100_0000 | 0x0080_0000 => {
+                        SharedAtomicOperation::Extremum32 {
+                            signed: kind & 0x200 != 0,
+                            minimum: kind & 0x0080_0000 != 0,
+                        }
+                    }
+                    0x0280_0000 => SharedAtomicOperation::And32,
+                    0x0300_0000 => SharedAtomicOperation::Or32,
+                    0x0380_0000 => SharedAtomicOperation::Xor32,
+                    0x0400_0000 | 0x0400_0400 | 0x0400_0800 => SharedAtomicOperation::Exchange {
+                        width: 4 << ((kind >> 10) & 3),
                     },
-                    0x0880_0200 | 0x0880_0000 => SharedAtomicOperation::Extremum32 {
-                        signed: mode & 0x200 != 0,
-                        minimum: true,
-                    },
-                    0x0c00_0000 => SharedAtomicOperation::Exchange32,
-                    _ => unreachable!(),
+                    _ => return Err(invalid("Unsupported shared atomic operation")),
                 };
                 Self::AtomicSharedOperation {
                     dst,
-                    address: (mode & 0x3f) as u8,
-                    uniform_address: true,
+                    address: if uniform_address { (mode & 0x3f) as u8 } else { src },
+                    uniform_address,
                     offset: (operand as i32) >> 8,
                     value: operand as u8,
                     operation,
-                }
-            }
-            0x738c
-                if dst == ZERO_REGISTER
-                    && src < 64
-                    && (operand as u8) < 64
-                    && mode == 0x0280_0000 =>
-            {
-                Self::AtomicSharedOperation {
-                    dst,
-                    address: src,
-                    uniform_address: false,
-                    offset: (operand as i32) >> 8,
-                    value: operand as u8,
-                    operation: SharedAtomicOperation::And32,
-                }
-            }
-            // The released CDP device runtime uses the register-addressed
-            // counterpart of the existing unsigned shared minimum.
-            0x738c
-                if dst == ZERO_REGISTER
-                    && src < 64
-                    && (operand as u8) < 64
-                    && mode == 0x0080_0000 =>
-            {
-                Self::AtomicSharedReduce {
-                    address: src,
-                    uniform_address: false,
-                    offset: (operand as i32) >> 8,
-                    value: operand as u8,
-                    minimum: true,
                 }
             }
             // Each active lane contributes one to the shared counter. The
@@ -2237,14 +2182,6 @@ impl Instruction {
                     address: src,
                     uniform_offset: uniform_register(mode as u8),
                     offset: (operand as i32) >> 8,
-                }
-            }
-            0x738c if src < ZERO_REGISTER && (operand as u8) < ZERO_REGISTER && mode == 0 => {
-                Self::AtomicSharedAdd {
-                    dst,
-                    address: src,
-                    offset: (operand as i32) >> 8,
-                    value: operand as u8,
                 }
             }
             0x738b | 0x73a9 if mode & !0x000e_00ff == 0x0010_a100 => Self::Atomic {

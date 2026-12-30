@@ -5375,42 +5375,6 @@ impl Lane {
                     predicates[predicate] = previous == expected;
                 }
             }
-            Instruction::AtomicSharedReduce {
-                address,
-                uniform_address,
-                offset,
-                value,
-                minimum,
-            } => {
-                let range = local_shared_range(
-                    if uniform_address {
-                        uniform[usize::from(address)]
-                    } else {
-                        registers[usize::from(address)]
-                    },
-                    0,
-                    offset,
-                    4,
-                    inputs.cluster_rank,
-                )?;
-                if !range.start.is_multiple_of(4) {
-                    return Err(invalid("Unaligned shared atomic minimum"));
-                }
-                let bytes = shared
-                    .get_mut(range)
-                    .ok_or_else(|| invalid("CTA atomic exceeds shared allocation"))?;
-                let value = registers[usize::from(value)];
-                let operation = if minimum {
-                    AtomicOperation::Extremum32 {
-                        value,
-                        signed: false,
-                        minimum: true,
-                    }
-                } else {
-                    AtomicOperation::Add32(value)
-                };
-                operation.execute_shared(bytes);
-            }
             Instruction::AtomicSharedIncrement {
                 address,
                 uniform_offset,
@@ -5435,29 +5399,6 @@ impl Lane {
                     .ok_or_else(|| invalid("CTA atomic exceeds shared allocation"))?;
                 AtomicOperation::Add32(1).execute_shared(bytes);
             }
-            Instruction::AtomicSharedAdd {
-                dst,
-                address,
-                offset,
-                value,
-            } => {
-                let range = local_shared_range(
-                    registers[usize::from(address)],
-                    0,
-                    offset,
-                    4,
-                    inputs.cluster_rank,
-                )?;
-                if !range.start.is_multiple_of(4) {
-                    return Err(invalid("Unaligned shared atomic add"));
-                }
-                let value = registers[usize::from(value)];
-                let bytes = shared
-                    .get_mut(range)
-                    .ok_or_else(|| invalid("CTA atomic exceeds shared allocation"))?;
-                let previous = AtomicOperation::Add32(value).execute_shared(bytes);
-                registers[usize::from(dst)] = previous as u32;
-            }
             Instruction::AtomicSharedOperation {
                 dst,
                 address,
@@ -5466,6 +5407,15 @@ impl Lane {
                 value,
                 operation,
             } => {
+                let width = match operation {
+                    SharedAtomicOperation::Exchange { width } => width,
+                    _ => 4,
+                };
+                for register in [value, dst] {
+                    if register != ZERO_REGISTER && !valid_load_destination(register, width) {
+                        return Err(invalid("Invalid shared atomic register group"));
+                    }
+                }
                 let range = local_shared_range(
                     if uniform_address {
                         uniform[usize::from(address)]
@@ -5474,30 +5424,48 @@ impl Lane {
                     },
                     0,
                     offset,
-                    4,
+                    width,
                     inputs.cluster_rank,
                 )?;
-                if !range.start.is_multiple_of(4) {
+                if !range.start.is_multiple_of(width) {
                     return Err(invalid("Unaligned shared atomic"));
                 }
                 let bytes = shared
                     .get_mut(range)
                     .ok_or_else(|| invalid("CTA atomic exceeds shared allocation"))?;
-                let value = registers[usize::from(value)];
-                let operation = match operation {
-                    SharedAtomicOperation::Extremum32 { signed, minimum } => {
-                        AtomicOperation::Extremum32 {
-                            value,
-                            signed,
-                            minimum,
-                        }
+                if matches!(operation, SharedAtomicOperation::Exchange { .. }) {
+                    // This worker exclusively owns CTA shared memory. Snapshot
+                    // the entire group before replacing an aliased destination.
+                    let mut replacement = [0; 16];
+                    store_register_bytes(registers, value, &mut replacement[..width]);
+                    if dst != ZERO_REGISTER {
+                        load_register_bytes(&mut registers[usize::from(dst)..], bytes, false);
                     }
-                    SharedAtomicOperation::Exchange32 => AtomicOperation::Exchange32(value),
-                    SharedAtomicOperation::And32 => AtomicOperation::And32(value),
-                };
-                let previous = operation.execute_shared(bytes);
-                if dst != ZERO_REGISTER {
-                    registers[usize::from(dst)] = previous as u32;
+                    bytes.copy_from_slice(&replacement[..width]);
+                } else {
+                    let value = if value == ZERO_REGISTER {
+                        0
+                    } else {
+                        registers[usize::from(value)]
+                    };
+                    let operation = match operation {
+                        SharedAtomicOperation::Extremum32 { signed, minimum } => {
+                            AtomicOperation::Extremum32 {
+                                value,
+                                signed,
+                                minimum,
+                            }
+                        }
+                        SharedAtomicOperation::Add32 => AtomicOperation::Add32(value),
+                        SharedAtomicOperation::And32 => AtomicOperation::And32(value),
+                        SharedAtomicOperation::Or32 => AtomicOperation::Or32(value),
+                        SharedAtomicOperation::Xor32 => AtomicOperation::Xor32(value),
+                        SharedAtomicOperation::Exchange { .. } => unreachable!(),
+                    };
+                    let previous = operation.execute_shared(bytes);
+                    if dst != ZERO_REGISTER {
+                        registers[usize::from(dst)] = previous as u32;
+                    }
                 }
             }
         }
@@ -7792,6 +7760,34 @@ mod tests {
                 u32::from_le_bytes(shared[0x1000..0x1004].try_into().unwrap()),
                 expected_shared
             );
+        }
+
+        // A uniform-addressed exchange can return the old value in the
+        // same registers as its replacement, including all four words.
+        for (mode, width) in [(0x0c00_0404, 8), (0x0c00_0804, 16)] {
+            let op = Instruction::decode(0x0000_0004_ff04_798c, mode).unwrap();
+            let exchange = DispatchInputs {
+                instruction: &op.instruction,
+                ..inputs
+            };
+            let old = 0x11223344_55667788_99aabbcc_ddeeff00u128.to_le_bytes();
+            let replacement = 0x01234567_89abcdef_12345678_76543210u128.to_le_bytes();
+            shared[0x1000..0x1010].copy_from_slice(&old);
+            load_register_bytes(&mut lane.registers[4..], &replacement, false);
+            lane.uniform[4] = 0x1004;
+            assert!(lane
+                .execute(&exchange, 0, &mut writes, &mut shared)
+                .is_err());
+            assert_eq!(shared[0x1000..0x1010], old);
+            lane.uniform[4] = 0x1000;
+            lane.execute(&exchange, 0, &mut writes, &mut shared)
+                .unwrap();
+            let mut returned = [0; 16];
+            store_register_bytes(&lane.registers, 4, &mut returned);
+            assert_eq!(returned[..width], old[..width]);
+            assert_eq!(returned[width..], replacement[width..]);
+            assert_eq!(shared[0x1000..0x1000 + width], replacement[..width]);
+            assert_eq!(shared[0x1000 + width..0x1010], old[width..]);
         }
 
         let and = Instruction::decode(0x0000_0003_04ff_038c, 0x0005_e200_0280_0000).unwrap();
