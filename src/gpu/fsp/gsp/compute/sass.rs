@@ -5478,8 +5478,9 @@ mod tests {
 
     #[test]
     fn parallel_clusters_publish_each_cta_store_once() {
-        // Force the parallel path even on a single-core CI runner.
-        for threads in [2, 8] {
+        // The SM120 count reduction has 120 CTAs. Increasing the pool
+        // from four to eight threads must not serialize that launch.
+        for (threads, blocks, expected_workers) in [(2, 128, 2), (4, 120, 4), (8, 120, 7)] {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()
@@ -5499,6 +5500,7 @@ mod tests {
                     (0x0000_0000_0000_7919u64, 0x2500u64), // S2R R0, SR_CTAID.X
                     (0x0100_0000_ff04_7b82, 0x0a00),       // LDC.64 R4, c[4][0]
                     (0x0000_0004_0002_7825, 0x078e_0004),  // IMAD.WIDE.U32 R2, R0, 4, R4
+                    (0x00ff_04ff_0000_7f66, 0x081e_01ff),  // Fetch the CTA's word via UR4.
                     (0x0000_0000_0200_7986, 0x0c10_193f),  // STG.E [R2], R0
                     (0x0000_0000_0000_7992, 0x000f_ec00_0000_2000), // MEMBAR.SC.GPU
                     (0x794d, 0x0380_0000),                 // EXIT
@@ -5511,11 +5513,31 @@ mod tests {
                     memory.write(address + 8, &high.to_le_bytes()).unwrap();
                 }
                 let output = 0x10_000u64;
-                memory.write(output, &[0xff; 512]).unwrap();
+                let pool = TexturePool {
+                    address: 0x4000,
+                    maximum_index: 0,
+                };
+                let data = 0x5000u64;
+                memory.write(pool.address, &data.to_le_bytes()).unwrap();
+                memory
+                    .write(pool.address + 8, &(blocks - 1u32).to_le_bytes())
+                    .unwrap();
+                // 1D raw R32 unsigned texture with a distinct value for each CTA.
+                memory
+                    .write(pool.address + 12, &0x500f_6002u32.to_le_bytes())
+                    .unwrap();
+                for index in 0..blocks {
+                    memory
+                        .write(data + 4 * u64::from(index), &(index + 1).to_le_bytes())
+                        .unwrap();
+                }
+                let mut actual = vec![0xff; blocks as usize * 4];
+                memory.write(output, &actual).unwrap();
                 let mut constants = ConstantBanks::default();
                 constants[4] = output.to_le_bytes().to_vec();
-                let mut grid =
-                    Grid::new(program, constants, [128, 1, 1], [1; 3], 0, [1; 3]).unwrap();
+                let mut grid = Grid::new(program, constants, [blocks, 1, 1], [1; 3], 0, [1; 3])
+                    .unwrap()
+                    .with_texture_headers(pool, 1);
                 // Small slices force the CTA stores and fences to resume across
                 // service calls, as they do in the real GPU worker.
                 for _ in 0..1024 {
@@ -5524,18 +5546,23 @@ mod tests {
                     }
                 }
                 assert_eq!(grid.block, grid.blocks);
-                assert!(grid.parallel_workers.is_some());
+                assert_eq!(
+                    grid.parallel_workers.as_ref().unwrap().len(),
+                    expected_workers
+                );
                 assert!(grid.validate_writes(&memory, &mut 8192).unwrap());
                 assert!(grid.publish(&memory, &mut 8192).unwrap());
-                let mut actual = [0; 512];
                 memory.read(output, &mut actual).unwrap();
                 for (index, bytes) in actual.chunks_exact(4).enumerate() {
-                    assert_eq!(u32::from_le_bytes(bytes.try_into().unwrap()), index as u32);
+                    assert_eq!(
+                        u32::from_le_bytes(bytes.try_into().unwrap()),
+                        index as u32 + 1
+                    );
                 }
 
                 // A later CTA crosses the only mapped virtual page. No earlier
                 // CTA's staged store may leak when whole-grid validation fails.
-                let last = program + 4 * INSTRUCTION_BYTES;
+                let last = program + 5 * INSTRUCTION_BYTES;
                 memory.write(last, &0x794du64.to_le_bytes()).unwrap();
                 memory
                     .write(last + 8, &0x0380_0000u64.to_le_bytes())
@@ -5544,8 +5571,9 @@ mod tests {
                 memory.write(near_end, &[0xff; 256]).unwrap();
                 let mut constants = ConstantBanks::default();
                 constants[4] = near_end.to_le_bytes().to_vec();
-                let mut invalid =
-                    Grid::new(program, constants, [128, 1, 1], [1; 3], 0, [1; 3]).unwrap();
+                let mut invalid = Grid::new(program, constants, [blocks, 1, 1], [1; 3], 0, [1; 3])
+                    .unwrap()
+                    .with_texture_headers(pool, 1);
                 for _ in 0..1024 {
                     if invalid.step(&memory, &mut 8).unwrap() {
                         break;

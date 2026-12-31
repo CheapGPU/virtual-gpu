@@ -12,10 +12,10 @@ impl Grid {
     pub(super) fn start_parallel_workers(&mut self) -> io::Result<()> {
         let cluster_size = self.ctas.len();
         let clusters = self.blocks as usize / cluster_size;
-        let workers = clusters.min(rayon::current_num_threads());
-        // Require enough clusters per worker to repay task dispatch and
-        // duplicate instruction caches.
-        if workers < 2 || clusters < workers * 16 {
+        // Amortize dispatch and instruction caches over at least 16 clusters
+        // per worker. A larger Rayon pool must not serialize the same grid.
+        let workers = (clusters / 16).min(rayon::current_num_threads());
+        if workers < 2 {
             return Ok(());
         }
         let next = Arc::new(AtomicU32::new((workers * cluster_size) as u32));
@@ -29,7 +29,8 @@ impl Grid {
                 self.block_dimensions,
                 self.ctas[0].shared.len(),
                 self.cluster_dimensions,
-            )?;
+            )?
+            .with_texture_headers(self.texture_headers, self.texture_header_version);
             state.thread_local_memory = self.thread_local_memory;
             state.parallel_worker = true;
             state.next_parallel_cluster = Some(Arc::clone(&next));
