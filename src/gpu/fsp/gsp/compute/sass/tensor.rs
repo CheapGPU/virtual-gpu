@@ -850,7 +850,7 @@ mod tests {
     }
 
     #[test]
-    fn stock_tensor_maps_copy_four_and_five_dimensional_tiles() {
+    fn stock_tensor_maps_copy_tiles_and_complete_the_barrier() {
         let model = Model::RTX_5090;
         let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
         let bar = Bar2::new(framebuffer, model);
@@ -864,36 +864,37 @@ mod tests {
         let contents: Vec<_> = (0..3 * 3 * 13 * 11 * 8u32)
             .flat_map(u32::to_le_bytes)
             .collect();
-        for rank in [4, 5] {
+        for rank in [1, 3, 4, 5] {
             memory.write(address, &contents).unwrap();
             // Tensor map words for the CCCL fixtures, with a test allocation address.
-            let mut words = [
-                address as u32,
-                0,
-                0x1b0,
-                2,
-                22,
-                286,
-                0,
-                0,
-                7,
-                10,
-                12,
-                2,
-                0,
-                0x0300_0000,
-                0x0301,
-                0,
-                128,
-                0,
-                16,
-                0,
-            ];
-            if rank == 5 {
-                words[2] = 0x1c0;
-                words[6] = 858;
-                words[12] = 2;
-            }
+            let mut words = [0u32; 20];
+            words[0] = address as u32;
+            words[2] = 0x180 | ((rank - 1) as u32) << 4;
+            words[16] = 128;
+            words[18] = 16;
+            let mut expected = Vec::new();
+            let origin = if rank == 1 {
+                words[8] = 255;
+                words[13] = 0x1f00_0000;
+                // Half the tile extends past the allocation described by the map.
+                expected.extend((240..272).map(|x| (x < 256).then_some(x)));
+                [240, 0, 0, 0, 0]
+            } else {
+                words[3..2 + rank].copy_from_slice(&[2, 22, 286, 858][..rank - 1]);
+                words[8..8 + rank].copy_from_slice(&[7, 10, 12, 2, 2][..rank]);
+                words[13] = 0x0300_0000;
+                words[14] = 0x0301;
+                let w = u32::from(rank >= 4);
+                let v = if rank == 5 { 2 } else { 0 };
+                for z in 1..5 {
+                    for y in 5..7 {
+                        for x in 4..8 {
+                            expected.push(Some((((v * 3 + w) * 13 + z) * 11 + y) * 8 + x));
+                        }
+                    }
+                }
+                [4, 5, 1, w, v]
+            };
             let mut raw = [0; 128];
             for (target, word) in raw.chunks_exact_mut(4).zip(words) {
                 target.copy_from_slice(&word.to_le_bytes());
@@ -904,8 +905,7 @@ mod tests {
             set_pair(&mut lane.uniform, 4, 0x7fff_f800_001f_fffe).unwrap();
             lane.uniform[6] = 128;
             set_pair(&mut lane.uniform, 8, descriptor).unwrap();
-            let outer = if rank == 5 { 2 } else { 0 };
-            lane.uniform[42..47].copy_from_slice(&[4, 5, 1, 1, outer]);
+            lane.uniform[42..47].copy_from_slice(&origin);
             lane.uniform[41] = 128;
             lane.registers[27] = 128;
             lane.registers[2] = 128;
@@ -947,20 +947,21 @@ mod tests {
                     .unwrap();
             }
             assert!(cta.lanes[0].predicates[0]);
-            let mut expected = Vec::new();
-            for z in 1..5 {
-                for y in 5..7 {
-                    for x in 4..8 {
-                        expected.push((((outer * 3 + 1) * 13 + z) * 11 + y) * 8 + x);
-                    }
+            let mut output = contents.clone();
+            for (word, &index) in cta.shared.chunks_exact_mut(4).zip(&expected) {
+                assert_eq!(
+                    u32::from_le_bytes(word.try_into().unwrap()),
+                    index.unwrap_or(0)
+                );
+                word.copy_from_slice(&(2 * index.unwrap_or(0) + 1).to_le_bytes());
+                if let Some(index) = index {
+                    let offset = index as usize * WORD_BYTES;
+                    output[offset..offset + WORD_BYTES].copy_from_slice(word);
                 }
             }
-            for (word, &expected) in cta.shared.chunks_exact_mut(4).zip(&expected) {
-                assert_eq!(u32::from_le_bytes(word.try_into().unwrap()), expected);
-                word.copy_from_slice(&(2 * expected + 1).to_le_bytes());
-            }
             set_pair(&mut cta.lanes[0].uniform, 6, descriptor).unwrap();
-            cta.lanes[0].uniform[8..14].copy_from_slice(&[0, 4, 5, 1, 1, outer]);
+            cta.lanes[0].uniform[8] = 0;
+            cta.lanes[0].uniform[9..14].copy_from_slice(&origin);
             let Instruction::Tensor(store) = Instruction::decode(0x0000_0008_0600_73b5, mode)
                 .unwrap()
                 .instruction
@@ -972,13 +973,9 @@ mod tests {
             let mut budget = usize::MAX;
             assert!(writes.validate(&memory, &mut budget).unwrap());
             assert!(writes.publish(&memory, &mut budget).unwrap());
-            for index in expected {
-                let mut output = [0; 4];
-                memory
-                    .read(address + u64::from(index) * 4, &mut output)
-                    .unwrap();
-                assert_eq!(u32::from_le_bytes(output), index * 2 + 1);
-            }
+            let mut actual = vec![0; contents.len()];
+            memory.read(address, &mut actual).unwrap();
+            assert!(actual == output, "unexpected rank {rank} store");
         }
     }
 }

@@ -2159,10 +2159,11 @@ fn global_address(
     width: usize,
 ) -> io::Result<u64> {
     // The stock driver supplies the flat global descriptor in constant bank 0.
-    // CCCL's annotated_ptr::persisting access property emits the cache-policy
-    // descriptor below. It is an eviction hint, so the address remains flat.
+    // SM120 createpolicy.fractional with fraction 1 and no secondary policy
+    // uses bits 58:57 for unchanged, first, last or normal. These L2 hints
+    // leave the address flat. Keep every other descriptor bit constrained.
     let descriptor_value = pair(uniform, descriptor)?;
-    if !matches!(descriptor_value, 0 | 0x14f0_0000_0000_0000) {
+    if descriptor_value != 0 && descriptor_value & !(3 << 57) != 0x10f0_0000_0000_0000 {
         return Err(invalid("Unsupported global memory descriptor"));
     }
     let address = pair(registers, address)?
@@ -6625,16 +6626,17 @@ mod tests {
             0x1234_5678
         );
 
-        // annotated_ptr::persisting supplies an eviction hint in desc[UR4].
-        // It changes cache preference, not the address read by LDG.E.
-        let mut policy_grid = pending_load(&[0x3004], 4);
-        let policy_lane = &mut policy_grid.ctas[0].lanes[0];
-        set_pair(&mut policy_lane.registers, 4, 0x3004).unwrap();
-        set_pair(&mut policy_lane.uniform, 4, 0x14f0_0000_0000_0000).unwrap();
-        policy_grid.dispatch.as_mut().unwrap().1 =
-            Instruction::decode(0x0000_0004_0409_7981, 0x005e_a200_0c1e_1900).unwrap();
-        assert!(!policy_grid.step(&memory, &mut 1).unwrap());
-        assert_eq!(policy_grid.ctas[0].lanes[0].registers[9], 2);
+        // associate_access_property loads through desc[UR4] with a -16 byte displacement.
+        for policy in [0x10f0, 0x12f0, 0x14f0, 0x16f0] {
+            let mut grid = pending_load(&[0x3004], 4);
+            let lane = &mut grid.ctas[0].lanes[0];
+            set_pair(&mut lane.registers, 16, 0x3014).unwrap();
+            set_pair(&mut lane.uniform, 4, policy << 48).unwrap();
+            grid.dispatch.as_mut().unwrap().1 =
+                Instruction::decode(0xffff_f004_1000_7981, 0x000e_a200_0c1e_1900).unwrap();
+            assert!(!grid.step(&memory, &mut 1).unwrap());
+            assert_eq!(grid.ctas[0].lanes[0].registers[0], 2);
+        }
 
         let mut unsupported_policy = pending_load(&[0x3004], 4);
         let unsupported_lane = &mut unsupported_policy.ctas[0].lanes[0];
