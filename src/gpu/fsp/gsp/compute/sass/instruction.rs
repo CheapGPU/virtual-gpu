@@ -501,6 +501,9 @@ pub(super) enum Instruction {
     LoadClusterShared {
         dst: u8,
         address: u8,
+        uniform_address: bool,
+        offset: i32,
+        width: usize,
     },
     StoreClusterShared {
         src: u8,
@@ -1792,8 +1795,22 @@ impl Instruction {
                     shift: operand,
                 }
             }
-            0x7980 if mode == 0x0010_0900 && operand == 0 => {
-                Self::LoadClusterShared { dst, address: src }
+            0x7980 if mode == 0x0010_0900 => Self::LoadClusterShared {
+                dst,
+                address: src,
+                uniform_address: false,
+                offset: operand as i32,
+                width: 4,
+            },
+            // LD.E [RZ.U32+URn+imm] uses the low byte for the pointer pair.
+            0x7980 if src == ZERO_REGISTER && matches!(mode, 0x0810_0900 | 0x0810_0b00) => {
+                Self::LoadClusterShared {
+                    dst,
+                    address: checked_uniform_register(operand as u8, true)?,
+                    uniform_address: true,
+                    offset: (operand as i32) >> 8,
+                    width: if mode == 0x0810_0900 { 4 } else { 8 },
+                }
             }
             0x7385 if mode & !0xff == 0x0010_0900 && operand == 0 && dst == 0 => {
                 Self::StoreClusterShared {

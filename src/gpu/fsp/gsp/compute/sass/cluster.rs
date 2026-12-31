@@ -5,8 +5,8 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::{
-    coordinates, invalid, pair, shared_range, Cta, Dispatch, Grid, Instruction, WARP_THREADS,
-    ZERO_REGISTER,
+    coordinates, invalid, load_register_bytes, pair, shared_range, valid_load_destination, Cta,
+    Dispatch, Grid, Instruction, WARP_THREADS, ZERO_REGISTER,
 };
 
 // Bound the live CTA allocation to the non-portable cluster size of Hopper.
@@ -144,12 +144,32 @@ impl Grid {
                     .ok_or_else(|| invalid("Cluster barrier wait without an arrival"))?;
                 cta.wait_cluster(warp, bit, arrival != self.cluster_phase);
             }
-            Instruction::LoadClusterShared { dst, address } => {
-                let address = pair(&lane.registers, address)?;
-                let value = u32::from_le_bytes(*self.cluster_shared_word(address)?);
-                if dst != ZERO_REGISTER {
-                    self.ctas[self.rank].lanes[thread].registers[usize::from(dst)] = value;
+            Instruction::LoadClusterShared {
+                dst,
+                address,
+                uniform_address,
+                offset,
+                width,
+            } => {
+                if !valid_load_destination(dst, width) {
+                    return Err(invalid("Invalid cluster load destination registers"));
                 }
+                let base = if uniform_address {
+                    pair(&lane.uniform, address)?
+                } else {
+                    pair(&lane.registers, address)?
+                };
+                let address = base
+                    .checked_add_signed(i64::from(offset))
+                    .ok_or_else(|| invalid("Cluster shared address wraps"))?;
+                let mut bytes = [0; 8];
+                bytes[..width].copy_from_slice(self.cluster_shared_bytes(address, width)?);
+                let registers = &mut self.ctas[self.rank].lanes[thread].registers;
+                load_register_bytes(
+                    &mut registers[usize::from(dst)..usize::from(ZERO_REGISTER)],
+                    &bytes[..width],
+                    false,
+                );
             }
             Instruction::StoreClusterShared {
                 src,
@@ -162,7 +182,8 @@ impl Grid {
                     pair(&lane.registers, address)?
                 };
                 let value = lane.registers[usize::from(src)];
-                *self.cluster_shared_word(address)? = value.to_le_bytes();
+                self.cluster_shared_bytes(address, 4)?
+                    .copy_from_slice(&value.to_le_bytes());
             }
             Instruction::ReduceBarrier {
                 address,
@@ -186,12 +207,12 @@ impl Grid {
         Ok(())
     }
 
-    fn cluster_shared_word(&mut self, address: u64) -> io::Result<&mut [u8; 4]> {
+    fn cluster_shared_bytes(&mut self, address: u64, width: usize) -> io::Result<&mut [u8]> {
         if (address >> 32) as u32 != SHARED_WINDOW_HIGH {
             return Err(invalid("Generic access outside the shared memory window"));
         }
-        let (cta, range) = self.cluster_shared_range(address as u32, 4)?;
-        Ok((&mut cta.shared[range]).try_into().unwrap())
+        let (cta, range) = self.cluster_shared_range(address as u32, width)?;
+        Ok(&mut cta.shared[range])
     }
 
     fn cluster_shared_range(
@@ -249,6 +270,42 @@ mod tests {
     fn initial_barrier() -> [u8; 8] {
         let initial = (1u64 << 20) - 1;
         ((initial << 43) | (initial << 1)).to_le_bytes()
+    }
+
+    #[test]
+    fn segmented_topk_reads_displaced_cluster_words_from_lane_and_uniform_pointers() {
+        let mut grid = Grid::new(0, Default::default(), [2, 1, 1], [1; 3], 32, [2, 1, 1]).unwrap();
+        grid.rank = 0;
+        grid.ctas[1].shared[8..16].copy_from_slice(&0x1234_5678_9abc_def0u64.to_le_bytes());
+        let pointer = 1 << SHARED_RANK_SHIFT;
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.registers[4..6].copy_from_slice(&[pointer, SHARED_WINDOW_HIGH]);
+        lane.uniform[4..6].copy_from_slice(&[pointer, SHARED_WINDOW_HIGH]);
+        // LD.E R29, [R4+0x8] and LD.E R29, [RZ.U32+UR4+0x8].
+        for (low, high) in [
+            (0x0000_0008_041d_7980, 0x000e_e200_0010_0900),
+            (0x0000_0804_ff1d_7980, 0x000f_6200_0810_0900),
+        ] {
+            let load = Instruction::decode(low, high).unwrap().instruction;
+            grid.ctas[0].lanes[0].registers[29] = 0;
+            grid.execute_cluster_instruction(load, 0, 1).unwrap();
+            assert_eq!(grid.ctas[0].lanes[0].registers[29], 0x9abc_def0);
+        }
+        // LD.E.64 R34, [RZ.U32+UR4] in the same kernel.
+        let wide = Instruction::decode(0x0000_0004_ff22_7980, 0x000e_a200_0810_0b00)
+            .unwrap()
+            .instruction;
+        grid.ctas[0].lanes[0].uniform[4] = pointer + 8;
+        grid.execute_cluster_instruction(wide, 0, 1).unwrap();
+        assert_eq!(
+            pair(&grid.ctas[0].lanes[0].registers, 34).unwrap(),
+            0x1234_5678_9abc_def0
+        );
+        for invalid in [pointer + 4, pointer + 32, 2 << SHARED_RANK_SHIFT] {
+            grid.ctas[0].lanes[0].uniform[4] = invalid;
+            assert!(grid.execute_cluster_instruction(wide, 0, 1).is_err());
+        }
+        assert!(Instruction::decode(0x0000_0805_ff1d_7980, 0x000f_6200_0810_0900).is_err());
     }
 
     #[test]
