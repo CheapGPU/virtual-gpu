@@ -47,9 +47,10 @@ const MAX_CTA_THREADS: u32 = 1024;
 const MAX_INSTRUCTIONS_PER_THREAD: usize = 1 << 21;
 // A single CTA can process an entire data set. The SM120 segmented-sort
 // checker (#841) uses one CTA of 128 lanes for up to 1,024 segments.
-// Its inner loop alone can take 8 * 32,768 * 22 = 5,767,168 slots per lane.
-// Keep the tighter polling bound above for grids with multiple CTAs.
-const MAX_SINGLE_CTA_INSTRUCTIONS_PER_THREAD: usize = 1 << 23;
+// The half_t path can use 8 * 32,768 * 56 = 14,680,064 slots per lane
+// just for the inner loop. Keep the tighter polling bound above for
+// grids with multiple CTAs.
+const MAX_SINGLE_CTA_INSTRUCTIONS_PER_THREAD: usize = 1 << 24;
 // A one-thread grid runs the entire serial workload on one lane. The SM120
 // shuffle_iterator uniformity kernel passes after more than 3.22 billion
 // instructions. Bound this case independently of multi-thread kernels.
@@ -5440,10 +5441,11 @@ mod tests {
             .unwrap();
             if blocks * clusters == 1 {
                 if threads > 1 {
-                    // At the largest input in #841, every lane checks eight
-                    // segments of 32,768 keys, with 22 slots per key.
+                    // The half_t checker in #841 can take all 56 slots
+                    // from 0x4d0 through 0x840 for each key. Leave room
+                    // for setup and the loop over eight segments per lane.
                     for lane in &grid.ctas[0].lanes {
-                        assert!(lane.remaining > 8 * 32_768 * 22);
+                        assert!(lane.remaining > 8 * 32_768 * 56);
                         assert!(lane.remaining < MAX_SERIAL_INSTRUCTIONS);
                     }
                 }
