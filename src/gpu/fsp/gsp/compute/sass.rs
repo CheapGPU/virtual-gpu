@@ -48,8 +48,10 @@ const MAX_INSTRUCTIONS_PER_THREAD: usize = 1 << 21;
 // A single CTA can process an entire data set. The SM120 segmented-sort
 // checker (#841) uses one CTA of 128 lanes for up to 1,024 segments.
 // The half_t path can use 8 * 32,768 * 56 = 14,680,064 slots per lane
-// just for the inner loop. Keep the tighter polling bound above for
-// grids with multiple CTAs.
+// just for the inner loop. A small grid can split that same work across
+// a few CTAs: the two-CTA half_t filler reached 2,818,152 slots on one
+// lane. Divide the allowance across CTAs, retaining the normal polling
+// bound for eight or more CTAs and for multi-block single-thread loops.
 const MAX_SINGLE_CTA_INSTRUCTIONS_PER_THREAD: usize = 1 << 24;
 // A one-thread grid runs the entire serial workload on one lane. The SM120
 // shuffle_iterator uniformity kernel passes after more than 3.22 billion
@@ -276,6 +278,12 @@ impl Grid {
         let entry = usize::try_from(program / INSTRUCTION_BYTES)
             .map_err(|_| invalid("Shader entry point exceeds the execution address space"))?;
         let launch_pool = DeviceLaunchPool::from_constants(&constants);
+        let lane_limit = match (blocks, threads) {
+            (1, 1) => MAX_SERIAL_INSTRUCTIONS,
+            (_, 1) => MAX_INSTRUCTIONS_PER_THREAD,
+            _ => (MAX_SINGLE_CTA_INSTRUCTIONS_PER_THREAD / blocks as usize)
+                .max(MAX_INSTRUCTIONS_PER_THREAD),
+        };
         Ok(Self {
             entry,
             entry_instructions: vec![None; ENTRY_CACHE_INSTRUCTIONS],
@@ -292,17 +300,7 @@ impl Grid {
             next_unlaunched: cluster_size,
             ctas: (0..cluster_size)
                 .map(|rank| {
-                    let mut cta = Cta::new(threads, shared, entry);
-                    if blocks == 1 {
-                        let limit = if threads == 1 {
-                            MAX_SERIAL_INSTRUCTIONS
-                        } else {
-                            MAX_SINGLE_CTA_INSTRUCTIONS_PER_THREAD
-                        };
-                        for lane in &mut cta.lanes {
-                            lane.remaining = limit;
-                        }
-                    }
+                    let mut cta = Cta::for_grid(threads, shared, entry, lane_limit);
                     cta.coordinates = coordinates(rank, cluster_dimensions);
                     cta
                 })
@@ -5412,7 +5410,7 @@ mod tests {
     }
 
     #[test]
-    fn single_block_grids_allow_finite_work_and_still_stop_across_slices() {
+    fn thread_limits_allow_finite_work_and_still_stop_across_slices() {
         let model = Model::RTX_5090;
         let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
         let bar = Bar2::new(framebuffer, model);
@@ -5429,7 +5427,14 @@ mod tests {
         memory
             .write(program + 8, &0x0383_ffffu64.to_le_bytes())
             .unwrap();
-        for (blocks, threads, clusters) in [(1, 1, 1), (1, 128, 1), (2, 1, 1), (1, 1, 2)] {
+        for (blocks, threads, clusters) in [
+            (1, 1, 1),
+            (1, 128, 1),
+            (2, 1, 1),
+            (1, 1, 2),
+            (8, 256, 1),
+            (4, 256, 2),
+        ] {
             let mut grid = Grid::new(
                 program,
                 Default::default(),
@@ -5465,6 +5470,31 @@ mod tests {
                     assert_eq!(cta.lanes[0].remaining, MAX_INSTRUCTIONS_PER_THREAD);
                 }
             }
+        }
+
+        // The SM120 half_t filler processes two segments per lane in
+        // the first of two CTAs (#841). Reusing the CTA must not carry
+        // over an exhausted allowance or revert to a smaller one.
+        let mut pair = Grid::new(
+            program,
+            Default::default(),
+            [2, 1, 1],
+            [256, 1, 1],
+            0,
+            [1; 3],
+        )
+        .unwrap();
+        pair.entry_instructions[0] = Some(CachedInstruction::Decoded(
+            Instruction::decode(0x794d, 0x0380_0000).unwrap(), // EXIT
+        ));
+        for block in 0..2 {
+            assert_eq!(pair.block, block);
+            for lane in &mut pair.ctas[0].lanes {
+                assert!(lane.remaining >= 2_818_152);
+                assert!(lane.remaining <= MAX_SINGLE_CTA_INSTRUCTIONS_PER_THREAD / 2);
+                lane.remaining = 1;
+            }
+            assert_eq!(pair.step(&memory, &mut 256).unwrap(), block == 1);
         }
 
         // Retrying a sleeping lane before its deadline consumes no work.
