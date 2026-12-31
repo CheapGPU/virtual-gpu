@@ -31,8 +31,8 @@ use cta::{Cta, Dispatch, WARP_THREADS};
 use instruction::{
     AtomicOperands, ComparePrecision, ConvergenceRegister, Decoded, DoubleOperation,
     FloatComparison, FloatFormat, FloatInput, FloatOperation, FunnelShiftKind, HalfInput,
-    HalfLanes, HalfOperation, HalfSource, Instruction, IntToFloatFormat, OperandSource,
-    PredicateCombination, QueriedAddressSpace, ScalarOperand, SharedAtomicOperation,
+    HalfLanes, HalfOperation, HalfSource, Instruction, IntToFloatFormat, IntegerLanes,
+    OperandSource, PredicateCombination, QueriedAddressSpace, ScalarOperand, SharedAtomicOperation,
 };
 
 const INSTRUCTION_BYTES: u64 = 16;
@@ -2401,15 +2401,6 @@ fn convert_to_integer<T: Float>(input: T, width: usize, signed: bool, rounding: 
     }
 }
 
-fn signed_float_to_int(input: f32) -> u32 {
-    // PTX cvt.rzi.s32 maps NaN to MININT, unlike Rust's NaN-to-integer cast.
-    if input.is_nan() {
-        i32::MIN as u32
-    } else {
-        (input as i32) as u32
-    }
-}
-
 fn uniform_address_add(
     uniform: &[u32],
     src: u8,
@@ -2602,6 +2593,32 @@ impl IntToFloatFormat {
             Self::S32 => i128::from(word as i32),
             Self::S64 => i128::from(operand.wide_value(bank, true)? as i64),
         })
+    }
+}
+
+impl IntegerLanes {
+    // Extend each field before computing in i64 so even unsigned 32-bit
+    // values preserve their ordering. Only the low bits re-enter that field.
+    fn zip(self, a: u32, b: u32, signed: bool, op: impl Fn(i64, i64) -> i64) -> u32 {
+        let bits = match self {
+            Self::Word => 32,
+            Self::Halfwords => 16,
+            Self::Bytes => 8,
+        };
+        let mask = u32::MAX >> (32 - bits);
+        let extend = |value: u32| {
+            if signed {
+                i64::from(((value << (32 - bits)) as i32) >> (32 - bits))
+            } else {
+                i64::from(value & mask)
+            }
+        };
+        let mut result = 0;
+        for shift in (0..32).step_by(bits) {
+            let value = op(extend(a >> shift), extend(b >> shift));
+            result |= (value as u32 & mask) << shift;
+        }
+        result
     }
 }
 
@@ -3651,6 +3668,47 @@ impl Lane {
                     },
                 )?;
             }
+            Instruction::SaturatingNarrow {
+                dst,
+                src,
+                signed,
+                halfword,
+            } => {
+                let value = registers[usize::from(src)] as i32;
+                let (lo, hi) = match (signed, halfword) {
+                    (true, false) => (i8::MIN as i32, i8::MAX as i32),
+                    (true, true) => (i16::MIN as i32, i16::MAX as i32),
+                    (false, false) => (0, u8::MAX as i32),
+                    (false, true) => (0, u16::MAX as i32),
+                };
+                registers[usize::from(dst)] = value.clamp(lo, hi) as u32;
+            }
+            Instruction::SaturatingAdd {
+                dst,
+                left,
+                right,
+                subtract,
+            } => {
+                let a = registers[usize::from(left)] as i32;
+                let b = registers[usize::from(right)] as i32;
+                registers[usize::from(dst)] = if subtract {
+                    a.saturating_sub(b)
+                } else {
+                    a.saturating_add(b)
+                } as u32;
+            }
+            Instruction::PackedAdd {
+                dst,
+                left,
+                right,
+                lanes,
+                subtract,
+            } => {
+                let a = registers[usize::from(left)];
+                let b = right.value(registers);
+                registers[usize::from(dst)] =
+                    lanes.zip(a, b, false, |x, y| if subtract { x - y } else { x + y });
+            }
             Instruction::IntegerMinMax {
                 dst,
                 left,
@@ -3659,52 +3717,25 @@ impl Lane {
                 uniform_right,
                 uniform_destination,
                 signed,
-                packed_u16,
+                lanes,
+                relu,
             } => {
-                let left = if uniform_destination {
-                    uniform[usize::from(left)]
-                } else {
-                    registers[usize::from(left)]
-                };
                 let right = right.value(if uniform_right { uniform } else { registers });
-                let select_minimum = predicate_value(
-                    if uniform_destination {
-                        uniform_predicates
-                    } else {
-                        predicates
-                    },
-                    selector,
-                );
-                let result = if packed_u16 {
-                    let mut result = 0u32;
-                    for shift in [0, 16] {
-                        let a = ((left >> shift) & 0xffff) as u16;
-                        let b = ((right >> shift) & 0xffff) as u16;
-                        let less = if signed {
-                            (a as i16) < (b as i16)
-                        } else {
-                            a < b
-                        };
-                        result |= u32::from(if less == select_minimum { a } else { b }) << shift;
-                    }
-                    result
+                let (bank, predicate_bank) = if uniform_destination {
+                    (&mut uniform[..], &*uniform_predicates)
                 } else {
-                    let left_is_less = if signed {
-                        (left as i32) < (right as i32)
-                    } else {
-                        left < right
-                    };
-                    if left_is_less == select_minimum {
-                        left
-                    } else {
-                        right
-                    }
+                    (&mut registers[..], &*predicates)
                 };
-                if uniform_destination {
-                    uniform[usize::from(dst)] = result;
-                } else {
-                    registers[usize::from(dst)] = result;
-                }
+                let minimum = predicate_value(predicate_bank, selector);
+                bank[usize::from(dst)] =
+                    lanes.zip(bank[usize::from(left)], right, signed, |x, y| {
+                        let value = if minimum { x.min(y) } else { x.max(y) };
+                        if relu {
+                            value.max(0)
+                        } else {
+                            value
+                        }
+                    });
             }
             Instruction::PredicatesToRegister(dst, src, mask) => {
                 let bits = predicates
@@ -4163,17 +4194,22 @@ impl Lane {
                 input,
                 uniform: uniform_result,
                 signed,
-                nearest,
+                rounding,
                 flush_subnormal: ftz,
             } => {
                 let input = input.single(registers, uniform, ftz);
+                // F2I.NTZ maps NaN to zero, as do Rust float-to-integer casts.
+                let value = match rounding {
+                    Round::NearestTiesToEven => input.round_ties_even(),
+                    Round::TowardNegative => input.floor(),
+                    Round::TowardZero => input,
+                    _ => unreachable!(),
+                };
                 let bank: &mut [u32] = if uniform_result { uniform } else { registers };
-                bank[usize::from(dst)] = if nearest {
-                    input.round_ties_even() as i32 as u32
-                } else if signed {
-                    signed_float_to_int(input)
+                bank[usize::from(dst)] = if signed {
+                    value as i32 as u32
                 } else {
-                    input as u32
+                    value as u32
                 };
             }
             Instruction::ConvertNarrowFloat {
@@ -4219,7 +4255,7 @@ impl Lane {
                     (8, false) => bank[usize::from(dst)] = input as u8 as u32,
                     (16, true) => bank[usize::from(dst)] = input as i16 as u32,
                     (16, false) => bank[usize::from(dst)] = input as u16 as u32,
-                    (32, true) => bank[usize::from(dst)] = signed_float_to_int(input),
+                    (32, true) => bank[usize::from(dst)] = input as i32 as u32,
                     (32, false) => bank[usize::from(dst)] = input as u32,
                     (64, _) => {
                         let value = if input.is_nan() {
@@ -4283,12 +4319,9 @@ impl Lane {
                 let input = f64::from_bits(u64::from(registers[usize::from(src)]) << 32);
                 registers[usize::from(dst)] = (input.sqrt().recip().to_bits() >> 32) as u32;
             }
-            Instruction::ReciprocalSquareRoot(dst, src, uniform_source) => {
-                registers[usize::from(dst)] =
-                    f32::from_bits(src.value(if uniform_source { uniform } else { registers }))
-                        .sqrt()
-                        .recip()
-                        .to_bits();
+            Instruction::ReciprocalSquareRoot(dst, src) => {
+                let input = src.single(registers, uniform, true);
+                registers[usize::from(dst)] = single_result_bits(input.sqrt().recip());
             }
             Instruction::MultiplyHigh {
                 carry_in,

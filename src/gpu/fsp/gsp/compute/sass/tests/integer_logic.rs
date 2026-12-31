@@ -556,7 +556,96 @@ fn released_warp_reduce_butterfly_exchanges_neighboring_lanes() {
 }
 
 #[test]
-fn cccl_sort_signed_uniform_minimum_uses_released_immediates() {
+fn saturating_narrow_extends_the_clipped_value_and_honors_the_guard() {
+    // @P0 I2I.{S8,U8,S16,U16}.S32.SAT R2, R2
+    for (mode, input, expected) in [
+        (0x1000, -129i32, -128i32),
+        (0x1000, -127, -127),
+        (0x1000, 126, 126),
+        (0x1000, 128, 127),
+        (0x0000, -1, 0),
+        (0x0000, 256, 255),
+        (0x3000, i32::MIN, -32768),
+        (0x3000, 32768, 32767),
+        (0x2000, -32768, 0),
+        (0x2000, 65536, 65535),
+    ] {
+        let grid = execute(&[(0x0000_0002_0002_0238, mode), EXIT], 2, |grid| {
+            for lane in &mut grid.ctas[0].lanes {
+                lane.registers[2] = input as u32;
+            }
+            grid.ctas[0].lanes[0].predicates[0] = true;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].registers[2], expected as u32);
+        assert_eq!(grid.ctas[0].lanes[1].registers[2], input as u32);
+    }
+    assert!(Instruction::decode(0x0000_0100_0002_7238, 0x1000).is_err());
+}
+
+#[test]
+fn signed_saturating_add_does_not_wrap_a_negated_minimum() {
+    let code = [
+        (0x0000_0001_0002_7236, 0x0001_0400), // R0 + R1
+        (0x8000_0001_0003_7236, 0x0001_0400), // R0 - R1
+        (0x0000_0001_0000_7236, 0x0001_0500), // -R0 + R1
+        EXIT,
+    ];
+    for (a, b, sum, difference, reversed) in [
+        (i32::MIN, i32::MIN, i32::MIN, 0, 0),
+        (0, i32::MIN, i32::MIN, i32::MAX, i32::MIN),
+        (i32::MIN, -1, i32::MIN, i32::MIN + 1, i32::MAX),
+        (i32::MAX, 1, i32::MAX, i32::MAX - 1, 1 - i32::MAX),
+    ] {
+        let grid = execute(&code, 1, |grid| {
+            grid.ctas[0].lanes[0].registers[..2].copy_from_slice(&[a as u32, b as u32]);
+        });
+        let r = &grid.ctas[0].lanes[0].registers;
+        assert_eq!(
+            [r[2] as i32, r[3] as i32, r[0] as i32],
+            [sum, difference, reversed]
+        );
+    }
+}
+
+#[test]
+fn simd_arithmetic_keeps_fields_independent_and_selects_before_relu() {
+    let code = [
+        (0x0000_0001_0002_7236, 0x200),       // VIADD.16x2
+        (0x8000_0001_0003_7236, 0x200),       // VIADD.16x2 with negated R1
+        (0x8000_0001_0004_7236, 0xa00),       // VIADD.S8x4 with negated R1
+        (0x0000_0001_0005_7248, 0x007e_0500), // VIMNMX.S8x4 with P0
+        (0x807f_0101_0006_7848, 0x047e_0400), // VIMNMX.U8x4 with !P0
+        (0x0000_0001_0007_7248, 0x007e_1300), // VIMNMX.S16x2.RELU
+        (0x0000_0001_0008_7248, 0x007e_1100), // VIMNMX.S32.RELU
+        (0xffff_fffe_0000_7836, 0x200),       // immediate, in place
+        EXIT,
+    ];
+    let grid = execute(&code, 2, |grid| {
+        for lane in &mut grid.ctas[0].lanes {
+            lane.registers[..2].copy_from_slice(&[0x7f80_ff00, 0x807f_0101]);
+        }
+        grid.ctas[0].lanes[0].predicates[0] = true;
+    });
+    for lane in &grid.ctas[0].lanes {
+        assert_eq!(
+            &lane.registers[2..5],
+            &[0xffff_0001, 0xff01_fdff, 0xff01_feff]
+        );
+        assert_eq!(lane.registers[0], 0x7f7f_fefe);
+    }
+    assert_eq!(
+        &grid.ctas[0].lanes[0].registers[5..9],
+        &[0x8080_ff00, 0x8080_ff01, 0, 0]
+    );
+    assert_eq!(
+        &grid.ctas[0].lanes[1].registers[5..9],
+        &[0x7f7f_0101, 0x7f7f_0100, 0x7f80_0101, 0x7f80_ff00]
+    );
+    assert!(Instruction::decode(0x0000_0001_0002_7248, 0x03fe_0600).is_err());
+}
+
+#[test]
+fn signed_uniform_minmax_observes_the_uniform_selector_and_literal_sign() {
     let code = [
         (0x0000_0006_2627_784a, 0x000f_e200_0bfe_0100), // UVIMNMX.S32 UR39, UR38, 6, UPT.
         (0x0000_0400_0609_784a, 0x000f_e400_0bfe_0100), // UVIMNMX.S32 UR9, UR6, 0x400, UPT.
@@ -573,6 +662,16 @@ fn cccl_sort_signed_uniform_minimum_uses_released_immediates() {
         let lane = &grid.ctas[0].lanes[0];
         assert_eq!(lane.uniform[39], expected_first as u32);
         assert_eq!(lane.uniform[9], expected_second as u32);
+    }
+    // UVIMNMX.S32 UR4, UR4, -126, UP0, with P0 set oppositely.
+    for (left, minimum, expected) in [(7i32, true, -126i32), (-127, false, -126), (7, false, 7)] {
+        let grid = execute(&[(0xffff_ff82_0404_784a, 0x087e_0100), EXIT], 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[4] = left as u32;
+            lane.uniform_predicates[0] = minimum;
+            lane.predicates[0] = !minimum;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].uniform[4], expected as u32);
     }
 }
 
