@@ -1157,9 +1157,9 @@ impl Grid {
                                 .checked_add(selector)
                                 .filter(|&source| source <= bound),
                             instruction::ShuffleMode::Butterfly => {
+                                // The butterfly clamp is an upper bound. XOR may select a lower segment.
                                 let source = lane_index ^ selector;
-                                (source & segment_mask == segment_base && source <= bound)
-                                    .then_some(source)
+                                (source <= bound).then_some(source)
                             }
                             instruction::ShuffleMode::Index => {
                                 let source = segment_base | (selector & lane_bits);

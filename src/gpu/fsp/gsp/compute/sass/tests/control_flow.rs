@@ -190,17 +190,23 @@ fn divergent_uniform_paths_do_not_interleave_a_shared_address_sequence() {
 }
 
 #[test]
-fn cccl_pstl_prefetch_hint_allows_following_instructions() {
-    // Released replace_copy_if: CCTL.E.PF2 [R6].
+fn cccl_prefetch_hints_preserve_data_and_allow_following_instructions() {
     let code = [
-        (0x0000_0000_0600_798f, 0x0001_e800_0080_0100),
-        (0x0000_002a_0004_7802, 0x0000_0f00), // MOV R4, 42.
+        (0x0000_0000_0600_798f, 0x0001_e800_0080_0100), // CCTL.E.PF2 [R6]
+        (0x0000_0080_1800_098f, 0x0001_e800_0080_0100), // @P0 CCTL.E.PF2 [R24+0x80]
+        (0x0000_0180_1a00_098f, 0x0041_e400_0480_0100), // @P0 CCTL.E.PML2 [R26+0x180]
+        (0x0000_0000_0604_7980, 0x0c10_1900),           // LDG.E R4, [R6.64]
         EXIT,
     ];
     let grid = execute(&code, 1, |grid| {
-        grid.ctas[0].lanes[0].registers[6] = 0x3000;
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.predicates[0] = true;
+        lane.registers[6] = 0x3000;
+        lane.registers[24] = 0x3000 - 0x80;
+        lane.registers[26] = 0x3000 - 0x180;
     });
-    assert_eq!(grid.ctas[0].lanes[0].registers[4], 42);
+    // Each hint targets the first word of the program.
+    assert_eq!(grid.ctas[0].lanes[0].registers[4], code[0].0 as u32);
 }
 
 #[test]
