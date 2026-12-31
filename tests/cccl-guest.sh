@@ -91,10 +91,11 @@ run_suite() {
     verification_status=0
     report=$(mktemp -d)
     # #499: a failing CCCL buffer case emitted over 400 MB to the serial log.
-    # Bound the JUnit output and let cccl-results.py print a short diagnostic.
+    # Keep the Catch2 summary even for successful exits with skipped cases.
+    # Bound both JUnit streams and let cccl-results.py print a short diagnostic.
     ctest --test-dir "$build" --no-tests=error \
         --tests-from-file "$root/ctest-tests.txt" --timeout 300 -j 1 \
-        --test-output-size-failed 1048576 \
+        --test-output-size-passed 1048576 --test-output-size-failed 1048576 \
         --test-output-truncation middle \
         --output-junit "$report/ctest.xml" || ctest_status=$?
     sh /root/cccl-lit.sh 120 --filter "$(cat "$root/lit-filter")" \

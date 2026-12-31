@@ -123,6 +123,34 @@ class TestCcclResults(unittest.TestCase):
                 ("<skipped/>", "skipped", 1),
                 ("<system-out>cudaErrorNoDevice</system-out>", "no-device", 1),
                 ("<system-out>No tests ran</system-out>", "no-cases", 1),
+                (
+                    "<system-out>test cases:  2 |  1 passed | 1 skipped\n"
+                    "assertions: 90 | 90 passed</system-out>",
+                    "partial",
+                    1,
+                ),
+                (
+                    "<system-out>test cases: 2 | 2 skipped\nassertions: - none -</system-out>",
+                    "skipped",
+                    1,
+                ),
+                (
+                    "<system-out>test cases:  1 |  0 passed | 1 skipped\n"
+                    "assertions: 56 | 56 passed</system-out>",
+                    "skipped",
+                    1,
+                ),
+                (
+                    "<system-out>test cases: 1 | 1 passed\nassertions: - none -</system-out>",
+                    "passed",
+                    0,
+                ),
+                (
+                    '<failure message="Assertion failed"/>'
+                    "<system-out>test cases: 2 | 1 failed | 1 skipped</system-out>",
+                    "failed",
+                    0,
+                ),
             ):
                 with self.subTest(junit_detail=junit_detail):
                     ctest.write_text(

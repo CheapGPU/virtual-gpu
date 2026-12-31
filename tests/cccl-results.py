@@ -1,6 +1,7 @@
 """Check native CCCL reports against the expected workload inventory."""
 
 import json
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -11,6 +12,15 @@ MAX_CTEST_DIAGNOSTIC_BYTES = 32 * 1024
 
 def no_cuda_device(output):
     return "cudaErrorNoDevice" in output or "no CUDA-capable device is detected" in output
+
+
+def catch2_outcome(output):
+    # Catch2 can exit successfully even when every case skipped. A case can
+    # skip after passing assertions, and generators can print SKIPPED repeatedly.
+    summary = re.search(r"^test cases: +(\d+)\b.*\| +(\d+) skipped\b", output, re.MULTILINE)
+    if summary and int(summary[2]):
+        return "skipped" if int(summary[2]) == int(summary[1]) else "partial"
+    return "passed"
 
 
 roster, ctest, lit_roster, lit = map(Path, sys.argv[1:])
@@ -45,9 +55,14 @@ for test in ElementTree.parse(ctest).getroot().iter("testcase"):
         elif error is not None:
             outcome = "error"
         elif outcome == "run":
-            outcome = "passed"
+            outcome = catch2_outcome(output)
+            if outcome != "passed":
+                unexercised.append(name)
         print(f"CCCL_CTEST_CASE\t{name}\t{outcome}")
-        if outcome in ("failed", "error", "timeout", "no-cases", "no-device") and output:
+        if (
+            outcome in ("failed", "error", "timeout", "no-cases", "no-device", "partial", "skipped")
+            and output
+        ):
             # Keep the first error and final summary without replaying a large
             # CTest failure body over the VM's serial console (#499).
             excerpt = (
