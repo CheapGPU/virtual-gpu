@@ -741,7 +741,13 @@ impl Grid {
                             *value = lane.registers[usize::from(src)];
                         }
                     }
-                    if let Instruction::MatchAny { src, wide, .. } = decoded.instruction {
+                    if let Instruction::Match {
+                        src,
+                        wide,
+                        all_predicate,
+                        ..
+                    } = decoded.instruction
+                    {
                         let participants = self.ctas[self.rank].predicated_lanes(
                             dispatch,
                             decoded.predicate,
@@ -770,6 +776,12 @@ impl Grid {
                                 .fold(0u32, |mask, (i, _)| mask | (1 << i))
                                 & pending;
                             pending &= !mask;
+                            // MATCH.ALL needs just one comparison group. Any
+                            // disagreement clears the result for the whole warp.
+                            if all_predicate.is_some() && mask != participants {
+                                self.shuffle_sources.fill(0);
+                                break;
+                            }
                             let mut members = mask;
                             while members != 0 {
                                 self.shuffle_sources[members.trailing_zeros() as usize] = mask;
@@ -874,7 +886,7 @@ impl Grid {
                     | Instruction::EndCollective
                     | Instruction::SynchronizeWarp(..)
                     | Instruction::Shuffle { .. }
-                    | Instruction::MatchAny { .. }
+                    | Instruction::Match { .. }
                     | Instruction::StoreGlobal { system: true, .. }
             ) {
                 yielded = self.execute_warp_instruction(memory, &mut dispatch, decoded, count)?;
@@ -1132,9 +1144,16 @@ impl Grid {
                             exclusive,
                         )?;
                     }
-                    Instruction::MatchAny { dst, .. } => {
-                        lane.registers[usize::from(dst)] =
-                            self.shuffle_sources[lane_index as usize];
+                    Instruction::Match {
+                        dst, all_predicate, ..
+                    } => {
+                        let mask = self.shuffle_sources[lane_index as usize];
+                        if dst != ZERO_REGISTER {
+                            lane.registers[usize::from(dst)] = mask;
+                        }
+                        if let Some(target) = all_predicate.filter(|&p| p != TRUE_PREDICATE) {
+                            lane.predicates[target] = mask != 0;
+                        }
                     }
                     Instruction::Shuffle {
                         dst,
@@ -2597,7 +2616,11 @@ impl IntToFloatFormat {
         Ok(match self {
             Self::U16 => i128::from(word as u16),
             Self::U32 => i128::from(word),
-            Self::U64 => i128::from(operand.wide_value(bank, false)?),
+            // The immediate in I2F.F64.U64 supplies bits 63:32.
+            Self::U64 => match operand {
+                ScalarOperand::Immediate(high) => i128::from(high) << 32,
+                ScalarOperand::Register(index) => i128::from(pair(bank, index)?),
+            },
             Self::S8 => i128::from(word as i8),
             Self::S16 => i128::from(word as i16),
             Self::S32 => i128::from(word as i32),
@@ -3151,21 +3174,20 @@ impl Lane {
                 }
                 predicates[target] = value;
             }
-            Instruction::FindLeadingBit(dst, src, uniform_source) => {
-                let source = if uniform_source {
-                    &uniform[..]
-                } else {
-                    &registers[..]
-                };
-                registers[usize::from(dst)] =
-                    31u32.wrapping_sub(source[usize::from(src)].leading_zeros());
-            }
-            Instruction::FindLeadingBitShift(dst, src) => {
-                let value = registers[usize::from(src)];
-                registers[usize::from(dst)] = if value == 0 {
-                    u32::MAX
-                } else {
+            Instruction::FindLeadingBit {
+                dst,
+                src,
+                uniform_source,
+                complement,
+                shift,
+            } => {
+                let bank: &[u32] = if uniform_source { uniform } else { registers };
+                let source = bank[usize::from(src)];
+                let value = if complement { !source } else { source };
+                registers[usize::from(dst)] = if shift && value != 0 {
                     value.leading_zeros()
+                } else {
+                    31u32.wrapping_sub(value.leading_zeros())
                 };
             }
             Instruction::ReverseBits(dst, src) => {
@@ -3524,6 +3546,7 @@ impl Lane {
                 // forms instead use the count modulo the word size.
                 bank[usize::from(dst)] = match kind {
                     FunnelShiftKind::LeftLow32 => (value as u32).checked_shl(shift).unwrap_or(0),
+                    FunnelShiftKind::LeftHigh32 => ((value << shift.min(32)) >> 32) as u32,
                     FunnelShiftKind::LeftHigh64 => {
                         (value.checked_shl(shift).unwrap_or(0) >> 32) as u32
                     }
@@ -4200,6 +4223,7 @@ impl Lane {
                 let value = match rounding {
                     Round::NearestTiesToEven => input.round_ties_even(),
                     Round::TowardNegative => input.floor(),
+                    Round::TowardPositive => input.ceil(),
                     Round::TowardZero => input,
                     _ => unreachable!(),
                 };
@@ -4643,7 +4667,7 @@ impl Lane {
             | Instruction::BreakReconvergence { .. }
             | Instruction::SynchronizeWarp(..)
             | Instruction::Shuffle { .. }
-            | Instruction::MatchAny { .. }
+            | Instruction::Match { .. }
             | Instruction::BeginCollective { .. }
             | Instruction::EndCollective
             | Instruction::BranchIfDivergent { .. }
@@ -6855,6 +6879,20 @@ mod tests {
         set_pair(&mut lane.registers, 2, 0x3020).unwrap();
         lane.execute(&inputs, 0, &mut writes, &mut shared).unwrap();
         assert_eq!(&shared[0x48..0x50], &0x1122_3344_5566_7788u64.to_le_bytes());
+
+        let bypass = Instruction::decode(0x0000_0000_0403_7fae, 0x0b98_1824).unwrap();
+        let inputs = DispatchInputs {
+            instruction: &bypass.instruction,
+            ..inputs
+        };
+        let bytes = *b"0123456789abcdef";
+        memory.write(0x3030, &bytes).unwrap();
+        set_pair(&mut lane.registers, 4, 0x3030).unwrap();
+        lane.registers[3] = 0xf0;
+        lane.execute(&inputs, 0, &mut writes, &mut shared).unwrap();
+        assert_eq!(&shared[0xf0..], &bytes);
+        shared.pop();
+        assert!(lane.execute(&inputs, 0, &mut writes, &mut shared).is_err());
     }
 
     #[test]

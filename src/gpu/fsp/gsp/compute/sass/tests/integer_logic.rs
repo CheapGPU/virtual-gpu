@@ -516,6 +516,59 @@ fn cccl_block_radix_sort_match_any_returns_equal_lane_masks() {
 }
 
 #[test]
+fn match_all_compares_only_participating_lanes_before_writing_mask_and_predicate() {
+    // @P0 MATCH.ALL P6, R13, R13. Also exercise the predicate-only form.
+    for (last, expected) in [(7, 0b1011), (9, 0)] {
+        for dst in [13, 255] {
+            let op = (0x0000_0000_0d00_03a1 | (dst << 16), 0x000c_0000);
+            let grid = execute(&[op, EXIT], 4, |grid| {
+                for (i, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+                    lane.registers[13] = [7, 7, 42, last][i];
+                    lane.predicates[0] = i != 2;
+                    lane.predicates[6] = expected == 0;
+                }
+            });
+            for (i, lane) in grid.ctas[0].lanes.iter().enumerate() {
+                let original = [7, 7, 42, last][i];
+                assert_eq!(
+                    lane.registers[13],
+                    if i == 2 || dst == 255 {
+                        original
+                    } else {
+                        expected
+                    }
+                );
+                assert_eq!(lane.predicates[6], (i != 2) == (expected != 0));
+            }
+        }
+    }
+}
+
+#[test]
+fn bit_compression_uses_complemented_search_and_clamped_left_funnel() {
+    let code = [
+        (0x8000_0006_0008_7300, 0x000e_0400), // FLO.U32.SH R8, ~R6
+        (0x8000_0006_0009_7300, 0x000e_0000), // FLO.U32 R9, ~R6
+        (0x0000_0008_0502_7219, 0x0001_0602), // SHF.L.U32.HI R2, R5, R8, R2
+        EXIT,
+    ];
+    for (source, count, bit, result) in [
+        (0, 0, 31, 0x0123_4567),
+        (0xc000_0000, 2, 29, 0x048d_159e),
+        (u32::MAX, u32::MAX, u32::MAX, 0x89ab_cdef),
+    ] {
+        let grid = execute(&code, 1, |grid| {
+            let r = &mut grid.ctas[0].lanes[0].registers;
+            r[6] = source;
+            r[2] = 0x0123_4567;
+            r[5] = 0x89ab_cdef;
+        });
+        let r = &grid.ctas[0].lanes[0].registers;
+        assert_eq!((r[8], r[9], r[2]), (count, bit, result));
+    }
+}
+
+#[test]
 fn cccl_block_radix_sort_shuffle_up_respects_two_lane_segments() {
     let code = [
         (0x043e_0000_1e0d_7f89, 0x000e_a200_0000_0000), // SHFL.UP P0, R13, R30, 1, 0x1e00.
@@ -706,6 +759,16 @@ fn signed_uniform_minmax_observes_the_uniform_selector_and_literal_sign() {
             lane.predicates[0] = !minimum;
         });
         assert_eq!(grid.ctas[0].lanes[0].uniform[4], expected as u32);
+    }
+    for (minimum, expected) in [(true, 0), (false, 7)] {
+        let grid = execute(&[(0x0000_0005_0404_724a, 0x087e_1100), EXIT], 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[4] = (-5i32) as u32;
+            lane.uniform[5] = 7;
+            lane.uniform_predicates[0] = minimum;
+            lane.predicates[0] = !minimum;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].uniform[4], expected);
     }
 }
 
@@ -1142,6 +1205,17 @@ fn cccl_radix_sort_uniform_address_high_omits_carry_input() {
         lane.uniform[4] = 10;
     });
     assert_eq!(grid.ctas[0].lanes[0].uniform[5], 12);
+
+    let discard = (0x0000_0008_0aff_7291, 0x0f83_f8ff);
+    for (base, carry) in [(u32::MAX, true), (1, false)] {
+        let grid = execute(&[discard, EXIT], 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[10] = 2;
+            lane.uniform[8] = base;
+            lane.uniform_predicates[1] = !carry;
+        });
+        assert_eq!(grid.ctas[0].lanes[0].uniform_predicates[1], carry);
+    }
 }
 
 #[test]
