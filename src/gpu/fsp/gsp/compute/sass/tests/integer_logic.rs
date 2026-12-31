@@ -153,6 +153,24 @@ fn segmented_topk_flat_load_uses_signed_displacement_before_writing_the_address_
             .unwrap();
         assert_eq!(pair(&lane.registers, 32).unwrap(), value);
     }
+
+    // A generic pointer can name a peer CTA or flat memory in the same warp.
+    let mut grid = Grid::new(0, Default::default(), [2, 1, 1], [2, 1, 1], 16, [2, 1, 1]).unwrap();
+    grid.entry_instructions[0] = Some(CachedInstruction::Encoded {
+        low: 0x0000_0008_2020_7980,
+        high: 0x000f_6200_0010_0b00,
+    });
+    let peer = 0xfedc_ba98_7654_3210u64;
+    grid.ctas[0].shared[8..16].copy_from_slice(&peer.to_le_bytes());
+    grid.ctas[1].shared[8..16].copy_from_slice(&(!peer).to_le_bytes());
+    grid.ctas[1].lanes[0].registers[33] = SHARED_WINDOW_HIGH;
+    grid.ctas[1].lanes[1].registers[32] = 0x4000;
+    grid.ctas[0].lanes[0].registers[32..34].copy_from_slice(&[0x0100_0000, SHARED_WINDOW_HIGH]);
+    grid.ctas[0].lanes[1].registers[32] = 0x4000;
+    assert!(!grid.step(&memory, &mut 4).unwrap());
+    assert_eq!(pair(&grid.ctas[0].lanes[0].registers, 32).unwrap(), !peer);
+    assert_eq!(pair(&grid.ctas[1].lanes[0].registers, 32).unwrap(), peer);
+    assert_eq!(pair(&grid.ctas[1].lanes[1].registers, 32).unwrap(), value);
 }
 
 #[test]

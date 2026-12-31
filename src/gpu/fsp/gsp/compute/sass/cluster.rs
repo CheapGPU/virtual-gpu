@@ -151,9 +151,6 @@ impl Grid {
                 offset,
                 width,
             } => {
-                if !valid_load_destination(dst, width) {
-                    return Err(invalid("Invalid cluster load destination registers"));
-                }
                 let base = if uniform_address {
                     pair(&lane.uniform, address)?
                 } else {
@@ -162,14 +159,7 @@ impl Grid {
                 let address = base
                     .checked_add_signed(i64::from(offset))
                     .ok_or_else(|| invalid("Cluster shared address wraps"))?;
-                let mut bytes = [0; 8];
-                bytes[..width].copy_from_slice(self.cluster_shared_bytes(address, width)?);
-                let registers = &mut self.ctas[self.rank].lanes[thread].registers;
-                load_register_bytes(
-                    &mut registers[usize::from(dst)..usize::from(ZERO_REGISTER)],
-                    &bytes[..width],
-                    false,
-                );
+                self.load_cluster_shared(thread, dst, address, width, false)?;
             }
             Instruction::StoreClusterShared {
                 src,
@@ -209,6 +199,28 @@ impl Grid {
             }
             _ => unreachable!(),
         }
+        Ok(())
+    }
+
+    pub(super) fn load_cluster_shared(
+        &mut self,
+        thread: usize,
+        dst: u8,
+        address: u64,
+        width: usize,
+        signed: bool,
+    ) -> io::Result<()> {
+        let mut bytes = [0; 16];
+        if width > bytes.len() || !valid_load_destination(dst, width) {
+            return Err(invalid("Invalid cluster load destination registers"));
+        }
+        bytes[..width].copy_from_slice(self.cluster_shared_bytes(address, width)?);
+        let registers = &mut self.ctas[self.rank].lanes[thread].registers;
+        load_register_bytes(
+            &mut registers[usize::from(dst)..usize::from(ZERO_REGISTER)],
+            &bytes[..width],
+            signed,
+        );
         Ok(())
     }
 

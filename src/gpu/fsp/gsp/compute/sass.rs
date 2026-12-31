@@ -890,7 +890,12 @@ impl Grid {
                     | Instruction::Shuffle { .. }
                     | Instruction::Match { .. }
                     | Instruction::StoreGlobal { system: true, .. }
-            ) {
+            ) || (self.ctas.len() > 1
+                && matches!(
+                    decoded.instruction,
+                    Instruction::LoadGlobal { generic: true, .. }
+                ))
+            {
                 yielded = self.execute_warp_instruction(memory, &mut dispatch, decoded, count)?;
             } else {
                 let inputs = DispatchInputs {
@@ -1210,10 +1215,38 @@ impl Grid {
                             lane.predicates[predicate] = source.is_some();
                         }
                     }
-                    Instruction::StoreGlobal { system: true, .. } => {
-                        // Make strong GPU or system-scope stores visible before
-                        // another warp instruction, including a peer poll.
-                        self.store_publication = Some(StorePublication::Validate);
+                    Instruction::StoreGlobal { system: true, .. }
+                    | Instruction::LoadGlobal { generic: true, .. } => {
+                        if let Instruction::LoadGlobal {
+                            dst,
+                            address,
+                            descriptor,
+                            offset,
+                            width,
+                            signed,
+                            ..
+                        } = decoded.instruction
+                        {
+                            // Generic loads can address different CTAs per lane.
+                            // In the shared window rank zero names CTA zero, even
+                            // when a different CTA issues the load.
+                            let address = global_address(
+                                &lane.registers,
+                                &lane.uniform,
+                                address,
+                                descriptor,
+                                offset,
+                                width,
+                            )?;
+                            if (address >> 32) as u32 == SHARED_WINDOW_HIGH {
+                                self.load_cluster_shared(thread, dst, address, width, signed)?;
+                                continue;
+                            }
+                        } else {
+                            // Make strong GPU or system-scope stores visible before
+                            // another warp instruction, including a peer poll.
+                            self.store_publication = Some(StorePublication::Validate);
+                        }
                         let inputs = DispatchInputs {
                             instruction: &decoded.instruction,
                             constants: &self.constants,
