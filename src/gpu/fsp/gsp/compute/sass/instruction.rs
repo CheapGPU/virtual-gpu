@@ -1350,101 +1350,38 @@ impl Instruction {
             {
                 Self::MatchAny { dst, src, wide: mode & 0x200 != 0 }
             }
-            0x7389 | 0x7989
-                if mode & !0x000e_00ff == 0
-                    && operand & !(if opcode == 0x7989 { 31 << 21 } else { 0xff })
-                        == 0x0400_0000 =>
+            // SHFL encodes the direction separately from the selector and clamp sources.
+            0x7389 | 0x7589 | 0x7989 | 0x7f89
+                if match opcode {
+                    0x7389 => mode & !0x000e_00ff == 0 && operand & !0x0c00_00ff == 0,
+                    0x7589 => mode & !0x000e_0000 == 0 && operand & !0x0c1f_ffff == 0,
+                    0x7989 => mode & !0x000e_00ff == 0
+                        && matches!(operand & !(31 << 21), 0x0400_0000 | 0x0800_0000),
+                    _ => mode & !0x000e_0000 == 0 && operand & !0x0fff_ff00 == 0,
+                } =>
             {
                 Self::Shuffle {
                     dst,
                     src,
-                    lane: if opcode == 0x7989 {
-                        ScalarOperand::Immediate((operand >> 21) & 31)
-                    } else {
+                    lane: if matches!(opcode, 0x7389 | 0x7589) {
                         ScalarOperand::Register(operand as u8)
+                    } else {
+                        ScalarOperand::Immediate((operand >> 21) & 31)
                     },
-                    clamp: ScalarOperand::Register(mode as u8),
+                    clamp: if matches!(opcode, 0x7389 | 0x7989) {
+                        ScalarOperand::Register(mode as u8)
+                    } else {
+                        ScalarOperand::Immediate((operand >> 8) & 0x1fff)
+                    },
                     predicate: ((mode >> 17) & 7) as usize,
-                    mode: ShuffleMode::Up,
+                    mode: match operand >> 26 {
+                        0 => ShuffleMode::Index,
+                        1 => ShuffleMode::Up,
+                        2 => ShuffleMode::Down,
+                        _ => ShuffleMode::Butterfly,
+                    },
                 }
             }
-            0x7989 if mode & !0x000e_00ff == 0 && operand & !(31 << 21) == 0x0800_0000 => {
-                Self::Shuffle {
-                    dst,
-                    src,
-                    lane: ScalarOperand::Immediate((operand >> 21) & 31),
-                    clamp: ScalarOperand::Register(mode as u8),
-                    predicate: ((mode >> 17) & 7) as usize,
-                    mode: ShuffleMode::Down,
-                }
-            }
-            0x7f89 if mode & !0x000e_0000 == 0 && operand & !0x03ff_ff00 == 0x0800_0000 => {
-                Self::Shuffle {
-                    dst,
-                    src,
-                    lane: ScalarOperand::Immediate((operand >> 21) & 31),
-                    clamp: ScalarOperand::Immediate((operand >> 8) & 0x1fff),
-                    predicate: ((mode >> 17) & 7) as usize,
-                    mode: ShuffleMode::Down,
-                }
-            }
-            0x7f89 if mode & !0x000e_0000 == 0 && operand & !0x03ff_ff00 == 0x0400_0000 => {
-                Self::Shuffle {
-                    dst,
-                    src,
-                    lane: ScalarOperand::Immediate((operand >> 21) & 31),
-                    clamp: ScalarOperand::Immediate((operand >> 8) & 0x1fff),
-                    predicate: ((mode >> 17) & 7) as usize,
-                    mode: ShuffleMode::Up,
-                }
-            }
-            0x7f89 if mode & !0x000e_0000 == 0 && operand & !0x03ff_ff00 == 0x0c00_0000 => {
-                Self::Shuffle {
-                    dst,
-                    src,
-                    lane: ScalarOperand::Immediate((operand >> 21) & 31),
-                    clamp: ScalarOperand::Immediate((operand >> 8) & 0x1fff),
-                    predicate: ((mode >> 17) & 7) as usize,
-                    mode: ShuffleMode::Butterfly,
-                }
-            }
-            0x7389 if mode & !0x000e_00ff == 0
-                && matches!(operand & !0xff, 0x0800_0000 | 0x0c00_0000) => Self::Shuffle {
-                dst,
-                src,
-                lane: ScalarOperand::Register(operand as u8),
-                clamp: ScalarOperand::Register(mode as u8),
-                predicate: ((mode >> 17) & 7) as usize,
-                mode: if operand & 0x0400_0000 != 0 {
-                    ShuffleMode::Butterfly
-                } else {
-                    ShuffleMode::Down
-                },
-            },
-            0x7f89 if mode & !0x000e_0000 == 0 && operand & !0x03ff_ff00 == 0 => Self::Shuffle {
-                dst,
-                src,
-                lane: ScalarOperand::Immediate((operand >> 21) & 31),
-                clamp: ScalarOperand::Immediate((operand >> 8) & 0x1fff),
-                predicate: ((mode >> 17) & 7) as usize,
-                mode: ShuffleMode::Index,
-            },
-            0x7389 if mode & !0x000e_00ff == 0 && operand < 256 => Self::Shuffle {
-                dst,
-                src,
-                lane: ScalarOperand::Register(operand as u8),
-                clamp: ScalarOperand::Register(mode as u8),
-                predicate: ((mode >> 17) & 7) as usize,
-                mode: ShuffleMode::Index,
-            },
-            0x7589 if mode & !0x000e_0000 == 0 && operand < (1 << 21) => Self::Shuffle {
-                dst,
-                src,
-                lane: ScalarOperand::Register(operand as u8),
-                clamp: ScalarOperand::Immediate(operand >> 8),
-                predicate: ((mode >> 17) & 7) as usize,
-                mode: ShuffleMode::Index,
-            },
             0x79c3
                 if (0x2500..=0x2700).contains(&mode)
                     && mode & 0xff == 0
@@ -2021,13 +1958,12 @@ impl Instruction {
                     operands: AtomicOperands::AddFloat32(operand as u8),
                 }
             }
-            0x798e
-                if dst == 0
-                    && matches!(mode & !0x3f, 0x0c92_e100 | 0x0c92_e500)
-                    && operand < 256 =>
+            // REDG.E.{MIN,MAX}.STRONG.GPU uses a signed 24-bit byte displacement.
+            0x798e if dst == 0 && matches!(mode & !0x3f,
+                0x0c92_e100 | 0x0c92_e300 | 0x0c92_e500 | 0x0d12_e100 | 0x0d12_e300) =>
             {
                 Self::Atomic {
-                    system: true,
+                    system: false,
                     dst: ZERO_REGISTER,
                     predicate: TRUE_PREDICATE,
                     address: src,
@@ -2036,25 +1972,11 @@ impl Instruction {
                     operands: AtomicOperands::Extremum {
                         src: operand as u8,
                         wide: mode & 0x400 != 0,
-                        signed: false,
-                        minimum: true,
+                        signed: mode & 0x200 != 0,
+                        minimum: mode & 0x0100_0000 == 0,
                     },
                 }
             }
-            0x798e if dst == 0 && operand < 256 && mode & !0x3f == 0x0d12_e100 => Self::Atomic {
-                system: true,
-                dst: ZERO_REGISTER,
-                predicate: TRUE_PREDICATE,
-                address: src,
-                descriptor: (mode & 0x3f) as u8,
-                offset: (operand as i32) >> 8,
-                operands: AtomicOperands::Extremum {
-                    src: operand as u8,
-                    wide: false,
-                    signed: false,
-                    minimum: false,
-                },
-            },
             // ATOMS.CAST.SPIN.64 reports whether the shared-memory CAS won;
             // the released kernel branches back to its load when it did not.
             0x758d
@@ -2810,10 +2732,10 @@ impl Instruction {
             // R580's device runtime invalidates its cache before scanning
             // the child launch queue. The interpreter has no such cache.
             0x7391 if low == 0x0000_00ff_0000_7391 && mode == 0x0040_0000 => Self::Nop,
-            // CCTL.E.PF1/PF2 only request cache prefetches.
-            0x798f if dst == 0 && operand == 0 && matches!(mode, 0x0000_0100 | 0x0080_0100) => {
-                Self::Nop
-            }
+            // PF2 and PML2 prefetch [src.64 + byte displacement] with normal
+            // and evict-last priority. Neither transfers data in the cacheless model.
+            0x798f if dst == 0 && matches!(mode, 0x0080_0100 | 0x0480_0100) => Self::Nop,
+            0x798f if dst == 0 && operand == 0 && mode == 0x0000_0100 => Self::Nop, // CCTL.E.PF1
             // CCTL.E.RML2 evicts a cache line. The interpreter has no L2 cache.
             0x798f if dst == 0 && src < 64 && operand == 0 && mode == 0x0580_0100 => Self::Nop,
             0x798f if mode == 0x0200_0000 && low >> 16 == 0xff00 => Self::Nop,

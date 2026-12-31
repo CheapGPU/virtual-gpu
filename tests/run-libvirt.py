@@ -52,7 +52,9 @@ from cuda_peer_cases import PEER_COPY_LENGTHS, gpu_pci_address, peer_pairs
 from wait_for_domain import FirstPciTimeout
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-UBUNTU_ARCHIVE = "https://azure.archive.ubuntu.com/ubuntu"
+# The guest image's 7.0.0-44 NVIDIA modules require matching userspace.
+# Live indexes dropped both pinned Server Open versions during #808.
+UBUNTU_ARCHIVE = "https://snapshot.ubuntu.com/ubuntu/20261220T000000Z"
 VM_TOOLS_URL = "https://raw.githubusercontent.com/CheapGPU/github-actions"
 VM_TOOLS = json.loads(pathlib.Path(__file__).with_name("vm-tools.json").read_text())
 # Both PCI cycles share the existing standalone PCI scenario budget. Counting

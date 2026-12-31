@@ -533,6 +533,40 @@ fn cccl_block_radix_sort_shuffle_up_respects_two_lane_segments() {
 }
 
 #[test]
+fn cccl_warp_shuffle_uses_each_lanes_delta_and_immediate_segment_bound() {
+    let code = [
+        (0x0810_0f11_0200_7589, 0x0000_0000), // SHFL.DOWN P0, R0, R2, R17, 0x100f
+        (0x0410_0011_0201_7589, 0x0002_0000), // SHFL.UP P1, R1, R2, R17, 0x1000
+        (0x0c10_1f11_0203_7589, 0x0004_0000), // SHFL.BFLY P2, R3, R2, R17, 0x101f
+        (0x0010_0f11_0204_7589, 0x0006_0000), // SHFL.IDX P3, R4, R2, R17, 0x100f
+        EXIT,
+    ];
+    let grid = execute(&code, 32, |grid| {
+        for (index, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.registers[2] = index as u32 + 1;
+            lane.registers[17] = match index {
+                0 | 16 => 16,
+                1 => 33,
+                _ => 1,
+            };
+        }
+    });
+    // SM120 butterfly reads can reach an earlier segment within the upper bound.
+    for (index, values, valid) in [
+        (0, [1, 1, 1, 1], [false, false, false, true]),
+        (1, [3, 1, 1, 2], [true, true, true, true]),
+        (15, [16, 15, 15, 2], [false, true, true, true]),
+        (16, [17, 17, 1, 17], [false, false, true, true]),
+        (17, [19, 17, 17, 18], [true, true, true, true]),
+        (31, [32, 31, 31, 18], [false, true, true, true]),
+    ] {
+        let lane = &grid.ctas[0].lanes[index];
+        assert_eq!([0, 1, 3, 4].map(|r| lane.registers[r]), values);
+        assert_eq!(lane.predicates[..4], valid);
+    }
+}
+
+#[test]
 fn released_warp_reduce_butterfly_exchanges_neighboring_lanes() {
     // SHFL.BFLY PT, R14, R2, 1, 0x1f.
     let code = [

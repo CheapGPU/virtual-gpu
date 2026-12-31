@@ -409,6 +409,36 @@ fn cccl_global_atomic_updates() {
 }
 
 #[test]
+fn cccl_stat_reduces_signed_extrema_at_displaced_global_addresses() {
+    use super::control_flow::{execute, EXIT};
+
+    let code = [
+        (0x0000_4007_1200_198e, 0x000f_e200_0d12_e324), // @P1 REDG.E.MAX.S32 desc[UR36][R18.64+0x40], R7
+        (0x0000_4409_1200_198e, 0x000f_e800_0c92_e324), // @P1 REDG.E.MIN.S32 desc[UR36][R18.64+0x44], R9
+        (0x0000_0000_020a_7980, 0x0c10_1900),           // LDG.E R10, [R2.64]
+        (0x0000_0000_040b_7980, 0x0c10_1900),           // LDG.E R11, [R4.64]
+        EXIT,
+    ];
+    let candidates = [-33i32, 9, -1, 2, i32::MIN, i32::MAX];
+    let grid = execute(&code, candidates.len() as u32, |grid| {
+        for (lane, value) in grid.ctas[0].lanes.iter_mut().zip(candidates) {
+            lane.registers[18] = 0x4000;
+            lane.registers[2] = 0x4040;
+            lane.registers[4] = 0x4044;
+            lane.registers[7] = value as u32;
+            lane.registers[9] = value as u32;
+            lane.predicates[1] = value != i32::MIN && value != i32::MAX;
+            // Truncating the descriptor to five bits would address invalid UR4.
+            lane.uniform[4] = 1;
+        }
+    });
+    for lane in &grid.ctas[0].lanes {
+        assert_eq!(lane.registers[10] as i32, 9);
+        assert_eq!(lane.registers[11] as i32, -33);
+    }
+}
+
+#[test]
 fn system_atomics_return_previous_values_to_competing_lanes() {
     let model = Model::RTX_5090;
     let sealed_file = |length| {
