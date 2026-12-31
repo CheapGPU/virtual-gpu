@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::{
-    coordinates, invalid, pair, shared_range, Dispatch, Grid, Instruction, WARP_THREADS,
+    coordinates, invalid, pair, shared_range, Cta, Dispatch, Grid, Instruction, WARP_THREADS,
     ZERO_REGISTER,
 };
 
@@ -146,10 +146,35 @@ impl Grid {
                     self.ctas[self.rank].lanes[thread].registers[usize::from(dst)] = value;
                 }
             }
-            Instruction::StoreClusterShared { src, address } => {
-                let address = pair(&lane.registers, address)?;
+            Instruction::StoreClusterShared {
+                src,
+                address,
+                uniform_address,
+            } => {
+                let address = if uniform_address {
+                    pair(&lane.uniform, address)?
+                } else {
+                    pair(&lane.registers, address)?
+                };
                 let value = lane.registers[usize::from(src)];
                 *self.cluster_shared_word(address)? = value.to_le_bytes();
+            }
+            Instruction::ReduceBarrier {
+                address,
+                uniform,
+                offset,
+                operation,
+                argument,
+            } => {
+                let address = lane.registers[usize::from(address)]
+                    .wrapping_add(lane.uniform[usize::from(uniform)])
+                    .wrapping_add_signed(offset);
+                let argument = argument.value(&lane.registers);
+                // In a cluster address, a zero rank always names CTA 0, even
+                // when the sender is running on a different CTA.
+                let remote = (address >> SHARED_RANK_SHIFT) as usize != self.rank;
+                let (owner, range) = self.cluster_shared_range(address, 8)?;
+                owner.reduce_barrier(range.start, remote, operation, argument)?;
             }
             _ => unreachable!(),
         }
@@ -160,19 +185,26 @@ impl Grid {
         if (address >> 32) as u32 != SHARED_WINDOW_HIGH {
             return Err(invalid("Generic access outside the shared memory window"));
         }
-        let address = address as u32;
+        let (cta, range) = self.cluster_shared_range(address as u32, 4)?;
+        Ok((&mut cta.shared[range]).try_into().unwrap())
+    }
+
+    fn cluster_shared_range(
+        &mut self,
+        address: u32,
+        width: usize,
+    ) -> io::Result<(&mut Cta, Range<usize>)> {
         let rank = (address >> SHARED_RANK_SHIFT) as usize;
         let cta = self
             .ctas
             .get_mut(rank)
             .filter(|cta| !cta.is_done())
             .ok_or_else(|| invalid("Shared memory references an inactive cluster CTA"))?;
-        let range = shared_range(address & SHARED_OFFSET_MASK, 4)?;
-        let bytes = cta
-            .shared
-            .get_mut(range)
-            .ok_or_else(|| invalid("Cluster shared address exceeds allocation"))?;
-        Ok(bytes.try_into().unwrap())
+        let range = shared_range(address & SHARED_OFFSET_MASK, width)?;
+        if range.end > cta.shared.len() {
+            return Err(invalid("Cluster shared address exceeds allocation"));
+        }
+        Ok((cta, range))
     }
 }
 

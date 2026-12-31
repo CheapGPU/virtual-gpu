@@ -6,7 +6,7 @@ use rustc_apfloat::Round;
 
 use super::{
     invalid,
-    tensor::{BarrierArrival, TensorInstruction},
+    tensor::{BarrierArrival, BarrierReduction, TensorInstruction},
     uniform_register, TRUE_PREDICATE, UNIFORM_ZERO_REGISTER, ZERO_REGISTER,
 };
 
@@ -498,6 +498,14 @@ pub(super) enum Instruction {
     StoreClusterShared {
         src: u8,
         address: u8,
+        uniform_address: bool,
+    },
+    ReduceBarrier {
+        address: u8,
+        uniform: u8,
+        offset: i32,
+        operation: BarrierReduction,
+        argument: ScalarOperand,
     },
     LoadShared {
         dst: u8,
@@ -1824,6 +1832,17 @@ impl Instruction {
                 Self::StoreClusterShared {
                     src: mode as u8,
                     address: src,
+                    uniform_address: false,
+                }
+            }
+            // ST.E [RZ.U32+URn], Rm uses the full generic pointer in URn:URn+1.
+            0x7985 if mode & !0x3f == 0x0810_0900 && src == ZERO_REGISTER
+                && dst == 0 && operand <= 0xff =>
+            {
+                Self::StoreClusterShared {
+                    src: operand as u8,
+                    address: (mode & 0x3f) as u8,
+                    uniform_address: true,
                 }
             }
             // Descriptor-free generic pointers use the flat address space.
@@ -3374,8 +3393,7 @@ impl Instruction {
             0x79a7
                 if src == ZERO_REGISTER
                     && operand as u8 == ZERO_REGISTER
-                    && (mode & !0x3f == 0x0810_0000
-                        || (dst == ZERO_REGISTER && mode & !0x3f == 0x0810_0400)) =>
+                    && mode & !0x3f == 0x0810_0000 =>
             {
                 Self::Tensor(TensorInstruction::Arrive {
                     dst,
@@ -3385,26 +3403,31 @@ impl Instruction {
                     uniform_address: true,
                 })
             }
-            0x79a7
-                if dst == ZERO_REGISTER && src == ZERO_REGISTER
-                    && mode & !0x3f == 0x0840_0400 =>
-            {
-                Self::Tensor(TensorInstruction::CompleteTransactions {
-                    address: (mode & 0x3f) as u8,
-                    offset: (operand as i32) >> 8,
-                    bytes: Some(operand as u8),
-                })
-            }
+            // SYNCS.ARRIVE.TRANS64.RED names a cluster address. The issuing
+            // lane supplies the count even when the barrier belongs to a peer.
             0x79a7
                 if dst == ZERO_REGISTER
-                    && src == ZERO_REGISTER
-                    && operand as u8 == ZERO_REGISTER
-                    && mode & !0x3f == 0x0820_0400 =>
+                    && (mode as u8 == ZERO_REGISTER || (src == ZERO_REGISTER && (mode as u8) < 64))
+                    && mode & !0x0070_00ff == 0x0800_0400 =>
             {
-                Self::Tensor(TensorInstruction::ExpectAsyncCopy {
-                    address: (mode & 0x3f) as u8,
+                let arg = ScalarOperand::Register(operand as u8);
+                let one = ScalarOperand::Immediate(1);
+                let (operation, argument) = match (mode >> 20) & 7 {
+                    0 => (BarrierReduction::ArriveExpect, arg),
+                    1 if operand as u8 == ZERO_REGISTER => (BarrierReduction::Count, one),
+                    2 if operand as u8 == ZERO_REGISTER => (BarrierReduction::Expect, one),
+                    3 => (BarrierReduction::Expect, arg),
+                    4 => (BarrierReduction::Complete, arg),
+                    5 => (BarrierReduction::Count, arg),
+                    _ => return Err(invalid("Invalid cluster barrier reduction")),
+                };
+                Self::ReduceBarrier {
+                    address: src,
+                    uniform: uniform_register(mode as u8),
                     offset: (operand as i32) >> 8,
-                })
+                    operation,
+                    argument,
+                }
             }
             0x79b0
                 if dst == 0
@@ -3412,8 +3435,7 @@ impl Instruction {
                     && operand as u8 == 0
                     && mode & !0x3f == 0x0800_2a00 =>
             {
-                Self::Tensor(TensorInstruction::CompleteTransactions {
-                    bytes: None,
+                Self::Tensor(TensorInstruction::CompleteAsyncCopy {
                     address: (mode & 0x3f) as u8,
                     offset: (operand as i32) >> 8,
                 })
