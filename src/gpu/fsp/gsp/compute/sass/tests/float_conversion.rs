@@ -184,6 +184,44 @@ fn cccl_fabric_packs_float_and_immediate_as_bfloat_pair() {
 }
 
 #[test]
+fn rsq64h_uses_the_double_high_word_for_literals_and_registers() {
+    with_memory(|memory| {
+        let mut lane = Lane::default();
+        let mut writes = StagedWrites::default();
+        // SM120 rsqrt.approx.ftz.f64, including the immediates in libcu++ hypot and roots.
+        let register = Instruction::decode(0x0000_0002_0005_7308, 0x1c00).unwrap();
+        for (high, expected) in [
+            (0x7ff8_0000u32, 0x7fff_ffff),
+            (0xfff8_1234, 0x7fff_ffff),
+            (0x7ff1_2345, 0x7fff_ffff),
+            (0x7ff0_0000, 0),
+            (0xfff0_0000, 0x7fff_ffff),
+            (0, 0x7ff0_0000),
+            (0x8000_0000, 0xfff0_0000),
+            (0x000f_ffff, 0x7ff0_0000),
+            (0x800f_ffff, 0xfff0_0000),
+            (0x0010_0000, 0x5fe0_0000),
+            (0xbff0_0000, 0x7fff_ffff),
+            (0x4000_0000, 0x3fe6_a09e),
+        ] {
+            let literal = Instruction::decode(u64::from(high) << 32 | 0x0005_7908, 0x1c00).unwrap();
+            lane.registers[2] = high;
+            for op in [&literal, &register] {
+                lane.registers[5] = !expected;
+                lane.execute_for_test(op, memory, &mut writes).unwrap();
+                assert_eq!(lane.registers[5], expected, "high word {high:#x}");
+            }
+        }
+        // ptxas encodes a literal -0.0 as -RZ.
+        let neg_zero = Instruction::decode(0x8000_00ff_0009_7308, 0x1c00).unwrap();
+        lane.execute_for_test(&neg_zero, memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.registers[9], 0xfff0_0000);
+        assert!(Instruction::decode(0x0000_0102_0005_7308, 0x1c00).is_err());
+    });
+}
+
+#[test]
 fn host_device_math_preserves_zero_and_canonicalizes_invalid_results() {
     with_memory(|memory| {
         let mut lane = Lane::default();

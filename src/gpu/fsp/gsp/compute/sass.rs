@@ -2526,7 +2526,7 @@ impl PredicateCombination {
 }
 
 impl FloatInput {
-    fn single(self, registers: &[u32; 256], uniform: &[u32; UNIFORM_SLOTS], ftz: bool) -> f32 {
+    fn word(self, registers: &[u32; 256], uniform: &[u32; UNIFORM_SLOTS]) -> u32 {
         let bits = self
             .value
             .value(if self.uniform { uniform } else { registers });
@@ -2535,10 +2535,11 @@ impl FloatInput {
         } else {
             bits
         };
-        flush_subnormal(
-            f32::from_bits(magnitude ^ (u32::from(self.negate) << 31)),
-            ftz,
-        )
+        magnitude ^ (u32::from(self.negate) << 31)
+    }
+
+    fn single(self, registers: &[u32; 256], uniform: &[u32; UNIFORM_SLOTS], ftz: bool) -> f32 {
+        flush_subnormal(f32::from_bits(self.word(registers, uniform)), ftz)
     }
 
     fn double(self, registers: &[u32; 256], uniform: &[u32; UNIFORM_SLOTS]) -> io::Result<Double> {
@@ -4312,9 +4313,7 @@ impl Lane {
                     mufu::log2(f32::from_bits(registers[usize::from(src)]));
             }
             Instruction::ReciprocalSquareRootDoubleHigh(dst, src) => {
-                // RSQ64H supplies the high word of the seed refined by subsequent DFMAs.
-                let input = f64::from_bits(u64::from(registers[usize::from(src)]) << 32);
-                registers[usize::from(dst)] = (input.sqrt().recip().to_bits() >> 32) as u32;
+                registers[usize::from(dst)] = mufu::rsq64h(src.word(registers, uniform));
             }
             Instruction::ReciprocalSquareRoot(dst, src) => {
                 let input = src.single(registers, uniform, true);

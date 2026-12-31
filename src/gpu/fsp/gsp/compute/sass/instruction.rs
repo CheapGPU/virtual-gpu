@@ -898,7 +898,7 @@ pub(super) enum Instruction {
     Exp2(u8, FloatInput),
     Log2(u8, u8),
     ReciprocalSquareRoot(u8, FloatInput),
-    ReciprocalSquareRootDoubleHigh(u8, u8),
+    ReciprocalSquareRootDoubleHigh(u8, FloatInput),
     MultiplyHigh {
         carry_in: Option<usize>,
         dst: u8,
@@ -4200,8 +4200,9 @@ impl Instruction {
             0x7908 if mode == 0x1800 && src == 0 => {
                 Self::ReciprocalDoubleHigh(dst, ScalarOperand::Immediate(operand))
             }
-            0x7308 if mode == 0x1c00 && src == 0 && operand < 256 => {
-                Self::ReciprocalSquareRootDoubleHigh(dst, operand as u8)
+            0x7308 | 0x7908 if mode == 0x1c00 && src == 0 => {
+                let source = if opcode == 0x7308 { OperandSource::Register } else { OperandSource::Immediate };
+                Self::ReciprocalSquareRootDoubleHigh(dst, FloatInput::second(operand, source)?)
             }
             0x7308 if mode == 0x2000 && src == 0 && operand < 256 => {
                 Self::SquareRoot(dst, operand as u8)
