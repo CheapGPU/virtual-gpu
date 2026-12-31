@@ -3331,7 +3331,6 @@ impl Instruction {
             0x79a7
                 if mode == 0x0810_00ff
                     && (dst == ZERO_REGISTER || (dst < 64 && dst.is_multiple_of(2)))
-                    && src < 64
                     && operand as u8 == ZERO_REGISTER =>
             {
                 Self::Tensor(TensorInstruction::Arrive {
@@ -4891,12 +4890,12 @@ mod tests {
             Instruction::VoteUniformAny { .. }
         ));
         assert!(matches!(
-            Instruction::decode(0x000000ff03ff79a7, 0x0045e200081000ff)
+            Instruction::decode(0x0000_00ff_4aff_79a7, 0x0045_e800_0810_00ff)
                 .unwrap()
                 .instruction,
             Instruction::Tensor(TensorInstruction::Arrive {
                 dst: ZERO_REGISTER,
-                address: 3,
+                address: 74,
                 offset: 0,
                 arrival: BarrierArrival::One,
                 uniform_address: false,
