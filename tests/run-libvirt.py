@@ -520,7 +520,7 @@ def run(
         shutil.copy2(cccl_suite, work / suite)
         shutil.copy2(ROOT / "scripts" / installer, work / installer)
         seed_files += (suite, installer)
-        driver_and_cuda += ("cccl-guest.sh", "cccl-results.py")
+        driver_and_cuda += ("cccl-guest.sh", "cccl-lit.sh", "cccl_executor.py", "cccl-results.py")
         if fabric and not cuda_compatibility_suite:
             driver_and_cuda += ("cuda-compatibility-guest.py", "cuda_compatibility_cases.py")
         test_arguments.append(suite)
