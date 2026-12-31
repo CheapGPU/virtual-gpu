@@ -1,10 +1,25 @@
-//! SM120 MUFU.EX2 and MUFU.LG2. Rounding a host transcendental to nearest
-//! changes the half-way cases that CUDA's narrow math corrects with HFMA2.
-//! Evaluate the mantissa in fixed point, then discard low bits as on GB202.
+//! SM120 special function instructions.
 
 const ONE: i64 = 1 << 23;
 const NAN: u32 = 0x7fff_ffff;
 
+// RSQ64H reads and writes only the high word of a double. SM120 flushes
+// subnormals to signed zero before taking the reciprocal square root.
+pub(super) fn rsq64h(high: u32) -> u32 {
+    let input = f64::from_bits(u64::from(high) << 32);
+    if input.is_subnormal() || input == 0.0 {
+        return (high & 0x8000_0000) | 0x7ff0_0000;
+    }
+    if input.is_nan() || input < 0.0 {
+        return NAN;
+    }
+    // Subsequent DFMAs refine this seed.
+    (input.sqrt().recip().to_bits() >> 32) as u32
+}
+
+// Rounding a host EX2 or LG2 to nearest changes the half-way cases that
+// CUDA's narrow math corrects with HFMA2. Evaluate the mantissa in fixed
+// point, then discard low bits as on GB202.
 // The 17-bit centered fraction has a truncated square. Keep columns 19 and
 // above of the unsigned partial products, including doubled cross products.
 // The sign term uses the low two bits for negative offsets only.
