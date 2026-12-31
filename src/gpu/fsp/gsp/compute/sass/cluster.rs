@@ -185,6 +185,11 @@ impl Grid {
                 self.cluster_shared_bytes(address, 4)?
                     .copy_from_slice(&value.to_le_bytes());
             }
+            Instruction::AddClusterShared { address, value } => {
+                let address = pair(&lane.registers, address)?;
+                let add = super::AtomicOperation::Add32(lane.registers[usize::from(value)]);
+                add.execute_shared(self.cluster_shared_bytes(address, 4)?);
+            }
             Instruction::ReduceBarrier {
                 address,
                 uniform,
@@ -270,6 +275,29 @@ mod tests {
     fn initial_barrier() -> [u8; 8] {
         let initial = (1u64 << 20) - 1;
         ((initial << 43) | (initial << 1)).to_le_bytes()
+    }
+
+    #[test]
+    fn segmented_topk_lanes_add_to_the_addressed_cluster_counter() {
+        // ATOM.E.ADD.STRONG.GPU PT, RZ, [R2], R5 with R3 from SR_SWINHI.
+        let low = 0x0000_0005_02ff_738a;
+        let high = 0x0003_e400_001e_e100;
+        let add = Instruction::decode(low, high).unwrap().instruction;
+        let mut grid =
+            Grid::new(0, Default::default(), [2, 1, 1], [2, 1, 1], 16, [2, 1, 1]).unwrap();
+        grid.rank = 1;
+        for (thread, value) in [u32::MAX, 3].into_iter().enumerate() {
+            let lane = &mut grid.ctas[1].lanes[thread];
+            lane.registers[2..4].copy_from_slice(&[4, SHARED_WINDOW_HIGH]);
+            lane.registers[5] = value;
+            grid.execute_cluster_instruction(add, 0, 1 << thread)
+                .unwrap();
+        }
+        assert_eq!(&grid.ctas[0].shared[4..8], &2u32.to_le_bytes());
+        assert_eq!(&grid.ctas[1].shared[4..8], &[0; 4]);
+        grid.ctas[1].lanes[0].registers[3] = 0;
+        assert!(grid.execute_cluster_instruction(add, 0, 1).is_err());
+        assert!(Instruction::decode(low & !(0xff << 16), high).is_err());
     }
 
     #[test]

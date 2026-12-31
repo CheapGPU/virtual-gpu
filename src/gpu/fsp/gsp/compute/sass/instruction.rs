@@ -511,6 +511,10 @@ pub(super) enum Instruction {
         address: u8,
         uniform_address: bool,
     },
+    AddClusterShared {
+        address: u8,
+        value: u8,
+    },
     ReduceBarrier {
         address: u8,
         uniform: u8,
@@ -2132,6 +2136,14 @@ impl Instruction {
                     address: src,
                     uniform_offset: uniform_register(mode as u8),
                     offset: (operand as i32) >> 8,
+                }
+            }
+            // Segmented Top-K updates a peer counter through SR_SWINHI.
+            // PT and RZ discard both outputs of this no-displacement form.
+            0x738a if mode == 0x001e_e100 && dst == ZERO_REGISTER && operand <= 0xff => {
+                Self::AddClusterShared {
+                    address: src,
+                    value: operand as u8,
                 }
             }
             // CAST.SPIN with PT discards the success predicate. The atomic

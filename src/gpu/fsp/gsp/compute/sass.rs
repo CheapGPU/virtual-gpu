@@ -880,6 +880,7 @@ impl Grid {
                     | Instruction::MemoryFence
                     | Instruction::LoadClusterShared { .. }
                     | Instruction::StoreClusterShared { .. }
+                    | Instruction::AddClusterShared { .. }
                     | Instruction::ReduceBarrier { .. }
                     | Instruction::Reconverge(_)
                     | Instruction::BreakReconvergence { .. }
@@ -1082,6 +1083,7 @@ impl Grid {
                     | Instruction::ClusterWait
                     | Instruction::LoadClusterShared { .. }
                     | Instruction::StoreClusterShared { .. }
+                    | Instruction::AddClusterShared { .. }
                     | Instruction::ReduceBarrier { .. } => {
                         self.execute_cluster_instruction(decoded.instruction, dispatch.warp, bit)?;
                     }
@@ -4676,6 +4678,7 @@ impl Lane {
             | Instruction::MemoryFence
             | Instruction::LoadClusterShared { .. }
             | Instruction::StoreClusterShared { .. }
+            | Instruction::AddClusterShared { .. }
             | Instruction::ReduceBarrier { .. }
             | Instruction::Reconverge(_)
             | Instruction::BreakReconvergence { .. }
