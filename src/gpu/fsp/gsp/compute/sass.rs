@@ -45,6 +45,11 @@ const MAX_CTA_THREADS: u32 = 1024;
 // instructions in one thread but passes 14,156 assertions at this bound (#454).
 // Keep the per-grid bound below to cap total work across threads.
 const MAX_INSTRUCTIONS_PER_THREAD: usize = 1 << 21;
+// A single CTA can process an entire data set. The SM120 segmented-sort
+// checker (#841) uses one CTA of 128 lanes for up to 1,024 segments.
+// Its inner loop alone can take 8 * 32,768 * 22 = 5,767,168 slots per lane.
+// Keep the tighter polling bound above for grids with multiple CTAs.
+const MAX_SINGLE_CTA_INSTRUCTIONS_PER_THREAD: usize = 1 << 23;
 // A one-thread grid runs the entire serial workload on one lane. The SM120
 // shuffle_iterator uniformity kernel passes after more than 3.22 billion
 // instructions. Bound this case independently of multi-thread kernels.
@@ -287,8 +292,15 @@ impl Grid {
             ctas: (0..cluster_size)
                 .map(|rank| {
                     let mut cta = Cta::new(threads, shared, entry);
-                    if blocks == 1 && threads == 1 {
-                        cta.lanes[0].remaining = MAX_SERIAL_INSTRUCTIONS;
+                    if blocks == 1 {
+                        let limit = if threads == 1 {
+                            MAX_SERIAL_INSTRUCTIONS
+                        } else {
+                            MAX_SINGLE_CTA_INSTRUCTIONS_PER_THREAD
+                        };
+                        for lane in &mut cta.lanes {
+                            lane.remaining = limit;
+                        }
                     }
                     cta.coordinates = coordinates(rank, cluster_dimensions);
                     cta
@@ -5341,7 +5353,7 @@ mod tests {
     }
 
     #[test]
-    fn only_single_thread_grids_get_extra_work_and_still_stop_across_slices() {
+    fn single_block_grids_allow_finite_work_and_still_stop_across_slices() {
         let model = Model::RTX_5090;
         let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
         let bar = Bar2::new(framebuffer, model);
@@ -5358,7 +5370,7 @@ mod tests {
         memory
             .write(program + 8, &0x0383_ffffu64.to_le_bytes())
             .unwrap();
-        for (blocks, threads, clusters) in [(1, 1, 1), (1, 2, 1), (2, 1, 1), (1, 1, 2)] {
+        for (blocks, threads, clusters) in [(1, 1, 1), (1, 128, 1), (2, 1, 1), (1, 1, 2)] {
             let mut grid = Grid::new(
                 program,
                 Default::default(),
@@ -5368,20 +5380,30 @@ mod tests {
                 [clusters, 1, 1],
             )
             .unwrap();
-            let lane = &mut grid.ctas[0].lanes[0];
-            if blocks * threads * clusters == 1 {
-                assert!(lane.remaining > MAX_INSTRUCTIONS_PER_THREAD);
-                // Start two instructions from the boundary to exercise the
-                // actual runaway check without spending the full allowance.
-                lane.remaining = 2;
-                assert!(!grid.step(&memory, &mut 1).unwrap());
-                assert!(!grid.step(&memory, &mut 1).unwrap());
+            if blocks * clusters == 1 {
+                if threads > 1 {
+                    // At the largest input in #841, every lane checks eight
+                    // segments of 32,768 keys, with 22 slots per key.
+                    for lane in &grid.ctas[0].lanes {
+                        assert!(lane.remaining > 8 * 32_768 * 22);
+                        assert!(lane.remaining < MAX_SERIAL_INSTRUCTIONS);
+                    }
+                }
+                // Exercise the actual runaway check across service slices.
+                grid.ctas[0].lanes[0].remaining = 2;
+                for _ in 0..2 {
+                    let mut slice = threads as usize;
+                    assert!(!grid.step(&memory, &mut slice).unwrap());
+                    assert_eq!(slice, 0);
+                }
                 assert_eq!(
                     grid.step(&memory, &mut 1).unwrap_err().to_string(),
                     "shader exceeds the per-thread execution budget"
                 );
             } else {
-                assert_eq!(lane.remaining, MAX_INSTRUCTIONS_PER_THREAD);
+                for cta in &grid.ctas {
+                    assert_eq!(cta.lanes[0].remaining, MAX_INSTRUCTIONS_PER_THREAD);
+                }
             }
         }
 
@@ -6528,13 +6550,14 @@ mod tests {
                 },
             ));
 
+            let before = grid.ctas[0].lanes[0].remaining;
             let mut budget = WARP_THREADS;
             assert!(!grid.step(&memory, &mut budget).unwrap());
             assert_eq!(budget, 0);
             assert_eq!(grid.writes.read(address - 4), None);
             for (index, lane) in grid.ctas[0].lanes.iter().enumerate() {
                 assert_eq!(lane.pc, 1);
-                assert_eq!(lane.remaining, MAX_INSTRUCTIONS_PER_THREAD - 1);
+                assert_eq!(lane.remaining, before - 1);
                 for word in 0..words {
                     let location = address + (index * width + word * 4) as u64;
                     let expected = (Some(index) != skip).then_some((value, 0xf));
