@@ -169,8 +169,12 @@ impl DeviceLaunchPool {
         selected
     }
 
+    fn range(self) -> Range<u64> {
+        self.base..self.end
+    }
+
     fn slot(self, address: u64) -> Option<u64> {
-        (self.base..self.end)
+        self.range()
             .contains(&address)
             .then(|| self.base + (address - self.base) / self.stride * self.stride)
     }
@@ -1629,6 +1633,9 @@ enum StagedWrites {
 }
 
 struct SharedWrites {
+    // The launch pool is fixed for the grid. Ordinary data stores
+    // outside the pool need only the lock used for staging their bytes.
+    launch_range: Range<u64>,
     buffer: RwLock<StagedWriteBuffer>,
     // Workers check for child launches at every warp boundary. Publish
     // this signal under the write lock so readers can avoid contending
@@ -1677,7 +1684,11 @@ impl StagedWrites {
     fn record_launch_slot(&mut self, address: u64) {
         match self {
             Self::Local(writes) => writes.record_launch_slot(address),
-            Self::Shared(writes) => writes.buffer.write().unwrap().record_launch_slot(address),
+            Self::Shared(writes) => {
+                if writes.launch_range.contains(&address) {
+                    writes.buffer.write().unwrap().record_launch_slot(address);
+                }
+            }
         }
     }
 
@@ -1692,6 +1703,10 @@ impl StagedWrites {
         match self {
             Self::Local(writes) => {
                 let shared = Arc::new(SharedWrites {
+                    launch_range: writes
+                        .launches
+                        .as_ref()
+                        .map_or(0..0, |tracking| tracking.pool.range()),
                     sked_pending: AtomicBool::new(!writes.sked_qmds.is_empty()),
                     buffer: RwLock::new(std::mem::take(writes)),
                 });
@@ -5358,6 +5373,18 @@ mod tests {
         assert_eq!(grid.take_sked_qmds(), vec![0x3800]);
         assert!(!peer.has_sked_qmd());
         assert!(grid.take_launch_slots().is_empty());
+
+        // Both ends of the pool remain visible after sharing. Workers
+        // deduplicate interior stores, including stores in the last slot.
+        worker.record_launch_slot(0x2fff);
+        peer.record_launch_slot(0x3000);
+        worker.record_launch_slot(0x37ff);
+        worker.record_launch_slot(0x3fff);
+        peer.record_launch_slot(0x4000);
+        assert_eq!(
+            grid.take_launch_slots(),
+            vec![(0x5000, 0x3000), (0x5000, 0x3800)]
+        );
     }
 
     impl Lane {
