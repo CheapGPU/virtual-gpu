@@ -7,6 +7,8 @@ license = "MIT"
 
 [workspace]
 members = ["crates/mapped-atomics"]
+# Upstream Cargo projects staged by the CUDA suite use their own lockfiles.
+exclude = [".work"]
 
 [dependencies]
 env_logger = { version = "0.11", default-features = false }
