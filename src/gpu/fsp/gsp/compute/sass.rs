@@ -6032,6 +6032,20 @@ mod tests {
             .unwrap();
         assert_eq!(lane.registers[6], 0x5e);
 
+        // Bernoulli reads signed bytes through the generic path with UR36.
+        let signed = Instruction::decode(0x0000_0024_0815_7980, 0x000e_a400_0c10_1300).unwrap();
+        let displaced = Instruction::decode(0x0000_0124_0c00_1980, 0x000e_e800_0c10_1300).unwrap();
+        set_pair(&mut lane.registers, 8, address + 1).unwrap();
+        set_pair(&mut lane.registers, 12, address + 1).unwrap();
+        lane.predicates[1] = true;
+        lane.execute_for_test(&signed, &memory, &mut writes)
+            .unwrap();
+        lane.execute_for_test(&displaced, &memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.registers[21], 0x5e);
+        assert_eq!(lane.registers[0], 0xffff_ffcd);
+        assert!(Instruction::decode(0x0000_0024_0815_7980, 0x0c10_1301).is_err());
+
         // A full-word load merges the three staged bytes with the original first byte.
         let word_load = Instruction::decode(0x0000_0004_0206_7980, 0x0c10_1900).unwrap();
         set_pair(&mut lane.registers, 2, address).unwrap();

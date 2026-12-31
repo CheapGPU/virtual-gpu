@@ -1913,7 +1913,7 @@ impl Instruction {
                     // LD.E cache priority and scope do not change the byte width.
                     (
                         0x7980,
-                        0x0c00_1100 | 0x0c10_1100 | 0x0c10_b100 | 0x0c10_f100 | 0x0c11_5100,
+                        0x0c00_1100 | 0x0c10_1100 | 0x0c10_1300 | 0x0c10_b100 | 0x0c10_f100 | 0x0c11_5100,
                     )
                     | (
                         0x7981,
@@ -1956,7 +1956,7 @@ impl Instruction {
                     offset: (operand as i32) >> 8,
                     width,
                     generic: opcode == 0x7980,
-                    signed: matches!(mode, 0x0c1e_1300 | 0x0c1e_1700 | 0x0c1e_9300),
+                    signed: matches!(mode, 0x0c10_1300 | 0x0c1e_1300 | 0x0c1e_1700 | 0x0c1e_9300),
                 }
             }
             0x7986 | 0x7985 if dst == 0 && (mode as u8) < 127 => {
