@@ -1478,16 +1478,24 @@ fn packed_half_conversion_preserves_rounding_and_signed_zero() {
 }
 
 #[test]
-fn thrust_copy_n_converts_only_the_signed_low_byte_to_float() {
+fn thrust_copy_n_converts_signed_fields_of_packed_registers_to_float() {
     with_memory(|memory| {
-        let convert = Instruction::decode(0x0000_000c_0004_7306, 0x002f_e200_0000_1400).unwrap();
         let mut lane = Lane::default();
-        for (input, expected) in [(0x1234_5680, -128.0f32), (0xff, -1.0), (0xffff_ff7f, 127.0)] {
-            lane.registers[12] = input;
+        lane.registers[12] = 0x007f_ff80;
+        for (low, mode, expected) in [
+            (0x0000_000c_0004_7306, 0x0000_1400, -128.0f32),
+            (0x1000_000c_0004_7306, 0x0000_1400, -1.0),
+            (0x2000_000c_0004_7306, 0x0000_1400, 127.0),
+            (0x3000_000c_0004_7306, 0x0000_1400, 0.0),
+            (0x0000_000c_0004_7306, 0x0010_1400, -128.0),
+        ] {
+            let convert = Instruction::decode(low, mode).unwrap();
             lane.execute_for_test(&convert, memory, &mut StagedWrites::default())
                 .unwrap();
             assert_eq!(lane.registers[4], expected.to_bits());
         }
+        assert!(Instruction::decode(0x4000_000c_0004_7306, 0x0000_1400).is_err());
+        assert!(Instruction::decode(0x2000_000c_0004_7306, 0x0010_1400).is_err());
     });
 }
 

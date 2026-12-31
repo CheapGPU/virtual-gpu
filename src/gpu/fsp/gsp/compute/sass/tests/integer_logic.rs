@@ -1198,15 +1198,22 @@ fn cccl_mdspan_uniform_address_add_uses_an_immediate_base() {
     }
 
     // ULEA UR4, UP0, UR6, 0x1ff, 8 from the CUB scan environment.
-    let code = [(0x0000_01ff_0604_7891, 0x000f_c800_0f80_40ff), EXIT];
+    let code = [
+        (0x0000_01ff_0604_7891, 0x000f_c800_0f80_40ff),
+        // ULEA.HI.X UR5, UR6, URZ, UR7, 8, UP0 consumes that carry.
+        (0x0000_00ff_0605_7291, 0x000f_cc00_080f_4407),
+        EXIT,
+    ];
     for (input, expected, carry) in [(0x00ff_ffff, 0xff, true), (0x0100_0000, 0x1ff, false)] {
         let grid = execute(&code, 1, |grid| {
             let lane = &mut grid.ctas[0].lanes[0];
             lane.uniform[6] = input;
+            lane.uniform[7] = 3;
             lane.uniform_predicates[0] = !carry;
         });
         let lane = &grid.ctas[0].lanes[0];
         assert_eq!(lane.uniform[4], expected);
+        assert_eq!(lane.uniform[5], 0x301);
         assert_eq!(lane.uniform_predicates[0], carry);
     }
 }

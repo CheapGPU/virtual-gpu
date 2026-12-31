@@ -73,7 +73,7 @@ pub(super) enum IntToFloatFormat {
     U32,
     U64,
     S64,
-    S8,
+    S8 { byte: u32 },
     S16,
     S32,
 }
@@ -2861,16 +2861,16 @@ impl Instruction {
             0x7291
                 if dst < 64
                     && src < 64
-                    && operand < 64
+                    && (operand < 64 || operand == 0xff)
                     && ((mode as u8) < 64 || mode as u8 == 0xff)
                     && mode & !0x0380_f8ff == 0x080f_0400 =>
             {
                 Self::UniformAddressAddHigh {
                     dst,
                     low: src,
-                    // The encoded 0xff operand reads URZ, not register 255.
+                    // Both register operands can encode URZ as 0xff.
                     high: ScalarOperand::Register(uniform_register(mode as u8)),
-                    base: ScalarOperand::Register(operand as u8),
+                    base: ScalarOperand::Register(uniform_register(operand as u8)),
                     shift: (mode >> 11) & 31,
                     carry_in: Some(((mode >> 23) & 7) as usize),
                     carry_out: TRUE_PREDICATE,
@@ -4497,9 +4497,9 @@ fn branch_offset(dst: u8, operand: u32, mode: u32) -> isize {
 }
 
 impl IntToFloatFormat {
-    fn decode(mode: u32) -> io::Result<Self> {
+    fn decode(mode: u32, byte: u32) -> io::Result<Self> {
         match (mode >> 20 & 3, mode & 0x400 != 0) {
-            (0, true) => Ok(Self::S8),
+            (0, true) => Ok(Self::S8 { byte }),
             (1, false) => Ok(Self::U16),
             (1, true) => Ok(Self::S16),
             (2, false) => Ok(Self::U32),
@@ -4543,6 +4543,7 @@ impl Instruction {
                     mode,
                     0x0000_1400
                         | 0x0010_1000
+                        | 0x0010_1400
                         | 0x0010_9000
                         | 0x0010_d000
                         | 0x0020_9000
@@ -4577,7 +4578,14 @@ impl Instruction {
         if !valid {
             return Err(invalid("Invalid integer conversion mode"));
         }
-        let format = IntToFloatFormat::decode(mode)?;
+        // Register I2F.S8 selects B0..B3 in operand bits 28..29. Leave all
+        // other bits for the register validation or immediate value below.
+        let (operand, byte) = if opcode == 0x7306 && mode == 0x1400 {
+            (operand & !0x3000_0000, (operand >> 28) & 3)
+        } else {
+            (operand, 0)
+        };
+        let format = IntToFloatFormat::decode(mode, byte)?;
         let source = if immediate {
             ScalarOperand::Immediate(operand)
         } else {
@@ -4674,7 +4682,7 @@ mod tests {
                 .unwrap()
                 .instruction,
             Instruction::IntToFloat {
-                format: IntToFloatFormat::S8,
+                format: IntToFloatFormat::S8 { byte: 0 },
                 ..
             }
         ));

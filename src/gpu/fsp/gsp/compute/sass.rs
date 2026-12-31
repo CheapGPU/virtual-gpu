@@ -2621,7 +2621,7 @@ impl IntToFloatFormat {
                 ScalarOperand::Immediate(high) => i128::from(high) << 32,
                 ScalarOperand::Register(index) => i128::from(pair(bank, index)?),
             },
-            Self::S8 => i128::from(word as i8),
+            Self::S8 { byte } => i128::from((word >> (byte * 8)) as i8),
             Self::S16 => i128::from(word as i16),
             Self::S32 => i128::from(word as i32),
             Self::S64 => i128::from(operand.wide_value(bank, true)? as i64),
