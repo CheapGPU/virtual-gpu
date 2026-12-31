@@ -2,6 +2,7 @@
 
 use std::fs::File;
 use std::io;
+use std::sync::atomic::AtomicBool;
 
 use crate::dma::DmaMappings;
 use crate::fabric::{GpuEndpoint, NVLINK_UNCONTAINED_ERROR_MASK};
@@ -106,8 +107,14 @@ impl Mailbox {
         self.gsp.as_ref().map_or(0, gsp::Gsp::scheduled_job_count)
     }
 
-    pub(crate) fn step_gpu_work(&mut self, dma: &DmaMappings) -> bool {
-        self.gsp.as_mut().is_some_and(|gsp| gsp.step_gpu_work(dma))
+    pub(crate) fn step_gpu_work(
+        &mut self,
+        dma: &DmaMappings,
+        request_pending: &AtomicBool,
+    ) -> bool {
+        self.gsp
+            .as_mut()
+            .is_some_and(|gsp| gsp.step_gpu_work(dma, request_pending))
     }
 
     pub(crate) fn take_replayable_fault_interrupt(&mut self) -> bool {

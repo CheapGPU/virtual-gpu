@@ -39,13 +39,13 @@ impl State {
             .map_or(0, |fsp| fsp.scheduled_job_count())
     }
 
-    fn step_gpu_work(&mut self) -> bool {
+    fn step_gpu_work(&mut self, request_pending: &AtomicBool) -> bool {
         if let Err(error) = self.device.poll_intx_events() {
             log::warn!("GPU INTx resample failed: {error}");
         }
         let mut progress = false;
         if let Some(fsp) = self.device.fsp.as_mut() {
-            progress = fsp.step_gpu_work(&self.device.dma);
+            progress = fsp.step_gpu_work(&self.device.dma, request_pending);
             if fsp.take_replayable_fault_interrupt() {
                 self.device.software_interrupt.raise_fault();
             }
@@ -86,7 +86,7 @@ impl Endpoint {
             }
             // Each bounded slice releases the lock. A pending VFIO request
             // blocks the next slice through the wait predicate above.
-            if state.step_gpu_work() {
+            if state.step_gpu_work(&self.request_pending) {
                 stalled_jobs = 0;
             } else {
                 stalled_jobs += 1;

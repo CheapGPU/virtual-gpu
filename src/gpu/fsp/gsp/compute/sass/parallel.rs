@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 
-use super::{invalid, Grid, Memory, StorePublication, INSTRUCTION_BYTES};
+use super::{invalid, Grid, Memory, StorePublication, WorkSlice, INSTRUCTION_BYTES};
 
 impl Grid {
     pub(super) fn start_parallel_workers(&mut self) -> io::Result<()> {
@@ -45,8 +45,9 @@ impl Grid {
     pub(super) fn step_parallel(
         &mut self,
         memory: &Memory,
-        budget: &mut usize,
+        slice: &mut WorkSlice<'_>,
     ) -> io::Result<bool> {
+        let budget = &mut slice.remaining;
         if let Some(stage) = &self.parallel_publication {
             if matches!(stage, StorePublication::Validate) {
                 if !self.writes.validate(memory, budget)? {
@@ -78,7 +79,16 @@ impl Grid {
         if self.remaining == 0 {
             return Err(invalid("shader exceeds the per-grid execution budget"));
         }
-        let total = (*budget).min(self.remaining);
+        // A lone channel can give each worker its own share of CPU time
+        // in one Rayon dispatch. With competing channels, split one slice
+        // across all workers to preserve round-robin scheduling.
+        let pending = slice.parallel_until_request;
+        let total = if pending.is_some() {
+            budget.saturating_mul(active)
+        } else {
+            *budget
+        }
+        .min(self.remaining);
         if total == 0 {
             return Ok(false);
         }
@@ -95,12 +105,14 @@ impl Grid {
             .zip(quotas)
             .map(|(worker, quota)| {
                 let mut local_budget = quota;
-                let result = worker.step_serial(memory, &mut local_budget);
+                let result = worker.step_serial(memory, &mut local_budget, pending);
                 (result, quota - local_budget)
             })
             .collect();
         let consumed: usize = outcomes.iter().map(|(_, consumed)| consumed).sum();
-        *budget -= consumed;
+        // Charge every operation to the grid. The extra parallel work
+        // cannot extend the slice for FIFO commands or store publication.
+        *budget = budget.saturating_sub(consumed);
         self.remaining -= consumed;
 
         let mut blocked = false;

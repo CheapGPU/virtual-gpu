@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::ops::Bound::{Excluded, Unbounded};
 use std::ops::Range;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 
 use rustc_apfloat::{
@@ -15,7 +15,7 @@ use rustc_apfloat::{
 use crate::atomic_memory::AtomicOperation;
 
 use super::super::{gpu_time_ns, invalid};
-use super::{ConstantBanks, Memory, TexturePool};
+use super::{ConstantBanks, Memory, TexturePool, WorkSlice};
 
 mod cluster;
 mod cta;
@@ -343,19 +343,33 @@ impl Grid {
         self
     }
 
-    pub(super) fn step(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
+    pub(super) fn service(
+        &mut self,
+        memory: &Memory,
+        slice: &mut WorkSlice<'_>,
+    ) -> io::Result<bool> {
         if !self.parallel_worker && self.parallel_workers.is_none() {
             self.start_parallel_workers()?;
         }
         if self.parallel_workers.is_some() {
-            self.step_parallel(memory, budget)
+            self.step_parallel(memory, slice)
         } else {
-            self.step_serial(memory, budget)
+            self.step_serial(memory, &mut slice.remaining, None)
         }
     }
 
-    fn step_serial(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
+    fn step_serial(
+        &mut self,
+        memory: &Memory,
+        budget: &mut usize,
+        request_pending: Option<&AtomicBool>,
+    ) -> io::Result<bool> {
         while self.block < self.blocks && *budget != 0 {
+            // Yield at a warp boundary so a VFIO request need not wait
+            // for the entire parallel batch to finish.
+            if request_pending.is_some_and(|pending| pending.load(Ordering::Acquire)) {
+                return Ok(false);
+            }
             if self.writes.has_sked_qmd() {
                 return Ok(false);
             }
@@ -5250,6 +5264,15 @@ mod tests {
     mod float_conversion;
     mod wide_integer;
 
+    impl Grid {
+        fn step(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
+            let mut slice = WorkSlice::fixed(*budget);
+            let result = self.service(memory, &mut slice);
+            *budget = slice.remaining;
+            result
+        }
+    }
+
     #[test]
     fn device_launch_pool_accepts_both_stock_driver_layouts() {
         for offset in [0x138, 0x140] {
@@ -5657,6 +5680,79 @@ mod tests {
         let mut actual = [0; 4];
         memory.read(address, &mut actual).unwrap();
         assert_eq!(u32::from_le_bytes(actual), 512);
+    }
+
+    #[test]
+    fn lone_channel_batches_parallel_work_but_yields_to_requests_and_peers() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let model = Model::RTX_5090;
+            let bar = Bar2::new(
+                allocate_framebuffer(model.framebuffer_bytes()).unwrap(),
+                model,
+            );
+            bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+                .unwrap();
+            let dma = DmaMappings::default();
+            let memory =
+                Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+            let program = 0x3000;
+            // Keep all workers active with a branch to the same instruction.
+            memory
+                .write(program, &0xffff_fffc_00fc_7947u64.to_le_bytes())
+                .unwrap();
+            memory
+                .write(program + 8, &0x0383_ffffu64.to_le_bytes())
+                .unwrap();
+            let mut grid = Grid::new(
+                program,
+                Default::default(),
+                [120, 1, 1],
+                [32, 1, 1],
+                0,
+                [1; 3],
+            )
+            .unwrap();
+            let pending = AtomicBool::new(false);
+            let mut shared = WorkSlice::for_channel(&pending, true);
+            let normal = shared.remaining;
+            assert!(!grid.service(&memory, &mut shared).unwrap());
+            assert_eq!(shared.remaining, 0);
+            assert_eq!(MAX_INSTRUCTIONS_PER_GRID - grid.remaining, normal);
+            pending.store(true, Ordering::Release);
+            let before = grid.remaining;
+            let mut blocked = WorkSlice::for_channel(&pending, false);
+            assert!(!grid.service(&memory, &mut blocked).unwrap());
+            assert_eq!(grid.remaining, before);
+            assert_eq!(blocked.remaining, normal);
+            pending.store(false, Ordering::Release);
+            let mut solo = WorkSlice::for_channel(&pending, false);
+            assert!(!grid.service(&memory, &mut solo).unwrap());
+            assert_eq!(solo.remaining, 0);
+            assert_eq!(before - grid.remaining, 4 * normal);
+            // The same allowance stays shared by all lanes of a serial grid.
+            let mut serial =
+                Grid::new(program, Default::default(), [1; 3], [32, 1, 1], 0, [1; 3]).unwrap();
+            let mut single = WorkSlice::for_channel(&pending, false);
+            assert!(!serial.service(&memory, &mut single).unwrap());
+            assert_eq!(MAX_INSTRUCTIONS_PER_GRID - serial.remaining, normal);
+
+            // Never round up the last partial worker quota.
+            grid.remaining = normal + 3;
+            let mut last = WorkSlice::for_channel(&pending, false);
+            assert!(!grid.service(&memory, &mut last).unwrap());
+            assert_eq!(last.remaining, 0);
+            assert_eq!(grid.remaining, 0);
+            assert_eq!(
+                grid.service(&memory, &mut WorkSlice::for_channel(&pending, false))
+                    .unwrap_err()
+                    .to_string(),
+                "shader exceeds the per-grid execution budget"
+            );
+        });
     }
 
     #[test]

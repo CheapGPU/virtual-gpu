@@ -9,7 +9,7 @@ use crate::gpu::Model;
 
 use super::compute::{ComputeQueue, Execution, SharedCompute, TexturePool, QMD_BYTES};
 use super::{
-    double_word, gpu_time_ns, word, GMMU_V3_VA_SIZE, NV_ERR_INVALID_ADDRESS,
+    double_word, gpu_time_ns, word, WorkSlice, GMMU_V3_VA_SIZE, NV_ERR_INVALID_ADDRESS,
     NV_ERR_INVALID_ARGUMENT, NV_ERR_NOT_SUPPORTED, PAGE,
 };
 
@@ -329,7 +329,7 @@ impl GpfifoChannel {
         dma: &DmaMappings,
         shared: &mut SharedCompute,
         work: &mut Option<PushWork>,
-        budget: &mut usize,
+        slice: &mut WorkSlice<'_>,
     ) -> io::Result<bool> {
         let mut put_bytes = [0; 4];
         bar2.read_framebuffer(self.userd + USERD_GP_PUT, &mut put_bytes)?;
@@ -338,15 +338,15 @@ impl GpfifoChannel {
             return Err(invalid("Copy channel put index is outside its ring"));
         }
         if !self.scrub {
-            return self.service_copy(bar2, directory, dma, shared, put, (work, budget));
+            return self.service_copy(bar2, directory, dma, shared, put, (work, slice));
         }
         let pushbuffer = self
             .fifo_va
             .checked_sub(u64::from(self.entries) * FAST_SCRUB_SEGMENT_SIZE as u64)
             .ok_or_else(|| invalid("Copy channel pushbuffer range underflows"))?;
         let host_semaphore = self.fifo_va + u64::from(self.entries) * GP_ENTRY_SIZE;
-        while self.get != put && *budget != 0 {
-            *budget -= 1;
+        while self.get != put && slice.remaining != 0 {
+            slice.remaining -= 1;
             let next = (self.get + 1) & (self.entries - 1);
             // channelFillGpFifo writes into the current ring entry
             // and points it at the next method block. The host semaphore
@@ -382,10 +382,10 @@ impl GpfifoChannel {
         dma: &DmaMappings,
         shared: &mut SharedCompute,
         put: u32,
-        progress: (&mut Option<PushWork>, &mut usize),
+        progress: (&mut Option<PushWork>, &mut WorkSlice<'_>),
     ) -> io::Result<bool> {
-        let (work, budget) = progress;
-        while self.get != put && *budget != 0 {
+        let (work, slice) = progress;
+        while self.get != put && slice.remaining != 0 {
             if work.is_none() {
                 *work = Some(self.decode_pushbuffer(bar2, directory, dma)?);
             }
@@ -397,12 +397,12 @@ impl GpfifoChannel {
                     dma,
                     self.model,
                     (&mut push.state.compute.queue, shared),
-                    budget,
+                    slice,
                 )? {
                     return Ok(false);
                 }
                 push.compute = None;
-                if *budget == 0 {
+                if slice.remaining == 0 {
                     return Ok(false);
                 }
             }
@@ -412,7 +412,7 @@ impl GpfifoChannel {
                 semaphore.wait(bar2, directory, dma)?;
             }
             if let Some(command) = push.commands.as_slice().first() {
-                *budget -= 1;
+                slice.remaining -= 1;
                 push.compute = command
                     .execute(bar2, directory, dma, self.model, &push.scheduled_by_pcas)
                     .map_err(|error| self.attribute_fault(command, error))?;
@@ -1907,7 +1907,7 @@ mod tests {
                     &dma,
                     model,
                     (&mut scheduled_channel, &mut shared),
-                    &mut 32,
+                    &mut WorkSlice::fixed(32),
                 )
                 .unwrap());
         }
@@ -1928,7 +1928,14 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(execution
-                .step(&bar, directory, &dma, model, (queue, &mut shared), &mut 32)
+                .step(
+                    &bar,
+                    directory,
+                    &dma,
+                    model,
+                    (queue, &mut shared),
+                    &mut WorkSlice::fixed(32)
+                )
                 .unwrap());
             let mut value = [0; 4];
             bar.read_framebuffer(backing + u64::from(semaphore), &mut value)
@@ -2268,9 +2275,14 @@ mod tests {
 
         assert_eq!(
             channel
-                .service(&bar2, directory, &dma, &mut shared, &mut None, &mut {
-                    usize::MAX
-                })
+                .service(
+                    &bar2,
+                    directory,
+                    &dma,
+                    &mut shared,
+                    &mut None,
+                    &mut WorkSlice::fixed(usize::MAX)
+                )
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::PermissionDenied
@@ -2292,9 +2304,14 @@ mod tests {
         let mut pending = None;
         assert_eq!(
             channel
-                .service(&bar2, directory, &dma, &mut shared, &mut pending, &mut {
-                    usize::MAX
-                })
+                .service(
+                    &bar2,
+                    directory,
+                    &dma,
+                    &mut shared,
+                    &mut pending,
+                    &mut WorkSlice::fixed(usize::MAX)
+                )
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::WouldBlock
@@ -2319,9 +2336,14 @@ mod tests {
         bar2.write_virtual(directory, acquire, &1u32.to_le_bytes(), &dma)
             .unwrap();
         assert!(channel
-            .service(&bar2, directory, &dma, &mut shared, &mut pending, &mut {
-                usize::MAX
-            })
+            .service(
+                &bar2,
+                directory,
+                &dma,
+                &mut shared,
+                &mut pending,
+                &mut WorkSlice::fixed(usize::MAX)
+            )
             .unwrap());
         dma.read_exact(system_address, &mut result).unwrap();
         assert_eq!(&result, b"copy");
@@ -2533,9 +2555,14 @@ mod tests {
         program[last_byte] = 0;
         bar2.write_framebuffer(backing + push_va, &program).unwrap();
         assert!(channel
-            .service(&bar2, directory, &dma, &mut shared, &mut None, &mut {
-                usize::MAX
-            })
+            .service(
+                &bar2,
+                directory,
+                &dma,
+                &mut shared,
+                &mut None,
+                &mut WorkSlice::fixed(usize::MAX)
+            )
             .is_err());
         let mut region = [0; 64];
         bar2.read_framebuffer(destination, &mut region).unwrap();
@@ -2548,9 +2575,14 @@ mod tests {
         program[last_byte] = 1;
         bar2.write_framebuffer(backing + push_va, &program).unwrap();
         channel
-            .service(&bar2, directory, &dma, &mut shared, &mut None, &mut {
-                usize::MAX
-            })
+            .service(
+                &bar2,
+                directory,
+                &dma,
+                &mut shared,
+                &mut None,
+                &mut WorkSlice::fixed(usize::MAX),
+            )
             .unwrap();
         bar2.read_framebuffer(destination, &mut region).unwrap();
         assert_eq!(&region[..16], &[0xa5; 16]);
