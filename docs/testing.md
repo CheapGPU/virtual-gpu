@@ -27,7 +27,10 @@ Direct tests use the `direct` profile. Multi-device fabric explicitly requests
 four vCPUs and uses the CPU feature settings required by the Fabric fixture.
 
 The smoke test verifies the Ubuntu guest image against its pinned checksum.
-The VM installs pinned packages from the Ubuntu Azure HTTPS archive. Pass
+The VM installs Ubuntu packages from the 2026-12-20 UTC snapshot. This keeps
+both NVIDIA userspace versions available for the image's 7.0.0-44 kernel.
+Verify both driver branches and Fabric Manager when updating the snapshot
+in `tests/run-libvirt.py` or the guest image. Pass
 `--driver-branch 580` to test R580. The default is R620, which Rubin GR100
 requires. The GitHub Action builds the model from the same commit as the
 test and runs the same script.
