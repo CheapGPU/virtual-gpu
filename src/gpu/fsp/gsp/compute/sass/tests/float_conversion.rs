@@ -603,6 +603,23 @@ fn blackwell_tensor_division_selection_and_conversions() {
                 .unwrap();
             assert_eq!(lane.registers[5], expected, "F2I {input:08x}");
         }
+        let truncate = Instruction::decode(0x0000_0004_0018_7d05, 0x0820_f000).unwrap();
+        let ceil = Instruction::decode(0x0000_0004_0004_725c, 0x0820_b000).unwrap();
+        for (value, truncated, rounded_up) in [
+            (3.25f32, 3, 4),
+            (-1.25, 0, 0),
+            (f32::NAN, 0, 0),
+            (f32::from_bits(1), 0, 1),
+            (f32::INFINITY, u32::MAX, u32::MAX),
+        ] {
+            lane.uniform[4] = value.to_bits();
+            lane.registers[4] = 19.0f32.to_bits();
+            lane.execute_for_test(&truncate, memory, &mut writes)
+                .unwrap();
+            lane.execute_for_test(&ceil, memory, &mut writes).unwrap();
+            assert_eq!(lane.registers[24], truncated);
+            assert_eq!(lane.uniform[4], rounded_up);
+        }
         // Both signed NTZ forms return zero for NaN on SM120.
         let uniform_to_signed =
             Instruction::decode(0x0000_0004_0004_725c, 0x020f_cc00_0820_f100).unwrap();
@@ -1668,6 +1685,18 @@ fn cccl_pstl_i2f_f64_writes_an_exact_register_pair() {
                 .unwrap();
             assert_eq!(pair(&lane.registers, 2).unwrap(), expected.to_bits());
         }
+        // fdim scales the converted 0x80000000 and 0xa0000000 high
+        // words by 2^-62 and 2^-61, respectively, to get 2 and 5.
+        for (literal, scale, expected) in [(0x8000_0000u64, -62, 2.0), (0xa000_0000, -61, 5.0)] {
+            let op = Instruction::decode(literal << 32 | 0x0004_7912, 0x0030_1800).unwrap();
+            let mut lane = Lane::default();
+            lane.execute_for_test(&op, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(
+                f64::from_bits(pair(&lane.registers, 4).unwrap()) * 2f64.powi(scale),
+                expected
+            );
+        }
         // A negative S64 halfway between two doubles must round toward zero.
         let op = Instruction::decode(0x0000_0004_0004_7d12, 0x0830_dc00).unwrap();
         let mut lane = Lane::default();
@@ -2418,6 +2447,8 @@ fn packed_half_add_preserves_lane_selection_and_operand_signs() {
         for (mode, source, expected) in [
             (0x0000_0800, 0x7fff_3c00, 0x4200_4000),
             (0x0020_0800, 0x7fff_3f80, 0x4040_3f81),
+            (0x0000_0c00, 0x3c00_7fff, 0x4200_4000),
+            (0x0020_0c00, 0x3f80_7fff, 0x4040_3f81),
             (0x0000_0000, 0x4000_3c00, 0x4400_4000),
             (0x0000_0900, 0x7fff_3c00, 0x3c00_0000),
         ] {

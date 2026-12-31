@@ -89,6 +89,7 @@ fn cccl_merge_by_key_sign_extends_narrow_shared_loads() {
 #[test]
 fn generic_memory_instructions_alias_cta_shared_memory() {
     let code = [
+        (0x0000_04ff_ffff_79aa, 0x0804_0100), // QSPC.E.G P2, RZ, [RZ.U32+URZ+0x4]
         (0x0000_0828_ffff_79aa, 0x0802_0500), // QSPC.E.S P1, RZ, [RZ.U32+UR40+0x8]
         (0x0000_0000_02ff_73aa, 0x0500),      // QSPC.E.S P0, RZ, [R2]
         (0x0000_0004_0200_0985, 0x0c10_bd3f), // @P0 ST.E.128.STRONG.SM desc[URZ][R2.64], R4
@@ -110,6 +111,7 @@ fn generic_memory_instructions_alias_cta_shared_memory() {
     });
     for (lane, input) in grid.ctas[0].lanes.iter().zip(inputs) {
         assert!(lane.predicates[1]);
+        assert!(lane.predicates[2]);
         assert_eq!(lane.registers[8..12], input);
         assert_eq!(lane.registers[12..16], input);
     }

@@ -54,9 +54,9 @@ impl Grid {
         result_address: u32,
         barrier_address: u32,
     ) -> std::io::Result<()> {
-        // The released scan requests a one-dimensional, single-CTA cluster.
-        // Do not claim cancellation semantics for larger cluster shapes yet.
-        if self.ctas.len() != 1 || self.grid_dimensions[1..] != [1, 1] {
+        // SELFCAST completes one CTA's barrier. Multi-CTA cancellation
+        // would need to coordinate the responses across the cluster.
+        if self.ctas.len() != 1 {
             return Err(invalid("Unsupported cluster launch control grid"));
         }
         let next = if let Some(shared) = &self.next_parallel_cluster {
@@ -64,7 +64,12 @@ impl Grid {
         } else {
             (self.next_unlaunched < self.blocks).then_some(self.next_unlaunched)
         };
-        let response = [next.unwrap_or(0), 0, u32::from(next.is_some()), 0];
+        // The query returns X in word zero and the two 16-bit grid
+        // coordinates Y and Z in the low and high halves of word one.
+        let response = next.map_or([0; 4], |block| {
+            let [x, y, z] = coordinates(block, self.grid_dimensions);
+            [x, y | (z << 16), 1, 0]
+        });
         self.ctas[self.rank].complete_cluster_launch_control(
             result_address,
             barrier_address,
@@ -274,17 +279,24 @@ mod tests {
         ));
         assert!(Instruction::decode(0x0000_0000_0400_73ca, 0x000f_ec00_0000_0000).is_err());
 
-        let mut grid =
-            Grid::new(0, Default::default(), [3, 1, 1], [1, 1, 1], 128, [1, 1, 1]).unwrap();
-        for (result, barrier, expected) in [
-            (0x10, 0x40, [1, 0, 1, 0]),
-            (0x20, 0x48, [2, 0, 1, 0]),
-            (0x30, 0x50, [0, 0, 0, 0]),
-        ] {
+        let mut grid = Grid::new(0, Default::default(), [2, 2, 2], [1; 3], 128, [1; 3]).unwrap();
+        for (index, expected) in [
+            [1, 0, 1, 0],
+            [0, 1, 1, 0],
+            [1, 1, 1, 0],
+            [0, 0x1_0000, 1, 0],
+            [1, 0x1_0000, 1, 0],
+            [0, 0x1_0001, 1, 0],
+            [1, 0x1_0001, 1, 0],
+            [0, 0, 0, 0],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let barrier = 0x40 + index * 8;
             grid.ctas[0].shared[barrier..barrier + 8].copy_from_slice(&initial_barrier());
-            grid.cancel_next_cluster(result as u32, barrier as u32)
-                .unwrap();
-            let actual: Vec<u32> = grid.ctas[0].shared[result..result + 16]
+            grid.cancel_next_cluster(0x10, barrier as u32).unwrap();
+            let actual: Vec<u32> = grid.ctas[0].shared[0x10..0x20]
                 .chunks_exact(4)
                 .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
                 .collect();

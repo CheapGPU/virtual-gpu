@@ -526,7 +526,10 @@ impl Cta {
                 return Err(invalid("warp branch mask is not uniform"));
             }
         }
-        Ok(dispatch.lanes != expected & self.warps[dispatch.warp].live)
+        // BRA.DIV tests whether a requested live lane is absent. Extra
+        // callers outside the mask do not require the collective slow path.
+        let required = expected & self.warps[dispatch.warp].live;
+        Ok(required & !dispatch.lanes != 0)
     }
 
     pub fn predicated_lanes(

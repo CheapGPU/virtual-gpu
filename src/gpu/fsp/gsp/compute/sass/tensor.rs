@@ -459,6 +459,7 @@ mod tests {
             (0x0000_000b_0405_0899, 0x000f_e200_0800_06ff), // @UP0 USHF.L.U32 UR5
             (0x0000_0006_0706_0291, 0x002f_e200_0f8e_c0ff), // @UP0 ULEA UR6
             (0x0078_4004_06ff_05b2, 0x0022_a200_0800_0100), // @UP0 SYNCS.EXCH.64
+            (0x0000_0000_0400_03ca, 0x004f_d800_0800_0000), // @UP0 UGETNEXTWORKID.SELFCAST
         ] {
             let decoded = Instruction::decode(low, high).unwrap();
             assert!(decoded.uniform_predicate, "opcode {:#x}", low as u16);

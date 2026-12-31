@@ -81,10 +81,18 @@ fn cccl_launch_bra_conv_branches_only_for_converged_lanes() {
     code[14] = (0x0000_002a_0008_7802, 0xf00); // MOV R8, 42.
     code[15] = EXIT;
 
-    let converged = execute(&code, 1, |grid| {
-        grid.ctas[0].lanes[0].uniform[4] = u32::MAX;
-    });
-    assert_eq!(converged.ctas[0].lanes[0].registers[8], 42);
+    // Include an active caller outside the requested mask, as in the
+    // partial-mask loop of libcu++ warp_match. Exited lanes are ignored.
+    for mask in [u32::MAX, 0b01] {
+        let converged = execute(&code, 2, |grid| {
+            for lane in &mut grid.ctas[0].lanes {
+                lane.uniform[4] = mask;
+            }
+        });
+        for lane in &converged.ctas[0].lanes {
+            assert_eq!(lane.registers[8], 42);
+        }
+    }
 
     let divergent = execute(&code, 2, |grid| {
         for lane in &mut grid.ctas[0].lanes {

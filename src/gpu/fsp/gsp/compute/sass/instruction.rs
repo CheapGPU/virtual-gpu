@@ -215,10 +215,11 @@ pub(super) enum Instruction {
         predicate: usize,
         mode: ShuffleMode,
     },
-    MatchAny {
+    Match {
         dst: u8,
         src: u8,
         wide: bool,
+        all_predicate: Option<usize>,
     },
     ReadUniformBlockId {
         dst: u8,
@@ -633,8 +634,13 @@ pub(super) enum Instruction {
         mask: u32,
         value: bool,
     },
-    FindLeadingBit(u8, u8, bool),
-    FindLeadingBitShift(u8, u8),
+    FindLeadingBit {
+        dst: u8,
+        src: u8,
+        uniform_source: bool,
+        complement: bool,
+        shift: bool,
+    },
     ReverseBits(u8, u8),
     UniformFindLeadingBit(u8, u8),
     CountBitsFromUniform(u8, u8),
@@ -1098,6 +1104,7 @@ impl FloatInput {
 #[derive(Clone, Copy)]
 pub(super) enum FunnelShiftKind {
     LeftLow32,
+    LeftHigh32,
     LeftHigh64,
     LeftWrapHigh,
     RightSigned64,
@@ -1219,6 +1226,7 @@ impl Instruction {
                 | 0x72a4 | 0x74a4 | 0x78a4 | 0x72a5 | 0x78a5 | 0x72a6 | 0x78a6 // UIMAD
                 | 0x73ba              // UBLKCP uses a uniform guard
                 | 0x73bc              // UBLKPF uses a uniform guard
+                | 0x73ca              // UGETNEXTWORKID.SELFCAST
                 | 0x7254 | 0x7454     // UFADD
                 | 0x7255 | 0x7455 | 0x7855 // UFFMA
                 | 0x7256 | 0x7856     // UFMUL
@@ -1368,10 +1376,13 @@ impl Instruction {
                     .ok_or_else(|| invalid("Unsupported convergence state destination"))?;
                 Self::WriteConvergenceRegister(register, operand as u8)
             }
-            0x73a1 if operand == 0 && matches!(mode, 0x000e_8000 | 0x000e_8200)
-                && (mode == 0x000e_8000 || src == ZERO_REGISTER || src.is_multiple_of(2)) =>
+            0x73a1 if operand == 0 && (mode & !0x000e_0000 == 0 || matches!(mode, 0x000e_8000 | 0x000e_8200))
+                && (mode & 0x200 == 0 || src == ZERO_REGISTER || src.is_multiple_of(2)) =>
             {
-                Self::MatchAny { dst, src, wide: mode & 0x200 != 0 }
+                Self::Match {
+                    dst, src, wide: mode & 0x200 != 0,
+                    all_predicate: (mode & 0x8000 == 0).then_some(((mode >> 17) & 7) as usize),
+                }
             }
             // SHFL encodes the direction separately from the selector and clamp sources.
             0x7389 | 0x7589 | 0x7989 | 0x7f89
@@ -2707,7 +2718,7 @@ impl Instruction {
             // completed before the interpreter advances this lane.
             0x79af if low >> 16 == 0 && mode == 0 => Self::Nop,
             0x7fae
-                if matches!(mode & !0x7f, 0x0b9a_1000 | 0x0b9a_1400)
+                if matches!(mode & !0x7f, 0x0b9a_1000 | 0x0b9a_1400 | 0x0b98_1800)
                     && (mode & 0x7f) != 0x7f
                     && src != ZERO_REGISTER
                     && src.is_multiple_of(2) =>
@@ -2720,7 +2731,7 @@ impl Instruction {
                     descriptor: (mode & 0x7f) as u8,
                     shared_offset: (operand as i32) >> 12,
                     global_offset: ((operand << 20) as i32) >> 20,
-                    width: if mode & 0x400 != 0 { 8 } else { 4 },
+                    width: 4 << ((mode >> 10) & 3),
                 }
             }
             // UBLKCP.S.G [UR8], [UR4], UR6 copies a byte count from global
@@ -2836,31 +2847,23 @@ impl Instruction {
                     carry_out: TRUE_PREDICATE,
                 }
             }
-            0x7291 if dst < 64 && src < 64 && operand < 64 && mode & !(31 << 11) == 0x0f8f_00ff => {
-                // This ULEA.HI form omits the carry input and reads URZ as
-                // its high word.
-                Self::UniformAddressAddHigh {
-                    dst,
-                    low: src,
-                    high: ScalarOperand::Register(UNIFORM_ZERO_REGISTER as u8),
-                    base: ScalarOperand::Register(operand as u8),
-                    shift: (mode >> 11) & 31,
-                    carry_in: None,
-                    carry_out: TRUE_PREDICATE,
-                }
-            }
-            0x7891
-                if dst < 64
+            0x7291 | 0x7891
+                if (dst < 64 || dst == ZERO_REGISTER)
                     && (src < 64 || src == ZERO_REGISTER)
-                    && mode & !0x000e_f800 == 0x0f81_00ff =>
+                    && mode & !0x000e_f800 == 0x0f81_00ff
+                    && (opcode == 0x7891 || operand < 64) =>
             {
-                // The immediate is added to the shifted high word. Released
-                // SM120 CUB top-k uses it to compute ceil_div(items, tile_size).
+                // ULEA.HI has no incoming carry. A URZ destination still
+                // produces the predicate from adding the shifted high word.
                 Self::UniformAddressAddHigh {
-                    dst,
+                    dst: uniform_register(dst),
                     low: uniform_register(src),
                     high: ScalarOperand::Register(UNIFORM_ZERO_REGISTER as u8),
-                    base: ScalarOperand::Immediate(operand),
+                    base: if opcode == 0x7891 {
+                        ScalarOperand::Immediate(operand)
+                    } else {
+                        ScalarOperand::Register(operand as u8)
+                    },
                     shift: (mode >> 11) & 31,
                     carry_in: None,
                     carry_out: ((mode >> 17) & 7) as usize,
@@ -3001,7 +3004,9 @@ impl Instruction {
                 }
             }
             0x7219 | 0x7419 | 0x7819 | 0x7c19 | 0x7299 | 0x7499 | 0x7899
-                if mode & 0x1000 != 0 || matches!(opcode, 0x7299 | 0x7499 | 0x7899) =>
+                if mode & 0x1000 != 0
+                    || matches!(opcode, 0x7299 | 0x7499 | 0x7899)
+                    || mode & !0xff == 0x10600 =>
             {
                 let uniform = matches!(opcode, 0x7299 | 0x7499 | 0x7899);
                 let uniform_shift = uniform || opcode == 0x7c19;
@@ -3011,6 +3016,7 @@ impl Instruction {
                 let kind = match mode & !0x0800_00ff {
                     0x0600 => FunnelShiftKind::LeftLow32,
                     0x10200 => FunnelShiftKind::LeftHigh64,
+                    0x10600 if opcode == 0x7219 => FunnelShiftKind::LeftHigh32,
                     0x10e00 => FunnelShiftKind::LeftWrapHigh,
                     0x1000 => FunnelShiftKind::RightSigned64,
                     0x1200 => FunnelShiftKind::RightUnsigned64,
@@ -3577,7 +3583,7 @@ impl Instruction {
                     0x007e_0000 => IntegerLanes::Word,
                     0x007e_0200 if !uniform => IntegerLanes::Halfwords,
                     0x007e_0400 if !uniform => IntegerLanes::Bytes,
-                    0x007e_1000 if !uniform && mode & 0x100 != 0 => IntegerLanes::Word,
+                    0x007e_1000 if mode & 0x100 != 0 => IntegerLanes::Word,
                     0x007e_1200 if !uniform && mode & 0x100 != 0 => IntegerLanes::Halfwords,
                     _ => return Err(invalid("Invalid VIMNMX mode")),
                 };
@@ -3962,7 +3968,7 @@ impl Instruction {
                     high: operand & 0x1000_0000 != 0,
                 }
             }
-            0x7430 if matches!(mode & !0x0020_0000, 0 | 0x0800 | 0x0900) => Self::PackedHalf {
+            0x7430 if matches!(mode & !0x0020_0000, 0 | 0x0800 | 0x0900 | 0x0c00) => Self::PackedHalf {
                 dst,
                 left: HalfInput::left(src, mode),
                 right: HalfInput::packed(HalfSource::Immediate(operand)),
@@ -4087,18 +4093,20 @@ impl Instruction {
                     bfloat: mode & 0x2000 != 0,
                 }
             }
-            0x7305 | 0x7905 | 0x725c | 0x785c
+            0x7305 | 0x7905 | 0x7d05 | 0x725c | 0x785c
                 if src == 0
-                    && (mode & 0x0800_0000 != 0) == matches!(opcode, 0x725c | 0x785c)
-                    && matches!(
-                        mode & !0x0800_0000,
-                        0x0020_f000 | 0x0021_f000 | 0x0020_3100 | 0x0020_7100 | 0x0020_f100
-                    ) =>
+                    && (mode & 0x0800_0000 != 0) == matches!(opcode, 0x7d05 | 0x725c | 0x785c)
+                    && match mode & !0x0800_0000 {
+                        0x0020_f000 => true,
+                        0x0020_b000 => opcode == 0x725c,
+                        0x0021_f000 | 0x0020_3100 | 0x0020_7100 | 0x0020_f100 => opcode != 0x7d05,
+                        _ => false,
+                    } =>
             {
                 let uniform = matches!(opcode, 0x725c | 0x785c);
                 let source = match opcode {
                     0x7305 => OperandSource::Register,
-                    0x725c => OperandSource::Uniform,
+                    0x725c | 0x7d05 => OperandSource::Uniform,
                     _ => OperandSource::Immediate,
                 };
                 Self::FloatToInt {
@@ -4245,14 +4253,14 @@ impl Instruction {
             {
                 Self::VoteUniformMask(dst, ((mode >> 23) & 0xf) as u8)
             }
-            0x7d00 if src == 0 && operand < 64 && mode == 0x080e_0000 => {
-                Self::FindLeadingBit(dst, operand as u8, true)
-            }
-            0x7300 if src == 0 && operand < 256 && mode == 0x000e_0000 => {
-                Self::FindLeadingBit(dst, operand as u8, false)
-            }
-            0x7300 if src == 0 && operand < 64 && mode == 0x000e_0400 => {
-                Self::FindLeadingBitShift(dst, operand as u8)
+            0x7d00 | 0x7300 if src == 0 && match opcode {
+                0x7d00 => operand < 64 && mode == 0x080e_0000,
+                _ => operand & !0x8000_00ff == 0 && matches!(mode, 0x000e_0000 | 0x000e_0400),
+            } => {
+                Self::FindLeadingBit {
+                    dst, src: operand as u8, uniform_source: opcode == 0x7d00,
+                    complement: operand & 0x8000_0000 != 0, shift: mode & 0x400 != 0,
+                }
             }
             0x7301 if src == 0 && operand < 64 && mode == 0 => {
                 Self::ReverseBits(dst, operand as u8)
@@ -4319,7 +4327,9 @@ impl Instruction {
             0x73aa | 0x79aa
                 if dst == ZERO_REGISTER
                     && ((opcode == 0x73aa && operand as u8 == 0 && mode & 0x0800_0000 == 0)
-                        || (opcode == 0x79aa && src == ZERO_REGISTER && (operand as u8) < 64 && mode & 0x0800_0000 != 0))
+                        || (opcode == 0x79aa && src == ZERO_REGISTER
+                            && ((operand as u8) < 64 || operand as u8 == ZERO_REGISTER)
+                            && mode & 0x0800_0000 != 0))
                     && matches!(mode & !0x080e_0000, 0x100 | 0x300 | 0x500 | 0x700) =>
             {
                 let space = match mode & !0x080e_0000 {
@@ -4330,7 +4340,7 @@ impl Instruction {
                     _ => unreachable!(),
                 };
                 Self::QueryAddressSpace {
-                    address: if opcode == 0x79aa { operand as u8 } else { src },
+                    address: if opcode == 0x79aa { uniform_register(operand as u8) } else { src },
                     uniform_address: opcode == 0x79aa,
                     offset: (operand as i32) >> 8,
                     predicate: ((mode >> 17) & 7) as usize,
@@ -4523,7 +4533,7 @@ impl Instruction {
             FloatFormat::Double => {
                 dst.is_multiple_of(2)
                     && match opcode {
-                        0x7912 => mode & !0x400 == 0x0020_1800,
+                        0x7912 => mode & !0x400 == 0x0020_1800 || mode == 0x0030_1800,
                         0x7312 | 0x7d12 => matches!(
                             mode & !0x400,
                             0x0010_1800 | 0x0020_1800 | 0x0030_1800 | 0x0030_d800
@@ -4888,6 +4898,7 @@ mod tests {
                 } if actual_address == address && actual_predicate == predicate
             ));
         }
+        assert!(Instruction::decode(0x0000_0480_ffff_79aa, 0x0802_0100).is_err());
         assert!(matches!(
             Instruction::decode(0x0000_0000_10ff_73aa, 0x000f_6200_0000_0700)
                 .unwrap()
