@@ -153,6 +153,16 @@ pub(super) enum HalfOperation {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct UniformAddress {
+    pub(super) src: u8,
+    pub(super) base: ScalarOperand,
+    pub(super) shift: u32,
+    pub(super) negate_base: bool,
+    pub(super) carry_in: Option<usize>,
+    pub(super) carry_out: usize,
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum Instruction {
     LoadConstant {
         dst: u8,
@@ -536,15 +546,7 @@ pub(super) enum Instruction {
     MoveUniformImmediate(u8, u32),
     MoveUniformPredicates(u8, u8),
     ShiftLeft(u8, u8, u8),
-    UniformAddressAdd(u8, u8, ScalarOperand, u32),
-    UniformAddressAddCarry {
-        negate_base: bool,
-        dst: u8,
-        src: u8,
-        base: u8,
-        shift: u32,
-        carry: usize,
-    },
+    UniformAddressAdd(u8, UniformAddress),
     UniformAddressAddHigh {
         dst: u8,
         low: u8,
@@ -2336,11 +2338,12 @@ impl Instruction {
                 let wide = matches!(opcode, 0x72a5 | 0x78a5);
                 let high = matches!(opcode, 0x72a6 | 0x78a6);
                 let extended = mode & 0x400 != 0;
-                let valid = if wide {
-                    matches!(mode & !0x000e_00ff, 0x0f80_0000 | 0x0f80_0200)
-                        || mode & !0x0380_00ff == 0x080e_0400
-                } else if high {
-                    mode & !0xff == 0x0f8e_0000 || mode & !0x0380_00ff == 0x080e_0400
+                let pair = wide || high;
+                let valid = if pair {
+                    let plain = mode & !0x000e_00ff;
+                    plain == 0x0f80_0000
+                        || (wide && plain == 0x0f80_0200)
+                        || mode & !0x038e_00ff == 0x0800_0400
                 } else {
                     matches!(mode & !0xff, 0x0f8e_0200 | 0x0f8e_0a00)
                         || mode & !0x0380_00ff == 0x080e_0600
@@ -2351,7 +2354,6 @@ impl Instruction {
                 let addend = mode as u8;
                 // A six-bit URZ pair on Hopper is encoded as 63. On Blackwell
                 // the same slot can also name high registers or 0xff for URZ.
-                let pair = wide || (high && extended);
                 let addend = if pair && addend == 63 {
                     addend
                 } else {
@@ -2836,20 +2838,29 @@ impl Instruction {
                 Self::MoveUniformPredicates(dst, operand as u8)
             }
             0x7819 if mode == 0x6ff && operand < 32 => Self::ShiftLeft(dst, src, operand as u8),
-            0x7291
-                if dst < 64
-                    && src < 64
-                    && operand & !0x8000_003f == 0
-                    && mode & !0x000e_f800 == 0x0f80_00ff =>
+            0x7291 | 0x7891
+                if dst < 64 && (src < 64 || src == ZERO_REGISTER)
+                    && match opcode {
+                        0x7291 => {
+                            (operand & !0x8000_003f == 0 && mode & !0x000e_f800 == 0x0f80_00ff)
+                                || (operand < 64 && (mode & !0xf800 == 0x0f8e_003f
+                                    || mode & !0x038e_f800 == 0x0800_04ff))
+                        }
+                        _ => matches!(mode & !0xf800, 0x0f8e_003f | 0x0f8e_00ff),
+                    } =>
             {
-                Self::UniformAddressAddCarry {
-                    negate_base: operand & 0x8000_0000 != 0,
-                    dst,
-                    src,
-                    base: operand as u8,
+                Self::UniformAddressAdd(dst, UniformAddress {
+                    src: uniform_register(src),
+                    base: if opcode == 0x7891 {
+                        ScalarOperand::Immediate(operand)
+                    } else {
+                        ScalarOperand::Register(operand as u8)
+                    },
                     shift: (mode >> 11) & 31,
-                    carry: ((mode >> 17) & 7) as usize,
-                }
+                    negate_base: opcode == 0x7291 && operand & 0x8000_0000 != 0,
+                    carry_in: (mode & 0x400 != 0).then_some(((mode >> 23) & 7) as usize),
+                    carry_out: ((mode >> 17) & 7) as usize,
+                })
             }
             0x7291
                 if dst < 64
@@ -2898,32 +2909,6 @@ impl Instruction {
                     carry_in: None,
                     carry_out: ((mode >> 17) & 7) as usize,
                 }
-            }
-            0x7291
-                if matches!(mode & !(31 << 11), 0x0f8e_003f | 0x0f8e_00ff)
-                    && dst < 64
-                    && src < 64
-                    && operand < 64 =>
-            {
-                // Hopper and Blackwell emit different encodings for the same ULEA form.
-                Self::UniformAddressAdd(
-                    dst,
-                    src,
-                    ScalarOperand::Register(operand as u8),
-                    (mode >> 11) & 31,
-                )
-            }
-            0x7891
-                if matches!(mode & !(31 << 11), 0x0f8e_003f | 0x0f8e_00ff)
-                    && dst < 64
-                    && src < 64 =>
-            {
-                Self::UniformAddressAdd(
-                    dst,
-                    src,
-                    ScalarOperand::Immediate(operand),
-                    (mode >> 11) & 31,
-                )
             }
             0x7812 | 0x7212 | 0x7c12 | 0x7292 | 0x7892
                 if mode & !0x078e_ffff == if matches!(opcode, 0x7212 | 0x7812) { 0 } else { 0x0800_0000 } =>
@@ -3015,7 +3000,8 @@ impl Instruction {
                 let low = (operand << 8) | u32::from(src);
                 Self::MoveImmediatePair(dst, [low, high])
             }
-            0x7482 if dst < 64 && dst.is_multiple_of(2) && mode & 0xff00_0000 == 0x0800_0000 => {
+            // SM120 accepts the UR78/UR79 pair for UMOV.64 and rejects UR80.
+            0x7482 if dst < 80 && dst.is_multiple_of(2) && mode & 0xff00_0000 == 0x0800_0000 => {
                 let high = (mode << 8) | (operand >> 24);
                 let low = (operand << 8) | u32::from(src);
                 Self::MoveUniformImmediatePair(dst, [low, high])

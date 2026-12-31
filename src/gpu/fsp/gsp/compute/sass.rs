@@ -33,6 +33,7 @@ use instruction::{
     FloatComparison, FloatFormat, FloatInput, FloatOperation, FunnelShiftKind, HalfInput,
     HalfLanes, HalfOperation, HalfSource, Instruction, IntToFloatFormat, IntegerLanes,
     OperandSource, PredicateCombination, QueriedAddressSpace, ScalarOperand, SharedAtomicOperation,
+    UniformAddress,
 };
 
 const INSTRUCTION_BYTES: u64 = 16;
@@ -570,7 +571,7 @@ impl Grid {
                         Instruction::ReadClusterBlock { dst, uniform: true } => {
                             Some((dst, self.rank as u32, None))
                         }
-                        Instruction::UniformAddressAdd(dst, src, base, shift) => {
+                        Instruction::UniformAddressAdd(dst, address) => {
                             let cta = &self.ctas[self.rank];
                             let enabled = cta.predicated_lanes(
                                 dispatch,
@@ -583,39 +584,10 @@ impl Grid {
                             } else {
                                 let thread = dispatch.warp * WARP_THREADS
                                     + enabled.trailing_zeros() as usize;
-                                let uniform = &cta.lanes[thread].uniform;
-                                Some((
-                                    dst,
-                                    (uniform[usize::from(src)] << shift)
-                                        .wrapping_add(base.value(uniform)),
-                                    None,
-                                ))
-                            }
-                        }
-                        Instruction::UniformAddressAddCarry {
-                            negate_base,
-                            dst,
-                            src,
-                            base,
-                            shift,
-                            carry,
-                        } => {
-                            let cta = &self.ctas[self.rank];
-                            let enabled = cta.predicated_lanes(
-                                dispatch,
-                                decoded.predicate,
-                                decoded.inverted,
-                                decoded.uniform_predicate,
-                            );
-                            if enabled == 0 {
-                                None
-                            } else {
-                                let thread = dispatch.warp * WARP_THREADS
-                                    + enabled.trailing_zeros() as usize;
-                                let uniform = &cta.lanes[thread].uniform;
-                                let (value, overflow) =
-                                    uniform_address_add(uniform, src, base, shift, negate_base);
-                                Some((dst, value, Some((carry, overflow))))
+                                let lane = &cta.lanes[thread];
+                                let (value, carry) =
+                                    address.sum(&lane.uniform, &lane.uniform_predicates);
+                                Some((dst, value, carry))
                             }
                         }
                         _ => None,
@@ -2401,16 +2373,19 @@ fn convert_to_integer<T: Float>(input: T, width: usize, signed: bool, rounding: 
     }
 }
 
-fn uniform_address_add(
-    uniform: &[u32],
-    src: u8,
-    base: u8,
-    shift: u32,
-    negate_base: bool,
-) -> (u32, bool) {
-    let shifted = uniform[usize::from(src)].wrapping_shl(shift);
-    let sum = u64::from(shifted) + integer_addend(uniform[usize::from(base)], negate_base, false);
-    (sum as u32, sum > u64::from(u32::MAX))
+impl UniformAddress {
+    fn sum(self, uniform: &[u32], predicates: &[bool; 8]) -> (u32, Option<(usize, bool)>) {
+        let shifted = uniform[usize::from(self.src)] << self.shift;
+        let base = integer_addend(
+            self.base.value(uniform),
+            self.negate_base,
+            self.carry_in.is_some(),
+        );
+        let carry = self.carry_in.is_some_and(|index| predicates[index]);
+        let sum = u64::from(shifted) + base + u64::from(carry);
+        let output = (self.carry_out != TRUE_PREDICATE).then_some((self.carry_out, sum >> 32 != 0));
+        (sum as u32, output)
+    }
 }
 
 fn integer_addend(word: u32, negated: bool, extended: bool) -> u64 {
@@ -2994,7 +2969,9 @@ impl Lane {
                 carry_in,
             } => {
                 let value = u64::from(uniform[usize::from(left)]) * u64::from(right.value(uniform));
-                if wide || (high && carry_in.is_some()) {
+                // HI and WIDE both add the full register pair before selecting
+                // the result words. The low word can carry into a HI result.
+                if wide || high {
                     let addend = match addend {
                         ScalarOperand::Register(register) => pair(uniform, register)?,
                         ScalarOperand::Immediate(value) => u64::from(value),
@@ -3013,11 +2990,7 @@ impl Lane {
                     }
                 } else {
                     let addend_value = addend.value(uniform);
-                    let product = if high {
-                        (value >> 32) as u32
-                    } else {
-                        value as u32
-                    };
+                    let product = value as u32;
                     let result = if negate_addend {
                         product.wrapping_sub(addend_value)
                     } else {
@@ -3191,21 +3164,12 @@ impl Lane {
             Instruction::ShiftLeft(dst, src, shift) => {
                 registers[usize::from(dst)] = registers[usize::from(src)] << shift;
             }
-            Instruction::UniformAddressAdd(dst, src, base, shift) => {
-                uniform[usize::from(dst)] =
-                    (uniform[usize::from(src)] << shift).wrapping_add(base.value(uniform));
-            }
-            Instruction::UniformAddressAddCarry {
-                negate_base,
-                dst,
-                src,
-                base,
-                shift,
-                carry,
-            } => {
-                let (value, overflow) = uniform_address_add(uniform, src, base, shift, negate_base);
+            Instruction::UniformAddressAdd(dst, address) => {
+                let (value, carry) = address.sum(uniform, uniform_predicates);
                 uniform[usize::from(dst)] = value;
-                uniform_predicates[carry] = overflow;
+                if let Some((index, overflow)) = carry {
+                    uniform_predicates[index] = overflow;
+                }
             }
             Instruction::UniformAddressAddHigh {
                 dst,
@@ -7062,19 +7026,20 @@ mod tests {
         lane.uniform[4] = 9;
         lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
             .unwrap();
-        assert_eq!(lane.uniform[4], 11);
+        // UR5 is both the multiplier and the high word of the addend.
+        assert_eq!(lane.uniform[4], 1);
         lane.uniform[5] = 0x8000_0000;
         lane.uniform[15] = 4;
         lane.uniform[4] = u32::MAX - 1;
         lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
             .unwrap();
-        assert_eq!(lane.uniform[4], 0);
+        assert_eq!(lane.uniform[4], 0x8000_0002);
 
         // CUB DeviceFindBound uses an immediate multiplier for the high half.
         let instruction =
             Instruction::decode(0x2492_4925_0707_78a6, 0x000f_c600_0f8e_0004).unwrap();
         lane.uniform[7] = u32::MAX;
-        lane.uniform[4] = 9;
+        lane.uniform[4..6].copy_from_slice(&[0, 9]);
         lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
             .unwrap();
         assert_eq!(

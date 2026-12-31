@@ -137,22 +137,32 @@ fn cccl_block_scan_uniform_address_reaches_inactive_lanes() {
 }
 
 #[test]
-fn cccl_block_scan_uniform_address_carry_reaches_inactive_lanes() {
-    let code = [
-        (0x0000_0000_0004_7947, 0),                     // @P0 BRA past ULEA.
-        (0x0000_0004_0504_7291, 0x000f_e200_0f8e_c0ff), // ULEA UR4, UR5, UR4, 0x18.
-        EXIT,
-    ];
-    let grid = execute(&code, 2, |grid| {
-        let lanes = &mut grid.ctas[0].lanes;
-        lanes[0].predicates[0] = true;
-        for lane in lanes {
-            lane.uniform[4] = 1;
-            lane.uniform[5] = 1;
+fn uniform_address_add_broadcasts_the_sum_and_preserves_unwritten_carries() {
+    let plain = (0x0000_0004_0504_7291, 0x0f8e_c0ff); // ULEA UR4, UR5, UR4, 0x18
+    let read = (0x0000_0004_ff04_7291, 0x080e_0cff); // ULEA.X UR4, URZ, UR4, 1, UP0
+    let replace = (0x0000_0004_0504_7291, 0x0800_0cff); // ULEA.X UR4, UP0, UR5, UR4, 1, UP0
+    for (op, base, carry, expected, next_carry) in [
+        (plain, 1, false, 0x0100_0001, false),
+        (read, u32::MAX, true, 0, true),
+        (read, u32::MAX, false, u32::MAX, false),
+        (read, 0, true, 1, true),
+        (replace, u32::MAX, false, 1, true),
+        (replace, 1, true, 4, false),
+    ] {
+        let code = [(0x0000_0000_0004_7947, 0), op, EXIT]; // @P0 BRA past ULEA
+        let grid = execute(&code, 2, |grid| {
+            let lanes = &mut grid.ctas[0].lanes;
+            lanes[0].predicates[0] = true;
+            for lane in lanes {
+                lane.uniform[4] = base;
+                lane.uniform[5] = 1;
+                lane.uniform_predicates[0] = carry;
+            }
+        });
+        for lane in &grid.ctas[0].lanes {
+            assert_eq!(lane.uniform[4], expected);
+            assert_eq!(lane.uniform_predicates[0], next_carry);
         }
-    });
-    for lane in &grid.ctas[0].lanes {
-        assert_eq!(lane.uniform[4], 0x0100_0001);
     }
 }
 
