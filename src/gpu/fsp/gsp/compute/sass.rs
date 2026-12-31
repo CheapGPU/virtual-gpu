@@ -872,6 +872,7 @@ impl Grid {
                     | Instruction::NanoSleep(_)
                     | Instruction::Exit(_)
                     | Instruction::BlockBarrier { .. }
+                    | Instruction::PackedBlockBarrier(_)
                     | Instruction::BlockBarrierRedOr { .. }
                     | Instruction::BlockBarrierRedAnd { .. }
                     | Instruction::ClusterArrive
@@ -1103,6 +1104,18 @@ impl Grid {
                     Instruction::BlockBarrier { id, count } => {
                         let count = count.map(|operand| operand.value(&lane.registers));
                         self.ctas[self.rank].synchronize_block(dispatch.warp, bit, id, count)?;
+                    }
+                    Instruction::PackedBlockBarrier(reg) => {
+                        // BAR.SYNC Rn, Rn packs the id in the low nibble and
+                        // the participant count in the high half of one word.
+                        let packed = lane.registers[usize::from(reg)];
+                        let id = (packed & 0xf) as usize;
+                        self.ctas[self.rank].synchronize_block(
+                            dispatch.warp,
+                            bit,
+                            id,
+                            Some(packed >> 16),
+                        )?;
                     }
                     Instruction::BlockBarrierRedOr { id, input } => {
                         let value = predicate_value(&lane.predicates, input);
@@ -4654,6 +4667,7 @@ impl Lane {
             | Instruction::NanoSleep(_)
             | Instruction::Exit(_)
             | Instruction::BlockBarrier { .. }
+            | Instruction::PackedBlockBarrier(_)
             | Instruction::BlockBarrierRedOr { .. }
             | Instruction::BlockBarrierRedAnd { .. }
             | Instruction::ClusterArrive

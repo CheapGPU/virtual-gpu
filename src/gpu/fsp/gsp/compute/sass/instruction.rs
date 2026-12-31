@@ -457,6 +457,7 @@ pub(super) enum Instruction {
         id: usize,
         count: Option<ScalarOperand>,
     },
+    PackedBlockBarrier(u8),
     BlockBarrierRedOr {
         id: usize,
         input: u8,
@@ -2702,6 +2703,9 @@ impl Instruction {
                 Self::BarrierResultPredicate {
                     target: ((mode >> 17) & 7) as usize,
                 }
+            }
+            0x731d if mode == 0x10000 && dst == 0 && src == 0 && operand <= 0xff => {
+                Self::PackedBlockBarrier(operand as u8)
             }
             0x791d if mode == 0x10000 && dst == 0 && src == 0 && operand & !0x03c0_00ff == 0 => {
                 Self::BlockBarrier {
