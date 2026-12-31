@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 use std::fs::File;
-use std::io::{self, ErrorKind};
+use std::io;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -9,9 +9,7 @@ use rustc_apfloat::{
     ieee::{Double, Single},
     Float, Round,
 };
-use rustix::fs::{fcntl_get_seals, SealFlags};
-use rustix::param::page_size;
-use vm_memory::{FileOffset, MmapRegion, VolatileMemory};
+use vm_memory::VolatileMemory;
 
 #[derive(Clone, Copy)]
 pub(crate) enum AtomicOperation {
@@ -46,6 +44,10 @@ pub(crate) enum AtomicOperation {
     },
     Exchange32(u32),
     Exchange64(u64),
+    Exchange128 {
+        compare: Option<u128>,
+        value: u128,
+    },
 }
 
 impl AtomicOperation {
@@ -68,6 +70,7 @@ impl AtomicOperation {
             | Self::Extremum64 { .. }
             | Self::CompareExchange64 { .. }
             | Self::Exchange64(_) => size_of::<u64>(),
+            Self::Exchange128 { .. } => size_of::<u128>(),
         }
     }
 
@@ -118,7 +121,13 @@ impl AtomicOperation {
         }
     }
 
-    pub(crate) fn replacement(self, previous: u64) -> Option<u64> {
+    pub(crate) fn replacement(self, previous: u128) -> Option<u128> {
+        if let Self::Exchange128 { compare, value } = self {
+            return compare
+                .is_none_or(|expected| expected == previous)
+                .then_some(value);
+        }
+        let previous = previous as u64;
         let replacement = match self {
             Self::Add32(_)
             | Self::Increment32(_)
@@ -141,54 +150,25 @@ impl AtomicOperation {
             Self::Exchange64(value) => value,
             _ => return None,
         };
-        Some(replacement)
+        Some(u128::from(replacement))
     }
 
-    pub(crate) fn execute_shared(self, bytes: &mut [u8]) -> u64 {
+    pub(crate) fn execute_shared(self, bytes: &mut [u8]) -> u128 {
         // CTA shared memory is exclusive to the executing GPU worker.
-        let mut word = [0; 8];
+        let mut word = [0; 16];
         word[..bytes.len()].copy_from_slice(bytes);
-        let previous = u64::from_le_bytes(word);
+        let previous = u128::from_le_bytes(word);
         if let Some(replacement) = self.replacement(previous) {
             bytes.copy_from_slice(&replacement.to_le_bytes()[..bytes.len()]);
         }
         previous
     }
 
-    pub(crate) fn execute(self, file: &Arc<File>, offset: u64) -> io::Result<u64> {
-        let width = self.width();
-        if !offset.is_multiple_of(width as u64) {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "Unaligned atomic backing offset",
-            ));
+    pub(crate) fn execute(self, file: &Arc<File>, offset: u64) -> io::Result<u128> {
+        if let Self::Exchange128 { compare, value } = self {
+            return mapped_atomics::exchange128(file, offset, compare, value);
         }
-        // Check the seal before checking the length so the backing cannot be
-        // truncated between validation and the atomic access.
-        if !fcntl_get_seals(file.as_ref()).is_ok_and(|seals| seals.contains(SealFlags::SHRINK)) {
-            return Err(io::Error::new(
-                ErrorKind::Unsupported,
-                "System atomics require shrink-sealed backing memory",
-            ));
-        }
-        let file_length = file.metadata()?.len();
-        if !offset
-            .checked_add(width as u64)
-            .is_some_and(|end| end <= file_length)
-        {
-            return Err(io::Error::new(
-                ErrorKind::UnexpectedEof,
-                "Atomic access exceeds its backing file",
-            ));
-        }
-
-        let page_size = page_size() as u64;
-        let within_page = (offset % page_size) as usize;
-        let length = within_page + width;
-        // The shared mapping lets the guest CPU and other device workers
-        // participate in the same atomic operation on this physical word.
-        let file_offset = FileOffset::from_arc(Arc::clone(file), offset - within_page as u64);
-        let mapping = MmapRegion::<()>::from_file(file_offset, length).map_err(io::Error::other)?;
+        let (mapping, within_page) = mapped_atomics::map_word(file, offset, self.width())?;
         let previous = match self {
             Self::Add32(_)
             | Self::Increment32(_)
@@ -267,8 +247,9 @@ impl AtomicOperation {
                     .map_err(io::Error::other)?;
                 u64::from_le(word.swap(value.to_le(), Ordering::SeqCst))
             }
+            Self::Exchange128 { .. } => unreachable!(),
         };
-        Ok(previous)
+        Ok(u128::from(previous))
     }
 }
 
@@ -286,9 +267,58 @@ mod tests {
     use std::sync::Barrier;
     use std::thread;
 
-    use rustix::fs::{fcntl_add_seals, memfd_create, MemfdFlags};
+    use rustix::fs::{fcntl_add_seals, memfd_create, MemfdFlags, SealFlags};
+    use rustix::param::page_size;
+    use vm_memory::{FileOffset, MmapRegion};
 
     use super::*;
+
+    #[test]
+    fn system_wide_exchanges_return_each_complete_word_once_across_mappings() {
+        let file = Arc::new(File::from(
+            memfd_create(
+                "wide-peers",
+                MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+            )
+            .unwrap(),
+        ));
+        let offset = page_size() as u64 + 16;
+        file.set_len(offset + 16).unwrap();
+        let pattern = |id: u64| (u128::from(id) << 64) | u128::from(!id);
+        let exchange = |id| AtomicOperation::Exchange128 {
+            compare: None,
+            value: pattern(id),
+        };
+        assert_eq!(
+            exchange(0).execute(&file, offset).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        fcntl_add_seals(file.as_ref(), SealFlags::SHRINK).unwrap();
+        for (at, reason) in [
+            (offset - 8, io::ErrorKind::InvalidInput),
+            (offset + 16, io::ErrorKind::UnexpectedEof),
+        ] {
+            assert_eq!(exchange(1).execute(&file, at).unwrap_err().kind(), reason);
+        }
+        assert_eq!(exchange(0).execute(&file, offset).unwrap(), 0);
+        let start = Barrier::new(2);
+        let swap = |first| {
+            start.wait();
+            (first..=128)
+                .step_by(2)
+                .map(|id| exchange(id).execute(&file, offset).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let mut observed = thread::scope(|scope| {
+            let odds = scope.spawn(|| swap(1));
+            let mut words = swap(2);
+            words.extend(odds.join().unwrap());
+            words
+        });
+        observed.push(exchange(129).execute(&file, offset).unwrap());
+        observed.sort_unstable();
+        assert_eq!(observed, (0..=128).map(pattern).collect::<Vec<_>>());
+    }
 
     #[test]
     fn system_atomics_compete_with_a_separate_mapping() {
@@ -325,11 +355,11 @@ mod tests {
                     }
                     .execute(&file, page)
                     .unwrap();
-                    if old == expected {
+                    if old == u128::from(expected) {
                         expected = value;
                         break;
                     }
-                    expected = old;
+                    expected = old as u64;
                 }
             }
             writer.join().unwrap();
@@ -337,7 +367,7 @@ mod tests {
                 .execute(&file, page)
                 .unwrap()
         });
-        assert_eq!(previous, 2 * COUNT);
+        assert_eq!(previous, u128::from(2 * COUNT));
         assert_eq!(cpu.load(Ordering::SeqCst), u64::MAX);
 
         cpu.store(0, Ordering::SeqCst);
@@ -350,7 +380,11 @@ mod tests {
             let previous = AtomicOperation::Exchange64(2).execute(&file, page).unwrap();
             (writer.join().unwrap(), previous)
         });
-        let mut results = [cpu_previous, gpu_previous, cpu.load(Ordering::SeqCst)];
+        let mut results = [
+            cpu_previous,
+            gpu_previous as u64,
+            cpu.load(Ordering::SeqCst),
+        ];
         results.sort_unstable();
         assert_eq!(results, [0, 1, 2]);
 
@@ -376,14 +410,14 @@ mod tests {
                 AtomicOperation::Increment32(7)
                     .execute(&file, page + 4)
                     .unwrap(),
-                u64::from(old)
+                u128::from(old)
             );
             assert_eq!(u32::from_le(word32.load(Ordering::SeqCst)), next);
 
             let mut shared = old.to_le_bytes();
             assert_eq!(
                 AtomicOperation::Increment32(7).execute_shared(&mut shared),
-                u64::from(old)
+                u128::from(old)
             );
             assert_eq!(u32::from_le_bytes(shared), next);
         }
@@ -391,7 +425,7 @@ mod tests {
         cpu.store(u64::MAX.to_le(), Ordering::SeqCst);
         assert_eq!(
             AtomicOperation::Add64(1).execute(&file, page).unwrap(),
-            u64::MAX
+            u128::from(u64::MAX)
         );
         assert_eq!(cpu.load(Ordering::SeqCst), 0);
 
@@ -400,7 +434,7 @@ mod tests {
             AtomicOperation::AddFloat64(0.5_f64.to_bits())
                 .execute(&file, page)
                 .unwrap(),
-            1.5_f64.to_bits()
+            u128::from(1.5_f64.to_bits())
         );
         assert_eq!(u64::from_le(cpu.load(Ordering::SeqCst)), 2.0_f64.to_bits());
 
@@ -411,7 +445,7 @@ mod tests {
             AtomicOperation::AddFloat32(subnormal)
                 .execute(&file, page)
                 .unwrap(),
-            u64::from(subnormal)
+            u128::from(subnormal)
         );
         assert_eq!(cpu32.load(Ordering::SeqCst), 0);
     }

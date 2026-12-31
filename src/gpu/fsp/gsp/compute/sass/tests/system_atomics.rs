@@ -408,8 +408,7 @@ fn cccl_global_atomic_updates() {
     assert_eq!(u32::from_le_bytes(bytes), 13);
 }
 
-#[test]
-fn system_atomics_return_previous_values_to_competing_lanes() {
+fn atomic_backing() -> (Bar2, DmaMappings, VirtualDirectory) {
     let model = Model::RTX_5090;
     let sealed_file = |length| {
         let file = File::from(
@@ -439,7 +438,75 @@ fn system_atomics_return_previous_values_to_competing_lanes() {
         .unwrap();
     bar.write_framebuffer(root + 16, &(system | 5).to_le_bytes())
         .unwrap();
-    let memory = Memory::new(&bar, VirtualDirectory::new(root, false, 21), &dma, model).unwrap();
+    (bar, dma, VirtualDirectory::new(root, false, 21))
+}
+
+#[test]
+fn cccl_wide_atomics_capture_aliased_operands_and_return_the_entire_old_word() {
+    let (bar, dma, directory) = atomic_backing();
+    let memory = Memory::new(&bar, directory, &dma, Model::RTX_5090).unwrap();
+    let mut writes = StagedWrites::default();
+    // atomic_dd uses ATOMG.E.CAS.128, integral_ref uses ATOM.E with a byte displacement.
+    for (cas, exchange, base, offset) in [
+        (
+            (0x0000_0010_0214_73a9, 0x001e_e914),
+            (0x8000_1004_1804_798a, 0x0c1e_f904),
+            2,
+            0,
+        ),
+        (
+            (0x0000_1008_180c_738b, 0x001e_e90c),
+            (0x8000_1004_1804_798a, 0x0c1e_f904),
+            24,
+            16,
+        ),
+        (
+            (0x0000_1008_180c_738b, 0x001f_490c),
+            (0x8000_1004_1804_798a, 0x0c1f_5904),
+            24,
+            16,
+        ),
+    ] {
+        let compare = (cas.0 >> 32) as u8 as usize;
+        let dst = (cas.0 >> 16) as u8 as usize;
+        let cas = Instruction::decode(cas.0, cas.1).unwrap();
+        let exchange = Instruction::decode(exchange.0, exchange.1).unwrap();
+        for address in [0x110u64, 0x20_0110] {
+            let mut lane = Lane::default();
+            let old = [1u32, 2, 3, 4];
+            let new = [5u32, 6, 7, 8];
+            memory.write(address, &[0; 16]).unwrap();
+            set_pair(&mut lane.registers, 24, address - 16).unwrap();
+            lane.registers[4..8].copy_from_slice(&old);
+            lane.execute_for_test(&exchange, &memory, &mut writes)
+                .unwrap();
+            assert_eq!(lane.registers[4..8], [0; 4]);
+
+            set_pair(&mut lane.registers, base, address - offset).unwrap();
+            lane.registers[compare..compare + 4].copy_from_slice(&old);
+            lane.registers[compare + 3] ^= 1;
+            for _ in 0..2 {
+                lane.registers[dst..dst + 4].copy_from_slice(&new);
+                lane.execute_for_test(&cas, &memory, &mut writes).unwrap();
+                assert_eq!(lane.registers[dst..dst + 4], old);
+                lane.registers[compare + 3] = old[3];
+            }
+            let mut bytes = [0; 16];
+            memory.read(address, &mut bytes).unwrap();
+            assert_eq!(bytes.as_slice(), new.map(u32::to_le_bytes).as_flattened());
+
+            set_pair(&mut lane.registers, 24, address - 8).unwrap();
+            assert!(lane
+                .execute_for_test(&exchange, &memory, &mut writes)
+                .is_err());
+        }
+    }
+}
+
+#[test]
+fn system_atomics_return_previous_values_to_competing_lanes() {
+    let (bar, dma, directory) = atomic_backing();
+    let memory = Memory::new(&bar, directory, &dma, Model::RTX_5090).unwrap();
 
     let program = 0x3000;
     let mut code = Vec::new();

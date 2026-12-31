@@ -4941,9 +4941,27 @@ impl Lane {
                     AtomicOperands::Exchange64(value) => {
                         AtomicOperation::Exchange64(pair(registers, value)?)
                     }
+                    AtomicOperands::Exchange128 { compare, value } => {
+                        // The result can alias either input. Snapshot both before the RMW.
+                        let quad = |index: u8| {
+                            if index != ZERO_REGISTER && (index >= 252 || !index.is_multiple_of(4))
+                            {
+                                return Err(invalid("Invalid atomic source register group"));
+                            }
+                            let mut bytes = [0; 16];
+                            store_register_bytes(registers, index, &mut bytes);
+                            Ok(u128::from_le_bytes(bytes))
+                        };
+                        AtomicOperation::Exchange128 {
+                            compare: compare.map(quad).transpose()?,
+                            value: quad(value)?,
+                        }
+                    }
                 };
                 let width = operation.width();
-                if dst != ZERO_REGISTER && !valid_load_destination(dst, width) {
+                if dst != ZERO_REGISTER
+                    && (!valid_load_destination(dst, width) || (width == 16 && dst >= 252))
+                {
                     return Err(invalid("Invalid atomic destination registers"));
                 }
                 let address =
@@ -4961,11 +4979,11 @@ impl Lane {
                     inputs.memory.worker_atomic(address, operation)?
                 };
                 if dst != ZERO_REGISTER {
-                    if width == 8 {
-                        set_pair(registers, dst, previous)?;
-                    } else {
-                        registers[usize::from(dst)] = previous as u32;
-                    }
+                    load_register_bytes(
+                        &mut registers[usize::from(dst)..],
+                        &previous.to_le_bytes()[..width],
+                        false,
+                    );
                 }
                 // The predicate reports execution of the atomic path, including CAS mismatch.
                 predicates[predicate] = true;

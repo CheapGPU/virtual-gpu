@@ -1,0 +1,12 @@
+[package]
+name = "mapped-atomics"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "MIT"
+publish = false
+
+[dependencies]
+portable-atomic = "1.15"
+vm-memory = { version = "0.18", features = ["backend-mmap"] }
+rustix = { version = "1", features = ["fs", "param"] }

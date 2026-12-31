@@ -959,6 +959,10 @@ pub(super) enum AtomicOperands {
     CompareExchange64(u8, u8),
     Exchange32(u8),
     Exchange64(u8),
+    Exchange128 {
+        compare: Option<u8>,
+        value: u8,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -2145,15 +2149,16 @@ impl Instruction {
                 if (opcode == 0x738b && matches!(mode & !0xff, 0x019e_a100 | 0x019e_a500))
                     || matches!(
                     mode & !0x000e_00ff,
-                    0x0010_a100 | 0x0010_a500 | 0x0010_e100 | 0x0010_e500 | 0x0011_4100 | 0x0011_4500
+                    0x0010_a100 | 0x0010_a500 | 0x0010_e100 | 0x0010_e500 | 0x0010_e900
+                        | 0x0011_4100 | 0x0011_4500 | 0x0011_4900
                 ) =>
             {
                 let compare = operand as u8;
                 let value = mode as u8;
-                let operands = if mode & 0x400 == 0 {
-                    AtomicOperands::CompareExchange32(compare, value)
-                } else {
-                    AtomicOperands::CompareExchange64(compare, value)
+                let operands = match mode & 0xc00 {
+                    0x800 => AtomicOperands::Exchange128 { compare: Some(compare), value },
+                    0x400 => AtomicOperands::CompareExchange64(compare, value),
+                    _ => AtomicOperands::CompareExchange32(compare, value),
                 };
                 Self::Atomic {
                     system: mode & 0x10000 != 0,
@@ -2250,6 +2255,7 @@ impl Instruction {
                 if matches!(
                     mode & !0x000e_003f,
                     0x0c11_5100 | 0x0c10_f100 | 0x0c10_b100 | 0x0c11_5500 | 0x0c10_f500 | 0x0c10_b500
+                        | 0x0c11_5900 | 0x0c10_f900
                 )
                     && operand & 0x8000_0000 != 0 =>
             {
@@ -2260,10 +2266,10 @@ impl Instruction {
                     address: src,
                     descriptor: (mode & 0x3f) as u8,
                     offset: ((operand << 1) as i32) >> 9,
-                    operands: if mode & 0x400 == 0 {
-                        AtomicOperands::Exchange32(operand as u8)
-                    } else {
-                        AtomicOperands::Exchange64(operand as u8)
+                    operands: match mode & 0xc00 {
+                        0x800 => AtomicOperands::Exchange128 { compare: None, value: operand as u8 },
+                        0x400 => AtomicOperands::Exchange64(operand as u8),
+                        _ => AtomicOperands::Exchange32(operand as u8),
                     },
                 }
             }
