@@ -237,7 +237,7 @@ impl DmaMappings {
         &self,
         address: u64,
         operation: AtomicOperation,
-    ) -> io::Result<u64> {
+    ) -> io::Result<u128> {
         let (file, offset) = self.backing(
             address,
             operation.width(),

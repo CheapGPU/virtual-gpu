@@ -4975,9 +4975,27 @@ impl Lane {
                     AtomicOperands::Exchange64(value) => {
                         AtomicOperation::Exchange64(pair(registers, value)?)
                     }
+                    AtomicOperands::Exchange128 { compare, value } => {
+                        // The result can alias either input. Snapshot both before the RMW.
+                        let quad = |index: u8| {
+                            if index != ZERO_REGISTER && (index >= 252 || !index.is_multiple_of(4))
+                            {
+                                return Err(invalid("Invalid atomic source register group"));
+                            }
+                            let mut bytes = [0; 16];
+                            store_register_bytes(registers, index, &mut bytes);
+                            Ok(u128::from_le_bytes(bytes))
+                        };
+                        AtomicOperation::Exchange128 {
+                            compare: compare.map(quad).transpose()?,
+                            value: quad(value)?,
+                        }
+                    }
                 };
                 let width = operation.width();
-                if dst != ZERO_REGISTER && !valid_load_destination(dst, width) {
+                if dst != ZERO_REGISTER
+                    && (!valid_load_destination(dst, width) || (width == 16 && dst >= 252))
+                {
                     return Err(invalid("Invalid atomic destination registers"));
                 }
                 let address =
@@ -4995,11 +5013,11 @@ impl Lane {
                     inputs.memory.worker_atomic(address, operation)?
                 };
                 if dst != ZERO_REGISTER {
-                    if width == 8 {
-                        set_pair(registers, dst, previous)?;
-                    } else {
-                        registers[usize::from(dst)] = previous as u32;
-                    }
+                    load_register_bytes(
+                        &mut registers[usize::from(dst)..],
+                        &previous.to_le_bytes()[..width],
+                        false,
+                    );
                 }
                 // The predicate reports execution of the atomic path, including CAS mismatch.
                 predicates[predicate] = true;
@@ -6065,6 +6083,20 @@ mod tests {
         lane.execute_for_test(&load_byte, &memory, &mut writes)
             .unwrap();
         assert_eq!(lane.registers[6], 0x5e);
+
+        // Bernoulli reads signed bytes through the generic path with UR36.
+        let signed = Instruction::decode(0x0000_0024_0815_7980, 0x000e_a400_0c10_1300).unwrap();
+        let displaced = Instruction::decode(0x0000_0124_0c00_1980, 0x000e_e800_0c10_1300).unwrap();
+        set_pair(&mut lane.registers, 8, address + 1).unwrap();
+        set_pair(&mut lane.registers, 12, address + 1).unwrap();
+        lane.predicates[1] = true;
+        lane.execute_for_test(&signed, &memory, &mut writes)
+            .unwrap();
+        lane.execute_for_test(&displaced, &memory, &mut writes)
+            .unwrap();
+        assert_eq!(lane.registers[21], 0x5e);
+        assert_eq!(lane.registers[0], 0xffff_ffcd);
+        assert!(Instruction::decode(0x0000_0024_0815_7980, 0x0c10_1301).is_err());
 
         // A full-word load merges the three staged bytes with the original first byte.
         let word_load = Instruction::decode(0x0000_0004_0206_7980, 0x0c10_1900).unwrap();

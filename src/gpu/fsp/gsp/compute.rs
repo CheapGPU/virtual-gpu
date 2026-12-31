@@ -182,12 +182,12 @@ impl<'a> Memory<'a> {
             .add_virtual_u64(self.directory, address, value, self.dma)
     }
 
-    fn worker_atomic(&self, address: u64, operation: AtomicOperation) -> io::Result<u64> {
+    fn worker_atomic(&self, address: u64, operation: AtomicOperation) -> io::Result<u128> {
         self.bar
             .worker_atomic(self.directory, address, operation, self.dma)
     }
 
-    fn system_atomic(&self, address: u64, operation: AtomicOperation) -> io::Result<u64> {
+    fn system_atomic(&self, address: u64, operation: AtomicOperation) -> io::Result<u128> {
         self.bar
             .system_atomic(self.directory, address, operation, self.dma)
     }

@@ -531,17 +531,17 @@ impl Bar2 {
         address: u64,
         operation: AtomicOperation,
         dma: &DmaMappings,
-    ) -> io::Result<u64> {
+    ) -> io::Result<u128> {
         let width = operation.width();
         let accesses = self.accesses(directory, address, width, true, dma)?;
         // Cluster workers may execute concurrently; serialize the complete
         // read/modify/write operation at GPU scope.
         let _atomic = self.gpu_atomic.lock().unwrap();
-        let mut word = [0; 8];
+        let mut word = [0; 16];
         let previous = match accesses.as_slice() {
             [(Address::System(physical), count)] if *count == width => {
                 dma.read_exact(*physical, &mut word[..width])?;
-                let previous = u64::from_le_bytes(word);
+                let previous = u128::from_le_bytes(word);
                 if let Some(value) = operation.replacement(previous) {
                     dma.write_all(*physical, &value.to_le_bytes()[..width])?;
                 }
@@ -550,7 +550,7 @@ impl Bar2 {
             [(Address::Video(physical), count)] if *count == width => {
                 self.framebuffer
                     .read_exact_at(&mut word[..width], *physical)?;
-                let previous = u64::from_le_bytes(word);
+                let previous = u128::from_le_bytes(word);
                 if let Some(value) = operation.replacement(previous) {
                     self.framebuffer
                         .write_all_at(&value.to_le_bytes()[..width], *physical)?;
@@ -572,7 +572,7 @@ impl Bar2 {
         address: u64,
         operation: AtomicOperation,
         dma: &DmaMappings,
-    ) -> io::Result<u64> {
+    ) -> io::Result<u128> {
         let width = operation.width();
         let accesses = self.accesses(directory, address, width, true, dma)?;
         // System-scoped operations also participate in this GPU's ordering

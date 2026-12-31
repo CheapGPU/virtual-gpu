@@ -5,9 +5,15 @@ edition = "2021"
 rust-version = "1.87"
 license = "MIT"
 
+[workspace]
+members = ["crates/mapped-atomics"]
+# Upstream Cargo projects staged by the CUDA suite use their own lockfiles.
+exclude = [".work"]
+
 [dependencies]
 env_logger = { version = "0.11", default-features = false }
 log = "0.4"
+mapped-atomics = { path = "crates/mapped-atomics" }
 p384 = { version = "0.13.1", default-features = false, features = ["ecdsa"] }
 rayon = "1.12.0"
 rsa = { version = "0.10.0", default-features = false, features = ["std"] }
