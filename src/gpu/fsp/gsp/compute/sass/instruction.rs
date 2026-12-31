@@ -1219,7 +1219,7 @@ impl Instruction {
                 | 0x728c | 0x788c     // UISETP
                 | 0x7285              // UIMNMX
                 | 0x724a | 0x784a     // UVIMNMX
-                | 0x725b              // UF2F
+                | 0x725b | 0x785b     // UF2F
                 | 0x72ba              // UF2FP
                 | 0x725e | 0x785e     // UI2FP
                 | 0x725c | 0x785c     // UF2I
@@ -3959,19 +3959,26 @@ impl Instruction {
                     bfloat: mode & 0x1000 != 0,
                 }
             }
-            0x7304 | 0x7d04 | 0x725b
-                if src == 0 && matches!(mode & !0x0800_0000, 0x0020_2000 | 0x0020_0800)
-                    && (mode & 0x0800_0000 != 0) == (opcode != 0x7304) =>
+            0x7304 | 0x7904 | 0x7d04 | 0x725b | 0x785b
+                if src == 0 && matches!((opcode, mode),
+                    (0x7304, 0x0020_2000 | 0x0020_0800 | 0x0020_e000)
+                    | (0x7904, 0x0020_e000)
+                    | (0x7d04 | 0x725b, 0x0820_2000 | 0x0820_0800)
+                    | (0x785b, 0x0820_a000)) =>
             {
-                let uniform = opcode == 0x725b;
-                let bank = if opcode == 0x7304 { OperandSource::Register } else { OperandSource::Uniform };
+                let uniform = matches!(opcode, 0x725b | 0x785b);
+                let bank = match opcode {
+                    0x7304 => OperandSource::Register,
+                    0x7d04 | 0x725b => OperandSource::Uniform,
+                    _ => OperandSource::Immediate,
+                };
                 Self::PackFloatPair {
                     dst: if uniform { checked_uniform_register(dst, false)? } else { dst },
                     uniform,
                     high: ZERO_REGISTER,
                     low: FloatInput::second(operand, bank)?,
                     bfloat: mode & 0x2000 != 0,
-                    rounding: Round::NearestTiesToEven,
+                    rounding: arithmetic_rounding(mode),
                 }
             }
             0x783e if src == ZERO_REGISTER && matches!(mode, 0x0200_04ff | 0x0200_06ff) => {

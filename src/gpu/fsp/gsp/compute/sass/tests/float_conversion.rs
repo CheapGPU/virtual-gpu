@@ -1230,6 +1230,34 @@ fn double_to_integer_rounds_before_saturation_and_honors_the_lane_guard() {
 }
 
 #[test]
+fn cccl_bfloat_narrowing_rounds_lane_and_uniform_inputs_in_the_requested_direction() {
+    with_memory(|memory| {
+        let mut lane = Lane::default();
+        let mut writes = StagedWrites::default();
+        let register = Instruction::decode(0x0000_0000_0000_7304, 0x0020_e000).unwrap();
+        for (input, toward_zero, upward) in [
+            (0x3f80_0001u32, 0x3f80, 0x3f81),
+            (0xbf80_ffff, 0xbf80, 0xbf80),
+            (0x0000_0001, 0x0000, 0x0001),
+            (0x8000_0001, 0x8000, 0x8000),
+            (0x7f7f_ffff, 0x7f7f, 0x7f80),
+            (0xff80_0001, 0x7fff, 0x7fff),
+        ] {
+            let literal = u64::from(input) << 32;
+            let immediate = Instruction::decode(literal | 0x0001_7904, 0x0020_e000).unwrap();
+            let uniform = Instruction::decode(literal | 0x0004_785b, 0x0820_a000).unwrap();
+            lane.registers[0] = input;
+            for op in [&register, &immediate, &uniform] {
+                lane.execute_for_test(op, memory, &mut writes).unwrap();
+            }
+            assert_eq!(lane.registers[0], toward_zero);
+            assert_eq!(lane.registers[1], toward_zero);
+            assert_eq!(lane.uniform[4], upward);
+        }
+    });
+}
+
+#[test]
 fn narrowing_applies_source_signs_and_preserves_native_nan_bits() {
     with_memory(|memory| {
         let mut lane = Lane::default();
@@ -1580,6 +1608,7 @@ fn uniform_conversions_use_the_uniform_predicate_even_when_the_lane_disagrees() 
         let code = [
             (0x0100_0003_0004_085e, 0x0820_d400), // UI2FP.RZ
             (0x0000_0005_ff05_02ba, 0x0c24_68ff), // UF2FP.SATFINITE.E4M3
+            (0x3f80_0001_0006_085b, 0x0820_a000), // UF2F.BF16.F32.RP
             EXIT,
         ];
         let grid = execute(&code, 1, |grid| {
@@ -1598,6 +1627,10 @@ fn uniform_conversions_use_the_uniform_predicate_even_when_the_lane_disagrees() 
         assert_eq!(
             grid.ctas[0].lanes[0].uniform[5],
             if enabled { 0x38 } else { 1.0f32.to_bits() }
+        );
+        assert_eq!(
+            grid.ctas[0].lanes[0].uniform[6],
+            if enabled { 0x3f81 } else { 0 }
         );
     }
 }
