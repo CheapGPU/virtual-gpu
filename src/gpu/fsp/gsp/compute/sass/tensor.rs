@@ -94,6 +94,14 @@ pub(super) enum BarrierArrival {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum BarrierReduction {
+    Count,
+    ArriveExpect,
+    Expect,
+    Complete,
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum TensorInstruction {
     InitializeBarrier {
         address: u8,
@@ -107,14 +115,9 @@ pub(super) enum TensorInstruction {
         arrival: BarrierArrival,
         uniform_address: bool,
     },
-    ExpectAsyncCopy {
+    CompleteAsyncCopy {
         address: u8,
         offset: i32,
-    },
-    CompleteTransactions {
-        address: u8,
-        offset: i32,
-        bytes: Option<u8>,
     },
     TryWait {
         dst: usize,
@@ -132,6 +135,7 @@ pub(super) enum TensorInstruction {
 }
 
 pub(super) struct TransactionBarrier {
+    cluster: bool,
     arrivals: u32,
     pending_arrivals: u32,
     pending_bytes: i64,
@@ -143,11 +147,14 @@ impl TransactionBarrier {
         const FIELD_BITS: u32 = 20;
         const RANGE: u32 = 1 << FIELD_BITS;
         let initial = (state as u32 >> 1) & (RANGE - 1);
-        if state != (u64::from(initial) << 43) | (u64::from(initial) << 1) || initial == 0 {
+        // SM120 cluster barriers set bit zero. Both copies of the encoded
+        // arrival count must still agree and all reserved bits must be clear.
+        if state & !1 != (u64::from(initial) << 43) | (u64::from(initial) << 1) || initial == 0 {
             return Err(invalid("Unsupported Blackwell barrier initialization"));
         }
         let arrivals = RANGE - initial;
         Ok(Self {
+            cluster: state & 1 != 0,
             arrivals,
             pending_arrivals: arrivals,
             pending_bytes: 0,
@@ -213,6 +220,26 @@ fn ensure_transaction_barrier(
 }
 
 impl Cta {
+    pub(super) fn reduce_barrier(
+        &mut self,
+        offset: usize,
+        remote: bool,
+        operation: BarrierReduction,
+        argument: u32,
+    ) -> io::Result<()> {
+        ensure_transaction_barrier(&mut self.tensor_barriers, &self.shared, offset)?;
+        let barrier = self.tensor_barriers.get_mut(&offset).unwrap();
+        if remote && !barrier.cluster {
+            return Err(invalid("Remote arrival requires a cluster barrier"));
+        }
+        match operation {
+            BarrierReduction::Count => barrier.arrive(argument, 0).map(drop),
+            BarrierReduction::ArriveExpect => barrier.arrive(1, argument).map(drop),
+            BarrierReduction::Expect => barrier.update_transactions(i64::from(argument)),
+            BarrierReduction::Complete => barrier.update_transactions(-i64::from(argument)),
+        }
+    }
+
     pub(super) fn complete_cluster_launch_control(
         &mut self,
         result_address: u32,
@@ -307,31 +334,15 @@ impl Cta {
                     set_pair(&mut lane.registers, dst, token)?;
                 }
             }
-            TensorInstruction::ExpectAsyncCopy { address, offset } => {
+            TensorInstruction::CompleteAsyncCopy { address, offset } => {
                 let address = lane.uniform[usize::from(address)];
                 let offset = local_shared_range(address, 0, offset, 8, rank)?.start;
                 ensure_transaction_barrier(&mut self.tensor_barriers, &self.shared, offset)?;
-                // A0T1 adds one pending LDGSTS transaction without an arrival.
-                self.tensor_barriers
-                    .get_mut(&offset)
-                    .unwrap()
-                    .update_transactions(1)?;
-            }
-            TensorInstruction::CompleteTransactions {
-                address,
-                offset,
-                bytes,
-            } => {
-                let address = lane.uniform[usize::from(address)];
-                let offset = local_shared_range(address, 0, offset, 8, rank)?.start;
-                ensure_transaction_barrier(&mut self.tensor_barriers, &self.shared, offset)?;
-                // A0TX completes the register count without contributing an arrival.
                 // The LDGSTS completion signal retires one transaction.
-                let count = bytes.map_or(1, |reg| lane.registers[usize::from(reg)]);
                 self.tensor_barriers
                     .get_mut(&offset)
                     .unwrap()
-                    .update_transactions(-i64::from(count))?;
+                    .update_transactions(-1)?;
             }
             TensorInstruction::TryWait {
                 dst,
@@ -430,7 +441,7 @@ impl Cta {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Instruction, Lane};
+    use super::super::{Grid, Instruction, Lane};
     use super::*;
 
     use crate::dma::DmaMappings;
@@ -464,6 +475,15 @@ mod tests {
     #[test]
     fn tensor_transactions_hold_and_reset_the_barrier_phase() {
         let encoded = 0x7fff_f000_001f_fffc;
+        for invalid in [
+            0,
+            1,
+            encoded ^ 2,
+            encoded | (1 << 28) | 1,
+            encoded | (1 << 63),
+        ] {
+            assert!(TransactionBarrier::initialize(invalid).is_err());
+        }
         let mut barrier = TransactionBarrier::initialize(encoded).unwrap();
         barrier.update_transactions(-128).unwrap();
         assert_eq!(barrier.arrive(1, 128).unwrap(), 0);
@@ -487,6 +507,104 @@ mod tests {
         assert_eq!(barrier.phase, 5);
     }
 
+    fn execute_barrier(grid: &mut Grid, memory: &Memory, low: u64, high: u64) -> io::Result<()> {
+        let instruction = Instruction::decode(low, high)?.instruction;
+        match instruction {
+            Instruction::Tensor(op) => grid.ctas[grid.rank].execute_tensor(
+                op,
+                0,
+                true,
+                grid.rank as u32,
+                memory,
+                &mut grid.writes,
+            ),
+            _ => grid.execute_cluster_instruction(instruction, 0, 1),
+        }
+    }
+
+    #[test]
+    fn remote_arrivals_and_transactions_advance_only_the_owning_barrier() {
+        let model = Model::RTX_5090;
+        let bar = Bar2::new(
+            allocate_framebuffer(model.framebuffer_bytes()).unwrap(),
+            model,
+        );
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let mut grid = Grid::new(0, Default::default(), [1; 3], [1; 3], 32, [2, 1, 1]).unwrap();
+        // Exercise both directions, including a remote address whose rank bits are zero.
+        for owner in [0, 1] {
+            let sender = 1 - owner;
+            let address = (owner as u32) << 24 | 16;
+            let lane = &mut grid.ctas[owner].lanes[0];
+            lane.uniform[6] = address;
+            set_pair(&mut lane.uniform, 4, 0x7fff_e800_001f_fffb).unwrap();
+            grid.rank = owner;
+            execute_barrier(&mut grid, &memory, 0x0000_0004_06ff_75b2, 0x0800_0100).unwrap();
+            grid.rank = sender;
+            let lane = &mut grid.ctas[sender].lanes[0];
+            // Publish the value through the mapped shared pointer before signaling.
+            set_pair(
+                &mut lane.uniform,
+                4,
+                0xffff_ffff_0000_0000 | u64::from(address + 8),
+            )
+            .unwrap();
+            lane.registers[0] = 42;
+            execute_barrier(&mut grid, &memory, 0x0000_0000_ff00_7985, 0x0810_0904).unwrap();
+            let lane = &mut grid.ctas[sender].lanes[0];
+            lane.registers[19] = address;
+            lane.registers[0] = 16;
+            lane.registers[2] = 3;
+            // A0TR announces 16 bytes, ART0 supplies all three arrivals.
+            execute_barrier(&mut grid, &memory, 0x0000_0000_13ff_79a7, 0x0830_04ff).unwrap();
+            execute_barrier(&mut grid, &memory, 0x0000_0002_13ff_79a7, 0x0850_04ff).unwrap();
+            let barrier = &grid.ctas[owner].tensor_barriers[&16];
+            assert_eq!(barrier.pending_arrivals, 0);
+            assert_eq!(barrier.pending_bytes, 16);
+            assert_eq!(barrier.phase, 0);
+            // A0TX completes the bytes. Phase one must reload the original count.
+            execute_barrier(&mut grid, &memory, 0x0000_0000_13ff_79a7, 0x0840_04ff).unwrap();
+            let barrier = &grid.ctas[owner].tensor_barriers[&16];
+            assert_eq!(barrier.pending_arrivals, 3);
+            assert_eq!(barrier.pending_bytes, 0);
+            assert_eq!(barrier.phase, 1);
+            assert_eq!(grid.ctas[owner].shared[24..28], 42u32.to_le_bytes());
+            // Combine a uniform single arrival with a register arrival and expected bytes.
+            grid.ctas[sender].lanes[0].uniform[4] = address;
+            execute_barrier(&mut grid, &memory, 0x0000_00ff_ffff_79a7, 0x0810_0404).unwrap();
+            execute_barrier(&mut grid, &memory, 0x0000_00ff_13ff_79a7, 0x0810_04ff).unwrap();
+            execute_barrier(&mut grid, &memory, 0x0000_0000_13ff_79a7, 0x0800_04ff).unwrap();
+            assert_eq!(grid.ctas[owner].tensor_barriers[&16].phase, 1);
+            execute_barrier(&mut grid, &memory, 0x0000_0000_13ff_79a7, 0x0840_04ff).unwrap();
+            assert_eq!(grid.ctas[owner].tensor_barriers[&16].phase, 2);
+            assert!(grid.ctas[sender].tensor_barriers.is_empty());
+            grid.ctas[owner].tensor_barriers.clear();
+        }
+    }
+
+    #[test]
+    fn cluster_reductions_reject_invalid_targets_and_local_only_barriers() {
+        let mut grid = Grid::new(0, Default::default(), [1; 3], [1; 3], 32, [2, 1, 1]).unwrap();
+        grid.rank = 1;
+        let op = Instruction::decode(0x0000_00ff_13ff_79a7, 0x0810_04ff)
+            .unwrap()
+            .instruction;
+        let local = TransactionBarrier::initialize(0x7fff_f800_001f_fffe).unwrap();
+        grid.ctas[0].tensor_barriers.insert(16, local);
+        for invalid in [16, 17, 32, 2 << 24 | 16] {
+            grid.ctas[1].lanes[0].registers[19] = invalid;
+            assert!(grid.execute_cluster_instruction(op, 0, 1).is_err());
+        }
+        assert_eq!(grid.ctas[0].tensor_barriers[&16].phase, 0);
+        let cluster = TransactionBarrier::initialize(0x7fff_f800_001f_ffff).unwrap();
+        grid.ctas[0].tensor_barriers.insert(16, cluster);
+        grid.ctas[0].exit(0, 1).unwrap();
+        grid.ctas[1].lanes[0].registers[19] = 16;
+        assert!(grid.execute_cluster_instruction(op, 0, 1).is_err());
+    }
+
     #[test]
     fn counted_arrivals_and_completions_return_the_previous_phase() {
         let model = Model::RTX_5090;
@@ -497,32 +615,48 @@ mod tests {
         let dma = DmaMappings::default();
         let memory =
             Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
-        let mut cta = Cta::new(1, 32, 0);
+        let mut grid = Grid::new(0, Default::default(), [1; 3], [1; 3], 32, [1; 3]).unwrap();
         let state = 0x7fff_f000_001f_fffcu64; // Two arrivals per phase.
-        cta.shared[16..24].copy_from_slice(&state.to_le_bytes());
-        cta.lanes[0].uniform[6] = 16;
-        cta.lanes[0].registers[0] = 17;
-        cta.lanes[0].registers[2] = 2;
-        let execute = |cta: &mut Cta, low, mode| {
-            let Instruction::Tensor(op) = Instruction::decode(low, mode).unwrap().instruction
-            else {
-                panic!("expected a transaction barrier instruction");
-            };
-            cta.execute_tensor(op, 0, true, 0, &memory, &mut StagedWrites::default())
-                .unwrap();
-        };
+        grid.ctas[0].shared[16..24].copy_from_slice(&state.to_le_bytes());
+        grid.ctas[0].lanes[0].uniform[6] = 16;
+        grid.ctas[0].lanes[0].registers[0] = 17;
+        grid.ctas[0].lanes[0].registers[2] = 2;
         // ART0 consumes R2 before writing the token back into R2:R3.
-        execute(&mut cta, 0x0000_0002_ff02_79a7, 0x000e_a200_0850_0006);
-        assert_eq!(pair(&cta.lanes[0].registers, 2).unwrap(), 0);
-        assert_eq!(cta.tensor_barriers[&16].phase, 1);
-        execute(&mut cta, 0x0000_0000_ff02_79a7, 0x000e_6200_0800_0006);
-        assert_eq!(pair(&cta.lanes[0].registers, 2).unwrap(), 1 << 63);
-        execute(&mut cta, 0x0000_00ff_ffff_79a7, 0x000f_e200_0810_0406);
-        assert_eq!(cta.tensor_barriers[&16].pending_arrivals, 0);
-        assert_eq!(cta.tensor_barriers[&16].pending_bytes, 17);
-        execute(&mut cta, 0x0000_0000_ffff_79a7, 0x0001_e200_0840_0406);
-        assert_eq!(cta.tensor_barriers[&16].phase, 2);
-        assert_eq!(cta.tensor_barriers[&16].pending_arrivals, 2);
+        execute_barrier(
+            &mut grid,
+            &memory,
+            0x0000_0002_ff02_79a7,
+            0x000e_a200_0850_0006,
+        )
+        .unwrap();
+        assert_eq!(pair(&grid.ctas[0].lanes[0].registers, 2).unwrap(), 0);
+        assert_eq!(grid.ctas[0].tensor_barriers[&16].phase, 1);
+        execute_barrier(
+            &mut grid,
+            &memory,
+            0x0000_0000_ff02_79a7,
+            0x000e_6200_0800_0006,
+        )
+        .unwrap();
+        assert_eq!(pair(&grid.ctas[0].lanes[0].registers, 2).unwrap(), 1 << 63);
+        execute_barrier(
+            &mut grid,
+            &memory,
+            0x0000_00ff_ffff_79a7,
+            0x000f_e200_0810_0406,
+        )
+        .unwrap();
+        assert_eq!(grid.ctas[0].tensor_barriers[&16].pending_arrivals, 0);
+        assert_eq!(grid.ctas[0].tensor_barriers[&16].pending_bytes, 17);
+        execute_barrier(
+            &mut grid,
+            &memory,
+            0x0000_0000_ffff_79a7,
+            0x0001_e200_0840_0406,
+        )
+        .unwrap();
+        assert_eq!(grid.ctas[0].tensor_barriers[&16].phase, 2);
+        assert_eq!(grid.ctas[0].tensor_barriers[&16].pending_arrivals, 2);
     }
 
     #[test]
@@ -533,50 +667,34 @@ mod tests {
         let dma = DmaMappings::default();
         let memory =
             Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
-        let mut cta = Cta::new(1, 64, 0);
+        let mut grid = Grid::new(0, Default::default(), [1; 3], [1; 3], 64, [1; 3]).unwrap();
         let initial = (1u64 << 20) - 1;
         let state = (initial << 43) | (initial << 1);
-        cta.shared[8..16].copy_from_slice(&state.to_le_bytes());
-        cta.shared[16..24].copy_from_slice(&state.to_le_bytes());
-        cta.lanes[0].uniform[6] = 32;
-        cta.lanes[0].registers[0] = 8;
+        grid.ctas[0].shared[8..16].copy_from_slice(&state.to_le_bytes());
+        grid.ctas[0].shared[16..24].copy_from_slice(&state.to_le_bytes());
+        grid.ctas[0].lanes[0].uniform[6] = 32;
+        grid.ctas[0].lanes[0].registers[0] = 8;
         // Both uniform operations address the same barrier as [R0+URZ+8].
         for (low, high, pending) in [
             (0xffff_f0ff_ffff_79a7, 0x000f_e200_0820_0406, 1),
             (0xffff_f000_ff00_79b0, 0x000f_e200_0800_2a06, 0),
         ] {
-            let Instruction::Tensor(instruction) =
-                Instruction::decode(low, high).unwrap().instruction
-            else {
-                panic!("async copy barrier instruction did not decode");
-            };
-            cta.execute_tensor(
-                instruction,
-                0,
-                true,
-                0,
-                &memory,
-                &mut StagedWrites::default(),
-            )
-            .unwrap();
-            assert_eq!(cta.tensor_barriers[&0x10].pending_bytes, pending);
-            assert_eq!(cta.tensor_barriers[&0x10].pending_arrivals, 1);
+            execute_barrier(&mut grid, &memory, low, high).unwrap();
+            assert_eq!(grid.ctas[0].tensor_barriers[&0x10].pending_bytes, pending);
+            assert_eq!(grid.ctas[0].tensor_barriers[&0x10].pending_arrivals, 1);
         }
         // SYNCS.ARRIVE.TRANS64.A1T0 RZ, [R0+URZ+8], RZ.
-        let Instruction::Tensor(arrive) =
-            Instruction::decode(0x0000_08ff_00ff_79a7, 0x0003_e200_0810_00ff)
-                .unwrap()
-                .instruction
-        else {
-            panic!("expected a displaced barrier arrival");
-        };
         for (base, valid) in [(8, true), (9, false), (56, false)] {
-            cta.lanes[0].registers[0] = base;
-            let result =
-                cta.execute_tensor(arrive, 0, true, 0, &memory, &mut StagedWrites::default());
+            grid.ctas[0].lanes[0].registers[0] = base;
+            let result = execute_barrier(
+                &mut grid,
+                &memory,
+                0x0000_08ff_00ff_79a7,
+                0x0003_e200_0810_00ff,
+            );
             assert_eq!(result.is_ok(), valid);
-            assert_eq!(cta.tensor_barriers[&16].phase, 1);
-            assert_eq!(cta.tensor_barriers.len(), 1);
+            assert_eq!(grid.ctas[0].tensor_barriers[&16].phase, 1);
+            assert_eq!(grid.ctas[0].tensor_barriers.len(), 1);
         }
     }
 
