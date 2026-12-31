@@ -31,7 +31,7 @@ scripts/smoke-test.sh --gpu-binary build/virtual-gpu --model hgx-h100
 
 The test uses a single Ubuntu 26.04 VM with 6 GiB of RAM and four vCPUs.
 It installs the [selected NVIDIA driver and Fabric Manager](support-matrix.md#stock-driver)
-from the Ubuntu Azure archive. It requires four PCI devices bound to `nvidia-nvswitch`,
+from the [Ubuntu snapshot used for guest testing](testing.md). It requires four PCI devices bound to `nvidia-nvswitch`,
 an active Fabric Manager service, and eight H100 GPUs reporting
 `Completed` and `Success` in the `nvidia-smi` Fabric state and status fields.
 Use `model: hgx-h100` in the GitHub Action.
