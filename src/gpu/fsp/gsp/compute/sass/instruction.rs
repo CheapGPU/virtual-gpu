@@ -55,6 +55,12 @@ pub(super) enum FloatFormat {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum Fp8Format {
+    E4M3,
+    E5M2,
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum IntegerLanes {
     Word,
     Halfwords,
@@ -744,8 +750,16 @@ pub(super) enum Instruction {
     },
     PackFloatToFp8 {
         dst: u8,
-        src: u8,
-        e5m2: bool,
+        high: u8,
+        low: u8,
+        merge: u8,
+        uniform: bool,
+        format: Fp8Format,
+    },
+    UnpackFp8ToHalf {
+        dst: u8,
+        pair: u16,
+        format: Fp8Format,
     },
     DoubleArithmetic {
         dst: u8,
@@ -1205,7 +1219,8 @@ impl Instruction {
                 | 0x728c | 0x788c     // UISETP
                 | 0x7285              // UIMNMX
                 | 0x724a | 0x784a     // UVIMNMX
-                | 0x725b              // UF2F
+                | 0x725b | 0x785b     // UF2F
+                | 0x72ba              // UF2FP
                 | 0x725e | 0x785e     // UI2FP
                 | 0x725c | 0x785c     // UF2I
                 | 0x7253 | 0x7853     // UFSETP
@@ -3866,30 +3881,50 @@ impl Instruction {
                     bfloat: mode & 0x1000 != 0,
                 }
             }
-            0x7304 | 0x7d04 | 0x725b
-                if src == 0 && matches!(mode & !0x0800_0000, 0x0020_2000 | 0x0020_0800)
-                    && (mode & 0x0800_0000 != 0) == (opcode != 0x7304) =>
+            0x7304 | 0x7904 | 0x7d04 | 0x725b | 0x785b
+                if src == 0 && matches!((opcode, mode),
+                    (0x7304, 0x0020_2000 | 0x0020_0800 | 0x0020_e000)
+                    | (0x7904, 0x0020_e000)
+                    | (0x7d04 | 0x725b, 0x0820_2000 | 0x0820_0800)
+                    | (0x785b, 0x0820_a000)) =>
             {
-                let uniform = opcode == 0x725b;
-                let bank = if opcode == 0x7304 { OperandSource::Register } else { OperandSource::Uniform };
+                let uniform = matches!(opcode, 0x725b | 0x785b);
+                let bank = match opcode {
+                    0x7304 => OperandSource::Register,
+                    0x7d04 | 0x725b => OperandSource::Uniform,
+                    _ => OperandSource::Immediate,
+                };
                 Self::PackFloatPair {
                     dst: if uniform { checked_uniform_register(dst, false)? } else { dst },
                     uniform,
                     high: ZERO_REGISTER,
                     low: FloatInput::second(operand, bank)?,
                     bfloat: mode & 0x2000 != 0,
-                    rounding: Round::NearestTiesToEven,
+                    rounding: arithmetic_rounding(mode),
                 }
             }
-            0x723e
-                if matches!(mode, 0x0480_60ff | 0x0480_70ff)
-                    && src == ZERO_REGISTER
-                    && operand < 256 =>
-            {
-                Self::PackFloatToFp8 {
+            0x783e if src == ZERO_REGISTER && matches!(mode, 0x0200_04ff | 0x0200_06ff) => {
+                Self::UnpackFp8ToHalf {
                     dst,
-                    src: operand as u8,
-                    e5m2: mode == 0x0480_60ff,
+                    pair: operand as u16,
+                    format: if mode == 0x0200_04ff { Fp8Format::E5M2 } else { Fp8Format::E4M3 },
+                }
+            }
+            0x723e | 0x72ba
+                if operand < 256 && matches!((opcode, mode & !0xff),
+                    (0x723e, 0x0480_6000 | 0x0480_7000) | (0x72ba, 0x0c24_6000 | 0x0c24_6800)) =>
+            {
+                let uniform = opcode == 0x72ba;
+                let reg = |index| if uniform { checked_uniform_register(index, false) } else { Ok(index) };
+                // The lane and uniform forms use different format bits for E4M3.
+                let e4m3 = if uniform { 0x0800 } else { 0x1000 };
+                Self::PackFloatToFp8 {
+                    dst: reg(dst)?,
+                    high: reg(src)?,
+                    low: reg(operand as u8)?,
+                    merge: reg(mode as u8)?,
+                    uniform,
+                    format: if mode & e4m3 != 0 { Fp8Format::E4M3 } else { Fp8Format::E5M2 },
                 }
             }
             // HADD2.F32 with -RZ and either half broadcast is an exact widening.

@@ -30,8 +30,8 @@ use cluster::{
 use cta::{Cta, Dispatch, WARP_THREADS};
 use instruction::{
     AtomicOperands, ComparePrecision, ConvergenceRegister, Decoded, DoubleOperation,
-    FloatComparison, FloatFormat, FloatInput, FloatOperation, FunnelShiftKind, HalfInput,
-    HalfLanes, HalfOperation, HalfSource, Instruction, IntToFloatFormat, IntegerLanes,
+    FloatComparison, FloatFormat, FloatInput, FloatOperation, Fp8Format, FunnelShiftKind,
+    HalfInput, HalfLanes, HalfOperation, HalfSource, Instruction, IntToFloatFormat, IntegerLanes,
     OperandSource, PredicateCombination, QueriedAddressSpace, ScalarOperand, SharedAtomicOperation,
     UniformAddress,
 };
@@ -2473,6 +2473,37 @@ fn half_bits<T: Float>(value: T) -> u32 {
     }
 }
 
+impl Fp8Format {
+    fn pack_saturated(self, bits: u32) -> u32 {
+        let value = f32::from_bits(bits);
+        if value.is_nan() {
+            return 0x7f;
+        }
+        match self {
+            Self::E4M3 => {
+                let input = Single::from_bits(u128::from(value.clamp(-448.0, 448.0).to_bits()));
+                let converted: Float8E4M3FN = input.convert(&mut false).value;
+                converted.to_bits() as u32
+            }
+            Self::E5M2 => {
+                let input =
+                    Single::from_bits(u128::from(value.clamp(-57_344.0, 57_344.0).to_bits()));
+                let converted: Float8E5M2 = input.convert(&mut false).value;
+                converted.to_bits() as u32
+            }
+        }
+    }
+
+    fn unpack_half(self, byte: u8) -> u32 {
+        let bits = u128::from(byte);
+        let half: Half = match self {
+            Self::E4M3 => Float8E4M3FN::from_bits(bits).convert(&mut false).value,
+            Self::E5M2 => Float8E5M2::from_bits(bits).convert(&mut false).value,
+        };
+        half_bits(half)
+    }
+}
+
 fn unpack_half(bits: u16, bfloat: bool) -> f32 {
     if bfloat {
         f32::from_bits(u32::from(bits) << 16)
@@ -4077,24 +4108,23 @@ impl Lane {
                 let bank: &mut [u32] = if uniform_result { uniform } else { registers };
                 bank[usize::from(dst)] = bits;
             }
-            Instruction::PackFloatToFp8 { dst, src, e5m2 } => {
-                let value = f32::from_bits(registers[usize::from(src)]);
-                let bits = if value.is_nan() {
-                    0x7f
-                } else if e5m2 {
-                    let value = value.clamp(-57_344.0, 57_344.0);
-                    let converted: Float8E5M2 = Single::from_bits(u128::from(value.to_bits()))
-                        .convert(&mut false)
-                        .value;
-                    converted.to_bits() as u8
-                } else {
-                    let value = value.clamp(-448.0, 448.0);
-                    let converted: Float8E4M3FN = Single::from_bits(u128::from(value.to_bits()))
-                        .convert(&mut false)
-                        .value;
-                    converted.to_bits() as u8
-                };
-                registers[usize::from(dst)] = u32::from(bits);
+            Instruction::PackFloatToFp8 {
+                dst,
+                high,
+                low,
+                merge,
+                uniform: uniform_result,
+                format,
+            } => {
+                let bank: &mut [u32] = if uniform_result { uniform } else { registers };
+                let a = format.pack_saturated(bank[usize::from(high)]);
+                let b = format.pack_saturated(bank[usize::from(low)]);
+                bank[usize::from(dst)] = (bank[usize::from(merge)] << 16) | (a << 8) | b;
+            }
+            Instruction::UnpackFp8ToHalf { dst, pair, format } => {
+                let [low, high] = pair.to_le_bytes();
+                registers[usize::from(dst)] =
+                    format.unpack_half(low) | (format.unpack_half(high) << 16);
             }
             Instruction::HalfToFloat {
                 dst,
