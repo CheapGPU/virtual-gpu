@@ -1626,7 +1626,15 @@ impl Grid {
 
 enum StagedWrites {
     Local(StagedWriteBuffer),
-    Shared(Arc<RwLock<StagedWriteBuffer>>),
+    Shared(Arc<SharedWrites>),
+}
+
+struct SharedWrites {
+    buffer: RwLock<StagedWriteBuffer>,
+    // Workers check for child launches at every warp boundary. Publish
+    // this signal under the write lock so readers can avoid contending
+    // on the shared lock counter when no child is pending.
+    sked_pending: AtomicBool,
 }
 
 impl Default for StagedWrites {
@@ -1639,42 +1647,55 @@ impl StagedWrites {
     fn record_sked_qmd(&mut self, address: u64) -> io::Result<()> {
         match self {
             Self::Local(writes) => writes.record_sked_qmd(address),
-            Self::Shared(writes) => writes.write().unwrap().record_sked_qmd(address),
+            Self::Shared(writes) => {
+                let mut buffer = writes.buffer.write().unwrap();
+                buffer.record_sked_qmd(address)?;
+                writes.sked_pending.store(true, Ordering::Release);
+                Ok(())
+            }
         }
     }
 
     fn has_sked_qmd(&self) -> bool {
         match self {
             Self::Local(writes) => !writes.sked_qmds.is_empty(),
-            Self::Shared(writes) => !writes.read().unwrap().sked_qmds.is_empty(),
+            Self::Shared(writes) => writes.sked_pending.load(Ordering::Acquire),
         }
     }
 
     fn take_sked_qmds(&mut self) -> Vec<u64> {
         match self {
             Self::Local(writes) => std::mem::take(&mut writes.sked_qmds),
-            Self::Shared(writes) => std::mem::take(&mut writes.write().unwrap().sked_qmds),
+            Self::Shared(writes) => {
+                let mut buffer = writes.buffer.write().unwrap();
+                let queued = std::mem::take(&mut buffer.sked_qmds);
+                writes.sked_pending.store(false, Ordering::Release);
+                queued
+            }
         }
     }
 
     fn record_launch_slot(&mut self, address: u64) {
         match self {
             Self::Local(writes) => writes.record_launch_slot(address),
-            Self::Shared(writes) => writes.write().unwrap().record_launch_slot(address),
+            Self::Shared(writes) => writes.buffer.write().unwrap().record_launch_slot(address),
         }
     }
 
     fn take_launch_slots(&mut self) -> Vec<(u64, u64)> {
         match self {
             Self::Local(writes) => writes.take_launch_slots(),
-            Self::Shared(writes) => writes.write().unwrap().take_launch_slots(),
+            Self::Shared(writes) => writes.buffer.write().unwrap().take_launch_slots(),
         }
     }
 
     fn share(&mut self) -> Self {
         match self {
             Self::Local(writes) => {
-                let shared = Arc::new(RwLock::new(std::mem::take(writes)));
+                let shared = Arc::new(SharedWrites {
+                    sked_pending: AtomicBool::new(!writes.sked_qmds.is_empty()),
+                    buffer: RwLock::new(std::mem::take(writes)),
+                });
                 *self = Self::Shared(Arc::clone(&shared));
                 Self::Shared(shared)
             }
@@ -1689,14 +1710,14 @@ impl StagedWrites {
     fn is_empty(&self) -> bool {
         match self {
             Self::Local(writes) => writes.page_slots.is_empty(),
-            Self::Shared(writes) => writes.read().unwrap().page_slots.is_empty(),
+            Self::Shared(writes) => writes.buffer.read().unwrap().page_slots.is_empty(),
         }
     }
 
     fn read(&self, address: u64) -> Option<(u32, u8)> {
         match self {
             Self::Local(writes) => writes.read(address),
-            Self::Shared(writes) => writes.read().unwrap().read(address),
+            Self::Shared(writes) => writes.buffer.read().unwrap().read(address),
         }
     }
 
@@ -1714,28 +1735,28 @@ impl StagedWrites {
         };
         match self {
             Self::Local(writes) => read(writes),
-            Self::Shared(writes) => read(&writes.read().unwrap()),
+            Self::Shared(writes) => read(&writes.buffer.read().unwrap()),
         }
     }
 
     fn overlaps(&self, page: u64, words: std::ops::RangeInclusive<usize>) -> bool {
         match self {
             Self::Local(writes) => writes.overlaps(page, words),
-            Self::Shared(writes) => writes.read().unwrap().overlaps(page, words),
+            Self::Shared(writes) => writes.buffer.read().unwrap().overlaps(page, words),
         }
     }
 
     fn stage(&mut self, address: u64, values: &[u32]) -> io::Result<()> {
         match self {
             Self::Local(writes) => writes.stage(address, values),
-            Self::Shared(writes) => writes.write().unwrap().stage(address, values),
+            Self::Shared(writes) => writes.buffer.write().unwrap().stage(address, values),
         }
     }
 
     fn stage_subword(&mut self, address: u64, bytes: &[u8]) -> io::Result<()> {
         match self {
             Self::Local(writes) => writes.stage_subword(address, bytes),
-            Self::Shared(writes) => writes.write().unwrap().stage_subword(address, bytes),
+            Self::Shared(writes) => writes.buffer.write().unwrap().stage_subword(address, bytes),
         }
     }
 
@@ -1743,6 +1764,7 @@ impl StagedWrites {
         match self {
             Self::Local(writes) => writes.try_stage_uniform_range(address, length, value),
             Self::Shared(writes) => writes
+                .buffer
                 .write()
                 .unwrap()
                 .try_stage_uniform_range(address, length, value),
@@ -1752,14 +1774,14 @@ impl StagedWrites {
     fn validate(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
         match self {
             Self::Local(writes) => writes.validate(memory, budget),
-            Self::Shared(writes) => writes.write().unwrap().validate(memory, budget),
+            Self::Shared(writes) => writes.buffer.write().unwrap().validate(memory, budget),
         }
     }
 
     fn publish(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
         match self {
             Self::Local(writes) => writes.publish(memory, budget),
-            Self::Shared(writes) => writes.write().unwrap().publish(memory, budget),
+            Self::Shared(writes) => writes.buffer.write().unwrap().publish(memory, budget),
         }
     }
 }
@@ -5322,7 +5344,20 @@ mod tests {
         assert!(grid.writes.record_sked_qmd(0x3804).is_err());
         grid.writes.record_sked_qmd(0x3800).unwrap();
         assert!(grid.has_sked_qmd());
+        // A queued launch must survive the transition to parallel workers.
+        // Drain in submission order and notify every worker on the next launch.
+        let mut worker = grid.writes.share();
+        let mut peer = grid.writes.share();
+        assert!(peer.has_sked_qmd());
+        worker.record_sked_qmd(0x3000).unwrap();
+        assert_eq!(grid.take_sked_qmds(), vec![0x3800, 0x3000]);
+        assert!(!worker.has_sked_qmd());
+        assert!(worker.record_sked_qmd(0x3804).is_err());
+        assert!(!grid.has_sked_qmd());
+        peer.record_sked_qmd(0x3800).unwrap();
+        assert!(worker.has_sked_qmd());
         assert_eq!(grid.take_sked_qmds(), vec![0x3800]);
+        assert!(!peer.has_sked_qmd());
         assert!(grid.take_launch_slots().is_empty());
     }
 
