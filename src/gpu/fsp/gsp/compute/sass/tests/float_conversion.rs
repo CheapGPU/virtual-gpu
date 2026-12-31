@@ -1078,9 +1078,31 @@ fn cccl_partial_thread_scans_multiply_broadcast_half_values() {
 }
 
 #[test]
-fn cccl_block_radix_sort_packs_saturated_fp8() {
+fn cccl_cast_unpacks_the_low_two_fp8_bytes_in_half_order() {
     with_memory(|memory| {
-        // Released radix sort uses E5M2 and E4M3 with RZ as both the upper input and merge source.
+        // SM120 F2FP.F16.{E4M3,E5M2}.UNPACK_B, including ignored high bits.
+        for (pair, e4m3, e5m2) in [
+            (0x1234_bc38u32, 0xbe00_3c00, 0xbc00_3800),
+            (0x0101, 0x1800_1800, 0x0100_0100),
+            (0x807f, 0x8000_7fff, 0x8000_7fff),
+            (0x7f7e, 0x7fff_5f00, 0x7fff_7fff),
+            (0xfc7c, 0xde00_5e00, 0xfc00_7c00),
+        ] {
+            for (mode, expected) in [(0x0200_06ff, e4m3), (0x0200_04ff, e5m2)] {
+                let op = Instruction::decode(u64::from(pair) << 32 | 0xff27_783e, mode).unwrap();
+                let mut lane = Lane::default();
+                lane.execute_for_test(&op, memory, &mut StagedWrites::default())
+                    .unwrap();
+                assert_eq!(lane.registers[39], expected, "pair {pair:x} mode {mode:x}");
+            }
+        }
+    });
+}
+
+#[test]
+fn cccl_packs_saturated_fp8_in_lane_and_uniform_registers() {
+    with_memory(|memory| {
+        // Radix sort and set_exp use zero for both the upper input and merge source.
         let inputs = [
             0.0f32,
             -0.0,
@@ -1093,13 +1115,15 @@ fn cccl_block_radix_sort_packs_saturated_fp8() {
             f32::NEG_INFINITY,
             f32::NAN,
         ];
-        for (mode, expected) in [
+        for (mode, uniform_mode, expected) in [
             (
                 0x0480_60ffu32,
+                0x0c24_60ff,
                 [0x00, 0x80, 0x3c, 0x3e, 0xc0, 0x7b, 0x7b, 0x7b, 0xfb, 0x7f],
             ),
             (
                 0x0480_70ff,
+                0x0c24_68ff,
                 [0x00, 0x80, 0x38, 0x3c, 0xc0, 0x7e, 0x7e, 0x7e, 0xfe, 0x7f],
             ),
         ] {
@@ -1108,17 +1132,32 @@ fn cccl_block_radix_sort_packs_saturated_fp8() {
                 0x000f_ca00_0000_0000 | u64::from(mode),
             )
             .unwrap();
+            let uniform = Instruction::decode(0x0000_0004_ff04_72ba, uniform_mode).unwrap();
             for (input, expected) in inputs.into_iter().zip(expected) {
                 let mut lane = Lane::default();
                 lane.registers[13] = input.to_bits();
+                lane.uniform[4] = input.to_bits();
                 lane.execute_for_test(&pack, memory, &mut StagedWrites::default())
                     .unwrap();
+                lane.execute_for_test(&uniform, memory, &mut StagedWrites::default())
+                    .unwrap();
+                assert_eq!(lane.uniform[4], expected);
                 assert_eq!(
                     lane.registers[13], expected,
                     "input {input:?} mode {mode:x}"
                 );
             }
         }
+        // A occupies bits 15:8, B occupies bits 7:0, and the low half of C is merged above.
+        let mut lane = Lane::default();
+        lane.uniform[6..9].copy_from_slice(&[1.0f32.to_bits(), (-2.0f32).to_bits(), 0xabcd_9876]);
+        let op = Instruction::decode(0x0000_0007_0606_72ba, 0x0c24_6808).unwrap();
+        lane.execute_for_test(&op, memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.uniform[6], 0x9876_38c0);
+        assert_eq!(lane.registers[6], 0);
+        assert!(Instruction::decode(0x0000_00fe_ff04_72ba, 0x0c24_68ff).is_err());
+        assert!(Instruction::decode(0x0000_0104_ff04_72ba, 0x0c24_68ff).is_err());
     });
 }
 
@@ -1532,15 +1571,23 @@ fn signed_i2fp_respects_the_encoded_rounding_and_destination_bank() {
             assert_eq!(lane.uniform[4], expected.to_bits());
         }
     });
-    // @UP0 UI2FP.RZ uses the uniform predicate even when P0 differs.
+}
+
+#[test]
+fn uniform_conversions_use_the_uniform_predicate_even_when_the_lane_disagrees() {
     use super::control_flow::{execute, EXIT};
     for enabled in [true, false] {
-        let code = [(0x0100_0003_0004_085e, 0x0820_d400), EXIT];
+        let code = [
+            (0x0100_0003_0004_085e, 0x0820_d400), // UI2FP.RZ
+            (0x0000_0005_ff05_02ba, 0x0c24_68ff), // UF2FP.SATFINITE.E4M3
+            EXIT,
+        ];
         let grid = execute(&code, 1, |grid| {
             let lane = &mut grid.ctas[0].lanes[0];
             lane.uniform_predicates[0] = enabled;
             lane.predicates[0] = !enabled;
             lane.uniform[4] = 42;
+            lane.uniform[5] = 1.0f32.to_bits();
         });
         let expected = if enabled {
             16_777_218.0f32.to_bits()
@@ -1548,6 +1595,10 @@ fn signed_i2fp_respects_the_encoded_rounding_and_destination_bank() {
             42
         };
         assert_eq!(grid.ctas[0].lanes[0].uniform[4], expected);
+        assert_eq!(
+            grid.ctas[0].lanes[0].uniform[5],
+            if enabled { 0x38 } else { 1.0f32.to_bits() }
+        );
     }
 }
 
