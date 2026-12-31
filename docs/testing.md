@@ -281,6 +281,18 @@ CI uses `--cccl-lit-workers 2` for this selection. Other replays default to
 one lit worker so each GPU diagnostic can be traced to one test. CTest
 runs serially in both cases.
 
+The [shared guest](../tests/cccl-guest.sh) gives each libcu++ test 120 seconds.
+The [replay command](../tests/cccl-lit.sh) passes this limit to both lit and
+CCCL's native executor, which starts using its own configuration before lit
+applies command-line options. Only `cuda/iterators/shuffle_iterator/uniformity.pass.cpp`
+retains the upstream 200-second limit. It passed in about 135 seconds on
+both GB202 drivers under load ([#798](https://github.com/CheapGPU/virtual-gpu/issues/798)).
+CTest and the VM deadline have independent limits.
+
+The build checks timeout handling with temporary executables in a separate
+output tree. A native timeout reports the executable and limit, leaves the
+case `UNRESOLVED`, and fails the replay after the remaining cases run.
+
 With the build tools below installed, run `scripts/build-cccl-gb202.sh` and
 use `build/cccl-gb202.tar.gz` as the suite in the two smoke tests below.
 The CI build uses Ubuntu's `llvm-21-tools` with `/usr/lib/llvm-21/bin` on
