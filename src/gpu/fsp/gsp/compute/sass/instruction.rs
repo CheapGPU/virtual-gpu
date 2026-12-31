@@ -1812,13 +1812,13 @@ impl Instruction {
                     uniform_address: true,
                 }
             }
-            // Descriptor-free generic pointers use the flat address space.
-            0x7980 if mode == 0x0010_0b00 && operand == 0 => Self::LoadGlobal {
+            // Without a descriptor, all 32 operand bits are the signed byte offset.
+            0x7980 if mode == 0x0010_0b00 => Self::LoadGlobal {
                 dst,
                 second_destination: None,
                 address: src,
                 descriptor: UNIFORM_ZERO_REGISTER as u8,
-                offset: 0,
+                offset: operand as i32,
                 width: 8,
                 generic: true,
                 signed: false,
@@ -1985,7 +1985,9 @@ impl Instruction {
                     offset: (operand as i32) >> 8,
                 }
             }
-            0x798e if dst == 0 && (operand as u8) < 64 && mode & !0x3f == 0x0c12_e100 => {
+            // SM- and GPU-scoped REDG updates both use the device atomic path.
+            0x798e if dst == 0 && (operand as u8) < 64
+                && matches!(mode & !0x3f, 0x0c12_a100 | 0x0c12_e100 | 0x0f12_e100) => {
                 Self::Atomic {
                     system: false,
                     dst: ZERO_REGISTER,
@@ -1993,7 +1995,11 @@ impl Instruction {
                     address: src,
                     descriptor: (mode & 0x3f) as u8,
                     offset: (operand as i32) >> 8,
-                    operands: AtomicOperands::Add32(operand as u8),
+                    operands: if mode & !0x3f == 0x0f12_e100 {
+                        AtomicOperands::Or32(operand as u8)
+                    } else {
+                        AtomicOperands::Add32(operand as u8)
+                    },
                 }
             }
             0x79a6 if dst == 0 && (operand as u8) < 64 && mode & !0x3f == 0x0c12_f300 => {
@@ -2819,7 +2825,7 @@ impl Instruction {
                                 || (operand < 64 && (mode & !0xf800 == 0x0f8e_003f
                                     || mode & !0x038e_f800 == 0x0800_04ff))
                         }
-                        _ => matches!(mode & !0xf800, 0x0f8e_003f | 0x0f8e_00ff),
+                        _ => mode & !0x000e_f800 == 0x0f80_00ff || mode & !0xf800 == 0x0f8e_003f,
                     } =>
             {
                 Self::UniformAddressAdd(dst, UniformAddress {
@@ -3184,13 +3190,10 @@ impl Instruction {
                     carry_out: ((mode >> 17) & 7) as usize,
                 }
             }
-            // The released segmented radix-sort kernel writes the low LEA
-            // carry to P0; earlier immediate forms discard it through PT.
+            // Bits 17..19 select the low-word carry predicate, including PT.
             0x7811
-                if matches!(
-                    mode & !0xf800,
-                    0x0780_00ff | 0x0781_00ff | 0x078e_00ff | 0x078f_00ff | 0x078f_02ff
-                ) =>
+                if mode & !0x000e_f800 == 0x0780_00ff
+                    || matches!(mode & !0xf800, 0x0781_00ff | 0x078f_00ff | 0x078f_02ff) =>
             {
                 Self::AddressInteger {
                     dst,
@@ -3522,7 +3525,7 @@ impl Instruction {
                     0x7285 => {
                         mode & !0x0780_0200 == 0x087f_e400 && operand < 64 && src < 64 && dst < 64
                     }
-                    0x7885 => mode & !0x200 == 0x0bff_e400 && src < 64 && dst < 64,
+                    0x7885 => mode & !0x0780_0200 == 0x087f_e400 && src < 64 && dst < 64,
                     _ => mode & !0x0780_0200 == 0x007f_e400 && operand < 256,
                 } =>
             {
@@ -4521,7 +4524,12 @@ impl Instruction {
             FloatFormat::Single => match opcode {
                 0x7306 => matches!(
                     mode,
-                    0x0010_1000 | 0x0010_9000 | 0x0010_d000 | 0x0020_9000 | 0x0020_9400
+                    0x0000_1400
+                        | 0x0010_1000
+                        | 0x0010_9000
+                        | 0x0010_d000
+                        | 0x0020_9000
+                        | 0x0020_9400
                 ),
                 0x7d06 => matches!(
                     mode,

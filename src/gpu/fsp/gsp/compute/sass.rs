@@ -7298,6 +7298,15 @@ mod tests {
         // LEA.HI handles the shifted high bits separately; P0 only carries
         // the low-word addition.
         assert!(!lane.predicates[0]);
+
+        // LEA R4, P1, R38, 0x1600, 1 in segmented_sort_keys.
+        let low = Instruction::decode(0x0000_1600_2604_7811, 0x001f_c800_0782_08ff).unwrap();
+        lane.registers[38] = 0x7fff_f800;
+        lane.execute_for_test(&low, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[4], 0x600);
+        assert!(lane.predicates[1]);
+        assert!(!lane.predicates[0]);
     }
 
     #[test]
