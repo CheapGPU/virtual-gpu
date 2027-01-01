@@ -43,10 +43,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify shared VM tools and action versions
-        uses: CheapGPU/github-actions/actions/check-tool-versions@18b18a43bdc1f0fbd4f3e195ed014ead88c55d7f
+        uses: CheapGPU/github-actions/actions/check-tool-versions@b2851c834ef40b1b2ad3d5f5588c16fd07a08611
       - name: Determine GPU acceptance scope
         id: scope
-        uses: CheapGPU/github-actions/actions/ci-scope@18b18a43bdc1f0fbd4f3e195ed014ead88c55d7f
+        uses: CheapGPU/github-actions/actions/ci-scope@b2851c834ef40b1b2ad3d5f5588c16fd07a08611
       - name: Set up Rust and restore quality caches
         uses: tonypottera24/github-actions/actions/setup-rust@fd53035a0c4a60d633e6fb088fdabba173a9facc
         with:
@@ -57,27 +57,34 @@ jobs:
         uses: tonypottera24/github-actions/actions/check-rust-quality@d59a3c4b2a7b2e40676744bdf70c6e36f1426256
         with:
           clippy-arguments: '["--all-targets"]'
-      - name: Set up Python and uv for lint
-        id: lint-python
+      - name: Set up Python and uv for checks
+        id: checks-python
         uses: tonypottera24/github-actions/actions/setup-python@4448b26157de486a462736e84307fb5efcdbcab2
         with:
           python-version: '3.12'
           # Keep the runner's interpreter available to the other steps.
           update-environment: 'false'
-          cache-lockfiles: requirements-lint.txt
-      - name: Install the locked linter
+          cache-lockfiles: requirements-ci.txt
+      - name: Install locked Python check dependencies
         env:
-          UV_PYTHON: ${{ steps.lint-python.outputs.python-path }}
+          UV_PYTHON: ${{ steps.checks-python.outputs.python-path }}
         run: |
           uv venv --no-python-downloads .venv
-          uv pip sync --python .venv/bin/python --require-hashes requirements-lint.txt
+          uv pip sync --python .venv/bin/python --require-hashes requirements-ci.txt
       - name: Check Python formatting and lint
         uses: tonypottera24/github-actions/actions/check-python-quality@d59a3c4b2a7b2e40676744bdf70c6e36f1426256
         with:
           ruff-executable: .venv/bin/ruff
 
       - name: Test Action input validation and failure reporting
-        run: python3 -m unittest discover -s tests -p 'test_*.py'
+        id: measured
+        uses: tonypottera24/github-actions/actions/run-python-coverage@50aa0e557da897fbbbe67d610a9777fdee46a37c
+        with:
+          arguments: '["discover", "-s", "tests", "-p", "test_*.py"]'
+      - name: Report Python coverage
+        uses: tonypottera24/github-actions/actions/report-python-coverage@50aa0e557da897fbbbe67d610a9777fdee46a37c
+        with:
+          data-file: ${{ steps.measured.outputs.data-file }}
 
   rust-coverage:
     name: Rust unit tests and coverage
@@ -202,7 +209,7 @@ jobs:
           - driver_branch: '580'
             target: { model: gr100-nvlink }
     # Leave ten minutes for setup around the 70-minute B200 R580 two-rank guest (#206).
-    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@18b18a43bdc1f0fbd4f3e195ed014ead88c55d7f
+    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@b2851c834ef40b1b2ad3d5f5588c16fd07a08611
     with:
       runner: ubuntu-26.04
       checkpoint: runner-apt
@@ -284,7 +291,7 @@ jobs:
           - *stock_gr100
         exclude:
           - *skip_gr100_580
-    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@18b18a43bdc1f0fbd4f3e195ed014ead88c55d7f
+    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@b2851c834ef40b1b2ad3d5f5588c16fd07a08611
     with:
       runner: ubuntu-26.04
       checkpoint: first-pci
@@ -575,7 +582,7 @@ jobs:
             target: { model: gr100, mig: true }
           - driver_branch: '580'
             target: { model: gr100-nvlink, nccl_ranks: 2 }
-    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@18b18a43bdc1f0fbd4f3e195ed014ead88c55d7f
+    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@b2851c834ef40b1b2ad3d5f5588c16fd07a08611
     with:
       runner: ubuntu-26.04
       checkpoint: runner-apt
@@ -622,7 +629,7 @@ jobs:
         suite: [cccl]
         driver_branch: *stock_drivers
         target: [{ model: gb202 }]
-    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@18b18a43bdc1f0fbd4f3e195ed014ead88c55d7f
+    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@b2851c834ef40b1b2ad3d5f5588c16fd07a08611
     with:
       runner: ubuntu-26.04
       checkpoint: runner-apt
@@ -775,7 +782,7 @@ jobs:
           - { suite: compatibility, driver_branch: '580', target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 2 } }
           - { suite: compatibility, driver_branch: '580', target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 3 } }
           - { suite: compatibility, driver_branch: '580', target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 4 } }
-    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@18b18a43bdc1f0fbd4f3e195ed014ead88c55d7f
+    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@b2851c834ef40b1b2ad3d5f5588c16fd07a08611
     with:
       runner: ubuntu-26.04
       checkpoint: runner-apt
@@ -794,7 +801,7 @@ jobs:
         suite: [compatibility]
         driver_branch: *stock_drivers
         target: [{ model: gb202, mig: false, shard: '' }]
-    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@18b18a43bdc1f0fbd4f3e195ed014ead88c55d7f
+    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@b2851c834ef40b1b2ad3d5f5588c16fd07a08611
     with:
       runner: ubuntu-26.04
       checkpoint: runner-apt
