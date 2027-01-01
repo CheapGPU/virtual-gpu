@@ -1070,9 +1070,47 @@ impl Grid {
                         })
                     }
                     (_, Instruction::Compare(op)) => {
-                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
-                            lane.compare(op)
-                        })
+                        // AND with PT leaves the comparison unchanged. Select common
+                        // 32-bit tests once, but read the operands in each enabled lane.
+                        let plain = !op.uniform
+                            && !op.wide
+                            && op.extended.is_none()
+                            && op.target != TRUE_PREDICATE
+                            && op.input == TRUE_PREDICATE as u8
+                            && matches!(op.combination, PredicateCombination::And);
+                        macro_rules! issue_compare {
+                            ($test:expr) => {
+                                dispatch.issue(
+                                    lanes,
+                                    count,
+                                    &decoded,
+                                    block,
+                                    self.entry,
+                                    |lane, _| {
+                                        let left = lane.registers[usize::from(op.left)];
+                                        let right = lane.operand(op.source, op.right);
+                                        lane.predicates[op.target] = $test(left, right);
+                                        Ok(())
+                                    },
+                                )
+                            };
+                        }
+                        match (plain, op.kind, op.signed) {
+                            (true, 5, _) => issue_compare!(|a, b| a != b),
+                            (true, 6, false) => issue_compare!(|a, b| a >= b),
+                            (true, 4, false) => issue_compare!(|a, b| a > b),
+                            (true, 3, false) => issue_compare!(|a, b| a <= b),
+                            (true, 6, true) => issue_compare!(|a, b| (a as i32) >= (b as i32)),
+                            (true, 4, true) => issue_compare!(|a, b| (a as i32) > (b as i32)),
+                            _ => dispatch.issue(
+                                lanes,
+                                count,
+                                &decoded,
+                                block,
+                                self.entry,
+                                |lane, _| lane.compare(op),
+                            ),
+                        }
                     }
                     (_, Instruction::Logic(op)) => {
                         // Use a separate issue loop for each common table so the
