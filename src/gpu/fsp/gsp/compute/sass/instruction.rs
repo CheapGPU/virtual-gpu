@@ -3464,7 +3464,7 @@ impl Instruction {
                 })
             }
             0x75a7
-                if mode & !0x000e_003f == 0x0800_1100
+                if matches!(mode & !0x000e_003f, 0x0800_1000 | 0x0800_1100)
                     && ((mode >> 17) & 7) < 7
                     && src == ZERO_REGISTER
                     && dst < 7 =>
@@ -4371,7 +4371,7 @@ impl Instruction {
             0x735d if operand < 256 && dst == 0 && src == 0 && matches!(mode, 0x0380_0000 | 0x0390_0000) => {
                 Self::NanoSleep(ScalarOperand::Register(operand as u8))
             }
-            0x795d if dst == 0 && src == 0 && mode == 0x0380_0000 => Self::NanoSleep(ScalarOperand::Immediate(operand)),
+            0x795d if dst == 0 && src == 0 && matches!(mode, 0x0380_0000 | 0x0390_0000) => Self::NanoSleep(ScalarOperand::Immediate(operand)),
             0x7946 if low >> 16 == 0 && matches!(mode, 0 | 0x0380_0000) => Self::Yield,
             // LDL.LU adds a last-use cache hint to the same local read.
             0x7983 if mode & !0x0820_0e00 == 0x0010_0000

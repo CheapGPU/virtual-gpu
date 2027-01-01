@@ -956,11 +956,14 @@ fn cccl_mdspan_selects_uniform_or_all_ones() {
 #[test]
 fn cccl_barrier_sleep_encodings_read_the_delay_in_nanoseconds() {
     use super::super::instruction::Instruction;
-    for (low, expected) in [
-        (0x0000_0002_0000_735d, 91),
-        (0x000f_4240_0000_795d, 1_000_000),
+    for (low, high, expected) in [
+        (0x0000_0002_0000_735d, 0x000f_ea00_0380_0000, 91),
+        (0x000f_4240_0000_795d, 0x000f_ea00_0380_0000, 1_000_000),
+        // The libcu++ phase-check loop uses predicated NANOSLEEP.SYNCS.
+        (0x0000_0001_0000_895d, 0x004f_ea00_0390_0000, 1),
+        (0xffff_ffff_0000_995d, 0x001f_ea00_0390_0000, u32::MAX),
     ] {
-        let decoded = Instruction::decode(low, 0x000f_ea00_0380_0000).unwrap();
+        let decoded = Instruction::decode(low, high).unwrap();
         let Instruction::NanoSleep(delay) = decoded.instruction else {
             panic!("expected NANOSLEEP");
         };
@@ -1580,10 +1583,12 @@ fn cccl_pstl_256_bit_store_uses_independent_register_halves() {
 #[test]
 fn cccl_mdspan_bulk_copy_arrival_completes_the_uniform_barrier() {
     // The released kernel uses SYNCS.EXCH.64, UBLKCP.S.G, then
-    // SYNCS.ARRIVE.TRANS64 RZ, [UR4], R17 and either TRYWAIT address form.
-    for (wait, vector_address) in [
-        ((0x0000_0000_ff00_75a7, 0x000e_e400_0802_1104), false),
-        ((0x0000_0003_0000_75a7, 0x000e_e400_0802_11ff), true),
+    // SYNCS.ARRIVE.TRANS64 RZ, [UR4], R17 and a phase check.
+    for (wait, vector_address, predicate) in [
+        ((0x0000_0000_ff00_75a7, 0x000e_e400_0802_1104), false, 1),
+        ((0x0000_0003_0000_75a7, 0x000e_e400_0802_11ff), true, 1),
+        // libcu++ shared_memory_barrier checks P0 using [UR4] and R0 without TRYWAIT.
+        ((0x0000_0000_ff00_75a7, 0x0000_6200_0800_1004), false, 0),
     ] {
         let mut code = vec![
             (0x0000_0004_06ff_75b2, 0x0044_e200_0800_0100),
@@ -1608,7 +1613,7 @@ fn cccl_mdspan_bulk_copy_arrival_completes_the_uniform_barrier() {
             lane.uniform[8] = 0;
             lane.registers[17] = 16;
         });
-        assert!(grid.ctas[0].lanes[0].predicates[1]);
+        assert!(grid.ctas[0].lanes[0].predicates[predicate]);
         assert_ne!(&grid.ctas[0].shared[..16], &[0; 16]);
     }
 }
