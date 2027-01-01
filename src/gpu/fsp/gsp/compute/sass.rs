@@ -987,7 +987,27 @@ impl Grid {
                 let first_thread = dispatch.warp * WARP_THREADS;
                 let lanes = &mut cta.lanes[first_thread..];
                 let pending = dispatch.lanes;
+                let hopper = memory.model.is_gh100();
+                // Select these register operations once per dispatch. Each lane
+                // still reads its own operands and pays its instruction budget.
                 let result = match (&mut self.writes, decoded.instruction) {
+                    (_, Instruction::Compare(op)) => {
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                            lane.compare(op)
+                        })
+                    }
+                    (_, Instruction::Logic(op)) => {
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                            lane.logic(op, hopper);
+                            Ok(())
+                        })
+                    }
+                    (_, Instruction::Select(op)) => {
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                            lane.select(op, hopper);
+                            Ok(())
+                        })
+                    }
                     // Parallel CTAs contend on the same staging buffer. Hold its
                     // lock for the issued lanes of one plain subword store. A
                     // generic or strong store can require different visibility.
@@ -2821,6 +2841,117 @@ impl Lane {
         )
     }
 
+    // These register operations bypass the general executor's end-of-instruction
+    // reset. Discard writes to zero registers, including Hopper's UR63.
+    fn write_word(&mut self, dst: u8, value: u32, uniform: bool, hopper: bool) {
+        if uniform {
+            let index = usize::from(dst);
+            if index != UNIFORM_ZERO_REGISTER && !(hopper && index == HOPPER_URZ) {
+                self.uniform[index] = value;
+            }
+        } else if dst != ZERO_REGISTER {
+            self.registers[usize::from(dst)] = value;
+        }
+    }
+
+    fn logic(&mut self, op: instruction::Logic, hopper: bool) {
+        let bank = self.words(op.uniform);
+        let a = bank[usize::from(op.left)];
+        let b = self.operand(op.source, op.right);
+        let c = bank[usize::from(op.third)];
+        // Each two-bit slice of the LUT is a function of C for fixed A and B.
+        // Select those slices with B and then A, in parallel for all 32 bits.
+        let pairs = [0, !c, c, u32::MAX];
+        let pair = |shift: u8| pairs[usize::from((op.truth >> shift) & 3)];
+        let low = (!b & pair(0)) | (b & pair(2));
+        let high = (!b & pair(4)) | (b & pair(6));
+        let result = (!a & low) | (a & high);
+        self.write_word(op.dst, result, op.uniform, hopper);
+        if op.predicate != TRUE_PREDICATE {
+            let bank = if op.uniform {
+                &mut self.uniform_predicates
+            } else {
+                &mut self.predicates
+            };
+            bank[op.predicate] = result != 0 || predicate_value(bank, op.predicate_input);
+        }
+    }
+
+    fn words(&self, uniform: bool) -> &[u32] {
+        if uniform {
+            &self.uniform
+        } else {
+            &self.registers
+        }
+    }
+
+    fn operand(&self, source: OperandSource, value: u32) -> u32 {
+        match source {
+            OperandSource::Immediate => value,
+            OperandSource::Register => self.registers[value as usize],
+            OperandSource::Uniform => self.uniform[value as usize],
+        }
+    }
+
+    fn compare(&mut self, op: instruction::IntegerCompare) -> io::Result<()> {
+        let bank = self.words(op.uniform);
+        let order = if op.wide {
+            let left = pair(bank, op.left)?;
+            let right = match op.source {
+                OperandSource::Register => pair(&self.registers, op.right as u8)?,
+                OperandSource::Uniform => pair(&self.uniform, op.right as u8)?,
+                // Wide ISETP immediates are signed encodings even with unsigned ordering.
+                OperandSource::Immediate => i64::from(op.right as i32) as u64,
+            };
+            if op.signed {
+                (left as i64).cmp(&(right as i64))
+            } else {
+                left.cmp(&right)
+            }
+        } else {
+            let left = bank[usize::from(op.left)];
+            let right = self.operand(op.source, op.right);
+            if op.signed {
+                (left as i32).cmp(&(right as i32))
+            } else {
+                left.cmp(&right)
+            }
+        };
+        if op.target != TRUE_PREDICATE {
+            let predicates = if op.uniform {
+                &mut self.uniform_predicates
+            } else {
+                &mut self.predicates
+            };
+            let compared = match order {
+                std::cmp::Ordering::Less => op.kind & 1 != 0,
+                std::cmp::Ordering::Equal => op
+                    .extended
+                    .map_or(op.kind & 2 != 0, |p| predicate_value(predicates, p)),
+                std::cmp::Ordering::Greater => op.kind & 4 != 0,
+            };
+            predicates[op.target] = op
+                .combination
+                .combine(compared, predicate_value(predicates, op.input));
+        }
+        Ok(())
+    }
+
+    fn select(&mut self, op: instruction::Select, hopper: bool) {
+        let predicates = if op.uniform {
+            &self.uniform_predicates
+        } else {
+            &self.predicates
+        };
+        let selected = if predicate_value(predicates, op.condition) {
+            op.left
+        } else {
+            op.right
+        };
+        let bits = selected.word(&self.registers, &self.uniform);
+        self.write_word(op.dst, bits, op.uniform, hopper);
+    }
+
     fn execute(
         &mut self,
         inputs: &DispatchInputs<'_>,
@@ -3506,40 +3637,9 @@ impl Lane {
                     }
                 }
             }
-            Instruction::Logic {
-                dst,
-                left,
-                right,
-                source,
-                third,
-                truth,
-                predicate,
-                predicate_input,
-                uniform: uniform_result,
-            } => {
-                let b = match source {
-                    OperandSource::Immediate => right,
-                    OperandSource::Register => registers[right as usize],
-                    OperandSource::Uniform => uniform[right as usize],
-                };
-                let (bank, predicates): (&mut [u32], _) = if uniform_result {
-                    (&mut uniform[..], &mut *uniform_predicates)
-                } else {
-                    (&mut registers[..], &mut *predicates)
-                };
-                let a = bank[usize::from(left)];
-                let c = bank[usize::from(third)];
-                let mut result = 0;
-                for index in 0..8 {
-                    if truth & (1 << index) != 0 {
-                        let a = if index & 4 == 0 { !a } else { a };
-                        let b = if index & 2 == 0 { !b } else { b };
-                        let c = if index & 1 == 0 { !c } else { c };
-                        result |= a & b & c;
-                    }
-                }
-                bank[usize::from(dst)] = result;
-                predicates[predicate] = result != 0 || predicate_value(predicates, predicate_input);
+            Instruction::Logic(op) => {
+                self.logic(op, inputs.memory.model.is_gh100());
+                return Ok(());
             }
             Instruction::PredicateLogic {
                 input,
@@ -3573,68 +3673,7 @@ impl Lane {
                     bank[destination] = table & (1 << index) != 0;
                 }
             }
-            Instruction::Compare {
-                left,
-                right,
-                target,
-                kind,
-                signed,
-                uniform: both_uniform,
-                source,
-                combine,
-                input,
-                extended,
-                wide,
-            } => {
-                let order = if wide {
-                    let left = pair(if both_uniform { uniform } else { registers }, left)?;
-                    let right = match source {
-                        OperandSource::Register => pair(registers, right as u8)?,
-                        OperandSource::Uniform => pair(uniform, right as u8)?,
-                        // Wide ISETP immediates are signed encodings even with unsigned ordering.
-                        OperandSource::Immediate => i64::from(right as i32) as u64,
-                    };
-                    if signed {
-                        (left as i64).cmp(&(right as i64))
-                    } else {
-                        left.cmp(&right)
-                    }
-                } else {
-                    let left = if both_uniform {
-                        uniform[usize::from(left)]
-                    } else {
-                        registers[usize::from(left)]
-                    };
-                    let right = match source {
-                        OperandSource::Immediate => right,
-                        OperandSource::Register => registers[right as usize],
-                        OperandSource::Uniform => uniform[right as usize],
-                    };
-                    if signed {
-                        (left as i32).cmp(&(right as i32))
-                    } else {
-                        left.cmp(&right)
-                    }
-                };
-                let predicates = if both_uniform {
-                    &mut *uniform_predicates
-                } else {
-                    &mut *predicates
-                };
-                let predicate =
-                    |encoded: u8| predicates[usize::from(encoded & 7)] ^ (encoded & 8 != 0);
-                let compared = match order {
-                    std::cmp::Ordering::Less => kind & 1 != 0,
-                    std::cmp::Ordering::Equal => extended.map_or(kind & 2 != 0, predicate),
-                    std::cmp::Ordering::Greater => kind & 4 != 0,
-                };
-                let other = predicate(input);
-                predicates[target] = match combine {
-                    0 => compared && other,
-                    1 => compared || other,
-                    _ => compared ^ other,
-                };
-            }
+            Instruction::Compare(op) => return self.compare(op),
             Instruction::MoveImmediate(dst, value) => registers[usize::from(dst)] = value,
             Instruction::MoveImmediatePair(dst, values) => {
                 let start = usize::from(dst);
@@ -3736,26 +3775,9 @@ impl Lane {
             Instruction::AddUniformImmediate(dst, src, value) => {
                 uniform[usize::from(dst)] = uniform[usize::from(src)].wrapping_add(value);
             }
-            Instruction::Select {
-                dst,
-                left,
-                right,
-                condition,
-                uniform: uniform_result,
-            } => {
-                let predicates = if uniform_result {
-                    &*uniform_predicates
-                } else {
-                    &*predicates
-                };
-                let selected = if predicate_value(predicates, condition) {
-                    left
-                } else {
-                    right
-                };
-                let bits = selected.single(registers, uniform, false).to_bits();
-                let bank: &mut [u32] = if uniform_result { uniform } else { registers };
-                bank[usize::from(dst)] = bits;
+            Instruction::Select(op) => {
+                self.select(op, inputs.memory.model.is_gh100());
+                return Ok(());
             }
             Instruction::SelectPair {
                 dst,

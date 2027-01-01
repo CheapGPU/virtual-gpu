@@ -169,6 +169,43 @@ pub(super) struct UniformAddress {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct Logic {
+    pub(super) uniform: bool,
+    pub(super) dst: u8,
+    pub(super) left: u8,
+    pub(super) right: u32,
+    pub(super) source: OperandSource,
+    pub(super) third: u8,
+    pub(super) truth: u8,
+    pub(super) predicate: usize,
+    pub(super) predicate_input: u8,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct IntegerCompare {
+    pub(super) left: u8,
+    pub(super) right: u32,
+    pub(super) target: usize,
+    pub(super) kind: u32,
+    pub(super) signed: bool,
+    pub(super) uniform: bool,
+    pub(super) source: OperandSource,
+    pub(super) combination: PredicateCombination,
+    pub(super) input: u8,
+    pub(super) extended: Option<u8>,
+    pub(super) wide: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Select {
+    pub(super) dst: u8,
+    pub(super) left: FloatInput,
+    pub(super) right: FloatInput,
+    pub(super) condition: u8,
+    pub(super) uniform: bool,
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum Instruction {
     LoadConstant {
         dst: u8,
@@ -579,17 +616,7 @@ pub(super) enum Instruction {
         carry_in: Option<usize>,
         carry_out: usize,
     },
-    Logic {
-        uniform: bool,
-        dst: u8,
-        left: u8,
-        right: u32,
-        source: OperandSource,
-        third: u8,
-        truth: u8,
-        predicate: usize,
-        predicate_input: u8,
-    },
+    Logic(Logic),
     PredicateLogic {
         input: [u8; 3],
         output: [usize; 2],
@@ -597,19 +624,7 @@ pub(super) enum Instruction {
         uniform_input: bool,
         uniform_destination: bool,
     },
-    Compare {
-        left: u8,
-        right: u32,
-        target: usize,
-        kind: u32,
-        signed: bool,
-        uniform: bool,
-        source: OperandSource,
-        combine: u32,
-        input: u8,
-        extended: Option<u8>,
-        wide: bool,
-    },
+    Compare(IntegerCompare),
     MoveImmediate(u8, u32),
     MoveFromUniform(u8, u8),
     MoveToUniform {
@@ -703,13 +718,7 @@ pub(super) enum Instruction {
         wide: bool,
     },
     ClearPair(u8),
-    Select {
-        dst: u8,
-        left: FloatInput,
-        right: FloatInput,
-        condition: u8,
-        uniform: bool,
-    },
+    Select(Select),
     SelectPair {
         negative_immediate: bool,
         dst: u8,
@@ -1202,10 +1211,10 @@ impl Instruction {
                 | Self::MoveImmediatePair(..)
                 | Self::MoveFromUniform(..)
                 | Self::MoveUniformToPair(..)
-                | Self::Logic { .. }
+                | Self::Logic(_)
                 | Self::PredicateLogic { .. }
-                | Self::Compare { .. }
-                | Self::Select { .. }
+                | Self::Compare(_)
+                | Self::Select(_)
                 | Self::SelectPair { .. }
                 | Self::Add3 { .. }
                 | Self::AddWide { .. }
@@ -2926,13 +2935,13 @@ impl Instruction {
                         (u32::from(checked_uniform_register(operand as u8,false)?), OperandSource::Uniform),
                     _ => return Err(invalid("Invalid LOP3 register")),
                 };
-                Self::Logic {
+                Self::Logic(Logic {
                     uniform, dst: register(dst)?, left: register(src)?, right, source,
                     third: register(mode as u8)?,
                     truth: (mode >> 8) as u8,
                     predicate: ((mode >> 17) & 7) as usize,
                     predicate_input: ((mode >> 23) & 15) as u8,
-                }
+                })
             }
             0x781c | 0x789c if src == 0 && operand == 0 && mode & !0x07ff_ffff == 0 => {
                 // Predicate LUTs encode the first table in two fields and
@@ -2966,7 +2975,7 @@ impl Instruction {
                     }
                     _ => return Err(invalid("Invalid ISETP source")),
                 };
-                Self::Compare {
+                Self::Compare(IntegerCompare {
                     left: if uniform { checked_uniform_register(src, wide)? } else { src },
                     right,
                     target: ((mode >> 17) & 7) as usize,
@@ -2974,11 +2983,15 @@ impl Instruction {
                     signed: mode & 0x200 != 0,
                     uniform,
                     source,
-                    combine: (mode >> 10) & 3,
+                    combination: match mode & 0xc00 {
+                        0 => PredicateCombination::And,
+                        0x400 => PredicateCombination::Or,
+                        _ => PredicateCombination::Xor,
+                    },
                     input: ((mode >> 23) & 15) as u8,
                     extended: (mode & 0x100 != 0).then_some(((mode >> 4) & 15) as u8),
                     wide,
-                }
+                })
             }
             // R2P.B0 through B3 move one source byte into the selected
             // predicate bits. Released CUB set operations uses B1 and B2.
@@ -3499,7 +3512,7 @@ impl Instruction {
                     return Err(invalid("Invalid select operand or mode"));
                 }
                 let left = FloatInput::first(src, mode);
-                Self::Select {
+                Self::Select(Select {
                     dst: if uniform {
                         checked_uniform_register(dst, false)?
                     } else {
@@ -3509,7 +3522,7 @@ impl Instruction {
                     right: FloatInput::second(operand, source)?,
                     condition: ((mode >> 23) & 15) as u8,
                     uniform,
-                }
+                })
             }
             0x7407 | 0x7607 | 0x7e07 | 0x7487 | 0x7c87 => {
                 let uniform = matches!(opcode, 0x7487 | 0x7c87);

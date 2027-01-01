@@ -1873,6 +1873,29 @@ fn lop3_combines_register_immediate_and_uniform_bits_per_lane() {
 }
 
 #[test]
+fn lop3_evaluates_every_truth_table() {
+    // Each byte of the three inputs enumerates all eight (A, B, C) rows.
+    for truth in 0..=u8::MAX {
+        let mode = 0x0780_0003 | (u64::from(truth) << 8);
+        let grid = execute(&[(0x0000_0002_0101_7212, mode), EXIT], 2, |grid| {
+            grid.ctas[0].lanes[0].registers[1..4].copy_from_slice(&[
+                0xf0f0_f0f0,
+                0xcccc_cccc,
+                0xaaaa_aaaa,
+            ]);
+        });
+        let lanes = &grid.ctas[0].lanes;
+        assert_eq!(lanes[0].registers[1], u32::from_le_bytes([truth; 4]));
+        assert_eq!(lanes[0].predicates[0], truth != 0);
+        assert_eq!(
+            lanes[1].registers[1],
+            if truth & 1 != 0 { u32::MAX } else { 0 }
+        );
+        assert_eq!(lanes[1].predicates[0], truth & 1 != 0);
+    }
+}
+
+#[test]
 fn isetp_uses_signedness_and_combines_predicates_per_lane() {
     let code = [
         (0x0000_0001_0100_780c, 0x03f0_1200), // ISETP.LT.AND P0, R1, 1, PT (signed).
