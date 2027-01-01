@@ -2693,16 +2693,27 @@ impl ThreadLocalMemory {
 }
 
 fn load_register_bytes(registers: &mut [u32], bytes: &[u8], signed: bool) {
-    let width = bytes.len();
-    for (register, bytes) in registers.iter_mut().zip(bytes.chunks(4)) {
-        let mut word = [0; 4];
-        word[..bytes.len()].copy_from_slice(bytes);
-        let value = u32::from_le_bytes(word);
-        *register = match (signed, width) {
-            (true, 1) => value as i8 as i32 as u32,
-            (true, 2) => value as i16 as i32 as u32,
-            _ => value,
-        };
+    let Some(first) = registers.first_mut() else {
+        return;
+    };
+    match *bytes {
+        [b] if signed => *first = b as i8 as u32,
+        [b] => *first = u32::from(b),
+        [lo, hi] if signed => *first = i16::from_le_bytes([lo, hi]) as u32,
+        [lo, hi] => *first = u32::from(u16::from_le_bytes([lo, hi])),
+        _ => {
+            let words = bytes.chunks_exact(4);
+            let tail = words.remainder();
+            let mut dest = registers.iter_mut();
+            for (word, register) in words.zip(&mut dest) {
+                *register = u32::from_le_bytes(word.try_into().unwrap());
+            }
+            if let (Some(register), [_, ..]) = (dest.next(), tail) {
+                let mut word = [0; 4];
+                word[..tail.len()].copy_from_slice(tail);
+                *register = u32::from_le_bytes(word);
+            }
+        }
     }
 }
 
