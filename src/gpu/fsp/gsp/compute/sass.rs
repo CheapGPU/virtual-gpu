@@ -292,6 +292,14 @@ struct LocalLoad {
     enabled: u32,
 }
 
+// Only an exhausted quota may be replenished in the current dispatch.
+// A cooperative YIELD can use the very last slot and must still stop.
+enum SerialStop {
+    Complete,
+    Paused,
+    QuotaExhausted,
+}
+
 pub(super) struct Grid {
     entry: usize,
     entry_instructions: Vec<Option<CachedInstruction>>,
@@ -431,6 +439,7 @@ impl Grid {
             self.step_parallel(memory, slice)
         } else {
             self.step_serial(memory, &mut slice.remaining, None)
+                .map(|stop| matches!(stop, SerialStop::Complete))
         }
     }
 
@@ -439,20 +448,20 @@ impl Grid {
         memory: &Memory,
         budget: &mut usize,
         request_pending: Option<&AtomicBool>,
-    ) -> io::Result<bool> {
+    ) -> io::Result<SerialStop> {
         while self.block < self.blocks && *budget != 0 {
             // Yield at a warp boundary so a VFIO request need not wait
             // for the entire parallel batch to finish.
             if request_pending.is_some_and(|pending| pending.load(Ordering::Acquire)) {
-                return Ok(false);
+                return Ok(SerialStop::Paused);
             }
             if self.writes.has_sked_qmd() {
-                return Ok(false);
+                return Ok(SerialStop::Paused);
             }
             // Shared stores can be validated and published only after every
             // parallel cluster has stopped at a service-slice boundary.
             if self.parallel_worker && self.store_publication.is_some() {
-                return Ok(false);
+                return Ok(SerialStop::Paused);
             }
             if self.dispatch.is_none()
                 || self.dispatch.is_some_and(|(_, decoded)| {
@@ -466,15 +475,15 @@ impl Grid {
                     if matches!(publication, StorePublication::Validate)
                         && !self.writes.validate(memory, budget)?
                     {
-                        return Ok(false);
+                        return Ok(SerialStop::Paused);
                     }
                     self.store_publication = Some(StorePublication::Publish);
                     if !self.writes.publish(memory, budget)? {
-                        return Ok(false);
+                        return Ok(SerialStop::Paused);
                     }
                     self.store_publication = None;
                     if *budget == 0 {
-                        return Ok(false);
+                        return Ok(SerialStop::Paused);
                     }
                 }
             }
@@ -1178,18 +1187,22 @@ impl Grid {
             if self.writes.has_sked_qmd() {
                 // Let the compute scheduler publish the child QMD and execute
                 // it before this parent grid resumes.
-                return Ok(false);
+                return Ok(SerialStop::Paused);
             }
             if yielded {
                 // Requeue a cooperative YIELD like the end of a work slice.
                 // Other channels and pending VFIO requests can run before it resumes.
-                return Ok(false);
+                return Ok(SerialStop::Paused);
             }
             if self.ctas[self.rank].is_done() && self.ctas.iter().all(Cta::is_done) {
                 self.finish_cluster();
             }
         }
-        Ok(self.block == self.blocks)
+        Ok(if self.block == self.blocks {
+            SerialStop::Complete
+        } else {
+            SerialStop::QuotaExhausted
+        })
     }
 
     fn execute_warp_instruction(
@@ -5965,10 +5978,32 @@ mod tests {
             assert_eq!(grid.remaining, before);
             assert_eq!(blocked.remaining, normal);
             pending.store(false, Ordering::Release);
+            // One warp takes a shorter path. Its YIELD lands on the last slot
+            // of a claim. Other workers can use the rest of the batch, but
+            // this warp must not execute the following branch until resumed.
+            for i in 1..=16 {
+                let op = if i == 16 { 0x7946u64 } else { 0x782d };
+                memory
+                    .write(program + i * INSTRUCTION_BYTES, &op.to_le_bytes())
+                    .unwrap();
+            }
+            let mut branch = [0; 16];
+            memory.read(program, &mut branch).unwrap();
+            memory
+                .write(program + 17 * INSTRUCTION_BYTES, &branch)
+                .unwrap();
+            let worker = &mut grid.parallel_workers.as_mut().unwrap()[0];
+            for lane in &mut worker.ctas[0].lanes {
+                lane.pc += 1;
+            }
+            let start = worker.remaining;
             let mut solo = WorkSlice::for_channel(&pending, false);
             assert!(!grid.service(&memory, &mut solo).unwrap());
             assert_eq!(solo.remaining, 0);
             assert_eq!(before - grid.remaining, 4 * normal);
+            let worker = &grid.parallel_workers.as_ref().unwrap()[0];
+            assert_eq!(start - worker.remaining, 16 * WARP_THREADS);
+
             // The same allowance stays shared by all lanes of a serial grid.
             let mut serial =
                 Grid::new(program, Default::default(), [1; 3], [32, 1, 1], 0, [1; 3]).unwrap();

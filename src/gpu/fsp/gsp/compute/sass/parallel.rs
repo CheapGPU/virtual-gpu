@@ -1,12 +1,18 @@
 /* SPDX-License-Identifier: MIT */
 
 use std::io::{self, ErrorKind};
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use rayon::prelude::*;
 
-use super::{invalid, Grid, Memory, StorePublication, WorkSlice, INSTRUCTION_BYTES};
+use super::{
+    invalid, Grid, Memory, SerialStop, StorePublication, WorkSlice, INSTRUCTION_BYTES, WARP_THREADS,
+};
+
+// Claim 16 warps at a time to amortize the shared counter while keeping
+// expensive instructions from holding up a whole service slice.
+const CLAIM_SLOTS: usize = 16 * WARP_THREADS;
 
 impl Grid {
     pub(super) fn start_parallel_workers(&mut self) -> io::Result<()> {
@@ -79,7 +85,7 @@ impl Grid {
         if self.remaining == 0 {
             return Err(invalid("shader exceeds the per-grid execution budget"));
         }
-        // A lone channel can give each worker its own share of CPU time
+        // A lone channel can spend one slice per active worker
         // in one Rayon dispatch. With competing channels, split one slice
         // across all workers to preserve round-robin scheduling.
         let pending = slice.parallel_until_request;
@@ -92,21 +98,42 @@ impl Grid {
         if total == 0 {
             return Ok(false);
         }
+        // Reserve progress for each worker. Only a lone channel can distribute
+        // the rest on demand. Peers retain their fixed share of a single slice.
+        let reserved = if pending.is_some() && active > 1 {
+            total.min(active * CLAIM_SLOTS)
+        } else {
+            total
+        };
+        let next = AtomicUsize::new(reserved);
         let mut quotas = vec![0; workers.len()];
         let mut rank = 0;
         for (quota, worker) in quotas.iter_mut().zip(workers.iter()) {
             if worker.block < worker.blocks {
-                *quota = total / active + usize::from(rank < total % active);
+                *quota = reserved / active + usize::from(rank < reserved % active);
                 rank += 1;
             }
         }
         let outcomes: Vec<_> = workers
             .par_iter_mut()
             .zip(quotas)
-            .map(|(worker, quota)| {
-                let mut local_budget = quota;
-                let result = worker.step_serial(memory, &mut local_budget, pending);
-                (result, quota - local_budget)
+            .map(|(worker, mut quota)| {
+                let mut consumed = 0;
+                loop {
+                    let mut left = quota;
+                    let result = worker.step_serial(memory, &mut left, pending);
+                    consumed += quota - left;
+                    if reserved == total || !matches!(result, Ok(SerialStop::QuotaExhausted)) {
+                        break (result, consumed);
+                    }
+                    // Only the slot ranges need to be disjoint. Worker state
+                    // stays local and Rayon joins all workers before publication.
+                    let start = next.fetch_add(CLAIM_SLOTS, Ordering::Relaxed);
+                    quota = total.saturating_sub(start).min(CLAIM_SLOTS);
+                    if quota == 0 {
+                        break (result, consumed);
+                    }
+                }
             })
             .collect();
         let consumed: usize = outcomes.iter().map(|(_, consumed)| consumed).sum();
