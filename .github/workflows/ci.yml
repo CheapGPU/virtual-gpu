@@ -57,23 +57,14 @@ jobs:
         uses: tonypottera24/github-actions/actions/check-rust-quality@d59a3c4b2a7b2e40676744bdf70c6e36f1426256
         with:
           clippy-arguments: '["--all-targets"]'
-      - name: Set up Python for lint
+      - name: Set up Python and uv for lint
         id: lint-python
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        uses: tonypottera24/github-actions/actions/setup-python@4448b26157de486a462736e84307fb5efcdbcab2
         with:
           python-version: '3.12'
           # Keep the runner's interpreter available to the other steps.
           update-environment: 'false'
-      - name: Set up uv for lint
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: '0.11.15'
-          python-version: ${{ steps.lint-python.outputs.python-version }}
-          require-checksums: true
-          enable-cache: true
-          cache-dependency-glob: requirements-lint.txt
-          # Separate downloads by uv release and lockfile.
-          cache-suffix: uv-0.11.15
+          cache-lockfiles: requirements-lint.txt
       - name: Install the locked linter
         env:
           UV_PYTHON: ${{ steps.lint-python.outputs.python-path }}
