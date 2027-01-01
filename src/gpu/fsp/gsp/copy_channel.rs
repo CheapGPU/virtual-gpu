@@ -409,7 +409,10 @@ impl GpfifoChannel {
             // Poll at the acquire's position in the pushbuffer. A retry must
             // keep that command pending and preserve preceding work.
             if let Some(CopyCommand::Acquire(semaphore)) = push.commands.as_slice().first() {
-                semaphore.wait(bar2, directory, dma)?;
+                let result = semaphore.wait(bar2, directory, dma);
+                push.waiting_for_acquire =
+                    matches!(&result, Err(e) if e.kind() == io::ErrorKind::WouldBlock);
+                result?;
             }
             if let Some(command) = push.commands.as_slice().first() {
                 slice.remaining -= 1;
@@ -468,6 +471,7 @@ impl GpfifoChannel {
                 state,
                 commands: Vec::new().into_iter(),
                 compute: None,
+                waiting_for_acquire: false,
                 scheduled_by_pcas: Vec::new(),
             });
         }
@@ -502,6 +506,7 @@ impl GpfifoChannel {
             state,
             commands: commands.into_iter(),
             compute: None,
+            waiting_for_acquire: false,
             scheduled_by_pcas: Vec::new(),
         })
     }
@@ -511,8 +516,17 @@ pub(super) struct PushWork {
     state: CopyState,
     commands: std::vec::IntoIter<CopyCommand>,
     compute: Option<Execution>,
+    // Set only after the channel actually polls an unsatisfied acquire.
+    waiting_for_acquire: bool,
     // A group is confined to consecutive PCAS commands in this pushbuffer.
     scheduled_by_pcas: Vec<u64>,
+}
+
+impl PushWork {
+    // An undecoded peer must get a turn before we can classify it as waiting.
+    pub(super) fn needs_slice(work: Option<&Self>) -> bool {
+        work.is_none_or(|work| !work.waiting_for_acquire)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2353,6 +2367,7 @@ mod tests {
         bar2.write_framebuffer(root + 16, &(system_address | 5).to_le_bytes())
             .unwrap();
         let mut pending = None;
+        assert!(PushWork::needs_slice(pending.as_ref()));
         assert_eq!(
             channel
                 .service(
@@ -2382,10 +2397,25 @@ mod tests {
         assert_eq!(result, [0; 4]);
         assert_eq!(channel.get, 0);
 
+        assert!(!PushWork::needs_slice(pending.as_ref()));
         bar2.write_virtual(directory, source, b"next", &dma)
             .unwrap();
         bar2.write_virtual(directory, acquire, &1u32.to_le_bytes(), &dma)
             .unwrap();
+        // Retiring the acquire makes this peer runnable immediately,
+        // even if the release after it has to wait for the next turn.
+        assert!(!channel
+            .service(
+                &bar2,
+                directory,
+                &dma,
+                &mut shared,
+                &mut pending,
+                &mut WorkSlice::fixed(1)
+            )
+            .unwrap());
+        assert!(PushWork::needs_slice(pending.as_ref()));
+        assert_eq!(channel.get, 0);
         assert!(channel
             .service(
                 &bar2,

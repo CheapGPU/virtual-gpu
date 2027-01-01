@@ -811,10 +811,15 @@ impl Gsp {
             return false;
         }
 
-        let mut slice = WorkSlice::for_channel(
-            request_pending,
-            !self.scheduled.is_empty() || self.pending_copy_fault_event,
-        );
+        // A peer waiting for a semaphore still gets its next turn to
+        // poll. Until then it has no runnable work to share this slice
+        // with (#832). New submissions and pending faults stay competing.
+        let has_peers = self.pending_copy_fault_event
+            || self
+                .scheduled
+                .iter()
+                .any(|peer| copy_channel::PushWork::needs_slice(peer.work.as_ref()));
+        let mut slice = WorkSlice::for_channel(request_pending, has_peers);
         let shared = self
             .shared_compute
             .entry((job.client, directory))
