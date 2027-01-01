@@ -4225,6 +4225,7 @@ impl Lane {
                 left,
                 right,
                 addend,
+                negate_addend,
                 uniform_addend,
                 uniform_right,
             } => {
@@ -4238,6 +4239,11 @@ impl Lane {
                     uniform[usize::from(addend)]
                 } else {
                     registers[usize::from(addend)]
+                };
+                let addend = if negate_addend {
+                    addend.wrapping_neg()
+                } else {
+                    addend
                 };
                 registers[usize::from(dst)] = left
                     .wrapping_mul(right)

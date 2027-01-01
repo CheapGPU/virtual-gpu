@@ -717,6 +717,7 @@ pub(super) enum Instruction {
         left: u8,
         right: u8,
         addend: u8,
+        negate_addend: bool,
         uniform_addend: bool,
         uniform_right: bool,
     },
@@ -3150,7 +3151,7 @@ impl Instruction {
             }
             0x7224
                 if operand < 256
-                    && (mode & !0xff == 0x078e_0200 || mode & !0x0380_00ff == 0x000e_0600) =>
+                    && (mode & !0x8ff == 0x078e_0200 || mode & !0x0380_00ff == 0x000e_0600) =>
             {
                 Self::MultiplyAddRegisters {
                     carry_in: (mode & 0x400 != 0).then_some(((mode >> 23) & 7) as usize),
@@ -3158,6 +3159,7 @@ impl Instruction {
                     left: src,
                     right: operand as u8,
                     addend: mode as u8,
+                    negate_addend: mode & 0x800 != 0,
                     uniform_addend: false,
                     uniform_right: false,
                 }
@@ -3169,6 +3171,7 @@ impl Instruction {
                     left: src,
                     right: mode as u8,
                     addend: operand as u8,
+                    negate_addend: false,
                     uniform_addend: true,
                     uniform_right: false,
                 }
@@ -3193,13 +3196,14 @@ impl Instruction {
                     high_bytes: mode & 0x2000 != 0,
                 }
             }
-            0x7c24 if operand < 64 && matches!(mode & !0xff, 0x0f8e_0000 | 0x0f8e_0200) => {
+            0x7c24 if operand < 64 && matches!(mode & !0xff, 0x0f8e_0000 | 0x0f8e_0200 | 0x0f8e_0a00) => {
                 Self::MultiplyAddRegisters {
                     carry_in: None,
                     dst,
                     left: src,
                     right: operand as u8,
                     addend: mode as u8,
+                    negate_addend: mode & 0x800 != 0,
                     uniform_addend: false,
                     uniform_right: true,
                 }
@@ -4607,11 +4611,10 @@ impl Instruction {
                         | 0x0020_9000
                         | 0x0020_9400
                 ),
-                0x7d06 => matches!(
+                0x7d06 | 0x725a => matches!(
                     mode,
                     0x0000_1400 | 0x0010_1000 | 0x0010_1400 | 0x0020_9000 | 0x0020_9400
                 ),
-                0x725a => matches!(mode, 0x0000_1400 | 0x0010_1000 | 0x0010_1400 | 0x0020_9000),
                 0x7245 | 0x7845 | 0x7c45 | 0x725e | 0x785e => {
                     matches!(mode & !0x400, 0x0020_1000 | 0x0020_d000)
                 }

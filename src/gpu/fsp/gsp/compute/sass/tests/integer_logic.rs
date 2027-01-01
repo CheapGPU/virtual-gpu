@@ -37,6 +37,27 @@ fn thrust_voronoi_absolute_reads_the_selected_register_bank() {
 }
 
 #[test]
+fn thrust_voronoi_imad_subtracts_the_lane_addend_after_multiplication() {
+    let code = [
+        (0x0000_0017_0f0f_7224, 0x000f_e200_078e_0a1a), // IMAD R15, R15, R23, -R26.
+        (0x0000_0021_0808_7c24, 0x000f_c800_0f8e_0a09), // IMAD R8, R8, UR33, -R9.
+        EXIT,
+    ];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.registers[15] = 4;
+        lane.registers[23] = 5;
+        lane.registers[26] = 21;
+        lane.registers[8] = 7;
+        lane.uniform[33] = 3;
+        lane.registers[9] = i32::MIN as u32;
+    });
+    let registers = &grid.ctas[0].lanes[0].registers;
+    assert_eq!(registers[15], u32::MAX);
+    assert_eq!(registers[8], 0x8000_0015);
+}
+
+#[test]
 fn cccl_thrust_pair_scan_sign_extends_sgxt_byte() {
     // SGXT R4, R4, 0x8 from the released pair_scan CTest.
     for (input, expected_signed) in [(0x7fu32, 0x7f), (0x80, 0xffff_ff80), (0xff, 0xffff_ffff)] {
