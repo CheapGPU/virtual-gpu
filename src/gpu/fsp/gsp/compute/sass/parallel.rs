@@ -7,7 +7,7 @@ use std::sync::Arc;
 use rayon::prelude::*;
 
 use super::{
-    invalid, Grid, Memory, SerialStop, StorePublication, WorkSlice, INSTRUCTION_BYTES, WARP_THREADS,
+    Grid, Memory, SerialStop, StorePublication, WorkSlice, INSTRUCTION_BYTES, WARP_THREADS,
 };
 
 // Start with 16 warps per claim to amortize the shared counter while keeping
@@ -39,6 +39,9 @@ impl Grid {
             .with_texture_headers(self.texture_headers, self.texture_header_version);
             state.thread_local_memory = self.thread_local_memory;
             state.parallel_worker = true;
+            // The coordinator alone grants windows and charges every worker's
+            // consumption. A busy worker may spend more than the first window.
+            state.remaining = super::GRID_INSTRUCTION_WINDOW * super::GRID_WINDOWS as usize;
             state.next_parallel_cluster = Some(Arc::clone(&next));
             state.writes = self.writes.share();
             state.activate_cluster((worker_index * cluster_size) as u32);
@@ -73,8 +76,10 @@ impl Grid {
             }
         }
 
-        let workers = self.parallel_workers.as_mut().unwrap();
-        let active = workers
+        let active = self
+            .parallel_workers
+            .as_ref()
+            .unwrap()
             .iter()
             .filter(|worker| worker.block < worker.blocks)
             .count();
@@ -83,8 +88,9 @@ impl Grid {
             return Ok(true);
         }
         if self.remaining == 0 {
-            return Err(invalid("shader exceeds the per-grid execution budget"));
+            self.extend_grid_budget()?;
         }
+        let workers = self.parallel_workers.as_mut().unwrap();
         // A lone channel can spend one slice per active worker
         // in one Rayon dispatch. With competing channels, split one slice
         // across all workers to preserve round-robin scheduling.
