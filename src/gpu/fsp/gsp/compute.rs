@@ -22,6 +22,10 @@ const GRID_GPC_CGA: u64 = 3;
 const GRID_GPU_CGA: u64 = 4;
 const GRID_GPU_GPC_CGA: u64 = 5;
 const MAX_DEPENDENT_GRIDS: usize = 32;
+// SM120 radix sort retires 35 device launches before its parent's next
+// dependent (#827). Bound all grids across resumptions separately from
+// the 32-grid chain limit, which still stops cycles without a parent.
+const MAX_GRIDS_PER_EXECUTION: usize = 64;
 // Eight-rank R620 NCCL initialization retains more than 32 independent
 // QMDs on one channel. This queue has a separate bound from chain depth.
 // The driver can retain dependency descriptors across many sequential launches.
@@ -402,8 +406,8 @@ enum Task {
     Submit(u64, Box<Qmd>),
     Queue(u64),
     Decrement(u64),
-    Finish(Box<Completion>),
-    Resume(Box<Completion>),
+    Finish(Box<Completion>, usize),
+    Resume(Box<Completion>, usize),
 }
 
 struct Completion {
@@ -427,7 +431,8 @@ enum Release {
 pub(super) struct Execution {
     tasks: Vec<Task>,
     active: Option<Completion>,
-    remaining: usize,
+    chain_remaining: usize,
+    total_remaining: usize,
     scheduled_by_pcas: Vec<u64>,
 }
 
@@ -470,7 +475,8 @@ impl Execution {
         Self {
             tasks,
             active: None,
-            remaining: MAX_DEPENDENT_GRIDS,
+            chain_remaining: MAX_DEPENDENT_GRIDS,
+            total_remaining: MAX_GRIDS_PER_EXECUTION,
             scheduled_by_pcas: Vec::new(),
         }
     }
@@ -546,7 +552,8 @@ impl Execution {
                     active.launched_slots.extend(sked_qmds.iter().copied());
                     active.stores_validated = false;
                     let parent = self.active.take().unwrap();
-                    self.tasks.push(Task::Resume(Box::new(parent)));
+                    self.tasks
+                        .push(Task::Resume(Box::new(parent), self.chain_remaining));
                     for address in sked_qmds.into_iter().rev() {
                         self.tasks.push(Task::Schedule(address));
                     }
@@ -567,7 +574,8 @@ impl Execution {
                 if !children.is_empty() {
                     // CUDA completes child grids before the parent grid's releases.
                     let parent = self.active.take().unwrap();
-                    self.tasks.push(Task::Finish(Box::new(parent)));
+                    self.tasks
+                        .push(Task::Finish(Box::new(parent), self.chain_remaining));
                     for (address, qmd) in children.into_iter().rev() {
                         self.tasks.push(Task::Submit(address, Box::new(qmd)));
                     }
@@ -612,17 +620,26 @@ impl Execution {
                         queue_get: Some(address),
                     });
                 }
-                Task::Finish(parent) => self.finish(&memory, shared, *parent)?,
-                Task::Resume(parent) => {
+                // A retired child is no longer on the parent's dependency
+                // chain. Never restore the execution-wide work allowance.
+                Task::Finish(parent, remaining) => {
+                    self.chain_remaining = remaining;
+                    self.finish(&memory, shared, *parent)?;
+                }
+                Task::Resume(parent, remaining) => {
+                    self.chain_remaining = remaining;
                     self.active = Some(*parent);
                 }
                 Task::Decrement(address) => {
                     if !shared.waiting.contains_key(&address) {
-                        // A dependent can decrement a resident NULL QMD before
-                        // the driver explicitly schedules it on this channel.
+                        // A CUDA graph can signal a resident QMD before a PCAS.
+                        // QMD 5.0 graphs can target the CTA itself (#826).
                         let target = Qmd::read(&memory, address)?;
                         let pending = target.bits(target.layout.grid_control, 16) as u16;
-                        if target.grid_type() != GRID_NULL || pending == 0 {
+                        let supported = target.grid_type() == GRID_NULL
+                            || (target.layout.version == QMD_5_0.version
+                                && target.grid_type() == GRID_CTA);
+                        if !supported || pending == 0 {
                             return Err(invalid("QMD dependency was not scheduled"));
                         }
                         if shared.waiting.len() >= MAX_PENDING_GRIDS {
@@ -719,10 +736,14 @@ impl Execution {
             && shared
                 .completed_latches
                 .contains(&(qmd.bits(QMD5_WAIT_LATCH_ID, 32) as u32));
-        if self.remaining == 0 || (wait_on_latch != 0 && !latch_ready) {
+        if self.chain_remaining == 0
+            || self.total_remaining == 0
+            || (wait_on_latch != 0 && !latch_ready)
+        {
             return Err(invalid("Unsupported QMD dependency chain"));
         }
-        self.remaining -= 1;
+        self.chain_remaining -= 1;
+        self.total_remaining -= 1;
         let releases = qmd.releases(memory)?;
         let mut dependents = [None; 2];
         for (index, slot) in dependents.iter_mut().enumerate() {
@@ -1160,8 +1181,22 @@ mod tests {
         );
     }
 
+    // Write the pointer in constant bank zero to its own address.
+    fn write_store_shader(memory: &Memory) {
+        let shader: Vec<_> = [
+            (0x0000_0000_ff02_7b82u64, 0x000e_2200_0000_0a00u64), // LDC.64 R2, c[0][0].
+            (0x0000_0002_0200_7986, 0x000f_e200_0c10_193f),       // STG.E [R2], R2.
+            (0x794d, 0x0380_0000),                                // EXIT.
+        ]
+        .into_iter()
+        .flat_map(|(low, high)| low.to_le_bytes().into_iter().chain(high.to_le_bytes()))
+        .collect();
+        memory.write(0x5000, &shader).unwrap();
+        memory.write(0x6000, &0x4440u64.to_le_bytes()).unwrap();
+    }
+
     #[test]
-    fn qmd5_decrements_a_resident_null_dependency_before_explicit_schedule() {
+    fn qmd5_decrements_resident_grids_before_explicit_schedule() {
         let model = Model::RTX_5090;
         let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
         let bar = Bar2::new(framebuffer, model);
@@ -1172,12 +1207,10 @@ mod tests {
         let memory = Memory::new(&bar, directory, &dma, model).unwrap();
 
         let mut target = [0; QMD_BYTES];
-        put_word(&mut target, 16, (GRID_NULL as u32) << 23 | 2);
         target[58] = QMD_5_0.version;
         put_word(&mut target, 36, 3); // Release one word on completion.
         put_word(&mut target, 60, 0x7000);
         put_word(&mut target, 68, 42);
-        memory.write(0x3200, &target).unwrap();
 
         let mut parent = [0; QMD_BYTES];
         put_word(&mut parent, 16, (GRID_NULL as u32) << 23);
@@ -1188,20 +1221,64 @@ mod tests {
 
         let mut queue = ComputeQueue::default();
         let mut shared = SharedCompute::default();
-        let mut released = [0; 4];
-        for expected in [0, 42] {
-            assert!(Execution::scheduled(0x3000)
-                .step(
-                    &bar,
-                    directory,
-                    &dma,
-                    model,
-                    (&mut queue, &mut shared),
-                    &mut WorkSlice::fixed(32)
-                )
-                .unwrap());
+        let mut execute = |mut execution: Execution| {
+            execution.step(
+                &bar,
+                directory,
+                &dma,
+                model,
+                (&mut queue, &mut shared),
+                &mut WorkSlice::fixed(32),
+            )
+        };
+        for kind in [GRID_NULL, GRID_CTA] {
+            // Inline upload without an implicit schedule.
+            put_word(&mut target, 16, 1 << 30 | (kind as u32) << 23 | 2);
+            if kind == GRID_CTA {
+                // CUDA graph launches use a resident CTA with two incoming edges.
+                target[56] = memory.sass_version;
+                put_word(&mut target, 128, 0x5000 >> 4);
+                put_word(&mut target, 136, 0x0001_0001);
+                put_word(&mut target, 140, 1);
+                for offset in [156, 160, 164] {
+                    put_word(&mut target, offset, 1);
+                }
+                put_word(&mut target, 168, 0x6000 >> 6);
+                target[174] = 0x08;
+                target[232] = 1;
+                write_store_shader(&memory);
+            }
+            memory.write(0x7000, &[0; 4]).unwrap();
+            let upload = Execution::inline(&bar, directory, &dma, 0x3200, &target, model).unwrap();
+            assert!(execute(upload).unwrap());
+            assert!(execute(Execution::scheduled(0x3000)).unwrap());
+            let mut released = [0; 4];
             memory.read(0x7000, &mut released).unwrap();
-            assert_eq!(u32::from_le_bytes(released), expected);
+            assert_eq!(u32::from_le_bytes(released), 0);
+            let mut stored = [0; 4];
+            memory.read(0x4440, &mut stored).unwrap();
+            assert_eq!(u32::from_le_bytes(stored), 0);
+
+            // The PCAS decrement must use the descriptor captured by the first signal.
+            memory.write(0x3200, &[0; QMD_BYTES]).unwrap();
+            assert!(execute(Execution::decrementing(0x3200, &[])).unwrap());
+            memory.read(0x7000, &mut released).unwrap();
+            assert_eq!(u32::from_le_bytes(released), 42);
+            memory.read(0x4440, &mut stored).unwrap();
+            assert_eq!(
+                u32::from_le_bytes(stored),
+                if kind == GRID_CTA { 0x4440 } else { 0 }
+            );
+        }
+        for (kind, count) in [(GRID_CTA, 0), (GRID_QUEUE, 2), (7, 2)] {
+            put_word(&mut target, 16, (kind as u32) << 23 | count);
+            memory.write(0x3200, &target).unwrap();
+            assert_eq!(
+                execute(Execution::scheduled(0x3000))
+                    .unwrap_err()
+                    .to_string(),
+                "QMD dependency was not scheduled"
+            );
         }
     }
 
@@ -1266,6 +1343,51 @@ mod tests {
                 .to_string(),
             "QMD has no constant bank zero"
         );
+    }
+
+    #[test]
+    fn cyclic_qmd_stops_at_the_chain_limit_across_work_slices() {
+        let model = Model::RTX_5090;
+        let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let directory = VirtualDirectory::new(0x1000, false, 21);
+        bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+            .unwrap();
+        let memory = Memory::new(&bar, directory, &dma, model).unwrap();
+        let mut qmd = [0; QMD_BYTES];
+        put_word(&mut qmd, 16, (GRID_NULL as u32) << 23);
+        qmd[58] = QMD_5_0.version;
+        put_word(&mut qmd, 36, 0x13); // Add one per completion.
+        put_word(&mut qmd, 60, 0x7000);
+        put_word(&mut qmd, 68, 1);
+        qmd[42] = 3; // Schedule the same QMD again.
+        put_word(&mut qmd, 48, 0x3000 >> 8);
+        memory.write(0x3000, &qmd).unwrap();
+
+        let mut queue = ComputeQueue::default();
+        let mut shared = SharedCompute::default();
+        let mut execution = Execution::scheduled(0x3000);
+        let mut step = || {
+            execution.step(
+                &bar,
+                directory,
+                &dma,
+                model,
+                (&mut queue, &mut shared),
+                &mut WorkSlice::fixed(1),
+            )
+        };
+        for _ in 0..MAX_DEPENDENT_GRIDS {
+            assert!(!step().unwrap());
+        }
+        assert_eq!(
+            step().unwrap_err().to_string(),
+            "Unsupported QMD dependency chain"
+        );
+        let mut value = [0; 4];
+        memory.read(0x7000, &mut value).unwrap();
+        assert_eq!(u32::from_le_bytes(value) as usize, MAX_DEPENDENT_GRIDS);
     }
 
     #[test]
@@ -1374,16 +1496,7 @@ mod tests {
         device_queue[176..184].copy_from_slice(&bank_one.to_le_bytes());
         device_queue[232] = 0x11; // Constant banks zero and one are valid.
         memory.write(0x3000, &device_queue).unwrap();
-        let worker: Vec<_> = [
-            (0x0000_0000_ff02_7b82u64, 0x000e_2200_0000_0a00u64), // LDC.64 R2, c[0][0].
-            (0x0000_0002_0200_7986, 0x000f_e200_0c10_193f),       // STG.E [R2], R2.
-            (0x794d, 0x0380_0000),                                // EXIT.
-        ]
-        .into_iter()
-        .flat_map(|(low, high)| low.to_le_bytes().into_iter().chain(high.to_le_bytes()))
-        .collect();
-        memory.write(0x5000, &worker).unwrap();
-        memory.write(0x6000, &0x4440u64.to_le_bytes()).unwrap();
+        write_store_shader(&memory);
         let mut bank_one = [0u8; 0x1c0];
         bank_one[0x138..0x140].copy_from_slice(&0x4000u64.to_le_bytes());
         bank_one[0x150..0x154].copy_from_slice(&1u32.to_le_bytes());
@@ -1456,31 +1569,53 @@ mod tests {
         assert_eq!(u32::from_le_bytes(value), 0x4440);
 
         // A reflected launch pauses its parent until the child has released.
-        memory.write(0x7000, &0x10u32.to_le_bytes()).unwrap();
-        let parent = Completion {
-            grid: None,
-            stores_validated: false,
-            launched_slots: HashSet::new(),
-            releases: [Some(Release::Store(0x7000, 0x20, 4)), None, None],
-            dependents: [None, None],
-            self_copy: None,
-            arrive_latch: None,
-            queue_get: None,
-        };
-        let mut execution =
-            Execution::new(vec![Task::Resume(Box::new(parent)), Task::Schedule(0x3200)]);
-        assert!(execution
-            .step(
+        // The parent's dependent still runs if the child used the last chain
+        // slot, but not if it used the last slot of the entire submission.
+        child[42] = 0;
+        memory.write(0x3400, &child).unwrap();
+        for total_remaining in [2, 1] {
+            memory.write(0x7000, &0x10u32.to_le_bytes()).unwrap();
+            memory.write(0x7100, &0x10u32.to_le_bytes()).unwrap();
+            let parent = Completion {
+                grid: None,
+                stores_validated: false,
+                launched_slots: HashSet::new(),
+                releases: [Some(Release::Store(0x7000, 0x20, 4)), None, None],
+                dependents: [Some((1, 0x3400)), None],
+                self_copy: None,
+                arrive_latch: None,
+                queue_get: None,
+            };
+            let mut execution = Execution::new(vec![
+                Task::Resume(Box::new(parent), 1),
+                Task::Schedule(0x3200),
+            ]);
+            execution.chain_remaining = 1;
+            execution.total_remaining = total_remaining;
+            let result = execution.step(
                 &bar,
                 directory,
                 &dma,
                 model,
                 (&mut queue, &mut shared),
                 &mut WorkSlice::fixed(32),
-            )
-            .unwrap());
-        memory.read(0x7000, &mut value).unwrap();
-        assert_eq!(u32::from_le_bytes(value), 0x20);
+            );
+            if total_remaining == 2 {
+                assert!(result.unwrap());
+            } else {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "Unsupported QMD dependency chain"
+                );
+            }
+            memory.read(0x7000, &mut value).unwrap();
+            assert_eq!(u32::from_le_bytes(value), 0x20);
+            memory.read(0x7100, &mut value).unwrap();
+            assert_eq!(
+                u32::from_le_bytes(value),
+                if total_remaining == 2 { 0x11 } else { 0x10 }
+            );
+        }
     }
 
     #[test]

@@ -38,30 +38,29 @@ use instruction::{
 
 const INSTRUCTION_BYTES: u64 = 16;
 const MAX_CTA_THREADS: u32 = 1024;
-// Collective threads may poll a peer GPU until its independently scheduled
-// worker publishes a flag. Keep that polling bounded separately from each
-// short service slice and from the total work allowed for the grid.
-// The released CCCL SM120 sample's Method D to Method A case exceeds 262,144
-// instructions in one thread but passes 14,156 assertions at this bound (#454).
-// Keep the per-grid bound below to cap total work across threads.
-const MAX_INSTRUCTIONS_PER_THREAD: usize = 1 << 21;
-// A single CTA can process an entire data set. The SM120 segmented-sort
-// checker (#841) uses one CTA of 128 lanes for up to 1,024 segments.
-// The half_t path can use 8 * 32,768 * 56 = 14,680,064 slots per lane
-// just for the inner loop. A small grid can split that same work across
-// a few CTAs: the two-CTA half_t filler reached 2,818,152 slots on one
-// lane. Divide the allowance across CTAs, retaining the normal polling
-// bound for eight or more CTAs and for multi-block single-thread loops.
+// Multi-block, single-thread grids can poll an independently scheduled
+// peer. Keep their polling bound separate from multi-lane CTA work.
+const MAX_POLL_INSTRUCTIONS_PER_THREAD: usize = 1 << 21;
+// The SM120 deterministic reduction (#832) divides 2^31 items across
+// 400 CTAs of 128 lanes. A lane takes about 8,389 x 396 instructions
+// before the final reduction. Bound even a lane that never exits.
+const MAX_INSTRUCTIONS_PER_THREAD: usize = 1 << 22;
+// The SM120 segmented-sort checker (#841) uses one CTA for 1,024
+// segments. Its half_t inner loop takes up to 8 * 32,768 * 56 slots per
+// lane. Share this larger allowance across small multi-lane grids.
 const MAX_SINGLE_CTA_INSTRUCTIONS_PER_THREAD: usize = 1 << 24;
 // A one-thread grid runs the entire serial workload on one lane. The SM120
 // shuffle_iterator uniformity kernel passes after more than 3.22 billion
 // instructions. Bound this case independently of multi-thread kernels.
 const MAX_SERIAL_INSTRUCTIONS: usize = 1 << 32;
-// Released CCCL v3.6.1 nvmath transpose's 12,504 x 256 grid exhausted
-// 2^33 instructions after 9,200 blocks, and its 97,969 x 256 grid
-// exhausted 2^34. Both complete with 2^36. Keep a finite grid budget and
-// the independent per-thread instruction limit.
-const MAX_INSTRUCTIONS_PER_GRID: usize = 1 << 36;
+// Each launched thread needs at least one instruction. Keep the launch
+// limit independent of any work earned by completed clusters.
+const GRID_INSTRUCTION_WINDOW: usize = 1 << 36;
+// The 599,187-block SM120 run-length grid (#851) had issued over
+// 455,000 blocks at 2^36 slots and finished in 90.49 billion slots.
+// The deterministic reduction (#832) needs about 170 billion. Permit
+// one window per quarter of the grid, at most 2^38 slots in total.
+const GRID_WINDOWS: u32 = 4;
 // Most instructions are near the entry point. Cache called code by GPU
 // virtual address and bound it independently of the execution budget.
 const ENTRY_CACHE_INSTRUCTIONS: usize = 4096;
@@ -313,6 +312,8 @@ pub(super) struct Grid {
     texture_header_version: u8,
     block: u32,
     next_unlaunched: u32,
+    retired_blocks: u32,
+    extensions: u32,
     cluster_dimensions: [u32; 3],
     ctas: Vec<Cta>,
     rank: usize,
@@ -357,7 +358,7 @@ impl Grid {
             .try_fold(1u32, u32::checked_mul)
             .and_then(|clusters| clusters.checked_mul(cluster_size))
             .filter(|&blocks| {
-                u64::from(blocks) * u64::from(threads) <= MAX_INSTRUCTIONS_PER_GRID as u64
+                u64::from(blocks) * u64::from(threads) <= GRID_INSTRUCTION_WINDOW as u64
             })
             .ok_or_else(|| invalid("grid exceeds the software execution budget"))?;
         let entry = usize::try_from(program / INSTRUCTION_BYTES)
@@ -365,7 +366,7 @@ impl Grid {
         let launch_pool = DeviceLaunchPool::from_constants(&constants);
         let lane_limit = match (blocks, threads) {
             (1, 1) => MAX_SERIAL_INSTRUCTIONS,
-            (_, 1) => MAX_INSTRUCTIONS_PER_THREAD,
+            (_, 1) => MAX_POLL_INSTRUCTIONS_PER_THREAD,
             _ => (MAX_SINGLE_CTA_INSTRUCTIONS_PER_THREAD / blocks as usize)
                 .max(MAX_INSTRUCTIONS_PER_THREAD),
         };
@@ -383,6 +384,8 @@ impl Grid {
             cluster_dimensions,
             block: 0,
             next_unlaunched: cluster_size,
+            retired_blocks: 0,
+            extensions: 0,
             ctas: (0..cluster_size)
                 .map(|rank| {
                     let mut cta = Cta::for_grid(threads, shared, entry, lane_limit);
@@ -397,7 +400,7 @@ impl Grid {
             dispatch: None,
             shuffle_sources: [0; WARP_THREADS],
             store_publication: None,
-            remaining: MAX_INSTRUCTIONS_PER_GRID,
+            remaining: GRID_INSTRUCTION_WINDOW,
             writes: StagedWrites::Local(StagedWriteBuffer {
                 launches: launch_pool.map(|pool| Box::new(DeviceLaunchTracking::new(pool))),
                 ..StagedWriteBuffer::default()
@@ -441,6 +444,31 @@ impl Grid {
             self.step_serial(memory, &mut slice.remaining, None)
                 .map(|stop| matches!(stop, SerialStop::Complete))
         }
+    }
+
+    // Called only after a window is exhausted. A claim, cancellation, or
+    // partially executed cluster does not prove that its CTAs have retired.
+    #[cold]
+    fn extend_grid_budget(&mut self) -> io::Result<()> {
+        let retired = match &self.parallel_workers {
+            Some(workers) => workers.iter().map(|worker| worker.retired_blocks).sum(),
+            None => self.retired_blocks,
+        };
+        let next = self.extensions + 1;
+        log::debug!(
+            "Shader exhausted grid window {next} with {retired}/{} blocks retired",
+            self.blocks
+        );
+        if self.parallel_worker
+            || next >= GRID_WINDOWS
+            || u64::from(retired) * u64::from(GRID_WINDOWS)
+                < u64::from(self.blocks) * u64::from(next)
+        {
+            return Err(invalid("shader exceeds the per-grid execution budget"));
+        }
+        self.extensions = next;
+        self.remaining = GRID_INSTRUCTION_WINDOW;
+        Ok(())
     }
 
     fn step_serial(
@@ -488,7 +516,7 @@ impl Grid {
                 }
             }
             if self.remaining == 0 {
-                return Err(invalid("shader exceeds the per-grid execution budget"));
+                self.extend_grid_budget()?;
             }
             let (mut dispatch, decoded) = match self.dispatch.take() {
                 Some(current) => current,
@@ -1290,6 +1318,7 @@ impl Grid {
                 return Ok(SerialStop::Paused);
             }
             if self.ctas[self.rank].is_done() && self.ctas.iter().all(Cta::is_done) {
+                self.retired_blocks += self.ctas.len() as u32;
                 self.finish_cluster();
             }
         }
@@ -4322,14 +4351,18 @@ impl Lane {
             } => {
                 let left = left.native_double(registers, uniform)?;
                 let right = right.native_double(registers, uniform)?;
-                // Finite inputs cannot produce a NaN in a multiply. Keep explicit
-                // NaN propagation, directed rounding and fusion in APFloat.
-                let bits = if matches!(operation, DoubleOperation::Multiply)
-                    && rounding == Round::NearestTiesToEven
+                // Finite sums and products cannot produce a NaN. Keep
+                // payload propagation, directed rounding and fusion in APFloat.
+                let bits = if rounding == Round::NearestTiesToEven
                     && left.is_finite()
                     && right.is_finite()
+                    && matches!(operation, DoubleOperation::Add | DoubleOperation::Multiply)
                 {
-                    (left * right).to_bits()
+                    if matches!(operation, DoubleOperation::Add) {
+                        (left + right).to_bits()
+                    } else {
+                        (left * right).to_bits()
+                    }
                 } else {
                     let left = Double::from_bits(u128::from(left.to_bits()));
                     let right = Double::from_bits(u128::from(right.to_bits()));
@@ -5758,6 +5791,7 @@ mod tests {
             (1, 128, 1),
             (2, 1, 1),
             (1, 1, 2),
+            (400, 128, 1),
             (8, 256, 1),
             (4, 256, 2),
         ] {
@@ -5791,10 +5825,18 @@ mod tests {
                     grid.step(&memory, &mut 1).unwrap_err().to_string(),
                     "shader exceeds the per-thread execution budget"
                 );
+            } else if threads == 1 {
+                // A polling thread in a multi-CTA launch keeps its original limit.
+                assert!(grid
+                    .ctas
+                    .iter()
+                    .all(|cta| cta.lanes[0].remaining == 1 << 21));
             } else {
-                for cta in &grid.ctas {
-                    assert_eq!(cta.lanes[0].remaining, MAX_INSTRUCTIONS_PER_THREAD);
-                }
+                // The 400 x 128 deterministic reduction (#832) takes 8,389
+                // iterations at 396 or more instructions each, plus its epilogue.
+                let lane = &grid.ctas[0].lanes[0];
+                assert!(lane.remaining > 8389 * 396);
+                assert!(lane.remaining <= 1 << 22);
             }
         }
 
@@ -5833,7 +5875,7 @@ mod tests {
         );
         assert_eq!(slice, 2);
         assert_eq!(grid.ctas[0].lanes[0].remaining, MAX_SERIAL_INSTRUCTIONS);
-        assert_eq!(grid.remaining, MAX_INSTRUCTIONS_PER_GRID);
+        assert_eq!(grid.remaining, GRID_INSTRUCTION_WINDOW);
 
         // A warm run of register instructions must stop exactly at either
         // slice or lane exhaustion, even when the middle guard is false.
@@ -5854,13 +5896,52 @@ mod tests {
         assert_eq!(slice, 0);
         assert_eq!(grid.ctas[0].lanes[0].registers[8], 1);
         assert_eq!(grid.ctas[0].lanes[0].remaining, 1);
-        assert_eq!(grid.remaining, MAX_INSTRUCTIONS_PER_GRID - 2);
+        assert_eq!(grid.remaining, GRID_INSTRUCTION_WINDOW - 2);
         assert_eq!(
             grid.step(&memory, &mut 2).unwrap_err().to_string(),
             "shader exceeds the per-thread execution budget"
         );
         assert_eq!(grid.ctas[0].lanes[0].registers[8], 3);
-        assert_eq!(grid.remaining, MAX_INSTRUCTIONS_PER_GRID - 3);
+        assert_eq!(grid.remaining, GRID_INSTRUCTION_WINDOW - 3);
+    }
+
+    #[test]
+    fn grid_work_requires_completed_clusters_for_each_extension() {
+        let model = Model::RTX_5090;
+        let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+            .unwrap();
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let program = 0x3000;
+        // EXIT retires exactly one lane. Use two one-lane CTAs per cluster.
+        memory.write(program, &0x794du64.to_le_bytes()).unwrap();
+        memory
+            .write(program + 8, &0x0380_0000u64.to_le_bytes())
+            .unwrap();
+        let mut grid =
+            Grid::new(program, Default::default(), [8, 1, 1], [1; 3], 0, [2, 1, 1]).unwrap();
+        // Start close to the boundary instead of executing billions of slots.
+        grid.remaining = 4;
+        assert!(!grid.step(&memory, &mut 4).unwrap());
+        for quarter in 1..=3 {
+            assert_eq!(grid.block, quarter * 4);
+            assert_eq!(grid.remaining, 0);
+            assert!(!grid.step(&memory, &mut 1).unwrap());
+            assert_eq!(grid.remaining, GRID_INSTRUCTION_WINDOW - 1);
+            if quarter < 3 {
+                grid.remaining = 3;
+                assert!(!grid.step(&memory, &mut 3).unwrap());
+            }
+        }
+        // The last quarter cannot earn the same extension again.
+        grid.remaining = 0;
+        assert_eq!(
+            grid.step(&memory, &mut 1).unwrap_err().to_string(),
+            "shader exceeds the per-grid execution budget"
+        );
     }
 
     #[test]
@@ -6114,7 +6195,7 @@ mod tests {
             let normal = shared.remaining;
             assert!(!grid.service(&memory, &mut shared).unwrap());
             assert_eq!(shared.remaining, 0);
-            assert_eq!(MAX_INSTRUCTIONS_PER_GRID - grid.remaining, normal);
+            assert_eq!(GRID_INSTRUCTION_WINDOW - grid.remaining, normal);
             pending.store(true, Ordering::Release);
             let before = grid.remaining;
             let mut blocked = WorkSlice::for_channel(&pending, false);
@@ -6153,7 +6234,7 @@ mod tests {
                 Grid::new(program, Default::default(), [1; 3], [32, 1, 1], 0, [1; 3]).unwrap();
             let mut single = WorkSlice::for_channel(&pending, false);
             assert!(!serial.service(&memory, &mut single).unwrap());
-            assert_eq!(MAX_INSTRUCTIONS_PER_GRID - serial.remaining, normal);
+            assert_eq!(GRID_INSTRUCTION_WINDOW - serial.remaining, normal);
 
             // A partial final claim must charge exactly the slots the lanes
             // execute, even when workers take different numbers of claims.
@@ -6226,12 +6307,29 @@ mod tests {
             memory.read(target, &mut actual).unwrap();
             assert_eq!(u32::from_le_bytes(actual), 128);
 
+            // Each worker completes 16 CTAs in this slice. Together they
+            // retire a quarter of the grid and earn one shared extension.
+            let mut progressing =
+                Grid::new(program, Default::default(), [128, 1, 1], [1; 3], 0, [1; 3]).unwrap();
+            progressing.remaining = 128;
+            assert!(!progressing.step(&memory, &mut 128).unwrap());
+            assert_eq!(progressing.remaining, 0);
+            assert!(!progressing.step(&memory, &mut 2).unwrap());
+            assert_eq!(progressing.remaining, GRID_INSTRUCTION_WINDOW - 2);
+            progressing.remaining = 0;
+            assert_eq!(
+                progressing.step(&memory, &mut 1).unwrap_err().to_string(),
+                "shader exceeds the per-grid execution budget"
+            );
+
             let mut limited =
                 Grid::new(program, Default::default(), [128, 1, 1], [1; 3], 0, [1; 3]).unwrap();
-            limited.remaining = 8;
-            let mut budget = 64;
+            // Both workers claim their 16th CTA but cannot finish it.
+            // Counting assignments here would incorrectly grant more work.
+            limited.remaining = 126;
+            let mut budget = 128;
             assert!(!limited.step(&memory, &mut budget).unwrap());
-            assert_eq!(budget, 56);
+            assert_eq!(budget, 2);
             assert_eq!(limited.remaining, 0);
             assert_eq!(
                 limited.step(&memory, &mut 64).unwrap_err().to_string(),
@@ -10164,6 +10262,32 @@ mod tests {
         lane.execute_for_test(&fma, &memory, &mut StagedWrites::default())
             .unwrap();
         assert_eq!(pair(&lane.registers, 4).unwrap(), 2.0f64.to_bits());
+
+        // DADD R14, R10, R14 in the SM120 reproducible accumulator (#832).
+        // Check ties, cancellation at the normal/subnormal boundary, and
+        // the NaN payload that must survive arithmetic emulation.
+        let add = Instruction::decode(0x0000_0000_0a0e_7229, 0x000e_2400_0000_000e).unwrap();
+        for (left, right, expected) in [
+            (1.0, f64::EPSILON / 2.0, 1.0),
+            (
+                f64::MIN_POSITIVE,
+                -f64::from_bits(0x000f_ffff_ffff_ffff),
+                f64::from_bits(1),
+            ),
+            (-0.0, -0.0, -0.0),
+            (f64::MAX, f64::MAX, f64::INFINITY),
+            (
+                f64::from_bits(0x7ff0_0000_0000_1234),
+                1.0,
+                f64::from_bits(0x7ff8_0000_0000_1234),
+            ),
+        ] {
+            set_pair(&mut lane.registers, 10, left.to_bits()).unwrap();
+            set_pair(&mut lane.registers, 14, right.to_bits()).unwrap();
+            lane.execute_for_test(&add, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(pair(&lane.registers, 14).unwrap(), expected.to_bits());
+        }
 
         let just_above_one = f64::from_bits(1.0f64.to_bits() + 1);
         for (mode, positive, negative) in

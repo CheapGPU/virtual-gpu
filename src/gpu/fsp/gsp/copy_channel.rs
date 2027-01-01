@@ -409,7 +409,10 @@ impl GpfifoChannel {
             // Poll at the acquire's position in the pushbuffer. A retry must
             // keep that command pending and preserve preceding work.
             if let Some(CopyCommand::Acquire(semaphore)) = push.commands.as_slice().first() {
-                semaphore.wait(bar2, directory, dma)?;
+                let result = semaphore.wait(bar2, directory, dma);
+                push.waiting_for_acquire =
+                    matches!(&result, Err(e) if e.kind() == io::ErrorKind::WouldBlock);
+                result?;
             }
             if let Some(command) = push.commands.as_slice().first() {
                 slice.remaining -= 1;
@@ -468,6 +471,7 @@ impl GpfifoChannel {
                 state,
                 commands: Vec::new().into_iter(),
                 compute: None,
+                waiting_for_acquire: false,
                 scheduled_by_pcas: Vec::new(),
             });
         }
@@ -502,6 +506,7 @@ impl GpfifoChannel {
             state,
             commands: commands.into_iter(),
             compute: None,
+            waiting_for_acquire: false,
             scheduled_by_pcas: Vec::new(),
         })
     }
@@ -511,8 +516,17 @@ pub(super) struct PushWork {
     state: CopyState,
     commands: std::vec::IntoIter<CopyCommand>,
     compute: Option<Execution>,
+    // Set only after the channel actually polls an unsatisfied acquire.
+    waiting_for_acquire: bool,
     // A group is confined to consecutive PCAS commands in this pushbuffer.
     scheduled_by_pcas: Vec<u64>,
+}
+
+impl PushWork {
+    // An undecoded peer must get a turn before we can classify it as waiting.
+    pub(super) fn needs_slice(work: Option<&Self>) -> bool {
+        work.is_none_or(|work| !work.waiting_for_acquire)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -572,6 +586,39 @@ struct CopyState {
     pushbuffer_base: u64,
 }
 
+// The first packet starts at CALL. Adjacent packets may supply more words
+// to its DATA method on the same subchannel. Stop at any other method so
+// the interpreter still detects missing and unused arguments.
+fn macro_parameters<'a>(
+    methods: &'a [u8],
+    cursor: &'a mut usize,
+    call: u32,
+    mut remaining: usize,
+) -> impl Iterator<Item = u32> + 'a {
+    let data_method = (call & 0xffff) + 1;
+    std::iter::from_fn(move || {
+        if remaining == 0 {
+            let header = methods
+                .get(*cursor..*cursor + 4)
+                .map(|bytes| word(bytes, 0))?;
+            let count = ((header >> 16) & 0x1fff) as usize;
+            // Incrementing packets can write DATA only once.
+            if header & 0xffff != data_method
+                || !matches!((header >> 29, count), (1 | 5, 1) | (3, 1..))
+                || count > (methods.len() - *cursor - 4) / 4
+            {
+                return None;
+            }
+            *cursor += 4;
+            remaining = count;
+        }
+        let value = word(methods, *cursor);
+        *cursor += 4;
+        remaining -= 1;
+        Some(value)
+    })
+}
+
 impl CopyState {
     fn decode(
         &mut self,
@@ -622,15 +669,33 @@ impl CopyState {
                 if (opcode == 1 && count_or_data > 2) || (opcode == 3 && count_or_data > 1) {
                     return Err(invalid("Unsupported MME argument packet"));
                 }
-                let end = cursor + count_or_data * 4;
-                let parameters = methods[cursor..end]
-                    .chunks_exact(4)
-                    .map(|bytes| word(bytes, 0));
+                let parameters = macro_parameters(methods, &mut cursor, header, count_or_data);
                 let program = self.compute.macro_program;
-                program.run(method, parameters, &mut macro_steps, |method, value| {
+                let read = program.run(method, parameters, &mut macro_steps, |method, value| {
                     self.compute.method(method, value, &mut commands)
                 })?;
-                cursor = end;
+                if let Some(read) = read {
+                    let Some(CopyCommand::InlineWrite {
+                        destination,
+                        expected,
+                        bytes,
+                    }) = commands.pop()
+                    else {
+                        return Err(invalid("MME FIFO read requires an inline DMA launch"));
+                    };
+                    // The FIFO supplies full words even when only part of the
+                    // last one belongs to the inline DMA row (#828).
+                    if !bytes.is_empty() || read.words != expected.div_ceil(size_of::<u32>()) {
+                        return Err(invalid(
+                            "MME FIFO read does not match the inline DMA length",
+                        ));
+                    }
+                    commands.push(CopyCommand::Transfer {
+                        source: CopyEndpoint::Virtual(read.address),
+                        destination: CopyEndpoint::Virtual(destination),
+                        length: expected,
+                    });
+                }
                 continue;
             }
             for index in 0..count_or_data {
@@ -2302,6 +2367,7 @@ mod tests {
         bar2.write_framebuffer(root + 16, &(system_address | 5).to_le_bytes())
             .unwrap();
         let mut pending = None;
+        assert!(PushWork::needs_slice(pending.as_ref()));
         assert_eq!(
             channel
                 .service(
@@ -2331,10 +2397,25 @@ mod tests {
         assert_eq!(result, [0; 4]);
         assert_eq!(channel.get, 0);
 
+        assert!(!PushWork::needs_slice(pending.as_ref()));
         bar2.write_virtual(directory, source, b"next", &dma)
             .unwrap();
         bar2.write_virtual(directory, acquire, &1u32.to_le_bytes(), &dma)
             .unwrap();
+        // Retiring the acquire makes this peer runnable immediately,
+        // even if the release after it has to wait for the next turn.
+        assert!(!channel
+            .service(
+                &bar2,
+                directory,
+                &dma,
+                &mut shared,
+                &mut pending,
+                &mut WorkSlice::fixed(1)
+            )
+            .unwrap());
+        assert!(PushWork::needs_slice(pending.as_ref()));
+        assert_eq!(channel.get, 0);
         assert!(channel
             .service(
                 &bar2,
@@ -2403,36 +2484,23 @@ mod tests {
         assert_eq!(&output, b"\xa50123456\xa5");
     }
 
-    #[test]
-    fn compute_macro_repeats_inline_data_and_respects_the_dma_length() {
-        // Each instruction has two ADD slots by default, with zero operands.
-        let nop = (24u128 << 15)
-            | (24u128 << 20)
-            | (24u128 << 25)
-            | (24u128 << 51)
-            | (24u128 << 56)
-            | (24u128 << 61);
-        let select_inline_method = nop | (0x6du128 << 30) | (5u128 << 82);
-        // LOOP reads its iteration count, then LOAD0 on the body consumes
-        // one argument per iteration and forwards it to LOAD_INLINE_DATA.
-        let loop_once_per_word =
-            (nop & !(31 << 20)) | (23u128 << 10) | (28u128 << 20) | (2u128 << 30);
-        let emit_data = nop | (3u128 << 85);
+    // Two ADD slots reading and writing ZERO.
+    const MME_NOP: u128 =
+        (24 << 15) | (24 << 20) | (24 << 25) | (24 << 51) | (24 << 56) | (24 << 61);
 
+    fn decode_inline_macro(
+        program: &[u128],
+        length: u32,
+        call: &[u32],
+    ) -> io::Result<Vec<CopyCommand>> {
         let mut words = vec![
             0x2001_2000,
             0xcdc0, // Bind the compute subchannel.
             0x2001_2045,
-            0,           // Instruction RAM pointer.
-            0x600f_2046, // Non-incrementing upload of five instructions.
+            0, // Instruction RAM pointer.
+            0x6000_2046 | ((program.len() as u32 * 3) << 16),
         ];
-        for bits in [
-            select_inline_method,
-            loop_once_per_word,
-            emit_data,
-            nop | 1,
-            nop,
-        ] {
+        for &bits in program {
             words.extend([(bits >> 64) as u32, (bits >> 32) as u32, bits as u32]);
         }
         words.extend([
@@ -2440,43 +2508,133 @@ mod tests {
             0,
             0, // Bind macro 0 to the uploaded entry.
             0x2004_2060,
-            7,
+            length,
             1,
             0,
-            0x4000, // Inline destination and length.
+            0x4000, // One row.
             0x2001_206c,
             0x41, // Launch the inline transfer.
-            0xa003_2e00,
-            2,
-            u32::from_le_bytes(*b"0123"),
-            u32::from_le_bytes(*b"456Z"),
         ]);
-        let bytes: Vec<_> = words.iter().copied().flat_map(u32::to_le_bytes).collect();
-        let commands = CopyState::default()
-            .decode(&bytes, None, Some(0xcdc0))
-            .unwrap();
-        let [CopyCommand::InlineWrite {
-            destination,
-            expected,
-            bytes,
-        }] = commands.as_slice()
-        else {
-            panic!("expected an inline transfer from the compute macro");
-        };
-        assert_eq!(
-            (*destination, *expected, bytes.as_slice()),
-            (0x4000, 7, &b"0123456"[..])
-        );
-
-        // A third emission would exceed the row length, so the push is rejected.
-        let extra = words.len() - 4;
-        words[extra] = 0xa004_2e00;
-        words[extra + 1] = 3;
-        words.push(0);
+        words.extend_from_slice(call);
         let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
-        assert!(CopyState::default()
-            .decode(&bytes, None, Some(0xcdc0))
-            .is_err());
+        CopyState::default().decode(&bytes, None, Some(0xcdc0))
+    }
+
+    #[test]
+    fn compute_macro_repeats_inline_data_and_respects_the_dma_length() {
+        let nop = MME_NOP;
+        let select_inline_method = nop | (0x6d << 30) | (5 << 82);
+        // LOOP reads its iteration count, then LOAD0 on the body consumes
+        // one argument per iteration and forwards it to LOAD_INLINE_DATA.
+        let loop_once_per_word = (nop & !(31 << 20)) | (23 << 10) | (28 << 20) | (2 << 30);
+        let emit_data = nop | (3 << 85);
+        let program = [
+            select_inline_method,
+            loop_once_per_word,
+            emit_data,
+            nop | 1,
+            nop,
+        ];
+        let decode = |words: &[u32]| decode_inline_macro(&program, 7, words);
+        let first = u32::from_le_bytes(*b"0123");
+        let last = u32::from_le_bytes(*b"456Z");
+        let check = |words: &[u32]| {
+            let commands = decode(words).unwrap();
+            let [CopyCommand::InlineWrite {
+                destination,
+                expected,
+                bytes,
+            }] = commands.as_slice()
+            else {
+                panic!("expected an inline transfer from the compute macro");
+            };
+            assert_eq!(
+                (*destination, *expected, bytes.as_slice()),
+                (0x4000, 7, &b"0123456"[..])
+            );
+        };
+        check(&[0xa003_2e00, 2, first, last]);
+        // The driver can send DATA for the same macro in a separate packet.
+        check(&[0x2002_2e00, 2, first, 0x2001_2e01, last]);
+        check(&[0x2001_2e00, 2, 0x6002_2e01, first, last]);
+        for wrong in [
+            0x2001_4e01, // Another subchannel.
+            0x2001_2e03, // Another macro.
+            0x6002_2e01, // Truncated payload.
+            0x2001_2e00, // Another call.
+        ] {
+            assert!(decode(&[0x2002_2e00, 2, first, wrong, last]).is_err());
+        }
+        assert!(decode(&[0x2002_2e00, 2, first]).is_err());
+        // A third emission would exceed the row length.
+        assert!(decode(&[0xa004_2e00, 3, first, last, 0]).is_err());
+    }
+
+    #[test]
+    fn compute_macro_reads_fifo_data_in_gpu_order() {
+        // The two slots at word 3 replace R0 with the count while emitting
+        // the previous R0 as the high address. Word 6 emits the low half and
+        // requests the read. After EXTENDED, each LOAD0 supplies one DMA word.
+        let slot = |op: u128, dst: u128, x: u128, y: u128, imm: u128| {
+            (op << 10) | (dst << 15) | (x << 20) | (y << 25) | (imm << 30)
+        };
+        let program = [
+            slot(0, 0, 28, 24, 0) | (slot(0, 1, 29, 24, 0) << 36),
+            slot(0, 0, 28, 24, 0x1154) | (slot(0, 24, 0, 24, 0) << 36) | (5 << 82) | (2 << 85),
+            slot(0, 24, 1, 24, 0x158)
+                | (slot(0, 24, 0, 24, 0) << 36)
+                | (1 << 85)
+                | (5 << 89)
+                | (2 << 92),
+            slot(7, 24, 25, 26, 0x1000) | (slot(0, 24, 24, 24, 1) << 36),
+            slot(23, 24, 0, 24, 2) | (slot(0, 24, 24, 24, 0x6d) << 36) | (6 << 82),
+            MME_NOP | (3 << 85),
+            MME_NOP | 1,
+            MME_NOP,
+        ];
+        let call = [0x2002_2e00, 0, 0x3000, 0x2001_2e01, 2];
+        let commands = decode_inline_macro(&program, 7, &call).unwrap();
+        let model = Model::RTX_5090;
+        let file = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(file, model);
+        let dma = DmaMappings::default();
+        let directory = VirtualDirectory::new(0x1000, false, 21);
+        let backing = 0x20_0000u64;
+        bar.write_framebuffer(0x1000, &(backing | 1).to_le_bytes())
+            .unwrap();
+        for command in &commands {
+            command.validate(&bar, directory, &dma, model).unwrap();
+        }
+        // A prior command can publish data after validation.
+        bar.write_framebuffer(backing + 0x4000, &[0xa5; 8]).unwrap();
+        bar.write_framebuffer(backing + 0x3000, b"abcdefgh")
+            .unwrap();
+        for command in commands {
+            command.execute(&bar, directory, &dma, model, &[]).unwrap();
+        }
+        let mut output = [0; 8];
+        bar.read_framebuffer(backing + 0x4000, &mut output).unwrap();
+        assert_eq!(&output, b"abcdefg\xa5");
+
+        let mut no_barrier = program;
+        no_barrier[3] = MME_NOP;
+        assert!(decode_inline_macro(&no_barrier, 8, &call).is_err());
+        assert!(decode_inline_macro(&program, 4, &call).is_err());
+        assert!(decode_inline_macro(&program, 9, &call).is_err());
+        // A FIFO load cannot be used as a computed operand or redirected
+        // to another register while we are deferring the copy.
+        let mut arithmetic = program;
+        arithmetic[5] = slot(0, 0, 28, 24, 0) | (slot(0, 24, 24, 24, 0) << 36) | (1 << 85);
+        assert!(decode_inline_macro(&arithmetic, 8, &call).is_err());
+        let mut redirected = program;
+        redirected[4] ^= 1 << 66;
+        assert!(decode_inline_macro(&redirected, 8, &call).is_err());
+        let mut missing_data = call;
+        missing_data[4] = 0;
+        assert!(decode_inline_macro(&program, 8, &missing_data).is_err());
+        let mut bad_address = call;
+        bad_address[1] = 1 << 25;
+        assert!(decode_inline_macro(&program, 8, &bad_address).is_err());
     }
 
     fn check_scrub(model: Model) {
