@@ -14,12 +14,19 @@ def no_cuda_device(output):
     return "cudaErrorNoDevice" in output or "no CUDA-capable device is detected" in output
 
 
-def catch2_outcome(output):
+def catch2_outcome(name, output):
     # Catch2 can exit successfully even when every case skipped. A case can
     # skip after passing assertions, and generators can print SKIPPED repeatedly.
     summary = re.search(r"^test cases: +(\d+)\b.*\| +(\d+) skipped\b", output, re.MULTILINE)
     if summary and int(summary[2]):
         return "skipped" if int(summary[2]) == int(summary[1]) else "partial"
+    # CCCL v3.6.1 shared_memory_barrier.cu returns before launching either
+    # section on unsupported drivers or devices. Other tests legitimately
+    # exercise the GPU without Catch2 assertions.
+    if name == "libcudacxx.test.cuda.barrier.shared_memory_barrier" and re.search(
+        r"^assertions: +- none - *$", output, re.MULTILINE
+    ):
+        return "skipped"
     return "passed"
 
 
@@ -55,7 +62,7 @@ for test in ElementTree.parse(ctest).getroot().iter("testcase"):
         elif error is not None:
             outcome = "error"
         elif outcome == "run":
-            outcome = catch2_outcome(output)
+            outcome = catch2_outcome(name, output)
             if outcome != "passed":
                 unexercised.append(name)
         print(f"CCCL_CTEST_CASE\t{name}\t{outcome}")

@@ -361,6 +361,12 @@ Catch2 can return success when a memory limit skips one or more cases.
 The verifier reports `partial` when some cases skipped and `skipped` when
 all did. Both fail verification, even if assertions ran before the skip.
 
+For `libcudacxx.test.cuda.barrier.shared_memory_barrier`, the verifier also
+reports `skipped` when Catch2 reports `assertions: - none -`. The
+[pinned test](https://github.com/NVIDIA/cccl/blob/51ff67e003ddce4f4e54250fb18b3b4906bfc7ef/libcudacxx/test/libcudacxx/cuda/barrier/shared_memory_barrier.cu#L596-L628)
+returns before launching its kernels if the driver API is below CUDA 13.4
+or the device has a compute capability below 9.0.
+
 The guest installs the compiler used by lit for configuration checks. It
 inspects the packaged ELF dependencies before installing optional CUDA
 runtimes. For example, `cub.test.nvrtc` requires NVRTC, while the GB202

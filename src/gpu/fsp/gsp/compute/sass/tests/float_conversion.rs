@@ -1917,7 +1917,15 @@ fn integer_conversion_rounds_up_from_general_and_uniform_registers() {
         ] {
             let register = Instruction::decode(0x0000_0004_0008_7306, register_mode).unwrap();
             let uniform = Instruction::decode(0x0000_0004_0008_7d06, uniform_mode).unwrap();
+            let to_uniform = Instruction::decode(0x0000_0022_0008_725a, uniform_mode).unwrap();
             for &(input, expected) in cases {
+                let mut lane = Lane::default();
+                lane.uniform[34] = input;
+                lane.execute_for_test(&to_uniform, memory, &mut writes)
+                    .unwrap();
+                assert_eq!(lane.uniform[8], expected);
+                assert_eq!(lane.registers[8], 0);
+
                 // Keep a distinct value in the other bank so using it will fail.
                 for (is_uniform, instruction) in [(false, &register), (true, &uniform)] {
                     let mut lane = Lane::default();

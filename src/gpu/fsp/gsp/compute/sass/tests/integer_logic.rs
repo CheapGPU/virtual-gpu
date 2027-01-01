@@ -7,6 +7,57 @@ use crate::gpu::bar2::allocate_framebuffer;
 use super::*;
 
 #[test]
+fn thrust_voronoi_absolute_reads_the_selected_register_bank() {
+    use super::super::instruction::Instruction;
+
+    let code = [
+        (0x0000_0021_0000_7c13, 0x001f_e200_0800_0000), // IABS R0, UR33.
+        (0x0000_001c_0008_7c13, 0x0800_0000),           // IABS R8, UR28.
+        (0x0000_0010_000e_7213, 0),                     // IABS R14, R16.
+        (0x0000_00ff_0009_7c13, 0x0800_0000),           // IABS R9, URZ.
+        EXIT,
+    ];
+    let grid = execute(&code, 2, |grid| {
+        for (i, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.uniform[33] = (-91i32) as u32;
+            lane.uniform[28] = i32::MIN as u32;
+            lane.registers[16] = (i as i32 - 3) as u32;
+            lane.registers[9] = 1;
+        }
+    });
+    for (i, lane) in grid.ctas[0].lanes.iter().enumerate() {
+        assert_eq!(lane.registers[0], 91);
+        assert_eq!(lane.registers[8], 0x8000_0000);
+        assert_eq!(lane.registers[14], 3 - i as u32);
+        assert_eq!(lane.registers[9], 0);
+    }
+
+    assert!(Instruction::decode(0x0000_0080_0000_7c13, 0x0800_0000).is_err());
+    assert!(Instruction::decode(0x0000_0121_0000_7c13, 0x0800_0000).is_err());
+}
+
+#[test]
+fn thrust_voronoi_imad_subtracts_the_lane_addend_after_multiplication() {
+    let code = [
+        (0x0000_0017_0f0f_7224, 0x000f_e200_078e_0a1a), // IMAD R15, R15, R23, -R26.
+        (0x0000_0021_0808_7c24, 0x000f_c800_0f8e_0a09), // IMAD R8, R8, UR33, -R9.
+        EXIT,
+    ];
+    let grid = execute(&code, 1, |grid| {
+        let lane = &mut grid.ctas[0].lanes[0];
+        lane.registers[15] = 4;
+        lane.registers[23] = 5;
+        lane.registers[26] = 21;
+        lane.registers[8] = 7;
+        lane.uniform[33] = 3;
+        lane.registers[9] = i32::MIN as u32;
+    });
+    let registers = &grid.ctas[0].lanes[0].registers;
+    assert_eq!(registers[15], u32::MAX);
+    assert_eq!(registers[8], 0x8000_0015);
+}
+
+#[test]
 fn cccl_thrust_pair_scan_sign_extends_sgxt_byte() {
     // SGXT R4, R4, 0x8 from the released pair_scan CTest.
     for (input, expected_signed) in [(0x7fu32, 0x7f), (0x80, 0xffff_ff80), (0xff, 0xffff_ffff)] {
@@ -956,11 +1007,14 @@ fn cccl_mdspan_selects_uniform_or_all_ones() {
 #[test]
 fn cccl_barrier_sleep_encodings_read_the_delay_in_nanoseconds() {
     use super::super::instruction::Instruction;
-    for (low, expected) in [
-        (0x0000_0002_0000_735d, 91),
-        (0x000f_4240_0000_795d, 1_000_000),
+    for (low, high, expected) in [
+        (0x0000_0002_0000_735d, 0x000f_ea00_0380_0000, 91),
+        (0x000f_4240_0000_795d, 0x000f_ea00_0380_0000, 1_000_000),
+        // The libcu++ phase-check loop uses predicated NANOSLEEP.SYNCS.
+        (0x0000_0001_0000_895d, 0x004f_ea00_0390_0000, 1),
+        (0xffff_ffff_0000_995d, 0x001f_ea00_0390_0000, u32::MAX),
     ] {
-        let decoded = Instruction::decode(low, 0x000f_ea00_0380_0000).unwrap();
+        let decoded = Instruction::decode(low, high).unwrap();
         let Instruction::NanoSleep(delay) = decoded.instruction else {
             panic!("expected NANOSLEEP");
         };
@@ -1580,10 +1634,12 @@ fn cccl_pstl_256_bit_store_uses_independent_register_halves() {
 #[test]
 fn cccl_mdspan_bulk_copy_arrival_completes_the_uniform_barrier() {
     // The released kernel uses SYNCS.EXCH.64, UBLKCP.S.G, then
-    // SYNCS.ARRIVE.TRANS64 RZ, [UR4], R17 and either TRYWAIT address form.
-    for (wait, vector_address) in [
-        ((0x0000_0000_ff00_75a7, 0x000e_e400_0802_1104), false),
-        ((0x0000_0003_0000_75a7, 0x000e_e400_0802_11ff), true),
+    // SYNCS.ARRIVE.TRANS64 RZ, [UR4], R17 and a phase check.
+    for (wait, vector_address, predicate) in [
+        ((0x0000_0000_ff00_75a7, 0x000e_e400_0802_1104), false, 1),
+        ((0x0000_0003_0000_75a7, 0x000e_e400_0802_11ff), true, 1),
+        // libcu++ shared_memory_barrier checks P0 using [UR4] and R0 without TRYWAIT.
+        ((0x0000_0000_ff00_75a7, 0x0000_6200_0800_1004), false, 0),
     ] {
         let mut code = vec![
             (0x0000_0004_06ff_75b2, 0x0044_e200_0800_0100),
@@ -1608,7 +1664,7 @@ fn cccl_mdspan_bulk_copy_arrival_completes_the_uniform_barrier() {
             lane.uniform[8] = 0;
             lane.registers[17] = 16;
         });
-        assert!(grid.ctas[0].lanes[0].predicates[1]);
+        assert!(grid.ctas[0].lanes[0].predicates[predicate]);
         assert_ne!(&grid.ctas[0].shared[..16], &[0; 16]);
     }
 }
