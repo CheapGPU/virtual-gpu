@@ -68,8 +68,10 @@ fn cccl_shared_memory_distinguishes_blackwell_ur63_from_the_zero_base() {
 }
 
 #[test]
-fn cccl_merge_by_key_sign_extends_narrow_shared_loads() {
+fn cccl_merge_by_key_extends_narrow_shared_loads_by_signedness() {
     let code = [
+        (0x0000_0000_0407_7984, 0x0000),                // LDS.U8 R7, [R4].
+        (0x0000_0000_0508_7984, 0x0400),                // LDS.U16 R8, [R5].
         (0x0000_0000_0404_7984, 0x000f_e800_0000_0200), // LDS.S8 R4, [R4].
         (0x0000_0000_0506_7984, 0x000f_e800_0000_0600), // LDS.S16 R6, [R5].
         control_flow::EXIT,
@@ -82,8 +84,11 @@ fn cccl_merge_by_key_sign_extends_narrow_shared_loads() {
         lane.registers[4] = 0;
         lane.registers[5] = 2;
     });
-    assert_eq!(grid.ctas[0].lanes[0].registers[4], 0xffff_ff80);
-    assert_eq!(grid.ctas[0].lanes[0].registers[6], 0xffff_8001);
+    let registers = &grid.ctas[0].lanes[0].registers;
+    assert_eq!(registers[4], 0xffff_ff80);
+    assert_eq!(registers[6], 0xffff_8001);
+    assert_eq!(registers[7], 0x80);
+    assert_eq!(registers[8], 0x8001);
 }
 
 #[test]
