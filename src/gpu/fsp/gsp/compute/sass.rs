@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::ops::Bound::{Excluded, Unbounded};
 use std::ops::Range;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 
 use rustc_apfloat::{
@@ -15,7 +15,7 @@ use rustc_apfloat::{
 use crate::atomic_memory::AtomicOperation;
 
 use super::super::{gpu_time_ns, invalid};
-use super::{ConstantBanks, Memory, TexturePool};
+use super::{ConstantBanks, Memory, TexturePool, WorkSlice};
 
 mod cluster;
 mod cta;
@@ -32,8 +32,8 @@ use instruction::{
     AtomicOperands, ComparePrecision, ConvergenceRegister, Decoded, DoubleOperation,
     FloatComparison, FloatFormat, FloatInput, FloatOperation, Fp8Format, FunnelShiftKind,
     HalfInput, HalfLanes, HalfOperation, HalfSource, Instruction, IntToFloatFormat, IntegerLanes,
-    OperandSource, PredicateCombination, QueriedAddressSpace, ScalarOperand, SharedAtomicOperation,
-    UniformAddress,
+    LoadKind, OperandSource, PredicateCombination, QueriedAddressSpace, ScalarOperand,
+    SharedAtomicOperation, UniformAddress,
 };
 
 const INSTRUCTION_BYTES: u64 = 16;
@@ -45,6 +45,14 @@ const MAX_CTA_THREADS: u32 = 1024;
 // instructions in one thread but passes 14,156 assertions at this bound (#454).
 // Keep the per-grid bound below to cap total work across threads.
 const MAX_INSTRUCTIONS_PER_THREAD: usize = 1 << 21;
+// A single CTA can process an entire data set. The SM120 segmented-sort
+// checker (#841) uses one CTA of 128 lanes for up to 1,024 segments.
+// The half_t path can use 8 * 32,768 * 56 = 14,680,064 slots per lane
+// just for the inner loop. A small grid can split that same work across
+// a few CTAs: the two-CTA half_t filler reached 2,818,152 slots on one
+// lane. Divide the allowance across CTAs, retaining the normal polling
+// bound for eight or more CTAs and for multi-block single-thread loops.
+const MAX_SINGLE_CTA_INSTRUCTIONS_PER_THREAD: usize = 1 << 24;
 // A one-thread grid runs the entire serial workload on one lane. The SM120
 // shuffle_iterator uniformity kernel passes after more than 3.22 billion
 // instructions. Bound this case independently of multi-thread kernels.
@@ -161,8 +169,12 @@ impl DeviceLaunchPool {
         selected
     }
 
+    fn range(self) -> Range<u64> {
+        self.base..self.end
+    }
+
     fn slot(self, address: u64) -> Option<u64> {
-        (self.base..self.end)
+        self.range()
             .contains(&address)
             .then(|| self.base + (address - self.base) / self.stride * self.stride)
     }
@@ -194,6 +206,79 @@ impl CachedInstruction {
         // without growing the cache or reusing a colliding instruction.
         let (address, instruction) = external.get(pc % EXTERNAL_CACHE_INSTRUCTIONS)?.as_ref()?;
         (*address == pc).then_some(instruction)
+    }
+}
+
+impl Dispatch {
+    // Snapshot inputs for the same lanes that issue will execute. Defer an
+    // address error until its lane is issued. An earlier lane can still fault
+    // while reading bytes that were missing from the snapshot.
+    fn prepare<T>(
+        &self,
+        lanes: &[Lane],
+        count: usize,
+        decoded: &Decoded,
+        mut read: impl FnMut(&Lane) -> io::Result<T>,
+    ) -> [Option<io::Result<T>>; WARP_THREADS] {
+        let mut inputs = [const { None }; WARP_THREADS];
+        let mut selected = self.lanes;
+        for _ in 0..count {
+            let index = selected.trailing_zeros() as usize;
+            selected &= selected - 1;
+            let lane = &lanes[index];
+            if lane.remaining == 0 {
+                break;
+            }
+            if lane.enabled(*decoded) {
+                let result = read(lane);
+                let failed = result.is_err();
+                inputs[index] = Some(result);
+                if failed {
+                    break;
+                }
+            }
+        }
+        inputs
+    }
+
+    // Commit only the lanes that finished. An interrupted warp retains
+    // the failing lane and its successors for the next service slice.
+    fn issue(
+        &mut self,
+        lanes: &mut [Lane],
+        count: usize,
+        decoded: &Decoded,
+        block: u32,
+        entry: usize,
+        mut execute: impl FnMut(&mut Lane, u32) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let first = self.warp * WARP_THREADS;
+        let pc = self.pc;
+        let unconditional = decoded.predicate == TRUE_PREDICATE && !decoded.inverted;
+        let mut selected = self.lanes;
+        for _ in 0..count {
+            let index = selected.trailing_zeros() as usize;
+            let lane = &mut lanes[index];
+            let thread = first + index;
+            if lane.remaining == 0 {
+                self.lanes = selected;
+                return Err(Grid::lane_budget_error(thread, block, pc, entry));
+            }
+            lane.pc = pc + 1;
+            if unconditional || lane.enabled(*decoded) {
+                if let Err(error) = execute(lane, thread as u32) {
+                    self.lanes = selected;
+                    lane.pc = pc;
+                    let offset = (pc as i128 - entry as i128) * i128::from(INSTRUCTION_BYTES);
+                    log::error!("Shader block {block} thread {thread} at offset {offset:#x} failed: {error}");
+                    return Err(error);
+                }
+            }
+            lane.remaining -= 1;
+            selected &= selected - 1;
+        }
+        self.lanes = selected;
+        Ok(())
     }
 }
 
@@ -270,6 +355,12 @@ impl Grid {
         let entry = usize::try_from(program / INSTRUCTION_BYTES)
             .map_err(|_| invalid("Shader entry point exceeds the execution address space"))?;
         let launch_pool = DeviceLaunchPool::from_constants(&constants);
+        let lane_limit = match (blocks, threads) {
+            (1, 1) => MAX_SERIAL_INSTRUCTIONS,
+            (_, 1) => MAX_INSTRUCTIONS_PER_THREAD,
+            _ => (MAX_SINGLE_CTA_INSTRUCTIONS_PER_THREAD / blocks as usize)
+                .max(MAX_INSTRUCTIONS_PER_THREAD),
+        };
         Ok(Self {
             entry,
             entry_instructions: vec![None; ENTRY_CACHE_INSTRUCTIONS],
@@ -286,10 +377,7 @@ impl Grid {
             next_unlaunched: cluster_size,
             ctas: (0..cluster_size)
                 .map(|rank| {
-                    let mut cta = Cta::new(threads, shared, entry);
-                    if blocks == 1 && threads == 1 {
-                        cta.lanes[0].remaining = MAX_SERIAL_INSTRUCTIONS;
-                    }
+                    let mut cta = Cta::for_grid(threads, shared, entry, lane_limit);
                     cta.coordinates = coordinates(rank, cluster_dimensions);
                     cta
                 })
@@ -331,19 +419,33 @@ impl Grid {
         self
     }
 
-    pub(super) fn step(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
+    pub(super) fn service(
+        &mut self,
+        memory: &Memory,
+        slice: &mut WorkSlice<'_>,
+    ) -> io::Result<bool> {
         if !self.parallel_worker && self.parallel_workers.is_none() {
             self.start_parallel_workers()?;
         }
         if self.parallel_workers.is_some() {
-            self.step_parallel(memory, budget)
+            self.step_parallel(memory, slice)
         } else {
-            self.step_serial(memory, budget)
+            self.step_serial(memory, &mut slice.remaining, None)
         }
     }
 
-    fn step_serial(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
+    fn step_serial(
+        &mut self,
+        memory: &Memory,
+        budget: &mut usize,
+        request_pending: Option<&AtomicBool>,
+    ) -> io::Result<bool> {
         while self.block < self.blocks && *budget != 0 {
+            // Yield at a warp boundary so a VFIO request need not wait
+            // for the entire parallel batch to finish.
+            if request_pending.is_some_and(|pending| pending.load(Ordering::Acquire)) {
+                return Ok(false);
+            }
             if self.writes.has_sked_qmd() {
                 return Ok(false);
             }
@@ -872,6 +974,7 @@ impl Grid {
                     | Instruction::NanoSleep(_)
                     | Instruction::Exit(_)
                     | Instruction::BlockBarrier { .. }
+                    | Instruction::PackedBlockBarrier(_)
                     | Instruction::BlockBarrierRedOr { .. }
                     | Instruction::BlockBarrierRedAnd { .. }
                     | Instruction::ClusterArrive
@@ -879,6 +982,7 @@ impl Grid {
                     | Instruction::MemoryFence
                     | Instruction::LoadClusterShared { .. }
                     | Instruction::StoreClusterShared { .. }
+                    | Instruction::AddClusterShared { .. }
                     | Instruction::ReduceBarrier { .. }
                     | Instruction::Reconverge(_)
                     | Instruction::BreakReconvergence { .. }
@@ -888,7 +992,15 @@ impl Grid {
                     | Instruction::Shuffle { .. }
                     | Instruction::Match { .. }
                     | Instruction::StoreGlobal { system: true, .. }
-            ) {
+            ) || (self.ctas.len() > 1
+                && matches!(
+                    decoded.instruction,
+                    Instruction::LoadGlobal {
+                        kind: LoadKind::Generic,
+                        ..
+                    }
+                ))
+            {
                 yielded = self.execute_warp_instruction(memory, &mut dispatch, decoded, count)?;
             } else {
                 let inputs = DispatchInputs {
@@ -904,118 +1016,160 @@ impl Grid {
                     cluster_ctas: self.ctas.len() as u32,
                     exited_lanes: self.ctas[self.rank].exited_lanes(dispatch.warp),
                 };
-                // The selected lanes are all at dispatch.pc. Bind their slice
-                // and successor PC once for instructions that execute independently.
-                let first_thread = dispatch.warp * WARP_THREADS;
                 let block = self.block;
-                let offset =
-                    (dispatch.pc as i128 - self.entry as i128) * i128::from(INSTRUCTION_BYTES);
                 let cta = &mut self.ctas[self.rank];
+                let first_thread = dispatch.warp * WARP_THREADS;
                 let lanes = &mut cta.lanes[first_thread..];
-                let next_pc = dispatch.pc + 1;
-                // P7 and UP7 are always true, so skip the lane predicate lookup.
-                let unconditional = decoded.predicate == TRUE_PREDICATE && !decoded.inverted;
-                let mut issue = |lane_index: usize, lane: &mut Lane| -> io::Result<()> {
-                    if lane.remaining == 0 {
-                        return Err(Self::lane_budget_error(
-                            first_thread + lane_index,
-                            self.block,
+                let pending = dispatch.lanes;
+                let hopper = memory.model.is_gh100();
+                // Select these register operations once per dispatch. Each lane
+                // still reads its own operands and pays its instruction budget.
+                let result = match (&mut self.writes, decoded.instruction) {
+                    (_, Instruction::Compare(op)) => {
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                            lane.compare(op)
+                        })
+                    }
+                    (_, Instruction::Logic(op)) => {
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                            lane.logic(op, hopper);
+                            Ok(())
+                        })
+                    }
+                    (_, Instruction::Select(op)) => {
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                            lane.select(op, hopper);
+                            Ok(())
+                        })
+                    }
+                    // Take a fresh snapshot per plain LDG slice, so resumed
+                    // lanes see intervening writes from other CTAs.
+                    (
+                        StagedWrites::Shared(writes),
+                        Instruction::LoadGlobal {
+                            dst,
+                            second_destination: None,
+                            address,
+                            descriptor,
+                            offset,
+                            width: width @ (1 | 2),
+                            kind: LoadKind::Global,
+                            signed,
+                        },
+                    ) => {
+                        let mut reads = {
+                            let buffer = writes.buffer.read().unwrap();
+                            dispatch.prepare(lanes, count, &decoded, |lane| {
+                                let address = global_address(
+                                    &lane.registers,
+                                    &lane.uniform,
+                                    address,
+                                    descriptor,
+                                    offset,
+                                    width,
+                                )?;
+                                Ok((address, buffer.read(address)))
+                            })
+                        };
+                        // Release the guard before reading any missing bytes
+                        // from a DMA mapping or a peer framebuffer.
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, thread| {
+                            let (address, staged) = reads[thread as usize % WARP_THREADS]
+                                .take()
+                                .expect("enabled lane prepared for this slice")?;
+                            let value =
+                                read_global_subword(memory, address, width, signed, staged)?;
+                            if dst != ZERO_REGISTER {
+                                lane.registers[usize::from(dst)] = value;
+                            }
+                            Ok(())
+                        })
+                    }
+                    // Parallel CTAs contend on the same staging buffer. Hold its
+                    // lock for the issued lanes of one plain subword store. A
+                    // generic or strong store can require different visibility.
+                    (
+                        StagedWrites::Shared(writes),
+                        Instruction::StoreGlobal {
+                            src,
+                            address,
+                            descriptor,
+                            offset,
+                            width: width @ (1 | 2),
+                            generic: false,
+                            system: false,
+                            ..
+                        },
+                    ) => {
+                        let mut buffer = writes.buffer.write().unwrap();
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                            let address = global_address(
+                                &lane.registers,
+                                &lane.uniform,
+                                address,
+                                descriptor,
+                                offset,
+                                width,
+                            )?;
+                            buffer.record_launch_slot(address);
+                            buffer.stage_subword(
+                                address,
+                                &lane.registers[usize::from(src)].to_le_bytes()[..width],
+                            )
+                        })
+                    }
+                    (writes, _) => {
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, thread| {
+                            lane.execute(&inputs, thread, writes, &mut cta.shared)
+                        })
+                    }
+                };
+                if let Err(error) = result {
+                    let completed = (pending ^ dispatch.lanes).count_ones() as usize;
+                    *budget += count - completed;
+                    self.remaining += count - completed;
+                    self.dispatch = Some((dispatch, decoded));
+                    return Err(error);
+                }
+                // With exactly one thread in the grid there is no other
+                // lane to schedule between consecutive register operations.
+                // Keep memory, control flow and warp operations on the normal
+                // dispatch path, including pending child launches.
+                if self.blocks == 1
+                    && first_thread == 0
+                    && lanes.len() == 1
+                    && decoded.instruction.is_register_arithmetic()
+                {
+                    let lane = &mut lanes[0];
+                    let count = (*budget).min(self.remaining).min(lane.remaining);
+                    for _ in 0..count {
+                        let Some(CachedInstruction::Decoded(next)) = CachedInstruction::lookup(
                             lane.pc,
                             self.entry,
-                        ));
-                    }
-                    lane.remaining -= 1;
-                    lane.pc = next_pc;
-                    if unconditional || lane.enabled(decoded) {
-                        lane.execute(
-                            &inputs,
-                            (first_thread + lane_index) as u32,
-                            &mut self.writes,
-                            &mut cta.shared,
-                        )
-                        .inspect_err(|error| {
-                            log::error!(
-                                "Shader block {block} thread {} at offset {offset:#x} failed: {error}",
-                                first_thread + lane_index
-                            );
-                        })?;
-                    }
-                    Ok(())
-                };
-                if count == WARP_THREADS {
-                    // A full dispatch selects all 32 lanes in order. Iterate the
-                    // slice directly to avoid selecting a bit for each lane.
-                    for (index, lane) in lanes[..WARP_THREADS].iter_mut().enumerate() {
-                        let (pc, remaining) = (lane.pc, lane.remaining);
-                        if let Err(error) = issue(index, lane) {
-                            lane.pc = pc;
-                            lane.remaining = remaining;
-                            *budget += count - index;
-                            self.remaining += count - index;
-                            dispatch.lanes = u32::MAX << index;
-                            self.dispatch = Some((dispatch, decoded));
-                            return Err(error);
+                            &self.entry_instructions,
+                            &self.external_instructions,
+                        ) else {
+                            break;
+                        };
+                        if !next.instruction.is_register_arithmetic() {
+                            break;
                         }
-                    }
-                    dispatch.lanes = 0;
-                } else {
-                    let mut selected = dispatch.lanes;
-                    for completed in 0..count {
-                        let lane_index = selected.trailing_zeros() as usize;
-                        let lane = &mut lanes[lane_index];
-                        let (pc, remaining) = (lane.pc, lane.remaining);
-                        if let Err(error) = issue(lane_index, lane) {
-                            lane.pc = pc;
-                            lane.remaining = remaining;
-                            *budget += count - completed;
-                            self.remaining += count - completed;
-                            dispatch.lanes = selected;
-                            self.dispatch = Some((dispatch, decoded));
-                            return Err(error);
-                        }
-                        selected &= selected - 1;
-                    }
-                    // With exactly one thread in the grid there is no other
-                    // lane to schedule between consecutive register operations.
-                    // Keep memory, control flow and warp operations on the normal
-                    // dispatch path, including pending child launches.
-                    if self.blocks == 1
-                        && first_thread == 0
-                        && lanes.len() == 1
-                        && decoded.instruction.is_register_arithmetic()
-                    {
-                        let lane = &mut lanes[0];
-                        let count = (*budget).min(self.remaining).min(lane.remaining);
-                        for _ in 0..count {
-                            let Some(CachedInstruction::Decoded(next)) = CachedInstruction::lookup(
-                                lane.pc,
-                                self.entry,
-                                &self.entry_instructions,
-                                &self.external_instructions,
-                            ) else {
-                                break;
+                        if lane.enabled(*next) {
+                            let inputs = DispatchInputs {
+                                instruction: &next.instruction,
+                                ..inputs
                             };
-                            if !next.instruction.is_register_arithmetic() {
-                                break;
-                            }
-                            if lane.enabled(*next) {
-                                let inputs = DispatchInputs {
-                                    instruction: &next.instruction,
-                                    ..inputs
-                                };
-                                lane.execute(&inputs, 0, &mut self.writes, &mut cta.shared)
+                            lane.execute(&inputs, 0, &mut self.writes, &mut cta.shared)
                                     .inspect_err(|error| {
                                         let offset = (lane.pc as i128 - self.entry as i128) * i128::from(INSTRUCTION_BYTES);
                                         log::error!("Shader block {block} thread 0 at offset {offset:#x} failed: {error}");
                                     })?;
-                            }
-                            lane.pc += 1;
-                            lane.remaining -= 1;
-                            self.remaining -= 1;
-                            *budget -= 1;
                         }
+                        lane.pc += 1;
+                        lane.remaining -= 1;
+                        self.remaining -= 1;
+                        *budget -= 1;
                     }
-                    dispatch.lanes = selected;
                 }
             }
             if dispatch.lanes != 0 {
@@ -1081,6 +1235,7 @@ impl Grid {
                     | Instruction::ClusterWait
                     | Instruction::LoadClusterShared { .. }
                     | Instruction::StoreClusterShared { .. }
+                    | Instruction::AddClusterShared { .. }
                     | Instruction::ReduceBarrier { .. } => {
                         self.execute_cluster_instruction(decoded.instruction, dispatch.warp, bit)?;
                     }
@@ -1103,6 +1258,18 @@ impl Grid {
                     Instruction::BlockBarrier { id, count } => {
                         let count = count.map(|operand| operand.value(&lane.registers));
                         self.ctas[self.rank].synchronize_block(dispatch.warp, bit, id, count)?;
+                    }
+                    Instruction::PackedBlockBarrier(reg) => {
+                        // BAR.SYNC Rn, Rn packs the id in the low nibble and
+                        // the participant count in the high half of one word.
+                        let packed = lane.registers[usize::from(reg)];
+                        let id = (packed & 0xf) as usize;
+                        self.ctas[self.rank].synchronize_block(
+                            dispatch.warp,
+                            bit,
+                            id,
+                            Some(packed >> 16),
+                        )?;
                     }
                     Instruction::BlockBarrierRedOr { id, input } => {
                         let value = predicate_value(&lane.predicates, input);
@@ -1195,10 +1362,41 @@ impl Grid {
                             lane.predicates[predicate] = source.is_some();
                         }
                     }
-                    Instruction::StoreGlobal { system: true, .. } => {
-                        // Make strong GPU or system-scope stores visible before
-                        // another warp instruction, including a peer poll.
-                        self.store_publication = Some(StorePublication::Validate);
+                    Instruction::StoreGlobal { system: true, .. }
+                    | Instruction::LoadGlobal {
+                        kind: LoadKind::Generic,
+                        ..
+                    } => {
+                        if let Instruction::LoadGlobal {
+                            dst,
+                            address,
+                            descriptor,
+                            offset,
+                            width,
+                            signed,
+                            ..
+                        } = decoded.instruction
+                        {
+                            // Generic loads can address different CTAs per lane.
+                            // In the shared window rank zero names CTA zero, even
+                            // when a different CTA issues the load.
+                            let address = global_address(
+                                &lane.registers,
+                                &lane.uniform,
+                                address,
+                                descriptor,
+                                offset,
+                                width,
+                            )?;
+                            if (address >> 32) as u32 == SHARED_WINDOW_HIGH {
+                                self.load_cluster_shared(thread, dst, address, width, signed)?;
+                                continue;
+                            }
+                        } else {
+                            // Make strong GPU or system-scope stores visible before
+                            // another warp instruction, including a peer poll.
+                            self.store_publication = Some(StorePublication::Validate);
+                        }
                         let inputs = DispatchInputs {
                             instruction: &decoded.instruction,
                             constants: &self.constants,
@@ -1347,7 +1545,7 @@ impl Grid {
             descriptor,
             offset,
             width,
-            generic,
+            kind,
             signed,
         } = decoded.instruction
         else {
@@ -1383,7 +1581,7 @@ impl Grid {
                 width,
             )
             .ok()?;
-            if generic && self.thread_local_memory.is_local_or_shared(next) {
+            if kind == LoadKind::Generic && self.thread_local_memory.is_local_or_shared(next) {
                 return None;
             }
             let first = *start.get_or_insert(next);
@@ -1552,7 +1750,18 @@ impl Grid {
 
 enum StagedWrites {
     Local(StagedWriteBuffer),
-    Shared(Arc<RwLock<StagedWriteBuffer>>),
+    Shared(Arc<SharedWrites>),
+}
+
+struct SharedWrites {
+    // The launch pool is fixed for the grid. Ordinary data stores
+    // outside the pool need only the lock used for staging their bytes.
+    launch_range: Range<u64>,
+    buffer: RwLock<StagedWriteBuffer>,
+    // Workers check for child launches at every warp boundary. Publish
+    // this signal under the write lock so readers can avoid contending
+    // on the shared lock counter when no child is pending.
+    sked_pending: AtomicBool,
 }
 
 impl Default for StagedWrites {
@@ -1565,42 +1774,63 @@ impl StagedWrites {
     fn record_sked_qmd(&mut self, address: u64) -> io::Result<()> {
         match self {
             Self::Local(writes) => writes.record_sked_qmd(address),
-            Self::Shared(writes) => writes.write().unwrap().record_sked_qmd(address),
+            Self::Shared(writes) => {
+                let mut buffer = writes.buffer.write().unwrap();
+                buffer.record_sked_qmd(address)?;
+                writes.sked_pending.store(true, Ordering::Release);
+                Ok(())
+            }
         }
     }
 
     fn has_sked_qmd(&self) -> bool {
         match self {
             Self::Local(writes) => !writes.sked_qmds.is_empty(),
-            Self::Shared(writes) => !writes.read().unwrap().sked_qmds.is_empty(),
+            Self::Shared(writes) => writes.sked_pending.load(Ordering::Acquire),
         }
     }
 
     fn take_sked_qmds(&mut self) -> Vec<u64> {
         match self {
             Self::Local(writes) => std::mem::take(&mut writes.sked_qmds),
-            Self::Shared(writes) => std::mem::take(&mut writes.write().unwrap().sked_qmds),
+            Self::Shared(writes) => {
+                let mut buffer = writes.buffer.write().unwrap();
+                let queued = std::mem::take(&mut buffer.sked_qmds);
+                writes.sked_pending.store(false, Ordering::Release);
+                queued
+            }
         }
     }
 
     fn record_launch_slot(&mut self, address: u64) {
         match self {
             Self::Local(writes) => writes.record_launch_slot(address),
-            Self::Shared(writes) => writes.write().unwrap().record_launch_slot(address),
+            Self::Shared(writes) => {
+                if writes.launch_range.contains(&address) {
+                    writes.buffer.write().unwrap().record_launch_slot(address);
+                }
+            }
         }
     }
 
     fn take_launch_slots(&mut self) -> Vec<(u64, u64)> {
         match self {
             Self::Local(writes) => writes.take_launch_slots(),
-            Self::Shared(writes) => writes.write().unwrap().take_launch_slots(),
+            Self::Shared(writes) => writes.buffer.write().unwrap().take_launch_slots(),
         }
     }
 
     fn share(&mut self) -> Self {
         match self {
             Self::Local(writes) => {
-                let shared = Arc::new(RwLock::new(std::mem::take(writes)));
+                let shared = Arc::new(SharedWrites {
+                    launch_range: writes
+                        .launches
+                        .as_ref()
+                        .map_or(0..0, |tracking| tracking.pool.range()),
+                    sked_pending: AtomicBool::new(!writes.sked_qmds.is_empty()),
+                    buffer: RwLock::new(std::mem::take(writes)),
+                });
                 *self = Self::Shared(Arc::clone(&shared));
                 Self::Shared(shared)
             }
@@ -1615,14 +1845,14 @@ impl StagedWrites {
     fn is_empty(&self) -> bool {
         match self {
             Self::Local(writes) => writes.page_slots.is_empty(),
-            Self::Shared(writes) => writes.read().unwrap().page_slots.is_empty(),
+            Self::Shared(writes) => writes.buffer.read().unwrap().page_slots.is_empty(),
         }
     }
 
     fn read(&self, address: u64) -> Option<(u32, u8)> {
         match self {
             Self::Local(writes) => writes.read(address),
-            Self::Shared(writes) => writes.read().unwrap().read(address),
+            Self::Shared(writes) => writes.buffer.read().unwrap().read(address),
         }
     }
 
@@ -1640,28 +1870,28 @@ impl StagedWrites {
         };
         match self {
             Self::Local(writes) => read(writes),
-            Self::Shared(writes) => read(&writes.read().unwrap()),
+            Self::Shared(writes) => read(&writes.buffer.read().unwrap()),
         }
     }
 
     fn overlaps(&self, page: u64, words: std::ops::RangeInclusive<usize>) -> bool {
         match self {
             Self::Local(writes) => writes.overlaps(page, words),
-            Self::Shared(writes) => writes.read().unwrap().overlaps(page, words),
+            Self::Shared(writes) => writes.buffer.read().unwrap().overlaps(page, words),
         }
     }
 
     fn stage(&mut self, address: u64, values: &[u32]) -> io::Result<()> {
         match self {
             Self::Local(writes) => writes.stage(address, values),
-            Self::Shared(writes) => writes.write().unwrap().stage(address, values),
+            Self::Shared(writes) => writes.buffer.write().unwrap().stage(address, values),
         }
     }
 
     fn stage_subword(&mut self, address: u64, bytes: &[u8]) -> io::Result<()> {
         match self {
             Self::Local(writes) => writes.stage_subword(address, bytes),
-            Self::Shared(writes) => writes.write().unwrap().stage_subword(address, bytes),
+            Self::Shared(writes) => writes.buffer.write().unwrap().stage_subword(address, bytes),
         }
     }
 
@@ -1669,6 +1899,7 @@ impl StagedWrites {
         match self {
             Self::Local(writes) => writes.try_stage_uniform_range(address, length, value),
             Self::Shared(writes) => writes
+                .buffer
                 .write()
                 .unwrap()
                 .try_stage_uniform_range(address, length, value),
@@ -1678,14 +1909,14 @@ impl StagedWrites {
     fn validate(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
         match self {
             Self::Local(writes) => writes.validate(memory, budget),
-            Self::Shared(writes) => writes.write().unwrap().validate(memory, budget),
+            Self::Shared(writes) => writes.buffer.write().unwrap().validate(memory, budget),
         }
     }
 
     fn publish(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
         match self {
             Self::Local(writes) => writes.publish(memory, budget),
-            Self::Shared(writes) => writes.write().unwrap().publish(memory, budget),
+            Self::Shared(writes) => writes.buffer.write().unwrap().publish(memory, budget),
         }
     }
 }
@@ -2196,6 +2427,31 @@ fn global_address(
     Ok(address)
 }
 
+fn read_global_subword(
+    memory: &Memory<'_>,
+    address: u64,
+    width: usize,
+    signed: bool,
+    staged: Option<(u32, u8)>,
+) -> io::Result<u32> {
+    let offset = address as usize % size_of::<u32>();
+    let needed = ((1 << width) - 1) << offset;
+    let (word, valid) = staged.unwrap_or((0, 0));
+    let mut bytes = [0; size_of::<u32>()];
+    if valid & needed != needed {
+        memory.read(address, &mut bytes[..width])?;
+    }
+    let staged = word.to_le_bytes();
+    for (index, byte) in bytes[..width].iter_mut().enumerate() {
+        if valid & (1 << (index + offset)) != 0 {
+            *byte = staged[index + offset];
+        }
+    }
+    let mut result = [0];
+    load_register_bytes(&mut result, &bytes[..width], signed);
+    Ok(result[0])
+}
+
 fn read_staged_global_bytes(
     memory: &Memory<'_>,
     writes: &StagedWrites,
@@ -2621,7 +2877,7 @@ impl IntToFloatFormat {
                 ScalarOperand::Immediate(high) => i128::from(high) << 32,
                 ScalarOperand::Register(index) => i128::from(pair(bank, index)?),
             },
-            Self::S8 => i128::from(word as i8),
+            Self::S8 { byte } => i128::from((word >> (byte * 8)) as i8),
             Self::S16 => i128::from(word as i16),
             Self::S32 => i128::from(word as i32),
             Self::S64 => i128::from(operand.wide_value(bank, true)? as i64),
@@ -2688,6 +2944,117 @@ impl Lane {
             decoded.inverted,
             decoded.uniform_predicate,
         )
+    }
+
+    // These register operations bypass the general executor's end-of-instruction
+    // reset. Discard writes to zero registers, including Hopper's UR63.
+    fn write_word(&mut self, dst: u8, value: u32, uniform: bool, hopper: bool) {
+        if uniform {
+            let index = usize::from(dst);
+            if index != UNIFORM_ZERO_REGISTER && !(hopper && index == HOPPER_URZ) {
+                self.uniform[index] = value;
+            }
+        } else if dst != ZERO_REGISTER {
+            self.registers[usize::from(dst)] = value;
+        }
+    }
+
+    fn logic(&mut self, op: instruction::Logic, hopper: bool) {
+        let bank = self.words(op.uniform);
+        let a = bank[usize::from(op.left)];
+        let b = self.operand(op.source, op.right);
+        let c = bank[usize::from(op.third)];
+        // Each two-bit slice of the LUT is a function of C for fixed A and B.
+        // Select those slices with B and then A, in parallel for all 32 bits.
+        let pairs = [0, !c, c, u32::MAX];
+        let pair = |shift: u8| pairs[usize::from((op.truth >> shift) & 3)];
+        let low = (!b & pair(0)) | (b & pair(2));
+        let high = (!b & pair(4)) | (b & pair(6));
+        let result = (!a & low) | (a & high);
+        self.write_word(op.dst, result, op.uniform, hopper);
+        if op.predicate != TRUE_PREDICATE {
+            let bank = if op.uniform {
+                &mut self.uniform_predicates
+            } else {
+                &mut self.predicates
+            };
+            bank[op.predicate] = result != 0 || predicate_value(bank, op.predicate_input);
+        }
+    }
+
+    fn words(&self, uniform: bool) -> &[u32] {
+        if uniform {
+            &self.uniform
+        } else {
+            &self.registers
+        }
+    }
+
+    fn operand(&self, source: OperandSource, value: u32) -> u32 {
+        match source {
+            OperandSource::Immediate => value,
+            OperandSource::Register => self.registers[value as usize],
+            OperandSource::Uniform => self.uniform[value as usize],
+        }
+    }
+
+    fn compare(&mut self, op: instruction::IntegerCompare) -> io::Result<()> {
+        let bank = self.words(op.uniform);
+        let order = if op.wide {
+            let left = pair(bank, op.left)?;
+            let right = match op.source {
+                OperandSource::Register => pair(&self.registers, op.right as u8)?,
+                OperandSource::Uniform => pair(&self.uniform, op.right as u8)?,
+                // Wide ISETP immediates are signed encodings even with unsigned ordering.
+                OperandSource::Immediate => i64::from(op.right as i32) as u64,
+            };
+            if op.signed {
+                (left as i64).cmp(&(right as i64))
+            } else {
+                left.cmp(&right)
+            }
+        } else {
+            let left = bank[usize::from(op.left)];
+            let right = self.operand(op.source, op.right);
+            if op.signed {
+                (left as i32).cmp(&(right as i32))
+            } else {
+                left.cmp(&right)
+            }
+        };
+        if op.target != TRUE_PREDICATE {
+            let predicates = if op.uniform {
+                &mut self.uniform_predicates
+            } else {
+                &mut self.predicates
+            };
+            let compared = match order {
+                std::cmp::Ordering::Less => op.kind & 1 != 0,
+                std::cmp::Ordering::Equal => op
+                    .extended
+                    .map_or(op.kind & 2 != 0, |p| predicate_value(predicates, p)),
+                std::cmp::Ordering::Greater => op.kind & 4 != 0,
+            };
+            predicates[op.target] = op
+                .combination
+                .combine(compared, predicate_value(predicates, op.input));
+        }
+        Ok(())
+    }
+
+    fn select(&mut self, op: instruction::Select, hopper: bool) {
+        let predicates = if op.uniform {
+            &self.uniform_predicates
+        } else {
+            &self.predicates
+        };
+        let selected = if predicate_value(predicates, op.condition) {
+            op.left
+        } else {
+            op.right
+        };
+        let bits = selected.word(&self.registers, &self.uniform);
+        self.write_word(op.dst, bits, op.uniform, hopper);
     }
 
     fn execute(
@@ -3375,40 +3742,9 @@ impl Lane {
                     }
                 }
             }
-            Instruction::Logic {
-                dst,
-                left,
-                right,
-                source,
-                third,
-                truth,
-                predicate,
-                predicate_input,
-                uniform: uniform_result,
-            } => {
-                let b = match source {
-                    OperandSource::Immediate => right,
-                    OperandSource::Register => registers[right as usize],
-                    OperandSource::Uniform => uniform[right as usize],
-                };
-                let (bank, predicates): (&mut [u32], _) = if uniform_result {
-                    (&mut uniform[..], &mut *uniform_predicates)
-                } else {
-                    (&mut registers[..], &mut *predicates)
-                };
-                let a = bank[usize::from(left)];
-                let c = bank[usize::from(third)];
-                let mut result = 0;
-                for index in 0..8 {
-                    if truth & (1 << index) != 0 {
-                        let a = if index & 4 == 0 { !a } else { a };
-                        let b = if index & 2 == 0 { !b } else { b };
-                        let c = if index & 1 == 0 { !c } else { c };
-                        result |= a & b & c;
-                    }
-                }
-                bank[usize::from(dst)] = result;
-                predicates[predicate] = result != 0 || predicate_value(predicates, predicate_input);
+            Instruction::Logic(op) => {
+                self.logic(op, inputs.memory.model.is_gh100());
+                return Ok(());
             }
             Instruction::PredicateLogic {
                 input,
@@ -3442,68 +3778,7 @@ impl Lane {
                     bank[destination] = table & (1 << index) != 0;
                 }
             }
-            Instruction::Compare {
-                left,
-                right,
-                target,
-                kind,
-                signed,
-                uniform: both_uniform,
-                source,
-                combine,
-                input,
-                extended,
-                wide,
-            } => {
-                let order = if wide {
-                    let left = pair(if both_uniform { uniform } else { registers }, left)?;
-                    let right = match source {
-                        OperandSource::Register => pair(registers, right as u8)?,
-                        OperandSource::Uniform => pair(uniform, right as u8)?,
-                        // Wide ISETP immediates are signed encodings even with unsigned ordering.
-                        OperandSource::Immediate => i64::from(right as i32) as u64,
-                    };
-                    if signed {
-                        (left as i64).cmp(&(right as i64))
-                    } else {
-                        left.cmp(&right)
-                    }
-                } else {
-                    let left = if both_uniform {
-                        uniform[usize::from(left)]
-                    } else {
-                        registers[usize::from(left)]
-                    };
-                    let right = match source {
-                        OperandSource::Immediate => right,
-                        OperandSource::Register => registers[right as usize],
-                        OperandSource::Uniform => uniform[right as usize],
-                    };
-                    if signed {
-                        (left as i32).cmp(&(right as i32))
-                    } else {
-                        left.cmp(&right)
-                    }
-                };
-                let predicates = if both_uniform {
-                    &mut *uniform_predicates
-                } else {
-                    &mut *predicates
-                };
-                let predicate =
-                    |encoded: u8| predicates[usize::from(encoded & 7)] ^ (encoded & 8 != 0);
-                let compared = match order {
-                    std::cmp::Ordering::Less => kind & 1 != 0,
-                    std::cmp::Ordering::Equal => extended.map_or(kind & 2 != 0, predicate),
-                    std::cmp::Ordering::Greater => kind & 4 != 0,
-                };
-                let other = predicate(input);
-                predicates[target] = match combine {
-                    0 => compared && other,
-                    1 => compared || other,
-                    _ => compared ^ other,
-                };
-            }
+            Instruction::Compare(op) => return self.compare(op),
             Instruction::MoveImmediate(dst, value) => registers[usize::from(dst)] = value,
             Instruction::MoveImmediatePair(dst, values) => {
                 let start = usize::from(dst);
@@ -3605,26 +3880,9 @@ impl Lane {
             Instruction::AddUniformImmediate(dst, src, value) => {
                 uniform[usize::from(dst)] = uniform[usize::from(src)].wrapping_add(value);
             }
-            Instruction::Select {
-                dst,
-                left,
-                right,
-                condition,
-                uniform: uniform_result,
-            } => {
-                let predicates = if uniform_result {
-                    &*uniform_predicates
-                } else {
-                    &*predicates
-                };
-                let selected = if predicate_value(predicates, condition) {
-                    left
-                } else {
-                    right
-                };
-                let bits = selected.single(registers, uniform, false).to_bits();
-                let bank: &mut [u32] = if uniform_result { uniform } else { registers };
-                bank[usize::from(dst)] = bits;
+            Instruction::Select(op) => {
+                self.select(op, inputs.memory.model.is_gh100());
+                return Ok(());
             }
             Instruction::SelectPair {
                 dst,
@@ -4654,6 +4912,7 @@ impl Lane {
             | Instruction::NanoSleep(_)
             | Instruction::Exit(_)
             | Instruction::BlockBarrier { .. }
+            | Instruction::PackedBlockBarrier(_)
             | Instruction::BlockBarrierRedOr { .. }
             | Instruction::BlockBarrierRedAnd { .. }
             | Instruction::ClusterArrive
@@ -4662,6 +4921,7 @@ impl Lane {
             | Instruction::MemoryFence
             | Instruction::LoadClusterShared { .. }
             | Instruction::StoreClusterShared { .. }
+            | Instruction::AddClusterShared { .. }
             | Instruction::ReduceBarrier { .. }
             | Instruction::Reconverge(_)
             | Instruction::BreakReconvergence { .. }
@@ -4753,7 +5013,7 @@ impl Lane {
                 descriptor,
                 offset,
                 width,
-                generic,
+                kind,
                 signed,
             } => {
                 let address =
@@ -4770,6 +5030,7 @@ impl Lane {
                     return Err(invalid("Invalid global load destination registers"));
                 }
                 let start = usize::from(dst);
+                let generic = kind == LoadKind::Generic;
                 let local = inputs
                     .thread_local_memory
                     .offset(address)
@@ -4785,20 +5046,13 @@ impl Lane {
                         .ok_or_else(|| invalid("CTA shared read exceeds allocation"))?;
                     load_register_bytes(&mut registers[start..], bytes, signed);
                 } else if width < size_of::<u32>() {
-                    let offset = address as usize % size_of::<u32>();
-                    let needed = ((1 << width) - 1) << offset;
-                    let (word, valid) = writes.read(address).unwrap_or((0, 0));
-                    let mut bytes = [0; size_of::<u32>()];
-                    if valid & needed != needed {
-                        inputs.memory.read(address, &mut bytes[..width])?;
-                    }
-                    let staged = word.to_le_bytes();
-                    for (index, byte) in bytes[..width].iter_mut().enumerate() {
-                        if valid & (1 << (index + offset)) != 0 {
-                            *byte = staged[index + offset];
-                        }
-                    }
-                    load_register_bytes(&mut registers[start..], &bytes[..width], signed);
+                    registers[start] = read_global_subword(
+                        inputs.memory,
+                        address,
+                        width,
+                        signed,
+                        writes.read(address),
+                    )?;
                 } else {
                     let mut bytes = [0; MAX_GLOBAL_LOAD_BYTES];
                     // A naturally aligned multiword load must see one staged
@@ -5188,6 +5442,15 @@ mod tests {
     mod float_conversion;
     mod wide_integer;
 
+    impl Grid {
+        fn step(&mut self, memory: &Memory, budget: &mut usize) -> io::Result<bool> {
+            let mut slice = WorkSlice::fixed(*budget);
+            let result = self.service(memory, &mut slice);
+            *budget = slice.remaining;
+            result
+        }
+    }
+
     #[test]
     fn device_launch_pool_accepts_both_stock_driver_layouts() {
         for offset in [0x138, 0x140] {
@@ -5237,8 +5500,33 @@ mod tests {
         assert!(grid.writes.record_sked_qmd(0x3804).is_err());
         grid.writes.record_sked_qmd(0x3800).unwrap();
         assert!(grid.has_sked_qmd());
+        // A queued launch must survive the transition to parallel workers.
+        // Drain in submission order and notify every worker on the next launch.
+        let mut worker = grid.writes.share();
+        let mut peer = grid.writes.share();
+        assert!(peer.has_sked_qmd());
+        worker.record_sked_qmd(0x3000).unwrap();
+        assert_eq!(grid.take_sked_qmds(), vec![0x3800, 0x3000]);
+        assert!(!worker.has_sked_qmd());
+        assert!(worker.record_sked_qmd(0x3804).is_err());
+        assert!(!grid.has_sked_qmd());
+        peer.record_sked_qmd(0x3800).unwrap();
+        assert!(worker.has_sked_qmd());
         assert_eq!(grid.take_sked_qmds(), vec![0x3800]);
+        assert!(!peer.has_sked_qmd());
         assert!(grid.take_launch_slots().is_empty());
+
+        // Both ends of the pool remain visible after sharing. Workers
+        // deduplicate interior stores, including stores in the last slot.
+        worker.record_launch_slot(0x2fff);
+        peer.record_launch_slot(0x3000);
+        worker.record_launch_slot(0x37ff);
+        worker.record_launch_slot(0x3fff);
+        peer.record_launch_slot(0x4000);
+        assert_eq!(
+            grid.take_launch_slots(),
+            vec![(0x5000, 0x3000), (0x5000, 0x3800)]
+        );
     }
 
     impl Lane {
@@ -5291,7 +5579,7 @@ mod tests {
     }
 
     #[test]
-    fn only_single_thread_grids_get_extra_work_and_still_stop_across_slices() {
+    fn thread_limits_allow_finite_work_and_still_stop_across_slices() {
         let model = Model::RTX_5090;
         let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
         let bar = Bar2::new(framebuffer, model);
@@ -5308,7 +5596,14 @@ mod tests {
         memory
             .write(program + 8, &0x0383_ffffu64.to_le_bytes())
             .unwrap();
-        for (blocks, threads, clusters) in [(1, 1, 1), (1, 2, 1), (2, 1, 1), (1, 1, 2)] {
+        for (blocks, threads, clusters) in [
+            (1, 1, 1),
+            (1, 128, 1),
+            (2, 1, 1),
+            (1, 1, 2),
+            (8, 256, 1),
+            (4, 256, 2),
+        ] {
             let mut grid = Grid::new(
                 program,
                 Default::default(),
@@ -5318,21 +5613,57 @@ mod tests {
                 [clusters, 1, 1],
             )
             .unwrap();
-            let lane = &mut grid.ctas[0].lanes[0];
-            if blocks * threads * clusters == 1 {
-                assert!(lane.remaining > MAX_INSTRUCTIONS_PER_THREAD);
-                // Start two instructions from the boundary to exercise the
-                // actual runaway check without spending the full allowance.
-                lane.remaining = 2;
-                assert!(!grid.step(&memory, &mut 1).unwrap());
-                assert!(!grid.step(&memory, &mut 1).unwrap());
+            if blocks * clusters == 1 {
+                if threads > 1 {
+                    // The half_t checker in #841 can take all 56 slots
+                    // from 0x4d0 through 0x840 for each key. Leave room
+                    // for setup and the loop over eight segments per lane.
+                    for lane in &grid.ctas[0].lanes {
+                        assert!(lane.remaining > 8 * 32_768 * 56);
+                        assert!(lane.remaining < MAX_SERIAL_INSTRUCTIONS);
+                    }
+                }
+                // Exercise the actual runaway check across service slices.
+                grid.ctas[0].lanes[0].remaining = 2;
+                for _ in 0..2 {
+                    let mut slice = threads as usize;
+                    assert!(!grid.step(&memory, &mut slice).unwrap());
+                    assert_eq!(slice, 0);
+                }
                 assert_eq!(
                     grid.step(&memory, &mut 1).unwrap_err().to_string(),
                     "shader exceeds the per-thread execution budget"
                 );
             } else {
-                assert_eq!(lane.remaining, MAX_INSTRUCTIONS_PER_THREAD);
+                for cta in &grid.ctas {
+                    assert_eq!(cta.lanes[0].remaining, MAX_INSTRUCTIONS_PER_THREAD);
+                }
             }
+        }
+
+        // The SM120 half_t filler processes two segments per lane in
+        // the first of two CTAs (#841). Reusing the CTA must not carry
+        // over an exhausted allowance or revert to a smaller one.
+        let mut pair = Grid::new(
+            program,
+            Default::default(),
+            [2, 1, 1],
+            [256, 1, 1],
+            0,
+            [1; 3],
+        )
+        .unwrap();
+        pair.entry_instructions[0] = Some(CachedInstruction::Decoded(
+            Instruction::decode(0x794d, 0x0380_0000).unwrap(), // EXIT
+        ));
+        for block in 0..2 {
+            assert_eq!(pair.block, block);
+            for lane in &mut pair.ctas[0].lanes {
+                assert!(lane.remaining >= 2_818_152);
+                assert!(lane.remaining <= MAX_SINGLE_CTA_INSTRUCTIONS_PER_THREAD / 2);
+                lane.remaining = 1;
+            }
+            assert_eq!(pair.step(&memory, &mut 256).unwrap(), block == 1);
         }
 
         // Retrying a sleeping lane before its deadline consumes no work.
@@ -5399,7 +5730,7 @@ mod tests {
                     descriptor: 0,
                     offset: 0,
                     width,
-                    generic: false,
+                    kind: LoadKind::Global,
                     signed: false,
                 },
                 predicate: TRUE_PREDICATE,
@@ -5428,8 +5759,9 @@ mod tests {
 
     #[test]
     fn parallel_clusters_publish_each_cta_store_once() {
-        // Force the parallel path even on a single-core CI runner.
-        for threads in [2, 8] {
+        // The SM120 count reduction has 120 CTAs. Increasing the pool
+        // from four to eight threads must not serialize that launch.
+        for (threads, blocks, expected_workers) in [(2, 128, 2), (4, 120, 4), (8, 120, 7)] {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()
@@ -5449,6 +5781,7 @@ mod tests {
                     (0x0000_0000_0000_7919u64, 0x2500u64), // S2R R0, SR_CTAID.X
                     (0x0100_0000_ff04_7b82, 0x0a00),       // LDC.64 R4, c[4][0]
                     (0x0000_0004_0002_7825, 0x078e_0004),  // IMAD.WIDE.U32 R2, R0, 4, R4
+                    (0x00ff_04ff_0000_7f66, 0x081e_01ff),  // Fetch the CTA's word via UR4.
                     (0x0000_0000_0200_7986, 0x0c10_193f),  // STG.E [R2], R0
                     (0x0000_0000_0000_7992, 0x000f_ec00_0000_2000), // MEMBAR.SC.GPU
                     (0x794d, 0x0380_0000),                 // EXIT
@@ -5461,11 +5794,31 @@ mod tests {
                     memory.write(address + 8, &high.to_le_bytes()).unwrap();
                 }
                 let output = 0x10_000u64;
-                memory.write(output, &[0xff; 512]).unwrap();
+                let pool = TexturePool {
+                    address: 0x4000,
+                    maximum_index: 0,
+                };
+                let data = 0x5000u64;
+                memory.write(pool.address, &data.to_le_bytes()).unwrap();
+                memory
+                    .write(pool.address + 8, &(blocks - 1u32).to_le_bytes())
+                    .unwrap();
+                // 1D raw R32 unsigned texture with a distinct value for each CTA.
+                memory
+                    .write(pool.address + 12, &0x500f_6002u32.to_le_bytes())
+                    .unwrap();
+                for index in 0..blocks {
+                    memory
+                        .write(data + 4 * u64::from(index), &(index + 1).to_le_bytes())
+                        .unwrap();
+                }
+                let mut actual = vec![0xff; blocks as usize * 4];
+                memory.write(output, &actual).unwrap();
                 let mut constants = ConstantBanks::default();
                 constants[4] = output.to_le_bytes().to_vec();
-                let mut grid =
-                    Grid::new(program, constants, [128, 1, 1], [1; 3], 0, [1; 3]).unwrap();
+                let mut grid = Grid::new(program, constants, [blocks, 1, 1], [1; 3], 0, [1; 3])
+                    .unwrap()
+                    .with_texture_headers(pool, 1);
                 // Small slices force the CTA stores and fences to resume across
                 // service calls, as they do in the real GPU worker.
                 for _ in 0..1024 {
@@ -5474,18 +5827,23 @@ mod tests {
                     }
                 }
                 assert_eq!(grid.block, grid.blocks);
-                assert!(grid.parallel_workers.is_some());
+                assert_eq!(
+                    grid.parallel_workers.as_ref().unwrap().len(),
+                    expected_workers
+                );
                 assert!(grid.validate_writes(&memory, &mut 8192).unwrap());
                 assert!(grid.publish(&memory, &mut 8192).unwrap());
-                let mut actual = [0; 512];
                 memory.read(output, &mut actual).unwrap();
                 for (index, bytes) in actual.chunks_exact(4).enumerate() {
-                    assert_eq!(u32::from_le_bytes(bytes.try_into().unwrap()), index as u32);
+                    assert_eq!(
+                        u32::from_le_bytes(bytes.try_into().unwrap()),
+                        index as u32 + 1
+                    );
                 }
 
                 // A later CTA crosses the only mapped virtual page. No earlier
                 // CTA's staged store may leak when whole-grid validation fails.
-                let last = program + 4 * INSTRUCTION_BYTES;
+                let last = program + 5 * INSTRUCTION_BYTES;
                 memory.write(last, &0x794du64.to_le_bytes()).unwrap();
                 memory
                     .write(last + 8, &0x0380_0000u64.to_le_bytes())
@@ -5494,8 +5852,9 @@ mod tests {
                 memory.write(near_end, &[0xff; 256]).unwrap();
                 let mut constants = ConstantBanks::default();
                 constants[4] = near_end.to_le_bytes().to_vec();
-                let mut invalid =
-                    Grid::new(program, constants, [128, 1, 1], [1; 3], 0, [1; 3]).unwrap();
+                let mut invalid = Grid::new(program, constants, [blocks, 1, 1], [1; 3], 0, [1; 3])
+                    .unwrap()
+                    .with_texture_headers(pool, 1);
                 for _ in 0..1024 {
                     if invalid.step(&memory, &mut 8).unwrap() {
                         break;
@@ -5557,6 +5916,79 @@ mod tests {
         let mut actual = [0; 4];
         memory.read(address, &mut actual).unwrap();
         assert_eq!(u32::from_le_bytes(actual), 512);
+    }
+
+    #[test]
+    fn lone_channel_batches_parallel_work_but_yields_to_requests_and_peers() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let model = Model::RTX_5090;
+            let bar = Bar2::new(
+                allocate_framebuffer(model.framebuffer_bytes()).unwrap(),
+                model,
+            );
+            bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+                .unwrap();
+            let dma = DmaMappings::default();
+            let memory =
+                Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+            let program = 0x3000;
+            // Keep all workers active with a branch to the same instruction.
+            memory
+                .write(program, &0xffff_fffc_00fc_7947u64.to_le_bytes())
+                .unwrap();
+            memory
+                .write(program + 8, &0x0383_ffffu64.to_le_bytes())
+                .unwrap();
+            let mut grid = Grid::new(
+                program,
+                Default::default(),
+                [120, 1, 1],
+                [32, 1, 1],
+                0,
+                [1; 3],
+            )
+            .unwrap();
+            let pending = AtomicBool::new(false);
+            let mut shared = WorkSlice::for_channel(&pending, true);
+            let normal = shared.remaining;
+            assert!(!grid.service(&memory, &mut shared).unwrap());
+            assert_eq!(shared.remaining, 0);
+            assert_eq!(MAX_INSTRUCTIONS_PER_GRID - grid.remaining, normal);
+            pending.store(true, Ordering::Release);
+            let before = grid.remaining;
+            let mut blocked = WorkSlice::for_channel(&pending, false);
+            assert!(!grid.service(&memory, &mut blocked).unwrap());
+            assert_eq!(grid.remaining, before);
+            assert_eq!(blocked.remaining, normal);
+            pending.store(false, Ordering::Release);
+            let mut solo = WorkSlice::for_channel(&pending, false);
+            assert!(!grid.service(&memory, &mut solo).unwrap());
+            assert_eq!(solo.remaining, 0);
+            assert_eq!(before - grid.remaining, 4 * normal);
+            // The same allowance stays shared by all lanes of a serial grid.
+            let mut serial =
+                Grid::new(program, Default::default(), [1; 3], [32, 1, 1], 0, [1; 3]).unwrap();
+            let mut single = WorkSlice::for_channel(&pending, false);
+            assert!(!serial.service(&memory, &mut single).unwrap());
+            assert_eq!(MAX_INSTRUCTIONS_PER_GRID - serial.remaining, normal);
+
+            // Never round up the last partial worker quota.
+            grid.remaining = normal + 3;
+            let mut last = WorkSlice::for_channel(&pending, false);
+            assert!(!grid.service(&memory, &mut last).unwrap());
+            assert_eq!(last.remaining, 0);
+            assert_eq!(grid.remaining, 0);
+            assert_eq!(
+                grid.service(&memory, &mut WorkSlice::for_channel(&pending, false))
+                    .unwrap_err()
+                    .to_string(),
+                "shader exceeds the per-grid execution budget"
+            );
+        });
     }
 
     #[test]
@@ -6392,6 +6824,53 @@ mod tests {
     }
 
     #[test]
+    fn shared_halfword_store_resumes_at_the_first_faulting_lane() {
+        let model = Model::RTX_5090;
+        let bar = Bar2::new(
+            allocate_framebuffer(model.framebuffer_bytes()).unwrap(),
+            model,
+        );
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let mut grid = Grid::new(0, Default::default(), [1; 3], [32, 1, 1], 0, [1; 3]).unwrap();
+        let mut peer = grid.writes.share();
+        // @P0 STG.E.U16 desc[UR10][R2.64], R7. Lane 3 skips its bad
+        // address. Lane 17 faults halfway through a word shared with lane 16.
+        let store = Instruction::decode(0x0000_0007_0200_0986, 0x0c10_150a).unwrap();
+        for (index, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.predicates[0] = index != 3;
+            lane.registers[2] = 0x3000 + 2 * index as u32 + u32::from(matches!(index, 3 | 17));
+            lane.registers[7] = index as u32 + 1;
+        }
+        grid.dispatch = Some((grid.ctas[0].dispatch().unwrap(), store));
+        let mut budget = WARP_THREADS;
+        let before = grid.remaining;
+        let error = grid.step(&memory, &mut budget).unwrap_err();
+        assert_eq!(error.to_string(), "Unaligned global address");
+        assert_eq!(budget, 15);
+        assert_eq!(before - grid.remaining, 17);
+        assert_eq!(peer.read(0x3004), Some((3, 0x3)));
+        assert_eq!(peer.read(0x3020), Some((17, 0x3)));
+        assert_eq!(peer.read(0x3024), None);
+
+        // A peer can update an already issued lane's bytes between slices.
+        // Resuming must leave that update intact and charge each lane once.
+        peer.stage_subword(0x3020, &0xabcd_u16.to_le_bytes())
+            .unwrap();
+        grid.ctas[0].lanes[17].registers[2] = 0x3022;
+        assert!(!grid.step(&memory, &mut 1).unwrap());
+        assert_eq!(peer.read(0x3020), Some((0x0012_abcd, 0xf)));
+        assert_eq!(peer.read(0x3024), None);
+        assert!(!grid.step(&memory, &mut 14).unwrap());
+        assert_eq!(peer.read(0x303c), Some((0x0020_001f, 0xf)));
+        assert_eq!(before - grid.remaining, WARP_THREADS);
+        assert!(grid.ctas[0].lanes.iter().all(
+            |lane| lane.pc == 1 && lane.remaining == MAX_SINGLE_CTA_INSTRUCTIONS_PER_THREAD - 1
+        ));
+    }
+
+    #[test]
     fn warp_stores_preserve_predication_order_and_staging_boundaries() {
         let model = Model::H100_SXM;
         let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
@@ -6450,13 +6929,14 @@ mod tests {
                 },
             ));
 
+            let before = grid.ctas[0].lanes[0].remaining;
             let mut budget = WARP_THREADS;
             assert!(!grid.step(&memory, &mut budget).unwrap());
             assert_eq!(budget, 0);
             assert_eq!(grid.writes.read(address - 4), None);
             for (index, lane) in grid.ctas[0].lanes.iter().enumerate() {
                 assert_eq!(lane.pc, 1);
-                assert_eq!(lane.remaining, MAX_INSTRUCTIONS_PER_THREAD - 1);
+                assert_eq!(lane.remaining, before - 1);
                 for word in 0..words {
                     let location = address + (index * width + word * 4) as u64;
                     let expected = (Some(index) != skip).then_some((value, 0xf));
@@ -6544,7 +7024,7 @@ mod tests {
                 descriptor: 0,
                 offset: 0,
                 width,
-                generic: false,
+                kind: LoadKind::Global,
                 signed: false,
             },
             predicate: 0,
@@ -6807,6 +7287,59 @@ mod tests {
     }
 
     #[test]
+    fn shared_subword_loads_merge_staged_bytes_and_resume_after_a_fault() {
+        let model = Model::RTX_5090;
+        let bar = Bar2::new(
+            allocate_framebuffer(model.framebuffer_bytes()).unwrap(),
+            model,
+        );
+        bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+            .unwrap();
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        memory.write(0x3002, &[0x34, 0x12]).unwrap();
+
+        // @P0 LDG.E.S16 R4, desc[UR0][R6.64]. The high byte of the
+        // first lane comes from a peer. Lane 1 skips its unaligned address.
+        let mut grid = pending_load(&[0x3002, 1, 0x20_0000, 0x20_0002, 0x3003], 2);
+        grid.dispatch.as_mut().unwrap().1 =
+            Instruction::decode(0x0000_0000_0604_0981, 0x0c1e_1700).unwrap();
+        grid.ctas[0].lanes[1].predicates[0] = false;
+        let mut peer = grid.writes.share();
+        peer.stage_subword(0x3003, &[0x80]).unwrap();
+        // Fully staged bytes need no backing mapping. The next lane still
+        // needs the unmapped high byte and must fault before changing R4.
+        peer.stage_subword(0x20_0000, &[0x11, 0x22]).unwrap();
+        peer.stage_subword(0x20_0002, &[0x78]).unwrap();
+        let mut budget = 5;
+        let before = grid.remaining;
+        let error = grid.step(&memory, &mut budget).unwrap_err();
+        let fault = error
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<crate::gpu::bar2::PageFault>()
+            .unwrap();
+        assert_eq!(fault.address, 0x20_0002);
+        assert!(!fault.write);
+        assert_eq!(budget, 2);
+        assert_eq!(before - grid.remaining, 3);
+        let values = |grid: &Grid| std::array::from_fn(|i| grid.ctas[0].lanes[i].registers[4]);
+        assert_eq!(values(&grid), [0xffff_8034, 0, 0x2211, 0, 0]);
+
+        // Lane 4 has a bad address. Report it only after lane 3 can finish.
+        peer.stage_subword(0x20_0003, &[0x56]).unwrap();
+        let error = grid.step(&memory, &mut budget).unwrap_err();
+        assert_eq!(error.to_string(), "Unaligned global address");
+        assert_eq!(budget, 1);
+        set_pair(&mut grid.ctas[0].lanes[4].registers, 6, 0x3002).unwrap();
+        peer.stage_subword(0x3003, &[0x7f]).unwrap();
+        assert!(!grid.step(&memory, &mut 1).unwrap());
+        assert_eq!(values(&grid), [0xffff_8034, 0, 0x2211, 0x5678, 0x7f34]);
+        assert_eq!(before - grid.remaining, 5);
+    }
+
+    #[test]
     fn released_memcpy_async_atomic_add64_returns_previous_global_value() {
         let model = Model::H100_SXM;
         let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
@@ -6967,7 +7500,7 @@ mod tests {
                 descriptor: 38,
                 offset: 16,
                 width: 16,
-                generic: false,
+                kind: LoadKind::Constant,
                 signed: false
             }
         ));
@@ -6984,7 +7517,7 @@ mod tests {
                 descriptor: 36,
                 offset: 0,
                 width: 16,
-                generic: false,
+                kind: LoadKind::Strong,
                 signed: false
             }
         ));
@@ -7297,6 +7830,15 @@ mod tests {
         assert_eq!(lane.registers[30], 0x2600);
         // LEA.HI handles the shifted high bits separately; P0 only carries
         // the low-word addition.
+        assert!(!lane.predicates[0]);
+
+        // LEA R4, P1, R38, 0x1600, 1 in segmented_sort_keys.
+        let low = Instruction::decode(0x0000_1600_2604_7811, 0x001f_c800_0782_08ff).unwrap();
+        lane.registers[38] = 0x7fff_f800;
+        lane.execute_for_test(&low, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(lane.registers[4], 0x600);
+        assert!(lane.predicates[1]);
         assert!(!lane.predicates[0]);
     }
 

@@ -476,6 +476,7 @@ fn block_barriers_make_the_writer_warps_shared_store_visible() {
     for barrier in [
         0x0040_0000_0000_7b1du64, // BAR.SYNC 1, whole CTA.
         0x0040_0006_0000_791d,    // BAR.SYNC 1, R6 participants.
+        0x0000_0011_0000_731d,    // BAR.SYNC R17, R17 in scan_env.
     ] {
         let code = [
             (0x0000_0000_000c_7947, 0),     // BRA P0 to the barrier.
@@ -490,6 +491,7 @@ fn block_barriers_make_the_writer_warps_shared_store_visible() {
         let grid = execute(&code, 64, |grid| {
             for lane in &mut grid.ctas[0].lanes {
                 lane.registers[6] = 64;
+                lane.registers[17] = (64 << 16) | 1;
             }
             grid.ctas[0].lanes[0].predicates[1] = true;
             grid.ctas[0].lanes[0].registers[4] = VALUE;

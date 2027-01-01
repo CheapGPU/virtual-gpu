@@ -92,7 +92,7 @@ fn released_warp_load_cache_forms_keep_their_element_width() {
             decoded.instruction,
             Instruction::LoadGlobal {
                 width,
-                generic: true,
+                kind: LoadKind::Generic,
                 ..
             } if width == expected_width
         ));
@@ -111,7 +111,7 @@ fn released_warp_load_cache_forms_keep_their_element_width() {
                 address: 2,
                 descriptor: 4,
                 width: 16,
-                generic: true,
+                kind: LoadKind::Generic,
                 ..
             } if destination == dst
         ));
@@ -123,10 +123,54 @@ fn released_warp_load_cache_forms_keep_their_element_width() {
         strong_system.instruction,
         Instruction::LoadGlobal {
             width: 1,
-            generic: false,
+            kind: LoadKind::Strong,
             ..
         }
     ));
+}
+
+#[test]
+fn segmented_topk_flat_load_uses_signed_displacement_before_writing_the_address_pair() {
+    let model = Model::RTX_5090;
+    let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
+    let bar = Bar2::new(framebuffer, model);
+    bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+        .unwrap();
+    let dma = DmaMappings::default();
+    let memory = Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+    let value = 0x0123_4567_89ab_cdef_u64;
+    memory.write(0x4008, &value.to_le_bytes()).unwrap();
+    // LD.E.64 R32, [R32+0x8] has no descriptor in UR8.
+    for (low, address) in [
+        (0x0000_0008_2020_7980, 0x4000),
+        (0xffff_fff8_2020_7980, 0x4010),
+    ] {
+        let load = Instruction::decode(low, 0x000f_6200_0010_0b00).unwrap();
+        let mut lane = Lane::default();
+        lane.uniform[8] = u32::MAX;
+        set_pair(&mut lane.registers, 32, address).unwrap();
+        lane.execute_for_test(&load, &memory, &mut StagedWrites::default())
+            .unwrap();
+        assert_eq!(pair(&lane.registers, 32).unwrap(), value);
+    }
+
+    // A generic pointer can name a peer CTA or flat memory in the same warp.
+    let mut grid = Grid::new(0, Default::default(), [2, 1, 1], [2, 1, 1], 16, [2, 1, 1]).unwrap();
+    grid.entry_instructions[0] = Some(CachedInstruction::Encoded {
+        low: 0x0000_0008_2020_7980,
+        high: 0x000f_6200_0010_0b00,
+    });
+    let peer = 0xfedc_ba98_7654_3210u64;
+    grid.ctas[0].shared[8..16].copy_from_slice(&peer.to_le_bytes());
+    grid.ctas[1].shared[8..16].copy_from_slice(&(!peer).to_le_bytes());
+    grid.ctas[1].lanes[0].registers[33] = SHARED_WINDOW_HIGH;
+    grid.ctas[1].lanes[1].registers[32] = 0x4000;
+    grid.ctas[0].lanes[0].registers[32..34].copy_from_slice(&[0x0100_0000, SHARED_WINDOW_HIGH]);
+    grid.ctas[0].lanes[1].registers[32] = 0x4000;
+    assert!(!grid.step(&memory, &mut 4).unwrap());
+    assert_eq!(pair(&grid.ctas[0].lanes[0].registers, 32).unwrap(), !peer);
+    assert_eq!(pair(&grid.ctas[1].lanes[0].registers, 32).unwrap(), peer);
+    assert_eq!(pair(&grid.ctas[1].lanes[1].registers, 32).unwrap(), value);
 }
 
 #[test]
@@ -226,6 +270,15 @@ fn released_cub_uniform_minmax_writes_value_result() {
     assert_eq!(lane.uniform[8], 9);
     assert_eq!(lane.uniform[10..12], [9, 0]);
     assert!(lane.uniform_predicates[0]);
+
+    // Segmented Top-K uses !UPT to select the signed maximum.
+    let maximum = [(0x0000_0001_0428_7885, 0x002f_e200_0fff_e600), EXIT];
+    for (input, expected) in [(u64::MAX, 1), (1 << 32, 1 << 32)] {
+        let grid = execute(&maximum, 1, |grid| {
+            set_pair(&mut grid.ctas[0].lanes[0].uniform, 4, input).unwrap();
+        });
+        assert_eq!(pair(&grid.ctas[0].lanes[0].uniform, 40).unwrap(), expected);
+    }
 }
 
 #[test]
@@ -1161,6 +1214,26 @@ fn cccl_mdspan_uniform_address_add_uses_an_immediate_base() {
         let lane = &grid.ctas[0].lanes[0];
         assert_eq!(lane.uniform[7], (3 << shift) + 0x10);
     }
+
+    // ULEA UR4, UP0, UR6, 0x1ff, 8 from the CUB scan environment.
+    let code = [
+        (0x0000_01ff_0604_7891, 0x000f_c800_0f80_40ff),
+        // ULEA.HI.X UR5, UR6, URZ, UR7, 8, UP0 consumes that carry.
+        (0x0000_00ff_0605_7291, 0x000f_cc00_080f_4407),
+        EXIT,
+    ];
+    for (input, expected, carry) in [(0x00ff_ffff, 0xff, true), (0x0100_0000, 0x1ff, false)] {
+        let grid = execute(&code, 1, |grid| {
+            let lane = &mut grid.ctas[0].lanes[0];
+            lane.uniform[6] = input;
+            lane.uniform[7] = 3;
+            lane.uniform_predicates[0] = !carry;
+        });
+        let lane = &grid.ctas[0].lanes[0];
+        assert_eq!(lane.uniform[4], expected);
+        assert_eq!(lane.uniform[5], 0x301);
+        assert_eq!(lane.uniform_predicates[0], carry);
+    }
 }
 
 #[test]
@@ -1796,6 +1869,29 @@ fn lop3_combines_register_immediate_and_uniform_bits_per_lane() {
                 uniform_parity != 0
             ]
         );
+    }
+}
+
+#[test]
+fn lop3_evaluates_every_truth_table() {
+    // Each byte of the three inputs enumerates all eight (A, B, C) rows.
+    for truth in 0..=u8::MAX {
+        let mode = 0x0780_0003 | (u64::from(truth) << 8);
+        let grid = execute(&[(0x0000_0002_0101_7212, mode), EXIT], 2, |grid| {
+            grid.ctas[0].lanes[0].registers[1..4].copy_from_slice(&[
+                0xf0f0_f0f0,
+                0xcccc_cccc,
+                0xaaaa_aaaa,
+            ]);
+        });
+        let lanes = &grid.ctas[0].lanes;
+        assert_eq!(lanes[0].registers[1], u32::from_le_bytes([truth; 4]));
+        assert_eq!(lanes[0].predicates[0], truth != 0);
+        assert_eq!(
+            lanes[1].registers[1],
+            if truth & 1 != 0 { u32::MAX } else { 0 }
+        );
+        assert_eq!(lanes[1].predicates[0], truth & 1 != 0);
     }
 }
 

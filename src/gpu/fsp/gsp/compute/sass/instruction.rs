@@ -73,7 +73,7 @@ pub(super) enum IntToFloatFormat {
     U32,
     U64,
     S64,
-    S8,
+    S8 { byte: u32 },
     S16,
     S32,
 }
@@ -166,6 +166,51 @@ pub(super) struct UniformAddress {
     pub(super) negate_base: bool,
     pub(super) carry_in: Option<usize>,
     pub(super) carry_out: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Logic {
+    pub(super) uniform: bool,
+    pub(super) dst: u8,
+    pub(super) left: u8,
+    pub(super) right: u32,
+    pub(super) source: OperandSource,
+    pub(super) third: u8,
+    pub(super) truth: u8,
+    pub(super) predicate: usize,
+    pub(super) predicate_input: u8,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct IntegerCompare {
+    pub(super) left: u8,
+    pub(super) right: u32,
+    pub(super) target: usize,
+    pub(super) kind: u32,
+    pub(super) signed: bool,
+    pub(super) uniform: bool,
+    pub(super) source: OperandSource,
+    pub(super) combination: PredicateCombination,
+    pub(super) input: u8,
+    pub(super) extended: Option<u8>,
+    pub(super) wide: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Select {
+    pub(super) dst: u8,
+    pub(super) left: FloatInput,
+    pub(super) right: FloatInput,
+    pub(super) condition: u8,
+    pub(super) uniform: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LoadKind {
+    Generic,
+    Global,
+    Constant,
+    Strong,
 }
 
 #[derive(Clone, Copy)]
@@ -319,7 +364,7 @@ pub(super) enum Instruction {
         descriptor: u8,
         offset: i32,
         width: usize,
-        generic: bool,
+        kind: LoadKind,
         signed: bool,
     },
     StoreGlobal {
@@ -457,6 +502,7 @@ pub(super) enum Instruction {
         id: usize,
         count: Option<ScalarOperand>,
     },
+    PackedBlockBarrier(u8),
     BlockBarrierRedOr {
         id: usize,
         input: u8,
@@ -501,11 +547,18 @@ pub(super) enum Instruction {
     LoadClusterShared {
         dst: u8,
         address: u8,
+        uniform_address: bool,
+        offset: i32,
+        width: usize,
     },
     StoreClusterShared {
         src: u8,
         address: u8,
         uniform_address: bool,
+    },
+    AddClusterShared {
+        address: u8,
+        value: u8,
     },
     ReduceBarrier {
         address: u8,
@@ -571,17 +624,7 @@ pub(super) enum Instruction {
         carry_in: Option<usize>,
         carry_out: usize,
     },
-    Logic {
-        uniform: bool,
-        dst: u8,
-        left: u8,
-        right: u32,
-        source: OperandSource,
-        third: u8,
-        truth: u8,
-        predicate: usize,
-        predicate_input: u8,
-    },
+    Logic(Logic),
     PredicateLogic {
         input: [u8; 3],
         output: [usize; 2],
@@ -589,19 +632,7 @@ pub(super) enum Instruction {
         uniform_input: bool,
         uniform_destination: bool,
     },
-    Compare {
-        left: u8,
-        right: u32,
-        target: usize,
-        kind: u32,
-        signed: bool,
-        uniform: bool,
-        source: OperandSource,
-        combine: u32,
-        input: u8,
-        extended: Option<u8>,
-        wide: bool,
-    },
+    Compare(IntegerCompare),
     MoveImmediate(u8, u32),
     MoveFromUniform(u8, u8),
     MoveToUniform {
@@ -695,13 +726,7 @@ pub(super) enum Instruction {
         wide: bool,
     },
     ClearPair(u8),
-    Select {
-        dst: u8,
-        left: FloatInput,
-        right: FloatInput,
-        condition: u8,
-        uniform: bool,
-    },
+    Select(Select),
     SelectPair {
         negative_immediate: bool,
         dst: u8,
@@ -1194,10 +1219,10 @@ impl Instruction {
                 | Self::MoveImmediatePair(..)
                 | Self::MoveFromUniform(..)
                 | Self::MoveUniformToPair(..)
-                | Self::Logic { .. }
+                | Self::Logic(_)
                 | Self::PredicateLogic { .. }
-                | Self::Compare { .. }
-                | Self::Select { .. }
+                | Self::Compare(_)
+                | Self::Select(_)
                 | Self::SelectPair { .. }
                 | Self::Add3 { .. }
                 | Self::AddWide { .. }
@@ -1792,8 +1817,22 @@ impl Instruction {
                     shift: operand,
                 }
             }
-            0x7980 if mode == 0x0010_0900 && operand == 0 => {
-                Self::LoadClusterShared { dst, address: src }
+            0x7980 if mode == 0x0010_0900 => Self::LoadClusterShared {
+                dst,
+                address: src,
+                uniform_address: false,
+                offset: operand as i32,
+                width: 4,
+            },
+            // LD.E [RZ.U32+URn+imm] uses the low byte for the pointer pair.
+            0x7980 if src == ZERO_REGISTER && matches!(mode, 0x0810_0900 | 0x0810_0b00) => {
+                Self::LoadClusterShared {
+                    dst,
+                    address: checked_uniform_register(operand as u8, true)?,
+                    uniform_address: true,
+                    offset: (operand as i32) >> 8,
+                    width: if mode == 0x0810_0900 { 4 } else { 8 },
+                }
             }
             0x7385 if mode & !0xff == 0x0010_0900 && operand == 0 && dst == 0 => {
                 Self::StoreClusterShared {
@@ -1812,15 +1851,15 @@ impl Instruction {
                     uniform_address: true,
                 }
             }
-            // Descriptor-free generic pointers use the flat address space.
-            0x7980 if mode == 0x0010_0b00 && operand == 0 => Self::LoadGlobal {
+            // Without a descriptor, all 32 operand bits are the signed byte offset.
+            0x7980 if mode == 0x0010_0b00 => Self::LoadGlobal {
                 dst,
                 second_destination: None,
                 address: src,
                 descriptor: UNIFORM_ZERO_REGISTER as u8,
-                offset: 0,
+                offset: operand as i32,
                 width: 8,
-                generic: true,
+                kind: LoadKind::Generic,
                 signed: false,
             },
             0x7385 if mode & !0xff == 0x0010_0b00 && operand == 0 && dst == 0 => Self::StoreGlobal {
@@ -1854,7 +1893,7 @@ impl Instruction {
                     // +0x60 bytes in this two-bit displacement field.
                     offset: ((operand >> 8) & 3) as i32 * 32,
                     width: 32,
-                    generic: false,
+                    kind: LoadKind::Global,
                     signed: false,
                 }
             }
@@ -1941,7 +1980,16 @@ impl Instruction {
                     descriptor: operand as u8,
                     offset: (operand as i32) >> 8,
                     width,
-                    generic: opcode == 0x7980,
+                    kind: if opcode == 0x7980 {
+                        LoadKind::Generic
+                    } else {
+                        // Exclude the width and sign bits when distinguishing LDG policies.
+                        match mode & !0xe00 {
+                            0x0c1e_1100 => LoadKind::Global,
+                            0x0c1e_9100 => LoadKind::Constant,
+                            _ => LoadKind::Strong,
+                        }
+                    },
                     signed: matches!(mode, 0x0c10_1300 | 0x0c1e_1300 | 0x0c1e_1700 | 0x0c1e_9300),
                 }
             }
@@ -1985,7 +2033,9 @@ impl Instruction {
                     offset: (operand as i32) >> 8,
                 }
             }
-            0x798e if dst == 0 && (operand as u8) < 64 && mode & !0x3f == 0x0c12_e100 => {
+            // SM- and GPU-scoped REDG updates both use the device atomic path.
+            0x798e if dst == 0 && (operand as u8) < 64
+                && matches!(mode & !0x3f, 0x0c12_a100 | 0x0c12_e100 | 0x0f12_e100) => {
                 Self::Atomic {
                     system: false,
                     dst: ZERO_REGISTER,
@@ -1993,7 +2043,11 @@ impl Instruction {
                     address: src,
                     descriptor: (mode & 0x3f) as u8,
                     offset: (operand as i32) >> 8,
-                    operands: AtomicOperands::Add32(operand as u8),
+                    operands: if mode & !0x3f == 0x0f12_e100 {
+                        AtomicOperands::Or32(operand as u8)
+                    } else {
+                        AtomicOperands::Add32(operand as u8)
+                    },
                 }
             }
             0x79a6 if dst == 0 && (operand as u8) < 64 && mode & !0x3f == 0x0c12_f300 => {
@@ -2108,6 +2162,14 @@ impl Instruction {
                     address: src,
                     uniform_offset: uniform_register(mode as u8),
                     offset: (operand as i32) >> 8,
+                }
+            }
+            // Segmented Top-K updates a peer counter through SR_SWINHI.
+            // PT and RZ discard both outputs of this no-displacement form.
+            0x738a if mode == 0x001e_e100 && dst == ZERO_REGISTER && operand <= 0xff => {
+                Self::AddClusterShared {
+                    address: src,
+                    value: operand as u8,
                 }
             }
             // CAST.SPIN with PT discards the success predicate. The atomic
@@ -2680,6 +2742,9 @@ impl Instruction {
                     target: ((mode >> 17) & 7) as usize,
                 }
             }
+            0x731d if mode == 0x10000 && dst == 0 && src == 0 && operand <= 0xff => {
+                Self::PackedBlockBarrier(operand as u8)
+            }
             0x791d if mode == 0x10000 && dst == 0 && src == 0 && operand & !0x03c0_00ff == 0 => {
                 Self::BlockBarrier {
                     id: (operand >> 22) as usize,
@@ -2819,7 +2884,7 @@ impl Instruction {
                                 || (operand < 64 && (mode & !0xf800 == 0x0f8e_003f
                                     || mode & !0x038e_f800 == 0x0800_04ff))
                         }
-                        _ => matches!(mode & !0xf800, 0x0f8e_003f | 0x0f8e_00ff),
+                        _ => mode & !0x000e_f800 == 0x0f80_00ff || mode & !0xf800 == 0x0f8e_003f,
                     } =>
             {
                 Self::UniformAddressAdd(dst, UniformAddress {
@@ -2838,16 +2903,16 @@ impl Instruction {
             0x7291
                 if dst < 64
                     && src < 64
-                    && operand < 64
+                    && (operand < 64 || operand == 0xff)
                     && ((mode as u8) < 64 || mode as u8 == 0xff)
                     && mode & !0x0380_f8ff == 0x080f_0400 =>
             {
                 Self::UniformAddressAddHigh {
                     dst,
                     low: src,
-                    // The encoded 0xff operand reads URZ, not register 255.
+                    // Both register operands can encode URZ as 0xff.
                     high: ScalarOperand::Register(uniform_register(mode as u8)),
-                    base: ScalarOperand::Register(operand as u8),
+                    base: ScalarOperand::Register(uniform_register(operand as u8)),
                     shift: (mode >> 11) & 31,
                     carry_in: Some(((mode >> 23) & 7) as usize),
                     carry_out: TRUE_PREDICATE,
@@ -2887,13 +2952,13 @@ impl Instruction {
                         (u32::from(checked_uniform_register(operand as u8,false)?), OperandSource::Uniform),
                     _ => return Err(invalid("Invalid LOP3 register")),
                 };
-                Self::Logic {
+                Self::Logic(Logic {
                     uniform, dst: register(dst)?, left: register(src)?, right, source,
                     third: register(mode as u8)?,
                     truth: (mode >> 8) as u8,
                     predicate: ((mode >> 17) & 7) as usize,
                     predicate_input: ((mode >> 23) & 15) as u8,
-                }
+                })
             }
             0x781c | 0x789c if src == 0 && operand == 0 && mode & !0x07ff_ffff == 0 => {
                 // Predicate LUTs encode the first table in two fields and
@@ -2927,7 +2992,7 @@ impl Instruction {
                     }
                     _ => return Err(invalid("Invalid ISETP source")),
                 };
-                Self::Compare {
+                Self::Compare(IntegerCompare {
                     left: if uniform { checked_uniform_register(src, wide)? } else { src },
                     right,
                     target: ((mode >> 17) & 7) as usize,
@@ -2935,11 +3000,15 @@ impl Instruction {
                     signed: mode & 0x200 != 0,
                     uniform,
                     source,
-                    combine: (mode >> 10) & 3,
+                    combination: match mode & 0xc00 {
+                        0 => PredicateCombination::And,
+                        0x400 => PredicateCombination::Or,
+                        _ => PredicateCombination::Xor,
+                    },
                     input: ((mode >> 23) & 15) as u8,
                     extended: (mode & 0x100 != 0).then_some(((mode >> 4) & 15) as u8),
                     wide,
-                }
+                })
             }
             // R2P.B0 through B3 move one source byte into the selected
             // predicate bits. Released CUB set operations uses B1 and B2.
@@ -3184,13 +3253,10 @@ impl Instruction {
                     carry_out: ((mode >> 17) & 7) as usize,
                 }
             }
-            // The released segmented radix-sort kernel writes the low LEA
-            // carry to P0; earlier immediate forms discard it through PT.
+            // Bits 17..19 select the low-word carry predicate, including PT.
             0x7811
-                if matches!(
-                    mode & !0xf800,
-                    0x0780_00ff | 0x0781_00ff | 0x078e_00ff | 0x078f_00ff | 0x078f_02ff
-                ) =>
+                if mode & !0x000e_f800 == 0x0780_00ff
+                    || matches!(mode & !0xf800, 0x0781_00ff | 0x078f_00ff | 0x078f_02ff) =>
             {
                 Self::AddressInteger {
                     dst,
@@ -3311,7 +3377,6 @@ impl Instruction {
             0x79a7
                 if mode == 0x0810_00ff
                     && (dst == ZERO_REGISTER || (dst < 64 && dst.is_multiple_of(2)))
-                    && src < 64
                     && operand as u8 == ZERO_REGISTER =>
             {
                 Self::Tensor(TensorInstruction::Arrive {
@@ -3464,7 +3529,7 @@ impl Instruction {
                     return Err(invalid("Invalid select operand or mode"));
                 }
                 let left = FloatInput::first(src, mode);
-                Self::Select {
+                Self::Select(Select {
                     dst: if uniform {
                         checked_uniform_register(dst, false)?
                     } else {
@@ -3474,7 +3539,7 @@ impl Instruction {
                     right: FloatInput::second(operand, source)?,
                     condition: ((mode >> 23) & 15) as u8,
                     uniform,
-                }
+                })
             }
             0x7407 | 0x7607 | 0x7e07 | 0x7487 | 0x7c87 => {
                 let uniform = matches!(opcode, 0x7487 | 0x7c87);
@@ -3522,7 +3587,7 @@ impl Instruction {
                     0x7285 => {
                         mode & !0x0780_0200 == 0x087f_e400 && operand < 64 && src < 64 && dst < 64
                     }
-                    0x7885 => mode & !0x200 == 0x0bff_e400 && src < 64 && dst < 64,
+                    0x7885 => mode & !0x0780_0200 == 0x087f_e400 && src < 64 && dst < 64,
                     _ => mode & !0x0780_0200 == 0x007f_e400 && operand < 256,
                 } =>
             {
@@ -4477,9 +4542,9 @@ fn branch_offset(dst: u8, operand: u32, mode: u32) -> isize {
 }
 
 impl IntToFloatFormat {
-    fn decode(mode: u32) -> io::Result<Self> {
+    fn decode(mode: u32, byte: u32) -> io::Result<Self> {
         match (mode >> 20 & 3, mode & 0x400 != 0) {
-            (0, true) => Ok(Self::S8),
+            (0, true) => Ok(Self::S8 { byte }),
             (1, false) => Ok(Self::U16),
             (1, true) => Ok(Self::S16),
             (2, false) => Ok(Self::U32),
@@ -4521,7 +4586,13 @@ impl Instruction {
             FloatFormat::Single => match opcode {
                 0x7306 => matches!(
                     mode,
-                    0x0010_1000 | 0x0010_9000 | 0x0010_d000 | 0x0020_9000 | 0x0020_9400
+                    0x0000_1400
+                        | 0x0010_1000
+                        | 0x0010_1400
+                        | 0x0010_9000
+                        | 0x0010_d000
+                        | 0x0020_9000
+                        | 0x0020_9400
                 ),
                 0x7d06 => matches!(
                     mode,
@@ -4552,7 +4623,14 @@ impl Instruction {
         if !valid {
             return Err(invalid("Invalid integer conversion mode"));
         }
-        let format = IntToFloatFormat::decode(mode)?;
+        // Register I2F.S8 selects B0..B3 in operand bits 28..29. Leave all
+        // other bits for the register validation or immediate value below.
+        let (operand, byte) = if opcode == 0x7306 && mode == 0x1400 {
+            (operand & !0x3000_0000, (operand >> 28) & 3)
+        } else {
+            (operand, 0)
+        };
+        let format = IntToFloatFormat::decode(mode, byte)?;
         let source = if immediate {
             ScalarOperand::Immediate(operand)
         } else {
@@ -4649,7 +4727,7 @@ mod tests {
                 .unwrap()
                 .instruction,
             Instruction::IntToFloat {
-                format: IntToFloatFormat::S8,
+                format: IntToFloatFormat::S8 { byte: 0 },
                 ..
             }
         ));
@@ -4858,12 +4936,12 @@ mod tests {
             Instruction::VoteUniformAny { .. }
         ));
         assert!(matches!(
-            Instruction::decode(0x000000ff03ff79a7, 0x0045e200081000ff)
+            Instruction::decode(0x0000_00ff_4aff_79a7, 0x0045_e800_0810_00ff)
                 .unwrap()
                 .instruction,
             Instruction::Tensor(TensorInstruction::Arrive {
                 dst: ZERO_REGISTER,
-                address: 3,
+                address: 74,
                 offset: 0,
                 arrival: BarrierArrival::One,
                 uniform_address: false,

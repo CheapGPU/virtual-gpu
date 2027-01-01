@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, ErrorKind};
+use std::sync::atomic::AtomicBool;
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -429,8 +430,33 @@ impl MemoryUpdate {
     }
 }
 
-// One slice counts SASS operations, staged writes, and FIFO commands.
+// Base allowance for SASS operations, staged writes and FIFO commands.
+// Only parallel SASS can spend this allowance per worker while uncontended.
 const GPU_WORK_SLICE: usize = 8192;
+
+struct WorkSlice<'a> {
+    remaining: usize,
+    // Only a lone channel can keep its parallel workers running. Borrow
+    // the endpoint signal for this turn, never across a queue rotation.
+    parallel_until_request: Option<&'a AtomicBool>,
+}
+
+impl<'a> WorkSlice<'a> {
+    fn for_channel(request_pending: &'a AtomicBool, has_peers: bool) -> Self {
+        Self {
+            remaining: GPU_WORK_SLICE,
+            parallel_until_request: (!has_peers).then_some(request_pending),
+        }
+    }
+
+    #[cfg(test)]
+    fn fixed(remaining: usize) -> Self {
+        Self {
+            remaining,
+            parallel_until_request: None,
+        }
+    }
+}
 
 struct ScheduledChannel {
     client: u32,
@@ -729,7 +755,11 @@ impl Gsp {
         true
     }
 
-    pub(super) fn step_gpu_work(&mut self, dma: &DmaMappings) -> bool {
+    pub(super) fn step_gpu_work(
+        &mut self,
+        dma: &DmaMappings,
+        request_pending: &AtomicBool,
+    ) -> bool {
         if self.pending_copy_fault_event {
             match self.publish_copy_fault_event(dma) {
                 Ok(()) => {
@@ -781,7 +811,10 @@ impl Gsp {
             return false;
         }
 
-        let mut budget = GPU_WORK_SLICE;
+        let mut slice = WorkSlice::for_channel(
+            request_pending,
+            !self.scheduled.is_empty() || self.pending_copy_fault_event,
+        );
         let shared = self
             .shared_compute
             .entry((job.client, directory))
@@ -792,7 +825,7 @@ impl Gsp {
             dma,
             shared,
             &mut job.work,
-            &mut budget,
+            &mut slice,
         );
         if channel.take_fault_replay() {
             self.replay_epoch = self.replay_epoch.wrapping_add(1);

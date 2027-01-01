@@ -100,6 +100,7 @@ enum BarrierReduction {
 
 pub(super) struct Cta {
     pub lanes: Vec<Lane>,
+    lane_limit: usize,
     pub shared: Vec<u8>,
     pub coordinates: [u32; 3],
     pub tensor_barriers: BTreeMap<usize, super::tensor::TransactionBarrier>,
@@ -111,10 +112,22 @@ pub(super) struct Cta {
 }
 
 impl Cta {
+    #[cfg(test)]
     pub fn new(threads: u32, shared_bytes: usize, entry: usize) -> Self {
+        Self::for_grid(
+            threads,
+            shared_bytes,
+            entry,
+            super::MAX_INSTRUCTIONS_PER_THREAD,
+        )
+    }
+
+    pub fn for_grid(threads: u32, shared_bytes: usize, entry: usize, lane_limit: usize) -> Self {
         let mut cta = Self {
+            lane_limit,
             lanes: std::iter::repeat_with(|| Lane {
                 pc: entry,
+                remaining: lane_limit,
                 ..Lane::default()
             })
             .take(threads as usize)
@@ -146,6 +159,7 @@ impl Cta {
         for lane in &mut self.lanes {
             *lane = Lane {
                 pc: entry,
+                remaining: self.lane_limit,
                 ..Lane::default()
             };
         }

@@ -9,7 +9,7 @@ use crate::dma::DmaMappings;
 use crate::gpu::bar2::{Bar2, VirtualDirectory};
 use crate::gpu::Model;
 
-use super::invalid;
+use super::{invalid, WorkSlice};
 
 mod sass;
 
@@ -511,11 +511,11 @@ impl Execution {
         dma: &DmaMappings,
         model: Model,
         queues: (&mut ComputeQueue, &mut SharedCompute),
-        budget: &mut usize,
+        slice: &mut WorkSlice<'_>,
     ) -> io::Result<bool> {
         let (queue, shared) = queues;
         let memory = Memory::new(bar, directory, dma, model)?;
-        while *budget != 0 {
+        while slice.remaining != 0 {
             if let Some(active) = &mut self.active {
                 let mut child_slots = Vec::new();
                 let mut sked_qmds = Vec::new();
@@ -523,16 +523,16 @@ impl Execution {
                 if let Some(grid) = &mut active.grid {
                     grid_done = !grid.has_sked_qmd();
                     if !active.stores_validated {
-                        grid_done = grid.step(&memory, budget)?;
+                        grid_done = grid.service(&memory, slice)?;
                         if !grid_done && !grid.has_sked_qmd() {
                             return Ok(false);
                         }
-                        if !grid.validate_writes(&memory, budget)? {
+                        if !grid.validate_writes(&memory, &mut slice.remaining)? {
                             return Ok(false);
                         }
                         active.stores_validated = true;
                     }
-                    if !grid.publish(&memory, budget)? {
+                    if !grid.publish(&memory, &mut slice.remaining)? {
                         return Ok(false);
                     }
                     sked_qmds = grid.take_sked_qmds();
@@ -574,14 +574,14 @@ impl Execution {
                     continue;
                 }
                 self.complete(&memory, shared)?;
-                if *budget == 0 {
+                if slice.remaining == 0 {
                     return Ok(self.tasks.is_empty());
                 }
             }
             let Some(task) = self.tasks.pop() else {
                 return Ok(true);
             };
-            *budget -= 1;
+            slice.remaining -= 1;
             match task {
                 Task::Schedule(address) => {
                     self.schedule(
@@ -982,7 +982,7 @@ mod tests {
                     &dma,
                     model,
                     (&mut queue, &mut shared),
-                    &mut 1
+                    &mut WorkSlice::fixed(1)
                 )
                 .unwrap()));
             let mut result = [0; 16];
@@ -1036,7 +1036,7 @@ mod tests {
                     &dma,
                     model,
                     (&mut queue, &mut shared),
-                    &mut 32
+                    &mut WorkSlice::fixed(32)
                 )
                 .unwrap());
         };
@@ -1100,7 +1100,7 @@ mod tests {
                     &dma,
                     model,
                     (&mut queue, &mut shared),
-                    &mut 32
+                    &mut WorkSlice::fixed(32)
                 )
                 .unwrap_err()
                 .to_string(),
@@ -1116,7 +1116,7 @@ mod tests {
                 &dma,
                 model,
                 (&mut queue, &mut shared),
-                &mut 32
+                &mut WorkSlice::fixed(32)
             )
             .unwrap());
         assert!(Execution::scheduled(0x3200)
@@ -1126,7 +1126,7 @@ mod tests {
                 &dma,
                 model,
                 (&mut queue, &mut shared),
-                &mut 32
+                &mut WorkSlice::fixed(32)
             )
             .unwrap());
 
@@ -1138,7 +1138,7 @@ mod tests {
                 &dma,
                 model,
                 (&mut queue, &mut shared),
-                &mut 32
+                &mut WorkSlice::fixed(32)
             )
             .unwrap());
 
@@ -1152,7 +1152,7 @@ mod tests {
                     &dma,
                     model,
                     (&mut queue, &mut shared),
-                    &mut 32
+                    &mut WorkSlice::fixed(32)
                 )
                 .unwrap_err()
                 .to_string(),
@@ -1197,7 +1197,7 @@ mod tests {
                     &dma,
                     model,
                     (&mut queue, &mut shared),
-                    &mut 32
+                    &mut WorkSlice::fixed(32)
                 )
                 .unwrap());
             memory.read(0x7000, &mut released).unwrap();
@@ -1243,7 +1243,7 @@ mod tests {
                 &dma,
                 model,
                 (&mut queue, &mut shared),
-                &mut 32
+                &mut WorkSlice::fixed(32)
             )
             .unwrap());
         let mut released = [0; 4];
@@ -1260,7 +1260,7 @@ mod tests {
                     &dma,
                     model,
                     (&mut queue, &mut shared),
-                    &mut 32
+                    &mut WorkSlice::fixed(32)
                 )
                 .unwrap_err()
                 .to_string(),
@@ -1305,7 +1305,7 @@ mod tests {
                     &dma,
                     model,
                     (&mut queue, &mut shared),
-                    &mut 32,
+                    &mut WorkSlice::fixed(32),
                 )
                 .unwrap());
             let mut value = [0; 4];
@@ -1323,7 +1323,7 @@ mod tests {
                 &dma,
                 model,
                 (&mut queue, &mut shared),
-                &mut 32,
+                &mut WorkSlice::fixed(32),
             )
             .unwrap());
         let mut value = [0; 4];
@@ -1417,7 +1417,7 @@ mod tests {
                     &dma,
                     model,
                     (&mut queue, &mut shared),
-                    &mut 32,
+                    &mut WorkSlice::fixed(32),
                 )
                 .unwrap_err()
                 .to_string(),
@@ -1430,7 +1430,7 @@ mod tests {
                 &dma,
                 model,
                 (&mut queue, &mut shared),
-                &mut 32,
+                &mut WorkSlice::fixed(32),
             )
             .unwrap());
         assert!(Execution::scheduled(0x3200)
@@ -1440,7 +1440,7 @@ mod tests {
                 &dma,
                 model,
                 (&mut queue, &mut shared),
-                &mut 32,
+                &mut WorkSlice::fixed(32),
             )
             .unwrap());
         let mut value = [0; 4];
@@ -1476,7 +1476,7 @@ mod tests {
                 &dma,
                 model,
                 (&mut queue, &mut shared),
-                &mut 32,
+                &mut WorkSlice::fixed(32),
             )
             .unwrap());
         memory.read(0x7000, &mut value).unwrap();
@@ -1551,7 +1551,7 @@ mod tests {
                 &dma,
                 model,
                 (&mut queue, &mut shared),
-                &mut 8
+                &mut WorkSlice::fixed(8)
             )
             .unwrap());
         assert_eq!(read_word(0x7000), 0);
@@ -1562,7 +1562,7 @@ mod tests {
                 &dma,
                 model,
                 (&mut queue, &mut shared),
-                &mut 3
+                &mut WorkSlice::fixed(3)
             )
             .is_err());
         assert_eq!(read_word(0x7000), 0);
@@ -1580,7 +1580,7 @@ mod tests {
                     &dma,
                     model,
                     (&mut queue, &mut shared),
-                    &mut 128
+                    &mut WorkSlice::fixed(128)
                 )
                 .unwrap_err()
                 .to_string(),
@@ -1599,7 +1599,7 @@ mod tests {
                 &dma,
                 model,
                 (&mut queue, &mut shared),
-                &mut 8
+                &mut WorkSlice::fixed(8)
             )
             .unwrap());
         assert_eq!(read_word(0x7000), 0);
@@ -1611,7 +1611,7 @@ mod tests {
                 &dma,
                 model,
                 (&mut queue, &mut shared),
-                &mut 2
+                &mut WorkSlice::fixed(2)
             )
             .unwrap());
         assert_eq!(read_word(0x7000), 0);
@@ -1623,7 +1623,7 @@ mod tests {
                 &dma,
                 model,
                 (&mut queue, &mut shared),
-                &mut 1
+                &mut WorkSlice::fixed(1)
             )
             .unwrap());
         assert_eq!(read_word(0x7000), 92);
@@ -1636,7 +1636,7 @@ mod tests {
                 &dma,
                 model,
                 (&mut queue, &mut shared),
-                &mut 1
+                &mut WorkSlice::fixed(1)
             )
             .unwrap());
         assert_eq!(read_word(0x7000), 92);
@@ -1658,7 +1658,7 @@ mod tests {
                 &dma,
                 model,
                 (&mut queue, &mut shared),
-                &mut 6
+                &mut WorkSlice::fixed(6)
             )
             .unwrap());
         assert_eq!(read_word(0x7008), 0);
@@ -1669,7 +1669,7 @@ mod tests {
                 &dma,
                 model,
                 (&mut queue, &mut shared),
-                &mut 1
+                &mut WorkSlice::fixed(1)
             )
             .unwrap());
         assert!(!visible
@@ -1679,7 +1679,7 @@ mod tests {
                 &dma,
                 model,
                 (&mut queue, &mut shared),
-                &mut 2
+                &mut WorkSlice::fixed(2)
             )
             .unwrap());
         assert_eq!(read_word(0x7008), 92);
@@ -1692,7 +1692,7 @@ mod tests {
                 &dma,
                 model,
                 (&mut queue, &mut shared),
-                &mut 32
+                &mut WorkSlice::fixed(32)
             )
             .unwrap());
         assert_eq!(read_word(0x700c), 93);
@@ -1716,7 +1716,7 @@ mod tests {
                 &dma,
                 model,
                 (&mut queue, &mut shared),
-                &mut 32
+                &mut WorkSlice::fixed(32)
             )
             .unwrap());
         assert_eq!(read_word(0x7010), 185);
@@ -1748,7 +1748,7 @@ mod tests {
                 &dma,
                 model,
                 (&mut queue, &mut shared),
-                &mut 32
+                &mut WorkSlice::fixed(32)
             )
             .unwrap());
         assert_eq!(read_word(0x7010), 97);
@@ -1782,7 +1782,7 @@ mod tests {
                 &dma,
                 model,
                 (&mut queue, &mut shared),
-                &mut 32
+                &mut WorkSlice::fixed(32)
             )
             .unwrap());
         assert_eq!(read_word(0x7020), 11);
@@ -1814,7 +1814,7 @@ mod tests {
                 &dma,
                 model,
                 (&mut queue, &mut shared),
-                &mut 3
+                &mut WorkSlice::fixed(3)
             )
             .unwrap());
         assert!(!batched
@@ -1824,7 +1824,7 @@ mod tests {
                 &dma,
                 model,
                 (&mut queue, &mut shared),
-                &mut 128
+                &mut WorkSlice::fixed(128)
             )
             .unwrap());
         assert_eq!(read_word(0x7040), u32::MAX);
@@ -1835,7 +1835,7 @@ mod tests {
                 &dma,
                 model,
                 (&mut queue, &mut shared),
-                &mut 128
+                &mut WorkSlice::fixed(128)
             )
             .unwrap());
         for lane in 0..4 {

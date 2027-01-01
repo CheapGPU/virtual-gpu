@@ -378,6 +378,38 @@ fn cccl_global_atomic_updates() {
     memory.read(add_address, &mut bytes).unwrap();
     assert_eq!(u32::from_le_bytes(bytes), 13);
 
+    // Histogram uses REDG.E.ADD.STRONG.SM and partition_if uses
+    // REDG.E.OR.STRONG.GPU. Both discard the old value.
+    for (low, high, base, src, value, expected) in [
+        (
+            0x0000_0015_0800_798e,
+            0x0001_e400_0c12_a10c,
+            8,
+            21,
+            u32::MAX,
+            12,
+        ),
+        (
+            0x0000_000d_0400_798e,
+            0x0001_e800_0f12_e108,
+            4,
+            13,
+            0x85,
+            0x8d,
+        ),
+    ] {
+        let reduction = Instruction::decode(low, high).unwrap();
+        set_pair(&mut lane.registers, base, add_address).unwrap();
+        lane.registers[src] = value;
+        lane.execute_for_test(&reduction, &memory, &mut writes)
+            .unwrap();
+        memory.read(add_address, &mut bytes).unwrap();
+        assert_eq!(u32::from_le_bytes(bytes), expected);
+        assert_eq!(lane.registers[src], value);
+        assert_eq!(lane.registers[usize::from(ZERO_REGISTER)], 0);
+        assert!(Instruction::decode(low | 1 << 16, high).is_err());
+    }
+
     // Released DeviceReduce::Min: REDG.E.ADD.F32.FTZ.RN.STRONG.GPU
     // desc[UR36][R2.64], R17.
     let float_add = Instruction::decode(0x0000_0011_0200_79a6, 0x002f_e200_0c12_f324).unwrap();

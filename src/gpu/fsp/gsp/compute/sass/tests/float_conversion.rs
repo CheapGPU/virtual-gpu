@@ -1478,6 +1478,28 @@ fn packed_half_conversion_preserves_rounding_and_signed_zero() {
 }
 
 #[test]
+fn thrust_copy_n_converts_signed_fields_of_packed_registers_to_float() {
+    with_memory(|memory| {
+        let mut lane = Lane::default();
+        lane.registers[12] = 0x007f_ff80;
+        for (low, mode, expected) in [
+            (0x0000_000c_0004_7306, 0x0000_1400, -128.0f32),
+            (0x1000_000c_0004_7306, 0x0000_1400, -1.0),
+            (0x2000_000c_0004_7306, 0x0000_1400, 127.0),
+            (0x3000_000c_0004_7306, 0x0000_1400, 0.0),
+            (0x0000_000c_0004_7306, 0x0010_1400, -128.0),
+        ] {
+            let convert = Instruction::decode(low, mode).unwrap();
+            lane.execute_for_test(&convert, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[4], expected.to_bits());
+        }
+        assert!(Instruction::decode(0x4000_000c_0004_7306, 0x0000_1400).is_err());
+        assert!(Instruction::decode(0x2000_000c_0004_7306, 0x0010_1400).is_err());
+    });
+}
+
+#[test]
 fn blackwell_i2f_u16_converts_the_low_halfword_to_float() {
     with_memory(|memory| {
         // I2F.U16 R4, R3 from the CCCL Blackwell 4D tensor-copy kernel.

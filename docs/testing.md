@@ -345,6 +345,22 @@ the inventory records 24 CUB CTest selections that match no Catch2 test case
 on physical GB202. Report these selections separately and omit them from the
 applicable execution roster; do not count their CTest exit status as a pass.
 
+For a physical baseline, retain the Catch2 summary in JUnit just as the guest
+does. Run the selected lit tests with `--output lit.json` and save their expected
+names in `lit-tests.txt`. Check both native exit codes and the report verifier.
+
+```sh
+ctest --test-dir "$cccl/sm120" --tests-from-file "$PWD/ctest-tests.txt" \
+  --no-tests=error --timeout 300 -j 1 --test-output-truncation middle \
+  --test-output-size-passed 1048576 --test-output-size-failed 1048576 \
+  --output-junit "$PWD/ctest.xml"
+python3 tests/cccl-results.py ctest-tests.txt ctest.xml lit-tests.txt lit.json
+```
+
+Catch2 can return success when a memory limit skips one or more cases.
+The verifier reports `partial` when some cases skipped and `skipped` when
+all did. Both fail verification, even if assertions ran before the skip.
+
 The guest installs the compiler used by lit for configuration checks. It
 inspects the packaged ELF dependencies before installing optional CUDA
 runtimes. For example, `cub.test.nvrtc` requires NVRTC, while the GB202
