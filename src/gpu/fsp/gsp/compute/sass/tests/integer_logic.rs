@@ -7,6 +7,36 @@ use crate::gpu::bar2::allocate_framebuffer;
 use super::*;
 
 #[test]
+fn thrust_voronoi_absolute_reads_the_selected_register_bank() {
+    use super::super::instruction::Instruction;
+
+    let code = [
+        (0x0000_0021_0000_7c13, 0x001f_e200_0800_0000), // IABS R0, UR33.
+        (0x0000_001c_0008_7c13, 0x0800_0000),           // IABS R8, UR28.
+        (0x0000_0010_000e_7213, 0),                     // IABS R14, R16.
+        (0x0000_00ff_0009_7c13, 0x0800_0000),           // IABS R9, URZ.
+        EXIT,
+    ];
+    let grid = execute(&code, 2, |grid| {
+        for (i, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.uniform[33] = (-91i32) as u32;
+            lane.uniform[28] = i32::MIN as u32;
+            lane.registers[16] = (i as i32 - 3) as u32;
+            lane.registers[9] = 1;
+        }
+    });
+    for (i, lane) in grid.ctas[0].lanes.iter().enumerate() {
+        assert_eq!(lane.registers[0], 91);
+        assert_eq!(lane.registers[8], 0x8000_0000);
+        assert_eq!(lane.registers[14], 3 - i as u32);
+        assert_eq!(lane.registers[9], 0);
+    }
+
+    assert!(Instruction::decode(0x0000_0080_0000_7c13, 0x0800_0000).is_err());
+    assert!(Instruction::decode(0x0000_0121_0000_7c13, 0x0800_0000).is_err());
+}
+
+#[test]
 fn cccl_thrust_pair_scan_sign_extends_sgxt_byte() {
     // SGXT R4, R4, 0x8 from the released pair_scan CTest.
     for (input, expected_signed) in [(0x7fu32, 0x7f), (0x80, 0xffff_ff80), (0xff, 0xffff_ffff)] {

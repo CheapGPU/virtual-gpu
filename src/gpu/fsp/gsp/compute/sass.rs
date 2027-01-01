@@ -4245,8 +4245,13 @@ impl Lane {
                     .wrapping_add(u32::from(carry_in.is_some_and(|p| predicates[p])));
             }
             Instruction::ClearPair(dst) => set_pair(registers, dst, 0)?,
-            Instruction::Absolute(dst, src) => {
-                registers[usize::from(dst)] = (registers[usize::from(src)] as i32).unsigned_abs();
+            Instruction::Absolute {
+                dst,
+                src,
+                uniform_source,
+            } => {
+                let bank: &[u32] = if uniform_source { uniform } else { registers };
+                registers[usize::from(dst)] = (bank[usize::from(src)] as i32).unsigned_abs();
             }
             Instruction::FloatArithmetic {
                 dst,

@@ -776,7 +776,11 @@ pub(super) enum Instruction {
         lanes: IntegerLanes,
         relu: bool,
     },
-    Absolute(u8, u8),
+    Absolute {
+        dst: u8,
+        src: u8,
+        uniform_source: bool,
+    },
     FloatArithmetic {
         dst: u8,
         left: FloatInput,
@@ -3683,7 +3687,16 @@ impl Instruction {
             0x7803 if mode == 0 && operand < 256 => {
                 Self::PredicatesToRegister(dst, src, operand as u8)
             }
-            0x7213 if mode == 0 && src == 0 && operand < 256 => Self::Absolute(dst, operand as u8),
+            0x7213 if mode == 0 && src == 0 && operand < 256 => Self::Absolute {
+                dst,
+                src: operand as u8,
+                uniform_source: false,
+            },
+            0x7c13 if mode == 0x0800_0000 && src == 0 && operand < 256 => Self::Absolute {
+                dst,
+                src: checked_uniform_register(operand as u8, false)?,
+                uniform_source: true,
+            },
             0x7221 | 0x7421 | 0x7e21 | 0x7254 | 0x7454
             | 0x7220 | 0x7820 | 0x7c20 | 0x7256 | 0x7856 => {
                 let uniform = matches!(opcode, 0x7254 | 0x7454 | 0x7256 | 0x7856);
