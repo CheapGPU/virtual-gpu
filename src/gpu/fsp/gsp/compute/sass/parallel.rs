@@ -123,9 +123,13 @@ impl Grid {
                 rank += 1;
             }
         }
+        // With one unfinished worker, splitting the slice wakes other
+        // threads just to visit retired workers with zero quotas.
+        let min_len = if active == 1 { workers.len() } else { 1 };
         let outcomes: Vec<_> = workers
             .par_iter_mut()
             .zip(quotas)
+            .with_min_len(min_len)
             .map(|(worker, mut quota)| {
                 let mut consumed = 0;
                 let mut claim = CLAIM_SLOTS;
