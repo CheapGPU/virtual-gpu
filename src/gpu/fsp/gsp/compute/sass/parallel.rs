@@ -10,7 +10,7 @@ use super::{
     invalid, Grid, Memory, SerialStop, StorePublication, WorkSlice, INSTRUCTION_BYTES, WARP_THREADS,
 };
 
-// Claim 16 warps at a time to amortize the shared counter while keeping
+// Start with 16 warps per claim to amortize the shared counter while keeping
 // expensive instructions from holding up a whole service slice.
 const CLAIM_SLOTS: usize = 16 * WARP_THREADS;
 
@@ -106,6 +106,9 @@ impl Grid {
             total
         };
         let next = AtomicUsize::new(reserved);
+        // With about four full claims left per active worker, smaller claims
+        // shorten the wait for the last worker while limiting counter traffic.
+        let tail_threshold = 4 * active * CLAIM_SLOTS;
         let mut quotas = vec![0; workers.len()];
         let mut rank = 0;
         for (quota, worker) in quotas.iter_mut().zip(workers.iter()) {
@@ -119,6 +122,7 @@ impl Grid {
             .zip(quotas)
             .map(|(worker, mut quota)| {
                 let mut consumed = 0;
+                let mut claim = CLAIM_SLOTS;
                 loop {
                     let mut left = quota;
                     let result = worker.step_serial(memory, &mut left, pending);
@@ -128,10 +132,16 @@ impl Grid {
                     }
                     // Only the slot ranges need to be disjoint. Worker state
                     // stays local and Rayon joins all workers before publication.
-                    let start = next.fetch_add(CLAIM_SLOTS, Ordering::Relaxed);
-                    quota = total.saturating_sub(start).min(CLAIM_SLOTS);
+                    let start = next.fetch_add(claim, Ordering::Relaxed);
+                    let available = total.saturating_sub(start);
+                    quota = available.min(claim);
                     if quota == 0 {
                         break (result, consumed);
+                    }
+                    // This range is already reserved. Shrink only the next claim
+                    // so workers switching at different times leave no gaps.
+                    if available <= tail_threshold {
+                        claim = 4 * WARP_THREADS;
                     }
                 }
             })

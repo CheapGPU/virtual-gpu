@@ -1031,19 +1031,76 @@ impl Grid {
                 let lanes = &mut cta.lanes[first_thread..];
                 let pending = dispatch.lanes;
                 let hopper = memory.model.is_gh100();
-                // Select these register operations once per dispatch. Each lane
-                // still reads its own operands and pays its instruction budget.
+                // Select common operations once per dispatch. Each lane still
+                // reads its own operands and pays its instruction budget.
                 let result = match (&mut self.writes, decoded.instruction) {
+                    (_, Instruction::Nop | Instruction::BeginReconvergence { .. }) => {
+                        // Reconvergence was opened once for the dispatch. Only
+                        // per-thread PC advancement and accounting remain.
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |_, _| Ok(()))
+                    }
+                    (_, Instruction::Branch(delta, condition)) => {
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                            branch_if(&mut lane.pc, delta, &lane.predicates, condition)
+                        })
+                    }
+                    (
+                        _,
+                        Instruction::Add3 {
+                            dst,
+                            left,
+                            right,
+                            third,
+                            carry_in: [15, 15], // !PT, !PT
+                            carry_out: [TRUE_PREDICATE, TRUE_PREDICATE],
+                            negated: 0,
+                            extended: false,
+                            uniform: false,
+                            uniform_right: false,
+                        },
+                    ) => {
+                        // Without carry inputs or outputs only the low word matters.
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                            let values = &lane.registers;
+                            let sum = values[usize::from(left)]
+                                .wrapping_add(right.value(values))
+                                .wrapping_add(values[usize::from(third)]);
+                            lane.write_word(dst, sum, false, hopper);
+                            Ok(())
+                        })
+                    }
                     (_, Instruction::Compare(op)) => {
                         dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
                             lane.compare(op)
                         })
                     }
                     (_, Instruction::Logic(op)) => {
-                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
-                            lane.logic(op, hopper);
-                            Ok(())
-                        })
+                        // Use a separate issue loop for each common table so the
+                        // lane loop can inline the operation and skip unused inputs.
+                        macro_rules! issue_logic {
+                            ($combine:expr) => {
+                                dispatch.issue(
+                                    lanes,
+                                    count,
+                                    &decoded,
+                                    block,
+                                    self.entry,
+                                    |lane, _| {
+                                        lane.logic(op, hopper, $combine);
+                                        Ok(())
+                                    },
+                                )
+                            };
+                        }
+                        match op.truth {
+                            0xc0 => issue_logic!(|a, b, _| a & b),
+                            0x3c => issue_logic!(|a, b, _| a ^ b),
+                            0xfc => issue_logic!(|a, b, _| a | b),
+                            0x0c => issue_logic!(|a, b, _| !a & b),
+                            0xf8 => issue_logic!(|a, b, c| a | (b & c)),
+                            0xec => issue_logic!(|a, b, c| b | (a & c)),
+                            _ => issue_logic!(|a, b, c| logic_table(op.truth, a, b, c)),
+                        }
                     }
                     (_, Instruction::Select(op)) => {
                         dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
@@ -1689,12 +1746,8 @@ impl Grid {
         // A later warp or block may enable this instruction. Retain its
         // encoding in the cache so disabled warps need no new page
         // walk, and defer decoding until a lane actually executes it.
-        // An unconditional dispatch cannot be disabled by any lane predicate.
-        let enabled = if predicate == TRUE_PREDICATE && !inverted {
-            dispatch.lanes
-        } else {
-            self.ctas[self.rank].predicated_lanes(dispatch, predicate, inverted, uniform_predicate)
-        };
+        let enabled =
+            self.ctas[self.rank].predicated_lanes(dispatch, predicate, inverted, uniform_predicate);
         if enabled == 0 {
             if cached.is_none() {
                 self.cache_instruction(pc, entry_index, CachedInstruction::Encoded { low, high });
@@ -2633,9 +2686,31 @@ fn instruction_index(address: u64) -> io::Result<usize> {
         .map_err(|_| invalid("Shader branch exceeds the execution address space"))
 }
 
+fn branch_if(
+    pc: &mut usize,
+    delta: isize,
+    predicates: &[bool; 8],
+    condition: u8,
+) -> io::Result<()> {
+    if predicate_value(predicates, condition) {
+        *pc = branch_target(*pc, delta)?;
+    }
+    Ok(())
+}
+
 fn branch_target(pc: usize, delta: isize) -> io::Result<usize> {
     pc.checked_add_signed(delta)
         .ok_or_else(|| invalid("shader branch target underflows"))
+}
+
+fn logic_table(truth: u8, a: u32, b: u32, c: u32) -> u32 {
+    // Each two-bit slice of the LUT is a function of C for fixed A and B.
+    // Select those slices with B and then A, in parallel for all 32 bits.
+    let pairs = [0, !c, c, u32::MAX];
+    let pair = |shift: u8| pairs[usize::from((truth >> shift) & 3)];
+    let low = (!b & pair(0)) | (b & pair(2));
+    let high = (!b & pair(4)) | (b & pair(6));
+    (!a & low) | (a & high)
 }
 
 fn predicate_value(predicates: &[bool; 8], encoded: u8) -> bool {
@@ -2976,18 +3051,17 @@ impl Lane {
         }
     }
 
-    fn logic(&mut self, op: instruction::Logic, hopper: bool) {
+    fn logic(
+        &mut self,
+        op: instruction::Logic,
+        hopper: bool,
+        combine: impl FnOnce(u32, u32, u32) -> u32,
+    ) {
         let bank = self.words(op.uniform);
         let a = bank[usize::from(op.left)];
         let b = self.operand(op.source, op.right);
         let c = bank[usize::from(op.third)];
-        // Each two-bit slice of the LUT is a function of C for fixed A and B.
-        // Select those slices with B and then A, in parallel for all 32 bits.
-        let pairs = [0, !c, c, u32::MAX];
-        let pair = |shift: u8| pairs[usize::from((op.truth >> shift) & 3)];
-        let low = (!b & pair(0)) | (b & pair(2));
-        let high = (!b & pair(4)) | (b & pair(6));
-        let result = (!a & low) | (a & high);
+        let result = combine(a, b, c);
         self.write_word(op.dst, result, op.uniform, hopper);
         if op.predicate != TRUE_PREDICATE {
             let bank = if op.uniform {
@@ -3760,7 +3834,9 @@ impl Lane {
                 }
             }
             Instruction::Logic(op) => {
-                self.logic(op, inputs.memory.model.is_gh100());
+                self.logic(op, inputs.memory.model.is_gh100(), |a, b, c| {
+                    logic_table(op.truth, a, b, c)
+                });
                 return Ok(());
             }
             Instruction::PredicateLogic {
@@ -4827,9 +4903,7 @@ impl Lane {
                 self.local_memory.store(registers, src, range)?;
             }
             Instruction::BranchUniform(delta, condition) => {
-                if predicate_value(uniform_predicates, condition) {
-                    self.pc = branch_target(self.pc, delta)?;
-                }
+                branch_if(&mut self.pc, delta, uniform_predicates, condition)?;
             }
             Instruction::BarrierResultPredicate { target } => {
                 predicates[target] = self
@@ -5038,9 +5112,7 @@ impl Lane {
                 self.pc = branch_target(self.pc, total)?;
             }
             Instruction::Branch(delta, condition) => {
-                if predicate_value(predicates, condition) {
-                    self.pc = branch_target(self.pc, delta)?;
-                }
+                branch_if(&mut self.pc, delta, predicates, condition)?;
             }
             Instruction::LoadGlobal {
                 dst,
@@ -6034,11 +6106,23 @@ mod tests {
             assert!(!serial.service(&memory, &mut single).unwrap());
             assert_eq!(MAX_INSTRUCTIONS_PER_GRID - serial.remaining, normal);
 
-            // Never round up the last partial worker quota.
+            // A partial final claim must charge exactly the slots the lanes
+            // execute, even when workers take different numbers of claims.
+            let remaining_slots = |grid: &Grid| {
+                grid.parallel_workers
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|worker| &worker.ctas[0].lanes)
+                    .map(|lane| lane.remaining)
+                    .sum::<usize>()
+            };
+            let before = remaining_slots(&grid);
             grid.remaining = normal + 3;
             let mut last = WorkSlice::for_channel(&pending, false);
             assert!(!grid.service(&memory, &mut last).unwrap());
             assert_eq!(last.remaining, 0);
+            assert_eq!(before - remaining_slots(&grid), normal + 3);
             assert_eq!(grid.remaining, 0);
             assert_eq!(
                 grid.service(&memory, &mut WorkSlice::for_channel(&pending, false))
@@ -6795,21 +6879,29 @@ mod tests {
     }
 
     #[test]
-    fn blackwell_iadd_immediate_wraps_without_changing_the_source() {
-        let model = Model::RTX_5090;
-        let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
-        let bar = Bar2::new(framebuffer, model);
-        let dma = DmaMappings::default();
-        let memory =
-            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
-        // IADD R8, R2, 0x100 from the native sm_120 CUB initialization kernel.
-        let add = Instruction::decode(0x0000_0100_0208_7835, 0x040f_e200_078e_0000).unwrap();
-        let mut lane = Lane::default();
-        lane.registers[2] = 0xffff_ff80;
-        lane.execute_for_test(&add, &memory, &mut StagedWrites::default())
-            .unwrap();
-        assert_eq!(lane.registers[8], 0x80);
-        assert_eq!(lane.registers[2], 0xffff_ff80);
+    fn blackwell_iadd_wraps_and_iadd3_respects_lane_predication() {
+        let code = [
+            // IADD R8, R2, 0x100 from the native sm_120 CUB initialization kernel.
+            (0x0000_0100_0208_7835, 0x040f_e200_078e_0000),
+            (0x0000_0004_08ff_7210, 0x07ff_e005), // IADD3 RZ, R8, R4, R5.
+            (0x0000_0004_0808_0210, 0x07ff_e005), // @P0 IADD3 R8, R8, R4, R5.
+            control_flow::EXIT,
+        ];
+        let grid = control_flow::execute(&code, 2, |grid| {
+            for (index, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+                lane.registers[2] = 0xffff_ff80;
+                lane.registers[4] = 0xffff_ff81;
+                lane.registers[5] = 2;
+                lane.predicates[0] = index == 1;
+            }
+        });
+        let lanes = &grid.ctas[0].lanes;
+        assert_eq!(lanes[0].registers[8], 0x80);
+        assert_eq!(lanes[1].registers[8], 3);
+        for lane in lanes {
+            assert_eq!(lane.registers[2], 0xffff_ff80);
+            assert_eq!(lane.registers[usize::from(ZERO_REGISTER)], 0);
+        }
     }
 
     #[test]

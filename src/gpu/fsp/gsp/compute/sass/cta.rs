@@ -553,6 +553,9 @@ impl Cta {
         inverted: bool,
         uniform: bool,
     ) -> u32 {
+        if predicate == super::TRUE_PREDICATE {
+            return if inverted { 0 } else { dispatch.lanes };
+        }
         let lanes = &self.lanes[dispatch.warp * WARP_THREADS..];
         let mut selected = dispatch.lanes;
         let mut enabled = 0;
