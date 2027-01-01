@@ -618,11 +618,14 @@ impl Execution {
                 }
                 Task::Decrement(address) => {
                     if !shared.waiting.contains_key(&address) {
-                        // A dependent can decrement a resident NULL QMD before
-                        // the driver explicitly schedules it on this channel.
+                        // A CUDA graph can signal a resident QMD before a PCAS.
+                        // QMD 5.0 graphs can target the CTA itself (#826).
                         let target = Qmd::read(&memory, address)?;
                         let pending = target.bits(target.layout.grid_control, 16) as u16;
-                        if target.grid_type() != GRID_NULL || pending == 0 {
+                        let supported = target.grid_type() == GRID_NULL
+                            || (target.layout.version == QMD_5_0.version
+                                && target.grid_type() == GRID_CTA);
+                        if !supported || pending == 0 {
                             return Err(invalid("QMD dependency was not scheduled"));
                         }
                         if shared.waiting.len() >= MAX_PENDING_GRIDS {
@@ -1161,7 +1164,7 @@ mod tests {
     }
 
     #[test]
-    fn qmd5_decrements_a_resident_null_dependency_before_explicit_schedule() {
+    fn qmd5_decrements_resident_grids_before_explicit_schedule() {
         let model = Model::RTX_5090;
         let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
         let bar = Bar2::new(framebuffer, model);
@@ -1172,12 +1175,10 @@ mod tests {
         let memory = Memory::new(&bar, directory, &dma, model).unwrap();
 
         let mut target = [0; QMD_BYTES];
-        put_word(&mut target, 16, (GRID_NULL as u32) << 23 | 2);
         target[58] = QMD_5_0.version;
         put_word(&mut target, 36, 3); // Release one word on completion.
         put_word(&mut target, 60, 0x7000);
         put_word(&mut target, 68, 42);
-        memory.write(0x3200, &target).unwrap();
 
         let mut parent = [0; QMD_BYTES];
         put_word(&mut parent, 16, (GRID_NULL as u32) << 23);
@@ -1188,20 +1189,57 @@ mod tests {
 
         let mut queue = ComputeQueue::default();
         let mut shared = SharedCompute::default();
-        let mut released = [0; 4];
-        for expected in [0, 42] {
-            assert!(Execution::scheduled(0x3000)
-                .step(
-                    &bar,
-                    directory,
-                    &dma,
-                    model,
-                    (&mut queue, &mut shared),
-                    &mut WorkSlice::fixed(32)
-                )
-                .unwrap());
+        let mut execute = |mut execution: Execution| {
+            execution.step(
+                &bar,
+                directory,
+                &dma,
+                model,
+                (&mut queue, &mut shared),
+                &mut WorkSlice::fixed(32),
+            )
+        };
+        for kind in [GRID_NULL, GRID_CTA] {
+            // Inline upload without an implicit schedule.
+            put_word(&mut target, 16, 1 << 30 | (kind as u32) << 23 | 2);
+            if kind == GRID_CTA {
+                // CUDA graph launches use a resident CTA with two incoming edges.
+                target[56] = memory.sass_version;
+                put_word(&mut target, 128, 0x5000 >> 4);
+                put_word(&mut target, 136, 0x0001_0001);
+                put_word(&mut target, 140, 1);
+                for offset in [156, 160, 164] {
+                    put_word(&mut target, offset, 1);
+                }
+                put_word(&mut target, 168, 0x6000 >> 6);
+                target[174] = 0x08;
+                target[232] = 1;
+                let exit = 0x0380_0000_0000_0000_0000_794du128;
+                memory.write(0x5000, &exit.to_le_bytes()).unwrap();
+            }
+            memory.write(0x7000, &[0; 4]).unwrap();
+            let upload = Execution::inline(&bar, directory, &dma, 0x3200, &target, model).unwrap();
+            assert!(execute(upload).unwrap());
+            assert!(execute(Execution::scheduled(0x3000)).unwrap());
+            let mut released = [0; 4];
             memory.read(0x7000, &mut released).unwrap();
-            assert_eq!(u32::from_le_bytes(released), expected);
+            assert_eq!(u32::from_le_bytes(released), 0);
+
+            // The PCAS decrement must use the descriptor captured by the first signal.
+            memory.write(0x3200, &[0; QMD_BYTES]).unwrap();
+            assert!(execute(Execution::decrementing(0x3200, &[])).unwrap());
+            memory.read(0x7000, &mut released).unwrap();
+            assert_eq!(u32::from_le_bytes(released), 42);
+        }
+        for (kind, count) in [(GRID_CTA, 0), (GRID_QUEUE, 2), (7, 2)] {
+            put_word(&mut target, 16, (kind as u32) << 23 | count);
+            memory.write(0x3200, &target).unwrap();
+            assert_eq!(
+                execute(Execution::scheduled(0x3000))
+                    .unwrap_err()
+                    .to_string(),
+                "QMD dependency was not scheduled"
+            );
         }
     }
 
