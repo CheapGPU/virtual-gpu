@@ -1,0 +1,10 @@
+[run]
+source =
+    tests
+    scripts
+omit =
+    */test_*.py
+    */.venv/*
+
+[report]
+precision = 2
