@@ -572,6 +572,39 @@ struct CopyState {
     pushbuffer_base: u64,
 }
 
+// The first packet starts at CALL. Adjacent packets may supply more words
+// to its DATA method on the same subchannel. Stop at any other method so
+// the interpreter still detects missing and unused arguments.
+fn macro_parameters<'a>(
+    methods: &'a [u8],
+    cursor: &'a mut usize,
+    call: u32,
+    mut remaining: usize,
+) -> impl Iterator<Item = u32> + 'a {
+    let data_method = (call & 0xffff) + 1;
+    std::iter::from_fn(move || {
+        if remaining == 0 {
+            let header = methods
+                .get(*cursor..*cursor + 4)
+                .map(|bytes| word(bytes, 0))?;
+            let count = ((header >> 16) & 0x1fff) as usize;
+            // Incrementing packets can write DATA only once.
+            if header & 0xffff != data_method
+                || !matches!((header >> 29, count), (1 | 5, 1) | (3, 1..))
+                || count > (methods.len() - *cursor - 4) / 4
+            {
+                return None;
+            }
+            *cursor += 4;
+            remaining = count;
+        }
+        let value = word(methods, *cursor);
+        *cursor += 4;
+        remaining -= 1;
+        Some(value)
+    })
+}
+
 impl CopyState {
     fn decode(
         &mut self,
@@ -622,15 +655,11 @@ impl CopyState {
                 if (opcode == 1 && count_or_data > 2) || (opcode == 3 && count_or_data > 1) {
                     return Err(invalid("Unsupported MME argument packet"));
                 }
-                let end = cursor + count_or_data * 4;
-                let parameters = methods[cursor..end]
-                    .chunks_exact(4)
-                    .map(|bytes| word(bytes, 0));
+                let parameters = macro_parameters(methods, &mut cursor, header, count_or_data);
                 let program = self.compute.macro_program;
                 program.run(method, parameters, &mut macro_steps, |method, value| {
                     self.compute.method(method, value, &mut commands)
                 })?;
-                cursor = end;
                 continue;
             }
             for index in 0..count_or_data {
@@ -2451,32 +2480,50 @@ mod tests {
             u32::from_le_bytes(*b"0123"),
             u32::from_le_bytes(*b"456Z"),
         ]);
-        let bytes: Vec<_> = words.iter().copied().flat_map(u32::to_le_bytes).collect();
-        let commands = CopyState::default()
-            .decode(&bytes, None, Some(0xcdc0))
-            .unwrap();
-        let [CopyCommand::InlineWrite {
-            destination,
-            expected,
-            bytes,
-        }] = commands.as_slice()
-        else {
-            panic!("expected an inline transfer from the compute macro");
+        let decode = |words: &[u32]| {
+            let bytes: Vec<_> = words.iter().copied().flat_map(u32::to_le_bytes).collect();
+            CopyState::default().decode(&bytes, None, Some(0xcdc0))
         };
-        assert_eq!(
-            (*destination, *expected, bytes.as_slice()),
-            (0x4000, 7, &b"0123456"[..])
-        );
+        let check = |words: &[u32]| {
+            let commands = decode(words).unwrap();
+            let [CopyCommand::InlineWrite {
+                destination,
+                expected,
+                bytes,
+            }] = commands.as_slice()
+            else {
+                panic!("expected an inline transfer from the compute macro");
+            };
+            assert_eq!(
+                (*destination, *expected, bytes.as_slice()),
+                (0x4000, 7, &b"0123456"[..])
+            );
+        };
+        check(&words);
+
+        // The driver can start a macro with CALL and DATA, then send more
+        // DATA for the same macro in a separate packet (#828).
+        let call = words.len() - 4;
+        let mut split = words.clone();
+        split[call] = 0x2002_2e00;
+        split.insert(call + 3, 0x2001_2e01);
+        check(&split);
+        for wrong in [
+            0x2001_4e01, // Another subchannel.
+            0x2001_2e03, // Another macro.
+            0x6002_2e01, // Truncated payload.
+            0x2001_2e00, // Another call.
+        ] {
+            split[call + 3] = wrong;
+            assert!(decode(&split).is_err());
+        }
+        assert!(decode(&split[..call + 3]).is_err());
 
         // A third emission would exceed the row length, so the push is rejected.
-        let extra = words.len() - 4;
-        words[extra] = 0xa004_2e00;
-        words[extra + 1] = 3;
+        words[call] = 0xa004_2e00;
+        words[call + 1] = 3;
         words.push(0);
-        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
-        assert!(CopyState::default()
-            .decode(&bytes, None, Some(0xcdc0))
-            .is_err());
+        assert!(decode(&words).is_err());
     }
 
     fn check_scrub(model: Model) {
