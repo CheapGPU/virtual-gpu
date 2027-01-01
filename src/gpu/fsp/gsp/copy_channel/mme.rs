@@ -12,6 +12,62 @@ const ZERO: usize = 24;
 const LOAD0: usize = 28;
 const LOAD1: usize = 29;
 
+// Keep FIFO data symbolic until the pushbuffer executes. The GB202 macro
+// forwards each word directly to LOAD_INLINE_DATA, so the copy engine can
+// validate and retire the whole read in order with preceding GPU work.
+pub(super) struct InlineRead {
+    pub(super) address: u64,
+    pub(super) words: usize,
+}
+
+#[derive(Default)]
+enum Fifo {
+    #[default]
+    Idle,
+    Upper(u32),
+    Address(u64),
+    Pending(InlineRead),
+    Ready(InlineRead, usize),
+}
+
+impl Fifo {
+    fn issue(&mut self, method: u32, value: u32) -> io::Result<()> {
+        // NVCDC0_SET_MME_MEM_ADDRESS_A/B and MME_DMA_READ_FIFOED.
+        *self = match (&*self, method) {
+            (Self::Idle, 0x0550) if value < 1 << 25 => Self::Upper(value),
+            (Self::Upper(upper), 0x0554) => {
+                Self::Address(u64::from(*upper) << 32 | u64::from(value))
+            }
+            (Self::Address(address), 0x0560)
+                if (1..=STEPS_PER_PUSHBUFFER as u32).contains(&value) =>
+            {
+                Self::Pending(InlineRead {
+                    address: *address,
+                    words: value as usize,
+                })
+            }
+            _ => return Err(invalid("Invalid MME FIFO read")),
+        };
+        Ok(())
+    }
+
+    fn barrier(&mut self) -> io::Result<()> {
+        let Self::Pending(read) = std::mem::take(self) else {
+            return Err(invalid("MME barrier has no pending read"));
+        };
+        *self = Self::Ready(read, 0);
+        Ok(())
+    }
+
+    fn finish(self) -> io::Result<Option<InlineRead>> {
+        match self {
+            Self::Idle => Ok(None),
+            Self::Ready(read, consumed) if consumed == read.words => Ok(Some(read)),
+            _ => Err(invalid("Incomplete MME FIFO read")),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ProgramRam {
     words: [u32; 64],
@@ -89,7 +145,7 @@ impl ProgramRam {
         mut parameters: impl Iterator<Item = u32>,
         steps: &mut usize,
         mut emit: impl FnMut(u32, u32) -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<InlineRead>> {
         let entry = ((method - CALL) / 8) as usize;
         if self.written_entries & (1 << entry) == 0 {
             return Err(invalid("MME entry was not uploaded"));
@@ -98,6 +154,7 @@ impl ProgramRam {
         let mut end = false;
         let mut registers = [None; ZERO];
         let mut output_method = None;
+        let mut fifo = Fifo::default();
         let mut counted_loop = None;
         while *steps > 0 {
             *steps -= 1;
@@ -116,9 +173,20 @@ impl ProgramRam {
             if loads_second && !loads_first {
                 return Err(invalid("MME second load requires the first load"));
             }
+            // DMA words can be forwarded without reading guest memory at
+            // decode time. Reject arithmetic or method selection on those words.
+            let fifo_load = loads_first && matches!(fifo, Fifo::Ready(..));
+            if fifo_load
+                && (loads_second
+                    || alu.iter().any(|slot| slot.sources.contains(&LOAD0))
+                    || output.iter().any(|slot| slot[0] == 3)
+                    || output.iter().filter(|slot| slot[1] == 3).count() != 1)
+            {
+                return Err(invalid("Unsupported MME FIFO operand"));
+            }
             let mut params = [0; 2];
             for (param, required) in params.iter_mut().zip([loads_first, loads_second]) {
-                if required {
+                if required && !fifo_load {
                     *param = parameters
                         .next()
                         .ok_or_else(|| invalid("Missing MME argument"))?;
@@ -126,7 +194,7 @@ impl ProgramRam {
             }
 
             let mut results = [0; 2];
-            for (index, slot) in alu.into_iter().enumerate() {
+            for (index, slot) in alu.iter().enumerate() {
                 let [x, y] = slot.sources.map(|source| match source {
                     0..ZERO => registers[source].ok_or_else(|| invalid("Unset MME register")),
                     ZERO => Ok(0),
@@ -139,6 +207,11 @@ impl ProgramRam {
                 let (x, y) = (x?, y?);
                 let result = match slot.op {
                     0 => x.wrapping_add(y),
+                    // EXTENDED(0x1000, 1) makes the FIFO read available to later LOADs.
+                    7 if x == 0x1000 && y == 1 && slot.destination == ZERO => {
+                        fifo.barrier()?;
+                        0
+                    }
                     23 if counted_loop.is_none() && slot.destination == ZERO && y == 0 => {
                         let length = instruction.immediate(index) as usize;
                         if length < 2 {
@@ -154,6 +227,11 @@ impl ProgramRam {
                     _ => return Err(invalid("Unsupported MME ALU operation")),
                 };
                 results[index] = result;
+            }
+            // Both slots read their operands before either destination is
+            // written. A macro can emit the old address and replace it with
+            // the word count in the same instruction.
+            for (slot, result) in alu.into_iter().zip(results) {
                 match slot.destination {
                     0..ZERO => registers[slot.destination] = Some(result),
                     ZERO => {}
@@ -183,7 +261,21 @@ impl ProgramRam {
                             "MME output method is outside the compute register range",
                         ));
                     }
-                    emit(*method, output_value(select_data)?)?;
+                    if fifo_load && select_data == 3 {
+                        let Fifo::Ready(read, consumed) = &mut fifo else {
+                            return Err(invalid("MME FIFO load before barrier"));
+                        };
+                        if *method != 0x01b4 || *consumed >= read.words {
+                            return Err(invalid("Invalid MME FIFO output"));
+                        }
+                        *consumed += 1;
+                    } else if matches!(*method, 0x0550 | 0x0554 | 0x0560) {
+                        fifo.issue(*method, output_value(select_data)?)?;
+                    } else if matches!(fifo, Fifo::Idle) {
+                        emit(*method, output_value(select_data)?)?;
+                    } else {
+                        return Err(invalid("Unsupported method during MME FIFO read"));
+                    }
                     *method += *stride;
                 }
             }
@@ -192,7 +284,7 @@ impl ProgramRam {
                 if parameters.next().is_some() {
                     return Err(invalid("Unused MME arguments"));
                 }
-                return Ok(());
+                return fifo.finish();
             }
             end = instruction.field(0, 1) != 0;
             let previous = pc;
