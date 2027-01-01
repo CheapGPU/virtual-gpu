@@ -2464,19 +2464,21 @@ impl Instruction {
             0x73c4 if dst < 64 && operand == 0 && mode == 0x4000 => Self::ReduceWarpOr(dst, src),
             0x73c4 if dst < 64 && operand == 0 && mode == 0x8000 => Self::ReduceWarpXor(dst, src),
             // HMNMX2 selects the minimum with PT and maximum with !PT.
-            0x7240 | 0x7840
-                if matches!(mode & !0x0020_0f00, 0x0380_0000 | 0x0780_0000)
+            0x7240 | 0x7840 | 0x7c40
+                if matches!(mode & !0x0820_0f00, 0x0380_0000 | 0x0780_0000)
+                    && (mode & 0x0800_0000 != 0) == (opcode == 0x7c40)
                     && mode & 0xc00 != 0x400
                     && (opcode == 0x7840 || valid_half_register(operand)) =>
             {
+                let source = match opcode {
+                    0x7840 => HalfSource::Immediate(operand),
+                    0x7c40 => HalfSource::Uniform(checked_uniform_register(operand as u8, false)?),
+                    _ => HalfSource::Lane(operand as u8),
+                };
                 Self::PackedHalf {
                     dst,
                     left: HalfInput::left(src, mode),
-                    right: HalfInput::right(operand, if opcode == 0x7840 {
-                        HalfSource::Immediate(operand)
-                    } else {
-                        HalfSource::Lane(operand as u8)
-                    }),
+                    right: HalfInput::right(operand, source),
                     operation: if mode & 0x0400_0000 == 0 { HalfOperation::Min } else { HalfOperation::Max },
                     bfloat: mode & 0x0020_0000 != 0,
                 }
