@@ -455,6 +455,10 @@ impl Grid {
             None => self.retired_blocks,
         };
         let next = self.extensions + 1;
+        log::debug!(
+            "Shader exhausted grid window {next} with {retired}/{} blocks retired",
+            self.blocks
+        );
         if self.parallel_worker
             || next >= GRID_WINDOWS
             || u64::from(retired) * u64::from(GRID_WINDOWS)
