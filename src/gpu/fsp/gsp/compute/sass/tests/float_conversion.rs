@@ -1321,6 +1321,9 @@ fn narrowing_applies_source_signs_and_preserves_native_nan_bits() {
         for (input, expected) in [
             (0, 0x8000_0000),
             (1 << 63, 0),
+            // Halfway between zero and the smallest f32 subnormal, then one f64 ulp above.
+            (0x3690_0000_0000_0000, 0x8000_0000),
+            (0x3690_0000_0000_0001, 0x8000_0001),
             (0x3ff0_0000_1000_0000, 0xbf80_0000),
             (0x3ff0_0000_1000_0001, 0xbf80_0001),
             (0x7ff8_1234_4567_89ab, 0x7fc0_91a2),
@@ -2030,11 +2033,27 @@ fn released_cub_block_load_converts_signed_wide_uniform_and_multiplies_double() 
         lane.execute_for_test(&convert, memory, &mut StagedWrites::default())
             .unwrap();
         assert_eq!(lane.registers[11], (-5f32).to_bits());
-        set_pair(&mut lane.uniform, 18, 2.5f64.to_bits()).unwrap();
-        set_pair(&mut lane.registers, 14, (-4f64).to_bits()).unwrap();
-        lane.execute_for_test(&multiply, memory, &mut StagedWrites::default())
-            .unwrap();
-        assert_eq!(pair(&lane.registers, 14).unwrap(), (-10f64).to_bits());
+        let upward = Instruction::decode(0x0000_0012_0e0e_7c28, 0x001e_2200_0800_8000).unwrap();
+        for (instruction, left, right, expected) in [
+            (&multiply, -4.0, 2.5f64, (-10f64).to_bits()),
+            (&multiply, -0.0, 1.0, (-0.0f64).to_bits()),
+            (&multiply, f64::from_bits(1), 0.5, 0),
+            (&multiply, f64::from_bits(3), 0.5, 2),
+            (&upward, f64::from_bits(1), 0.5, 1),
+            (&multiply, f64::MAX, 2.0, f64::INFINITY.to_bits()),
+            (
+                &multiply,
+                f64::from_bits(0xfff0_0000_0000_0001),
+                1.0,
+                0xfff8_0000_0000_0001,
+            ),
+        ] {
+            set_pair(&mut lane.uniform, 18, right.to_bits()).unwrap();
+            set_pair(&mut lane.registers, 14, left.to_bits()).unwrap();
+            lane.execute_for_test(instruction, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(pair(&lane.registers, 14).unwrap(), expected);
+        }
     });
 }
 

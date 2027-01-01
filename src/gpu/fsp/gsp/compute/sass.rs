@@ -2831,25 +2831,29 @@ impl FloatInput {
     }
 
     fn double(self, registers: &[u32; 256], uniform: &[u32; UNIFORM_SLOTS]) -> io::Result<Double> {
-        let raw = self.raw_double(registers, uniform)?;
-        Ok(self.modify_double(raw))
+        let value = self.native_double(registers, uniform)?;
+        Ok(Double::from_bits(u128::from(value.to_bits())))
     }
 
-    fn raw_double(
+    fn native_double(
         self,
         registers: &[u32; 256],
         uniform: &[u32; UNIFORM_SLOTS],
-    ) -> io::Result<Double> {
+    ) -> io::Result<f64> {
+        Ok(self.modify_double(self.raw_double(registers, uniform)?))
+    }
+
+    fn raw_double(self, registers: &[u32; 256], uniform: &[u32; UNIFORM_SLOTS]) -> io::Result<f64> {
         let bits = match self.value {
             ScalarOperand::Immediate(high) => u64::from(high) << 32,
             ScalarOperand::Register(index) => {
                 pair(if self.uniform { uniform } else { registers }, index)?
             }
         };
-        Ok(Double::from_bits(u128::from(bits)))
+        Ok(f64::from_bits(bits))
     }
 
-    fn modify_double(self, value: Double) -> Double {
+    fn modify_double(self, value: f64) -> f64 {
         let magnitude = if self.absolute { value.abs() } else { value };
         if self.negate {
             -magnitude
@@ -4191,16 +4195,29 @@ impl Lane {
                 right,
                 operation,
             } => {
-                let left = left.double(registers, uniform)?;
-                let right = right.double(registers, uniform)?;
-                let result = match operation {
-                    DoubleOperation::Add => left.add_r(right, rounding),
-                    DoubleOperation::Multiply => left.mul_r(right, rounding),
-                    DoubleOperation::MultiplyAdd(addend) => {
-                        left.mul_add_r(right, addend.double(registers, uniform)?, rounding)
-                    }
+                let left = left.native_double(registers, uniform)?;
+                let right = right.native_double(registers, uniform)?;
+                // Finite inputs cannot produce a NaN in a multiply. Keep explicit
+                // NaN propagation, directed rounding and fusion in APFloat.
+                let bits = if matches!(operation, DoubleOperation::Multiply)
+                    && rounding == Round::NearestTiesToEven
+                    && left.is_finite()
+                    && right.is_finite()
+                {
+                    (left * right).to_bits()
+                } else {
+                    let left = Double::from_bits(u128::from(left.to_bits()));
+                    let right = Double::from_bits(u128::from(right.to_bits()));
+                    let result = match operation {
+                        DoubleOperation::Add => left.add_r(right, rounding),
+                        DoubleOperation::Multiply => left.mul_r(right, rounding),
+                        DoubleOperation::MultiplyAdd(addend) => {
+                            left.mul_add_r(right, addend.double(registers, uniform)?, rounding)
+                        }
+                    };
+                    result.value.to_bits() as u64
                 };
-                set_pair(registers, dst, result.value.to_bits() as u64)?;
+                set_pair(registers, dst, bits)?;
             }
             Instruction::HalfRound {
                 dst,
@@ -4450,6 +4467,12 @@ impl Lane {
                     FloatFormat::Half => Half::from_i128_r(value, rounding).value.to_bits(),
                     FloatFormat::BFloat => BFloat::from_i128_r(value, rounding).value.to_bits(),
                     FloatFormat::Single => Single::from_i128_r(value, rounding).value.to_bits(),
+                    // Every 32-bit or narrower integer is exactly representable in f64.
+                    FloatFormat::Double
+                        if !matches!(format, IntToFloatFormat::S64 | IntToFloatFormat::U64) =>
+                    {
+                        u128::from((value as i64 as f64).to_bits())
+                    }
                     FloatFormat::Double => Double::from_i128_r(value, rounding).value.to_bits(),
                 };
                 let bank: &mut [u32] = if destination_uniform {
@@ -4473,13 +4496,13 @@ impl Lane {
                 // SM120 preserves the input NaN sign and quiets the payload.
                 // Apply the encoded sign modifiers only to numeric inputs.
                 let raw = src.raw_double(registers, uniform)?;
-                let input = if raw.is_nan() {
-                    raw
+                registers[usize::from(dst)] = if raw.is_nan() {
+                    let input = Double::from_bits(u128::from(raw.to_bits()));
+                    let result: Single = input.convert(&mut false).value;
+                    result.to_bits() as u32
                 } else {
-                    src.modify_double(raw)
+                    (src.modify_double(raw) as f32).to_bits()
                 };
-                let result: Single = input.convert(&mut false).value;
-                registers[usize::from(dst)] = result.to_bits() as u32;
             }
             Instruction::FloatToInt {
                 dst,
