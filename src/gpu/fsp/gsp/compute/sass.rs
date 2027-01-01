@@ -1097,6 +1097,27 @@ impl Grid {
                             Ok(())
                         })
                     }
+                    (
+                        _,
+                        Instruction::AddWide {
+                            dst,
+                            left,
+                            right,
+                            uniform_right: false,
+                            negate_left: false,
+                            negate_right: false,
+                            carry_in: None,
+                            carry_out: None,
+                        },
+                    ) => {
+                        // With no carry or negation, only the wrapping sum is observable.
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                            let registers = &mut lane.registers;
+                            let a = pair(registers, left)?;
+                            let b = right.wide_value(registers, true)?;
+                            set_pair(registers, dst, a.wrapping_add(b))
+                        })
+                    }
                     (_, Instruction::Compare(op)) => {
                         // AND with PT leaves the comparison unchanged. Select common
                         // 32-bit tests once, but read the operands in each enabled lane.

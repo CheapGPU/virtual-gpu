@@ -482,11 +482,13 @@ fn integer_adds_respect_operand_width_and_propagate_carry() {
         (0x0000_0006_080c_7c35, 0x0f8e_0000), // R12 = R8 + UR6.
         (0x0000_000a_080e_7235, 0x078e_0200), // R14:R15 = R8:R9 + R10:R11.
         (0x0000_0006_0810_7c35, 0x0f8e_0300), // R16:R17 = UR6:UR7 - R8:R9.
+        (0xffff_ffff_0e0e_0835, 0x078e_0200), // @P0 IADD.64 R14, R14, -1.
         EXIT,
     ];
     let inputs = [
         (u32::MAX, 2, 1, 1), // The addition carries from the low word into the high word.
         (2, 3, u64::MAX - 2, 0x1_0000_0000), // The multiply-add wraps past 64 bits.
+        (0, 0, 0, 0),        // Predicated in-place decrement wraps to u64::MAX.
         (0, u32::MAX, 0x1234_5678_9abc_def0, 0x10),
     ];
     let grid = execute(&code, inputs.len() as u32, |grid| {
@@ -495,6 +497,7 @@ fn integer_adds_respect_operand_width_and_propagate_carry() {
             lane.registers[4..6].copy_from_slice(&words(addend));
             lane.uniform[4] = right;
             lane.uniform[6..8].copy_from_slice(&words(offset));
+            lane.predicates[0] = left == 0;
             lane.registers[13] = 0xa5a5_a5a5;
         }
     });
@@ -505,7 +508,11 @@ fn integer_adds_respect_operand_width_and_propagate_carry() {
         let sum = multiplied.wrapping_add(offset);
         assert_eq!(lane.registers[10..12], words(sum));
         assert_eq!(lane.registers[12..14], [sum as u32, 0xa5a5_a5a5]);
-        assert_eq!(lane.registers[14..16], words(multiplied.wrapping_add(sum)));
+        let total = multiplied.wrapping_add(sum);
+        assert_eq!(
+            lane.registers[14..16],
+            words(total.wrapping_sub(u64::from(left == 0)))
+        );
         assert_eq!(
             lane.registers[16..18],
             words(offset.wrapping_sub(multiplied))
