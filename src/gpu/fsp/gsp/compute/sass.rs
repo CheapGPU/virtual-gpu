@@ -4302,14 +4302,18 @@ impl Lane {
             } => {
                 let left = left.native_double(registers, uniform)?;
                 let right = right.native_double(registers, uniform)?;
-                // Finite inputs cannot produce a NaN in a multiply. Keep explicit
-                // NaN propagation, directed rounding and fusion in APFloat.
-                let bits = if matches!(operation, DoubleOperation::Multiply)
-                    && rounding == Round::NearestTiesToEven
+                // Finite sums and products cannot produce a NaN. Keep
+                // payload propagation, directed rounding and fusion in APFloat.
+                let bits = if rounding == Round::NearestTiesToEven
                     && left.is_finite()
                     && right.is_finite()
+                    && matches!(operation, DoubleOperation::Add | DoubleOperation::Multiply)
                 {
-                    (left * right).to_bits()
+                    if matches!(operation, DoubleOperation::Add) {
+                        (left + right).to_bits()
+                    } else {
+                        (left * right).to_bits()
+                    }
                 } else {
                     let left = Double::from_bits(u128::from(left.to_bits()));
                     let right = Double::from_bits(u128::from(right.to_bits()));
@@ -10209,6 +10213,32 @@ mod tests {
         lane.execute_for_test(&fma, &memory, &mut StagedWrites::default())
             .unwrap();
         assert_eq!(pair(&lane.registers, 4).unwrap(), 2.0f64.to_bits());
+
+        // DADD R14, R10, R14 in the SM120 reproducible accumulator (#832).
+        // Check ties, cancellation at the normal/subnormal boundary, and
+        // the NaN payload that must survive arithmetic emulation.
+        let add = Instruction::decode(0x0000_0000_0a0e_7229, 0x000e_2400_0000_000e).unwrap();
+        for (left, right, expected) in [
+            (1.0, f64::EPSILON / 2.0, 1.0),
+            (
+                f64::MIN_POSITIVE,
+                -f64::from_bits(0x000f_ffff_ffff_ffff),
+                f64::from_bits(1),
+            ),
+            (-0.0, -0.0, -0.0),
+            (f64::MAX, f64::MAX, f64::INFINITY),
+            (
+                f64::from_bits(0x7ff0_0000_0000_1234),
+                1.0,
+                f64::from_bits(0x7ff8_0000_0000_1234),
+            ),
+        ] {
+            set_pair(&mut lane.registers, 10, left.to_bits()).unwrap();
+            set_pair(&mut lane.registers, 14, right.to_bits()).unwrap();
+            lane.execute_for_test(&add, &memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(pair(&lane.registers, 14).unwrap(), expected.to_bits());
+        }
 
         let just_above_one = f64::from_bits(1.0f64.to_bits() + 1);
         for (mode, positive, negative) in
