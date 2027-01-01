@@ -92,7 +92,7 @@ fn released_warp_load_cache_forms_keep_their_element_width() {
             decoded.instruction,
             Instruction::LoadGlobal {
                 width,
-                generic: true,
+                kind: LoadKind::Generic,
                 ..
             } if width == expected_width
         ));
@@ -111,7 +111,7 @@ fn released_warp_load_cache_forms_keep_their_element_width() {
                 address: 2,
                 descriptor: 4,
                 width: 16,
-                generic: true,
+                kind: LoadKind::Generic,
                 ..
             } if destination == dst
         ));
@@ -123,7 +123,7 @@ fn released_warp_load_cache_forms_keep_their_element_width() {
         strong_system.instruction,
         Instruction::LoadGlobal {
             width: 1,
-            generic: false,
+            kind: LoadKind::Strong,
             ..
         }
     ));

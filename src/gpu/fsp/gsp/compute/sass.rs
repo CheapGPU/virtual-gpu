@@ -32,8 +32,8 @@ use instruction::{
     AtomicOperands, ComparePrecision, ConvergenceRegister, Decoded, DoubleOperation,
     FloatComparison, FloatFormat, FloatInput, FloatOperation, Fp8Format, FunnelShiftKind,
     HalfInput, HalfLanes, HalfOperation, HalfSource, Instruction, IntToFloatFormat, IntegerLanes,
-    OperandSource, PredicateCombination, QueriedAddressSpace, ScalarOperand, SharedAtomicOperation,
-    UniformAddress,
+    LoadKind, OperandSource, PredicateCombination, QueriedAddressSpace, ScalarOperand,
+    SharedAtomicOperation, UniformAddress,
 };
 
 const INSTRUCTION_BYTES: u64 = 16;
@@ -210,6 +210,37 @@ impl CachedInstruction {
 }
 
 impl Dispatch {
+    // Snapshot inputs for the same lanes that issue will execute. Defer an
+    // address error until its lane is issued. An earlier lane can still fault
+    // while reading bytes that were missing from the snapshot.
+    fn prepare<T>(
+        &self,
+        lanes: &[Lane],
+        count: usize,
+        decoded: &Decoded,
+        mut read: impl FnMut(&Lane) -> io::Result<T>,
+    ) -> [Option<io::Result<T>>; WARP_THREADS] {
+        let mut inputs = [const { None }; WARP_THREADS];
+        let mut selected = self.lanes;
+        for _ in 0..count {
+            let index = selected.trailing_zeros() as usize;
+            selected &= selected - 1;
+            let lane = &lanes[index];
+            if lane.remaining == 0 {
+                break;
+            }
+            if lane.enabled(*decoded) {
+                let result = read(lane);
+                let failed = result.is_err();
+                inputs[index] = Some(result);
+                if failed {
+                    break;
+                }
+            }
+        }
+        inputs
+    }
+
     // Commit only the lanes that finished. An interrupted warp retains
     // the failing lane and its successors for the next service slice.
     fn issue(
@@ -964,7 +995,10 @@ impl Grid {
             ) || (self.ctas.len() > 1
                 && matches!(
                     decoded.instruction,
-                    Instruction::LoadGlobal { generic: true, .. }
+                    Instruction::LoadGlobal {
+                        kind: LoadKind::Generic,
+                        ..
+                    }
                 ))
             {
                 yielded = self.execute_warp_instruction(memory, &mut dispatch, decoded, count)?;
@@ -1005,6 +1039,49 @@ impl Grid {
                     (_, Instruction::Select(op)) => {
                         dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
                             lane.select(op, hopper);
+                            Ok(())
+                        })
+                    }
+                    // Take a fresh snapshot per plain LDG slice, so resumed
+                    // lanes see intervening writes from other CTAs.
+                    (
+                        StagedWrites::Shared(writes),
+                        Instruction::LoadGlobal {
+                            dst,
+                            second_destination: None,
+                            address,
+                            descriptor,
+                            offset,
+                            width: width @ (1 | 2),
+                            kind: LoadKind::Global,
+                            signed,
+                        },
+                    ) => {
+                        let mut reads = {
+                            let buffer = writes.buffer.read().unwrap();
+                            dispatch.prepare(lanes, count, &decoded, |lane| {
+                                let address = global_address(
+                                    &lane.registers,
+                                    &lane.uniform,
+                                    address,
+                                    descriptor,
+                                    offset,
+                                    width,
+                                )?;
+                                Ok((address, buffer.read(address)))
+                            })
+                        };
+                        // Release the guard before reading any missing bytes
+                        // from a DMA mapping or a peer framebuffer.
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, thread| {
+                            let (address, staged) = reads[thread as usize % WARP_THREADS]
+                                .take()
+                                .expect("enabled lane prepared for this slice")?;
+                            let value =
+                                read_global_subword(memory, address, width, signed, staged)?;
+                            if dst != ZERO_REGISTER {
+                                lane.registers[usize::from(dst)] = value;
+                            }
                             Ok(())
                         })
                     }
@@ -1286,7 +1363,10 @@ impl Grid {
                         }
                     }
                     Instruction::StoreGlobal { system: true, .. }
-                    | Instruction::LoadGlobal { generic: true, .. } => {
+                    | Instruction::LoadGlobal {
+                        kind: LoadKind::Generic,
+                        ..
+                    } => {
                         if let Instruction::LoadGlobal {
                             dst,
                             address,
@@ -1465,7 +1545,7 @@ impl Grid {
             descriptor,
             offset,
             width,
-            generic,
+            kind,
             signed,
         } = decoded.instruction
         else {
@@ -1501,7 +1581,7 @@ impl Grid {
                 width,
             )
             .ok()?;
-            if generic && self.thread_local_memory.is_local_or_shared(next) {
+            if kind == LoadKind::Generic && self.thread_local_memory.is_local_or_shared(next) {
                 return None;
             }
             let first = *start.get_or_insert(next);
@@ -2345,6 +2425,31 @@ fn global_address(
         return Err(invalid("Unaligned global address"));
     }
     Ok(address)
+}
+
+fn read_global_subword(
+    memory: &Memory<'_>,
+    address: u64,
+    width: usize,
+    signed: bool,
+    staged: Option<(u32, u8)>,
+) -> io::Result<u32> {
+    let offset = address as usize % size_of::<u32>();
+    let needed = ((1 << width) - 1) << offset;
+    let (word, valid) = staged.unwrap_or((0, 0));
+    let mut bytes = [0; size_of::<u32>()];
+    if valid & needed != needed {
+        memory.read(address, &mut bytes[..width])?;
+    }
+    let staged = word.to_le_bytes();
+    for (index, byte) in bytes[..width].iter_mut().enumerate() {
+        if valid & (1 << (index + offset)) != 0 {
+            *byte = staged[index + offset];
+        }
+    }
+    let mut result = [0];
+    load_register_bytes(&mut result, &bytes[..width], signed);
+    Ok(result[0])
 }
 
 fn read_staged_global_bytes(
@@ -4908,7 +5013,7 @@ impl Lane {
                 descriptor,
                 offset,
                 width,
-                generic,
+                kind,
                 signed,
             } => {
                 let address =
@@ -4925,6 +5030,7 @@ impl Lane {
                     return Err(invalid("Invalid global load destination registers"));
                 }
                 let start = usize::from(dst);
+                let generic = kind == LoadKind::Generic;
                 let local = inputs
                     .thread_local_memory
                     .offset(address)
@@ -4940,20 +5046,13 @@ impl Lane {
                         .ok_or_else(|| invalid("CTA shared read exceeds allocation"))?;
                     load_register_bytes(&mut registers[start..], bytes, signed);
                 } else if width < size_of::<u32>() {
-                    let offset = address as usize % size_of::<u32>();
-                    let needed = ((1 << width) - 1) << offset;
-                    let (word, valid) = writes.read(address).unwrap_or((0, 0));
-                    let mut bytes = [0; size_of::<u32>()];
-                    if valid & needed != needed {
-                        inputs.memory.read(address, &mut bytes[..width])?;
-                    }
-                    let staged = word.to_le_bytes();
-                    for (index, byte) in bytes[..width].iter_mut().enumerate() {
-                        if valid & (1 << (index + offset)) != 0 {
-                            *byte = staged[index + offset];
-                        }
-                    }
-                    load_register_bytes(&mut registers[start..], &bytes[..width], signed);
+                    registers[start] = read_global_subword(
+                        inputs.memory,
+                        address,
+                        width,
+                        signed,
+                        writes.read(address),
+                    )?;
                 } else {
                     let mut bytes = [0; MAX_GLOBAL_LOAD_BYTES];
                     // A naturally aligned multiword load must see one staged
@@ -5631,7 +5730,7 @@ mod tests {
                     descriptor: 0,
                     offset: 0,
                     width,
-                    generic: false,
+                    kind: LoadKind::Global,
                     signed: false,
                 },
                 predicate: TRUE_PREDICATE,
@@ -6925,7 +7024,7 @@ mod tests {
                 descriptor: 0,
                 offset: 0,
                 width,
-                generic: false,
+                kind: LoadKind::Global,
                 signed: false,
             },
             predicate: 0,
@@ -7188,6 +7287,59 @@ mod tests {
     }
 
     #[test]
+    fn shared_subword_loads_merge_staged_bytes_and_resume_after_a_fault() {
+        let model = Model::RTX_5090;
+        let bar = Bar2::new(
+            allocate_framebuffer(model.framebuffer_bytes()).unwrap(),
+            model,
+        );
+        bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+            .unwrap();
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        memory.write(0x3002, &[0x34, 0x12]).unwrap();
+
+        // @P0 LDG.E.S16 R4, desc[UR0][R6.64]. The high byte of the
+        // first lane comes from a peer. Lane 1 skips its unaligned address.
+        let mut grid = pending_load(&[0x3002, 1, 0x20_0000, 0x20_0002, 0x3003], 2);
+        grid.dispatch.as_mut().unwrap().1 =
+            Instruction::decode(0x0000_0000_0604_0981, 0x0c1e_1700).unwrap();
+        grid.ctas[0].lanes[1].predicates[0] = false;
+        let mut peer = grid.writes.share();
+        peer.stage_subword(0x3003, &[0x80]).unwrap();
+        // Fully staged bytes need no backing mapping. The next lane still
+        // needs the unmapped high byte and must fault before changing R4.
+        peer.stage_subword(0x20_0000, &[0x11, 0x22]).unwrap();
+        peer.stage_subword(0x20_0002, &[0x78]).unwrap();
+        let mut budget = 5;
+        let before = grid.remaining;
+        let error = grid.step(&memory, &mut budget).unwrap_err();
+        let fault = error
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<crate::gpu::bar2::PageFault>()
+            .unwrap();
+        assert_eq!(fault.address, 0x20_0002);
+        assert!(!fault.write);
+        assert_eq!(budget, 2);
+        assert_eq!(before - grid.remaining, 3);
+        let values = |grid: &Grid| std::array::from_fn(|i| grid.ctas[0].lanes[i].registers[4]);
+        assert_eq!(values(&grid), [0xffff_8034, 0, 0x2211, 0, 0]);
+
+        // Lane 4 has a bad address. Report it only after lane 3 can finish.
+        peer.stage_subword(0x20_0003, &[0x56]).unwrap();
+        let error = grid.step(&memory, &mut budget).unwrap_err();
+        assert_eq!(error.to_string(), "Unaligned global address");
+        assert_eq!(budget, 1);
+        set_pair(&mut grid.ctas[0].lanes[4].registers, 6, 0x3002).unwrap();
+        peer.stage_subword(0x3003, &[0x7f]).unwrap();
+        assert!(!grid.step(&memory, &mut 1).unwrap());
+        assert_eq!(values(&grid), [0xffff_8034, 0, 0x2211, 0x5678, 0x7f34]);
+        assert_eq!(before - grid.remaining, 5);
+    }
+
+    #[test]
     fn released_memcpy_async_atomic_add64_returns_previous_global_value() {
         let model = Model::H100_SXM;
         let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
@@ -7348,7 +7500,7 @@ mod tests {
                 descriptor: 38,
                 offset: 16,
                 width: 16,
-                generic: false,
+                kind: LoadKind::Constant,
                 signed: false
             }
         ));
@@ -7365,7 +7517,7 @@ mod tests {
                 descriptor: 36,
                 offset: 0,
                 width: 16,
-                generic: false,
+                kind: LoadKind::Strong,
                 signed: false
             }
         ));

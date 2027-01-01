@@ -205,6 +205,14 @@ pub(super) struct Select {
     pub(super) uniform: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LoadKind {
+    Generic,
+    Global,
+    Constant,
+    Strong,
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Instruction {
     LoadConstant {
@@ -356,7 +364,7 @@ pub(super) enum Instruction {
         descriptor: u8,
         offset: i32,
         width: usize,
-        generic: bool,
+        kind: LoadKind,
         signed: bool,
     },
     StoreGlobal {
@@ -1851,7 +1859,7 @@ impl Instruction {
                 descriptor: UNIFORM_ZERO_REGISTER as u8,
                 offset: operand as i32,
                 width: 8,
-                generic: true,
+                kind: LoadKind::Generic,
                 signed: false,
             },
             0x7385 if mode & !0xff == 0x0010_0b00 && operand == 0 && dst == 0 => Self::StoreGlobal {
@@ -1885,7 +1893,7 @@ impl Instruction {
                     // +0x60 bytes in this two-bit displacement field.
                     offset: ((operand >> 8) & 3) as i32 * 32,
                     width: 32,
-                    generic: false,
+                    kind: LoadKind::Global,
                     signed: false,
                 }
             }
@@ -1972,7 +1980,16 @@ impl Instruction {
                     descriptor: operand as u8,
                     offset: (operand as i32) >> 8,
                     width,
-                    generic: opcode == 0x7980,
+                    kind: if opcode == 0x7980 {
+                        LoadKind::Generic
+                    } else {
+                        // Exclude the width and sign bits when distinguishing LDG policies.
+                        match mode & !0xe00 {
+                            0x0c1e_1100 => LoadKind::Global,
+                            0x0c1e_9100 => LoadKind::Constant,
+                            _ => LoadKind::Strong,
+                        }
+                    },
                     signed: matches!(mode, 0x0c10_1300 | 0x0c1e_1300 | 0x0c1e_1700 | 0x0c1e_9300),
                 }
             }
