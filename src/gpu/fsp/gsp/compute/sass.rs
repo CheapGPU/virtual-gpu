@@ -6073,11 +6073,23 @@ mod tests {
             assert!(!serial.service(&memory, &mut single).unwrap());
             assert_eq!(MAX_INSTRUCTIONS_PER_GRID - serial.remaining, normal);
 
-            // Never round up the last partial worker quota.
+            // A partial final claim must charge exactly the slots the lanes
+            // execute, even when workers take different numbers of claims.
+            let remaining_slots = |grid: &Grid| {
+                grid.parallel_workers
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|worker| &worker.ctas[0].lanes)
+                    .map(|lane| lane.remaining)
+                    .sum::<usize>()
+            };
+            let before = remaining_slots(&grid);
             grid.remaining = normal + 3;
             let mut last = WorkSlice::for_channel(&pending, false);
             assert!(!grid.service(&memory, &mut last).unwrap());
             assert_eq!(last.remaining, 0);
+            assert_eq!(before - remaining_slots(&grid), normal + 3);
             assert_eq!(grid.remaining, 0);
             assert_eq!(
                 grid.service(&memory, &mut WorkSlice::for_channel(&pending, false))
