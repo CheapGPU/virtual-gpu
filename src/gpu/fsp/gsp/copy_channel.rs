@@ -669,7 +669,9 @@ impl CopyState {
                     else {
                         return Err(invalid("MME FIFO read requires an inline DMA launch"));
                     };
-                    if !bytes.is_empty() || expected != read.words * size_of::<u32>() {
+                    // The FIFO supplies full words even when only part of the
+                    // last one belongs to the inline DMA row (#828).
+                    if !bytes.is_empty() || read.words != expected.div_ceil(size_of::<u32>()) {
                         return Err(invalid(
                             "MME FIFO read does not match the inline DMA length",
                         ));
@@ -2561,7 +2563,7 @@ mod tests {
             MME_NOP,
         ];
         let call = [0x2002_2e00, 0, 0x3000, 0x2001_2e01, 2];
-        let commands = decode_inline_macro(&program, 8, &call).unwrap();
+        let commands = decode_inline_macro(&program, 7, &call).unwrap();
         let model = Model::RTX_5090;
         let file = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
         let bar = Bar2::new(file, model);
@@ -2574,6 +2576,7 @@ mod tests {
             command.validate(&bar, directory, &dma, model).unwrap();
         }
         // A prior command can publish data after validation.
+        bar.write_framebuffer(backing + 0x4000, &[0xa5; 8]).unwrap();
         bar.write_framebuffer(backing + 0x3000, b"abcdefgh")
             .unwrap();
         for command in commands {
@@ -2581,12 +2584,13 @@ mod tests {
         }
         let mut output = [0; 8];
         bar.read_framebuffer(backing + 0x4000, &mut output).unwrap();
-        assert_eq!(&output, b"abcdefgh");
+        assert_eq!(&output, b"abcdefg\xa5");
 
         let mut no_barrier = program;
         no_barrier[3] = MME_NOP;
         assert!(decode_inline_macro(&no_barrier, 8, &call).is_err());
         assert!(decode_inline_macro(&program, 4, &call).is_err());
+        assert!(decode_inline_macro(&program, 9, &call).is_err());
         // A FIFO load cannot be used as a computed operand or redirected
         // to another register while we are deferring the copy.
         let mut arithmetic = program;
