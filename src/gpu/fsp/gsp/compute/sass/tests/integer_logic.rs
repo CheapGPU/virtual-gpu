@@ -1902,6 +1902,10 @@ fn isetp_uses_signedness_and_combines_predicates_per_lane() {
         (0x0000_0002_0100_720c, 0x03f2_1000), // ISETP.LT.U32.AND P1, R1, R2, PT.
         (0x0000_0003_0100_7c0c, 0x0874_2800), // ISETP.EQ.U32.XOR P2, R1, UR3, P0.
         (0x0000_0001_0008_2802, 0xf00),       // @P2 MOV R8, 1.
+        (0x0000_0002_0100_720c, 0x03f6_5000), // ISETP.NE.U32.AND P3, R1, R2, PT.
+        (0x0000_0002_0100_720c, 0x03f8_6000), // ISETP.GE.U32.AND P4, R1, R2, PT.
+        (0x0000_0002_0100_720c, 0x03fa_6200), // ISETP.GE.AND P5, R1, R2, PT (signed).
+        (0x0000_0003_0100_7c0c, 0x0bfc_3000), // ISETP.LE.U32.AND P6, R1, UR3, PT.
         EXIT,
     ];
     let inputs = [(u32::MAX, 1, u32::MAX), (0, 2, 1), (1, 1, 1), (2, 1, 1)];
@@ -1917,7 +1921,19 @@ fn isetp_uses_signedness_and_combines_predicates_per_lane() {
         let signed_less = (left as i32) < 1;
         let unsigned_less = left < right;
         let selected = (left == uniform) ^ signed_less;
-        assert_eq!(lane.predicates[..3], [signed_less, unsigned_less, selected]);
+        assert_eq!(
+            lane.predicates,
+            [
+                signed_less,
+                unsigned_less,
+                selected,
+                left != right,
+                left >= right,
+                (left as i32) >= (right as i32),
+                left <= uniform,
+                true,
+            ]
+        );
         assert_eq!(lane.registers[8], u32::from(selected));
     }
 }
