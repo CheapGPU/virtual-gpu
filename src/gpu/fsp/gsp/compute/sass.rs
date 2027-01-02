@@ -1719,6 +1719,7 @@ impl Grid {
         let mut enabled = 0;
         let mut start = None;
         let mut length = 0;
+        let mut broadcast = false;
         for _ in 0..count {
             let index = lanes.trailing_zeros();
             let lane = &self.ctas[self.rank].lanes[dispatch.warp * WARP_THREADS + index as usize];
@@ -1743,7 +1744,13 @@ impl Grid {
                 return None;
             }
             let first = *start.get_or_insert(next);
-            if first.checked_add(length as u64)? != next {
+            // Segment boundaries are often read by every lane at the same
+            // address. Keep strong loads distinct even when addresses match.
+            if length == width && next == first && kind != LoadKind::Strong {
+                broadcast = true;
+                continue;
+            }
+            if broadcast || first.checked_add(length as u64)? != next {
                 return None;
             }
             length += width;
@@ -1754,7 +1761,7 @@ impl Grid {
         let (page, first_word) = StagedWrites::split(start);
         let (last_page, last_word) = StagedWrites::split(last);
         // Leave staged accesses to the per-lane load so it can forward stores.
-        if length == width
+        if (length == width && !broadcast)
             || page != last_page
             || self.writes.overlaps(page, first_word..=last_word)
         {
@@ -1788,7 +1795,11 @@ impl Grid {
             lane.remaining -= 1;
             lane.pc += 1;
             if load.enabled & bit != 0 {
-                let value = values.next().unwrap();
+                let value = if load.length == load.width {
+                    bytes
+                } else {
+                    values.next().unwrap()
+                };
                 let registers = &mut lane.registers[load.destination..end];
                 if load.width < size_of::<u32>() {
                     load_register_bytes(registers, value, load.signed);
@@ -7613,6 +7624,23 @@ mod tests {
         assert!(!grid.step(&memory, &mut 2).unwrap());
         assert_eq!(grid.ctas[0].lanes[3].registers[4], 3);
         assert_eq!(grid.ctas[0].lanes[4].registers[4], 4);
+
+        // Only the enabled lanes in the current slice share the segment offset.
+        let mut offsets = pending_load(&[0x3000, u64::MAX, 0x3000, 0x3000, 0x3000], 4);
+        offsets.ctas[0].lanes[1].predicates[0] = false;
+        assert!(!offsets.step(&memory, &mut 3).unwrap());
+        offsets.writes.stage(0x3000, &[9]).unwrap();
+        assert!(!offsets.step(&memory, &mut 2).unwrap());
+        for (lane, expected) in offsets.ctas[0].lanes.iter().zip([1, 0, 1, 9, 9]) {
+            assert_eq!(lane.registers[4], expected);
+        }
+
+        // A repeated prefix does not make the rest of the warp uniform.
+        let mut mixed = pending_load(&[0x3000, 0x3000, 0x3004], 4);
+        assert!(!mixed.step(&memory, &mut 3).unwrap());
+        for (lane, expected) in mixed.ctas[0].lanes.iter().zip([1, 1, 2]) {
+            assert_eq!(lane.registers[4], expected);
+        }
     }
 
     #[test]
