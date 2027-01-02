@@ -1290,6 +1290,7 @@ impl Grid {
                         match op.truth {
                             0xc0 => issue_logic!(|a, b, _| a & b),
                             0x3c => issue_logic!(|a, b, _| a ^ b),
+                            0x96 => issue_logic!(|a, b, c| a ^ b ^ c),
                             0xfc => issue_logic!(|a, b, _| a | b),
                             0x0c => issue_logic!(|a, b, _| !a & b),
                             0xf8 => issue_logic!(|a, b, c| a | (b & c)),
