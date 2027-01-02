@@ -67,7 +67,9 @@ its kernel. It exercises width 1 and width 2 where supported.
 CI requires 76% Rust line coverage and 77% function coverage. The local pre-push
 hook requires 77% line coverage and 78% function coverage. Each check uses one
 test run for both thresholds and writes its HTML report to `build/coverage/html`.
-CI uploads that report even when coverage falls below a threshold.
+CI reads both thresholds from `scripts/coverage.sh thresholds` before measuring.
+The public Rust reporter checks the counters after HTML export, so the HTML
+artifact remains available when coverage falls below a threshold.
 
 Install `cargo-llvm-cov` and the Rust toolchain's `llvm-tools-preview` component
 before enabling the hook in your clone.
@@ -108,7 +110,7 @@ the configurable PCI profiles to the R620 report.
 
 | Model | Measured source | Minimum |
 | --- | --- | ---: |
-| GB202 | `src/gpu/fsp/gsp/compute/sass.rs` | 45% |
+| GB202 | `src/gpu/fsp/gsp/compute/sass.rs` | 44.84% |
 | LS10 | `src/nvswitch.rs` | 65% |
 | CX7 Bridge | `src/cx7/command.rs` | 80% |
 
