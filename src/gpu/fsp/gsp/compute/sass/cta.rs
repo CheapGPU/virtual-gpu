@@ -239,7 +239,10 @@ impl Cta {
 
     pub fn try_dispatch(&mut self, now: impl Fn() -> u64) -> Option<Dispatch> {
         for _ in 0..self.warps.len() {
-            self.next_warp = (self.next_warp + 1) % self.warps.len();
+            self.next_warp += 1;
+            if self.next_warp == self.warps.len() {
+                self.next_warp = 0;
+            }
             let warp = &mut self.warps[self.next_warp];
             if warp.sleeping != 0 && now() >= warp.wake_ns {
                 warp.ready |= std::mem::take(&mut warp.sleeping);
