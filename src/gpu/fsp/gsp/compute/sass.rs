@@ -1239,8 +1239,8 @@ impl Grid {
                         })
                     }
                     // Parallel CTAs contend on the same staging buffer. Hold its
-                    // lock for the issued lanes of one plain subword store. A
-                    // generic or strong store can require different visibility.
+                    // lock from the first enabled lane through this slice of a
+                    // plain store. Each lane still checks and stages in order.
                     (
                         StagedWrites::Shared(writes),
                         Instruction::StoreGlobal {
@@ -1248,13 +1248,14 @@ impl Grid {
                             address,
                             descriptor,
                             offset,
-                            width: width @ (1 | 2),
+                            width: width @ (1 | 2 | 4 | 8 | 16),
                             generic: false,
                             system: false,
-                            ..
+                            word_mask: 0xff,
+                            second_source: None,
                         },
                     ) => {
-                        let mut buffer = writes.buffer.write().unwrap();
+                        let mut buffer = None;
                         dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
                             let address = global_address(
                                 &lane.registers,
@@ -1264,11 +1265,20 @@ impl Grid {
                                 offset,
                                 width,
                             )?;
+                            let buffer =
+                                buffer.get_or_insert_with(|| writes.buffer.write().unwrap());
                             buffer.record_launch_slot(address);
-                            buffer.stage_subword(
-                                address,
-                                &lane.registers[usize::from(src)].to_le_bytes()[..width],
-                            )
+                            if width < size_of::<u32>() {
+                                buffer.stage_subword(
+                                    address,
+                                    &lane.registers[usize::from(src)].to_le_bytes()[..width],
+                                )
+                            } else {
+                                buffer.stage(
+                                    address,
+                                    global_store_words(&lane.registers, src, width)?,
+                                )
+                            }
                         })
                     }
                     (writes, _) => {
@@ -2647,6 +2657,18 @@ fn valid_load_destination(dst: u8, width: usize) -> bool {
     let words = width.div_ceil(size_of::<u32>());
     let start = usize::from(dst);
     start.is_multiple_of(words.min(4)) && start + words <= 256
+}
+
+fn global_store_words(registers: &[u32; 256], src: u8, width: usize) -> io::Result<&[u32]> {
+    let words = width / size_of::<u32>();
+    if src == ZERO_REGISTER {
+        return Ok(&[0; MAX_GLOBAL_LOAD_BYTES / size_of::<u32>()][..words]);
+    }
+    if !valid_load_destination(src, width) {
+        return Err(invalid("Invalid global store source registers"));
+    }
+    let start = usize::from(src);
+    Ok(&registers[start..start + words])
 }
 
 fn shared_range(address: u32, width: usize) -> io::Result<Range<usize>> {
@@ -5325,36 +5347,21 @@ impl Lane {
                 } else if width < size_of::<u32>() {
                     writes.stage_subword(address, &registers[start].to_le_bytes()[..width])?;
                 } else {
-                    let words = width / 4;
-                    if second_source.is_some_and(|_| width != 32)
-                        || src != ZERO_REGISTER
-                            && (!start.is_multiple_of(words.min(4))
-                                || start + words > registers.len())
-                    {
+                    if second_source.is_some() && width != 32 {
                         return Err(invalid("Invalid global store source registers"));
                     }
                     // Staging slots hold at most four words; a 256-bit store
                     // spans two adjacent slots before publication.
-                    let zero = [0; MAX_GLOBAL_LOAD_BYTES / 4];
-                    let source = if src == ZERO_REGISTER {
-                        &zero[..words.min(4)]
-                    } else {
-                        &registers[start..start + words.min(4)]
-                    };
+                    let values = global_store_words(registers, src, width)?;
+                    let (source, contiguous_upper) = values.split_at(values.len().min(4));
                     let upper = if let Some(second_source) = second_source {
                         let second_start = usize::from(second_source);
                         if second_start + 4 > registers.len() {
                             return Err(invalid("Invalid global store second source registers"));
                         }
                         &registers[second_start..second_start + 4]
-                    } else if words > 4 {
-                        if src == ZERO_REGISTER {
-                            &zero[4..words]
-                        } else {
-                            &registers[start + 4..start + words]
-                        }
                     } else {
-                        &[]
+                        contiguous_upper
                     };
                     // Each 128-bit source group packs its enabled words into
                     // the corresponding half of the masked 256-bit store.
@@ -7209,13 +7216,16 @@ mod tests {
             Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
         let value = 0x1234_abcd;
 
-        for (address, width, offset, skip, mixed_page) in [
-            (0x3010u64, 16, 0, None, false),
-            (0x3004, 4, 0, None, false),
-            (0x1_0000_0010, 4, 32, None, false),
-            (0x3010, 16, 0, Some(7), false),
-            (0x3ff0, 16, 0, None, false),
-            (0x3010, 16, 0, None, true),
+        for (address, width, offset, skip, mixed_page, shared) in [
+            (0x3010u64, 16, 0, None, false, false),
+            (0x3004, 4, 0, None, false, false),
+            (0x1_0000_0010, 4, 32, None, false, false),
+            (0x3010, 16, 0, Some(7), false, false),
+            (0x3ff0, 16, 0, None, false, false),
+            (0x3010, 16, 0, None, true, false),
+            (0x3004, 4, 0, Some(3), false, true),
+            (0x3008, 8, 0, Some(9), false, true),
+            (0x3ff0, 16, 0, Some(7), true, true),
         ] {
             let mut grid = Grid::new(
                 0,
@@ -7226,6 +7236,15 @@ mod tests {
                 [1; 3],
             )
             .unwrap();
+            // Distinct words force the shared cases to stage each lane's data.
+            let peer = shared.then(|| grid.writes.share());
+            let expected_word = |lane: usize, word: usize| {
+                if shared {
+                    value + (lane * 4 + word) as u32
+                } else {
+                    value
+                }
+            };
             let words = width / size_of::<u32>();
             let end = address + (WARP_THREADS * width) as u64;
             if mixed_page {
@@ -7234,7 +7253,9 @@ mod tests {
             for (index, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
                 let base = address.checked_add_signed(-i64::from(offset)).unwrap();
                 set_pair(&mut lane.registers, 2, base + (index * width) as u64).unwrap();
-                lane.registers[8..8 + words].fill(value);
+                for word in 0..words {
+                    lane.registers[8 + word] = expected_word(index, word);
+                }
                 lane.predicates[0] = Some(index) != skip;
             }
             let dispatch = grid.ctas[0].dispatch().unwrap();
@@ -7262,20 +7283,19 @@ mod tests {
             let mut budget = WARP_THREADS;
             assert!(!grid.step(&memory, &mut budget).unwrap());
             assert_eq!(budget, 0);
-            assert_eq!(grid.writes.read(address - 4), None);
+            let writes = peer.as_ref().unwrap_or(&grid.writes);
+            assert_eq!(writes.read(address - 4), None);
             for (index, lane) in grid.ctas[0].lanes.iter().enumerate() {
                 assert_eq!(lane.pc, 1);
                 assert_eq!(lane.remaining, before - 1);
                 for word in 0..words {
                     let location = address + (index * width + word * 4) as u64;
-                    let expected = (Some(index) != skip).then_some((value, 0xf));
-                    assert_eq!(grid.writes.read(location), expected);
+                    let expected =
+                        (Some(index) != skip).then_some((expected_word(index, word), 0xf));
+                    assert_eq!(writes.read(location), expected);
                 }
             }
-            assert_eq!(
-                grid.writes.read(end),
-                mixed_page.then_some((value ^ 1, 0xf))
-            );
+            assert_eq!(writes.read(end), mixed_page.then_some((value ^ 1, 0xf)));
         }
 
         // Top-k updates k, len, and key bits without replacing previous_len.
