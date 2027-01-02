@@ -1118,15 +1118,32 @@ impl Grid {
                             set_pair(registers, dst, a.wrapping_add(b))
                         })
                     }
+                    (
+                        _,
+                        Instruction::AddUniformPair {
+                            dst,
+                            left,
+                            right: ScalarOperand::Immediate(immediate),
+                            third,
+                            negated: 0,
+                            carry_in: None,
+                            carry_out: [TRUE_PREDICATE, TRUE_PREDICATE],
+                        },
+                    ) if zero_uniform_pair(usize::from(third)) => {
+                        // With URZ and no carries, only the low 64 bits are observed.
+                        let addend = i64::from(immediate as i32) as u64;
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                            let value = pair(&lane.uniform, left)?;
+                            set_pair(&mut lane.uniform, dst, value.wrapping_add(addend))
+                        })
+                    }
                     (_, Instruction::Compare(op)) => {
-                        // AND with PT leaves the comparison unchanged. Select common
-                        // 32-bit tests once, but read the operands in each enabled lane.
-                        let plain = !op.uniform
-                            && !op.wide
-                            && op.extended.is_none()
+                        // AND with PT leaves the comparison unchanged.
+                        let plain = op.extended.is_none()
                             && op.target != TRUE_PREDICATE
                             && op.input == TRUE_PREDICATE as u8
                             && matches!(op.combination, PredicateCombination::And);
+                        let plain_32 = plain && !op.uniform && !op.wide;
                         macro_rules! issue_compare {
                             ($test:expr) => {
                                 dispatch.issue(
@@ -1144,7 +1161,28 @@ impl Grid {
                                 )
                             };
                         }
-                        match (plain, op.kind, op.signed) {
+                        match (plain_32, op.kind, op.signed) {
+                            (_, 6, false)
+                                if plain
+                                    && op.uniform
+                                    && op.wide
+                                    && matches!(op.source, OperandSource::Immediate) =>
+                            {
+                                // Wide immediates are sign-extended even for unsigned ordering.
+                                let right = i64::from(op.right as i32) as u64;
+                                dispatch.issue(
+                                    lanes,
+                                    count,
+                                    &decoded,
+                                    block,
+                                    self.entry,
+                                    |lane, _| {
+                                        lane.uniform_predicates[op.target] =
+                                            pair(&lane.uniform, op.left)? >= right;
+                                        Ok(())
+                                    },
+                                )
+                            }
                             (true, 5, _) => issue_compare!(|a, b| a != b),
                             (true, 6, false) => issue_compare!(|a, b| a >= b),
                             (true, 4, false) => issue_compare!(|a, b| a > b),
@@ -8811,6 +8849,30 @@ mod tests {
             lane.execute_for_test(&instruction, &memory, &mut StagedWrites::default())
                 .unwrap();
             assert_eq!(pair(&lane.uniform, 4).unwrap(), expected);
+        }
+
+        // The segmented-reduce bounds check subtracts three and compares the
+        // wrapped result with unsigned -2. Lanes can disagree even on UP1.
+        let mut grid = Grid::new(0, Default::default(), [1; 3], [5, 1, 1], 0, [1; 3]).unwrap();
+        for (index, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            set_pair(&mut lane.uniform, 4, index as u64).unwrap();
+            lane.uniform_predicates[1] = index != 2;
+        }
+        let add = Instruction::decode(0xffff_fffd_0408_1897, 0x001f_c800_0fff_e0ff).unwrap();
+        let compare = Instruction::decode(0xffff_fffe_0800_788c, 0x000f_d200_0bf1_6070).unwrap();
+        for instruction in [add, compare] {
+            grid.dispatch = Some((grid.ctas[0].dispatch().unwrap(), instruction));
+            assert!(!grid.step(&memory, &mut 2).unwrap());
+            assert!(!grid.step(&memory, &mut 3).unwrap());
+        }
+        for (lane, expected) in grid.ctas[0]
+            .lanes
+            .iter()
+            .zip([u64::MAX - 2, u64::MAX - 1, 0, 0, 1])
+        {
+            assert_eq!(pair(&lane.uniform, 8).unwrap(), expected);
+            assert_eq!(lane.uniform_predicates[0], expected >= u64::MAX - 1);
+            assert_eq!(lane.pc, 2);
         }
     }
 
