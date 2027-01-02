@@ -295,6 +295,9 @@ impl Cta {
         })
     }
 
+    // Keep the ready mask and selected PC in the caller on the hot path
+    // through next_dispatch. The default build outlined this per-warp call.
+    #[inline]
     pub fn try_dispatch(&mut self, now: impl Fn() -> u64) -> Option<Dispatch> {
         for _ in 0..self.warps.len() {
             self.next_warp += 1;

@@ -1505,13 +1505,41 @@ fn cccl_warp_scan_partial_selects_uniform_unsigned_minimum() {
 }
 
 #[test]
-fn cccl_mdspan_uniform_permute_accepts_the_zero_source_encoding() {
-    // UPRMT UR6, UR6, 0x5410, URZ from the released SM120 case.
-    let code = [(0x0000_5410_0606_7896, 0x000f_e200_0800_00ff), EXIT];
-    let grid = execute(&code, 1, |grid| {
-        grid.ctas[0].lanes[0].uniform[6] = 0x1122_3344;
+fn cccl_uniform_byte_extracts_and_moves_preserve_lane_values() {
+    let code = [
+        // UPRMT from mdspan and the four byte extracts in segmented Min.
+        (0x0000_5410_0608_7896, 0x0800_00ff),
+        (0x0000_7770_0607_7896, 0x0800_00ff),
+        (0x0000_7771_060a_7896, 0x0800_00ff),
+        (0x0000_7772_060b_7896, 0x0800_00ff),
+        (0x0000_7773_0606_7896, 0x0800_00ff),
+        // The same selectors must retain a nonzero high source.
+        (0x0000_7770_0609_7896, 0x0800_0004),
+        (0x0000_0007_0011_7c02, 0x0800_0f00), // MOV R17, UR7.
+        (0x0000_000a_0018_7c02, 0x0801_0f00), // MOV.64 R24, UR10.
+        (0x0000_000a_00fe_7c02, 0x0801_0f00), // MOV.64 R254, UR10. The upper word targets RZ.
+        (0x0000_00ff_0012_7202, 0x0000_0f00), // MOV R18, RZ.
+        (0x0000_0011_0010_0202, 0x0000_0f00), // @P0 MOV R16, R17.
+        EXIT,
+    ];
+    let grid = execute(&code, 33, |grid| {
+        for (i, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.uniform[4] = 0x9a00_0000;
+            lane.uniform[6] = 0xf1c2_b380 + i as u32;
+            lane.predicates[0] = i % 2 == 0;
+        }
     });
-    assert_eq!(grid.ctas[0].lanes[0].uniform[6], 0x0000_3344);
+    for (i, lane) in grid.ctas[0].lanes.iter().enumerate() {
+        let low = 0x80 + i as u32;
+        assert_eq!(lane.uniform[8], 0xb300 + low);
+        assert_eq!(lane.uniform[6], 0xf1);
+        assert_eq!(lane.uniform[9], 0x9a9a_9af1);
+        assert_eq!(lane.registers[17], low);
+        assert_eq!(&lane.registers[24..26], &[0xb3, 0xc2]);
+        assert_eq!(lane.registers[254], 0xb3);
+        assert_eq!(lane.registers[18], 0);
+        assert_eq!(lane.registers[16], if i % 2 == 0 { low } else { 0 });
+    }
 }
 
 #[test]

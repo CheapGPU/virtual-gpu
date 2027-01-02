@@ -82,6 +82,9 @@ impl Grid {
         Ok(())
     }
 
+    // Let the grid loop select the next warp without returning a separate
+    // dispatch result through the single-CTA scheduling path.
+    #[inline]
     pub(super) fn next_dispatch(&mut self) -> io::Result<Dispatch> {
         if self.ctas.len() == 1 {
             return self.ctas[0].dispatch();

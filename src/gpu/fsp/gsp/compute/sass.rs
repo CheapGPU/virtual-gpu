@@ -1099,6 +1099,46 @@ impl Grid {
                             Ok(())
                         })
                     }
+                    (_, Instruction::Move(dst, src)) => {
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                            let value = lane.registers[usize::from(src)];
+                            lane.write_word(dst, value, false, hopper);
+                            Ok(())
+                        })
+                    }
+                    (_, Instruction::MoveFromUniform(dst, src)) => {
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                            let value = lane.uniform[usize::from(src)];
+                            lane.write_word(dst, value, false, hopper);
+                            Ok(())
+                        })
+                    }
+                    // Only issue pairs below RZ here. For R254 the general
+                    // executor clears the high word before the next instruction.
+                    (_, Instruction::MoveUniformToPair(dst, src)) if dst < ZERO_REGISTER - 1 => {
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                            set_pair(&mut lane.registers, dst, pair(&lane.uniform, src)?)
+                        })
+                    }
+                    (
+                        _,
+                        Instruction::Permute {
+                            dst,
+                            low,
+                            high: ScalarOperand::Register(high),
+                            selectors: ScalarOperand::Immediate(selectors @ 0x7770..=0x7773),
+                            uniform: true,
+                        },
+                    ) if usize::from(high) == UNIFORM_ZERO_REGISTER => {
+                        // Bytes 1 through 3 select URZ. Only the low selector
+                        // chooses a byte from the source register.
+                        let shift = 8 * (selectors & 3);
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                            let value = (lane.uniform[usize::from(low)] >> shift) & 0xff;
+                            lane.write_word(dst, value, true, hopper);
+                            Ok(())
+                        })
+                    }
                     (_, Instruction::BranchUniform(delta, condition)) => {
                         dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
                             branch_if(&mut lane.pc, delta, &lane.uniform_predicates, condition)
