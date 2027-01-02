@@ -524,11 +524,15 @@ impl Grid {
             if self.remaining == 0 {
                 self.extend_grid_budget()?;
             }
-            let (mut dispatch, decoded) = match self.dispatch.take() {
-                Some(current) => current,
+            // Prepare the instruction in place. Returning the pair from
+            // this match made the release build copy both values on every warp.
+            let mut dispatch;
+            let mut decoded;
+            match self.dispatch.take() {
+                Some(current) => (dispatch, decoded) = current,
                 None => {
-                    let dispatch = self.next_dispatch()?;
-                    let mut decoded = self.instruction(memory, dispatch)?;
+                    dispatch = self.next_dispatch()?;
+                    decoded = self.instruction(memory, dispatch)?;
                     // Record the original operation before warp broadcasts can
                     // replace it with a NOP. Resumed slices keep the same CTA.
                     self.ctas[self.rank].record_register_writes(&decoded.instruction);
@@ -951,9 +955,8 @@ impl Grid {
                     ) {
                         self.ctas[self.rank].invalidate_shared_pc(dispatch.warp);
                     }
-                    (dispatch, decoded)
                 }
-            };
+            }
             let atomic = matches!(
                 decoded.instruction,
                 Instruction::ReduceAdd64 { .. } | Instruction::Atomic { .. }
@@ -1933,6 +1936,9 @@ impl Grid {
         }
     }
 
+    // Let decoded cache hits stay in the warp loop. Without this hint
+    // the release build calls out for every instruction lookup.
+    #[inline]
     fn instruction(&mut self, memory: &Memory, dispatch: Dispatch) -> io::Result<Decoded> {
         let pc = dispatch.pc;
         let entry_index = pc
