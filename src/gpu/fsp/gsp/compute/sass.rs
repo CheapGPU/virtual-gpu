@@ -255,10 +255,11 @@ impl Dispatch {
         let pc = self.pc;
         let unconditional = decoded.predicate == TRUE_PREDICATE && !decoded.inverted;
         let mut selected = self.lanes;
+        let full = count == WARP_THREADS;
         for ordinal in 0..count {
-            // A full slice issues every lane in order, even when predicated
-            // off. Keep the pending mask for faults and partial slices.
-            let index = if count == WARP_THREADS {
+            // Full warps issue in order, including predicated-off lanes.
+            // Reconstruct the pending suffix only if a lane faults.
+            let index = if full {
                 ordinal
             } else {
                 selected.trailing_zeros() as usize
@@ -266,13 +267,13 @@ impl Dispatch {
             let lane = &mut lanes[index];
             let thread = first + index;
             if lane.remaining == 0 {
-                self.lanes = selected;
+                self.lanes = selected & (u32::MAX << index);
                 return Err(Grid::lane_budget_error(thread, block, pc, entry));
             }
             lane.pc = pc + 1;
             if unconditional || lane.enabled(*decoded) {
                 if let Err(error) = execute(lane, thread as u32) {
-                    self.lanes = selected;
+                    self.lanes = selected & (u32::MAX << index);
                     lane.pc = pc;
                     let offset = (pc as i128 - entry as i128) * i128::from(INSTRUCTION_BYTES);
                     log::error!("Shader block {block} thread {thread} at offset {offset:#x} failed: {error}");
@@ -280,9 +281,11 @@ impl Dispatch {
                 }
             }
             lane.remaining -= 1;
-            selected &= selected - 1;
+            if !full {
+                selected &= selected - 1;
+            }
         }
-        self.lanes = selected;
+        self.lanes = if full { 0 } else { selected };
         Ok(())
     }
 }
@@ -6073,17 +6076,26 @@ mod tests {
                         assert!(lane.remaining < MAX_SERIAL_INSTRUCTIONS);
                     }
                 }
-                // Exercise the actual runaway check across service slices.
-                grid.ctas[0].lanes[0].remaining = 2;
+                // Exhaust a lane midway through a full warp. Only lanes
+                // before that lane may consume the third slice's budget.
+                let width = (threads as usize).min(WARP_THREADS);
+                let fault = width / 2;
+                for warp in grid.ctas[0].lanes.chunks_mut(WARP_THREADS) {
+                    warp[fault].remaining = 2;
+                }
                 for _ in 0..2 {
                     let mut slice = threads as usize;
                     assert!(!grid.step(&memory, &mut slice).unwrap());
                     assert_eq!(slice, 0);
                 }
+                let before = grid.remaining;
+                let mut slice = width;
                 assert_eq!(
-                    grid.step(&memory, &mut 1).unwrap_err().to_string(),
+                    grid.step(&memory, &mut slice).unwrap_err().to_string(),
                     "shader exceeds the per-thread execution budget"
                 );
+                assert_eq!(slice, width - fault);
+                assert_eq!(before - grid.remaining, fault);
             } else if threads == 1 {
                 // A polling thread in a multi-CTA launch keeps its original limit.
                 assert!(grid
