@@ -37,6 +37,40 @@ fn thrust_voronoi_absolute_reads_the_selected_register_bank() {
 }
 
 #[test]
+fn segmented_argmax_combines_register_halves_before_wrapping_the_index() {
+    let code = [
+        (0x0000_7610_0608_7816, 0x0000_0008), // PRMT R8, R6, 0x7610, R8.
+        (0x0000_0008_0808_0824, 0x078e_0205), // @P0 IMAD R8, R8, 8, R5.
+        (0xffff_ffff_0809_7824, 0x078e_0a05), // IMAD R9, R8, -1, -R5.
+        (0x0000_7610_0606_7816, 0x0000_0009), // PRMT R6, R6, 0x7610, R9.
+        EXIT,
+    ];
+    let grid = execute(&code, 33, |grid| {
+        for (i, lane) in grid.ctas[0].lanes.iter_mut().enumerate() {
+            lane.registers[5] = 0x8000_0000;
+            lane.registers[6] = 0x1234_8000 + i as u32;
+            lane.registers[8] = 0xfedc_5678;
+            lane.predicates[0] = i % 2 == 0;
+        }
+    });
+    for (i, lane) in grid.ctas[0].lanes.iter().enumerate() {
+        let even = i % 2 == 0;
+        let index = if even {
+            0x76e4_0000 + 8 * i as u32
+        } else {
+            0xfedc_8000 + i as u32
+        };
+        assert_eq!(lane.registers[8], index);
+        let negated = 0x8000_0000u32.wrapping_sub(index);
+        assert_eq!(lane.registers[9], negated);
+        assert_eq!(
+            lane.registers[6],
+            (negated & 0xffff_0000) | (0x8000 + i as u32)
+        );
+    }
+}
+
+#[test]
 fn thrust_voronoi_imad_subtracts_the_lane_addend_after_multiplication() {
     let code = [
         (0x0000_0017_0f0f_7224, 0x000f_e200_078e_0a1a), // IMAD R15, R15, R23, -R26.

@@ -1142,6 +1142,46 @@ impl Grid {
                     }
                     (
                         _,
+                        Instruction::Permute {
+                            dst,
+                            low,
+                            high: ScalarOperand::Register(high),
+                            selectors: ScalarOperand::Immediate(0x7610),
+                            uniform: false,
+                        },
+                    ) => {
+                        // PRMT 0x7610 keeps bytes 0 and 1 of the low source
+                        // and bytes 2 and 3 of the high source.
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                            let low = lane.registers[usize::from(low)];
+                            let high = lane.registers[usize::from(high)];
+                            let value = (low & 0xffff) | (high & 0xffff_0000);
+                            lane.write_word(dst, value, false, hopper);
+                            Ok(())
+                        })
+                    }
+                    (
+                        _,
+                        Instruction::MultiplyAdd {
+                            dst,
+                            multiplicand,
+                            immediate,
+                            addend,
+                            negate_addend,
+                        },
+                    ) => dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                        let value = multiply_add_immediate(
+                            &lane.registers,
+                            multiplicand,
+                            immediate,
+                            addend,
+                            negate_addend,
+                        );
+                        lane.write_word(dst, value, false, hopper);
+                        Ok(())
+                    }),
+                    (
+                        _,
                         Instruction::MultiplyAddWide {
                             dst,
                             multiplicand,
@@ -2723,6 +2763,24 @@ impl Decoded {
     }
 }
 
+fn multiply_add_immediate(
+    registers: &[u32],
+    multiplicand: u8,
+    immediate: u32,
+    addend: u8,
+    negate_addend: bool,
+) -> u32 {
+    let addend = registers[usize::from(addend)];
+    let addend = if negate_addend {
+        addend.wrapping_neg()
+    } else {
+        addend
+    };
+    registers[usize::from(multiplicand)]
+        .wrapping_mul(immediate)
+        .wrapping_add(addend)
+}
+
 fn pair(registers: &[u32], index: u8) -> io::Result<u64> {
     let index = usize::from(index);
     // RZ and URZ supply zero for both words of a wide source operand.
@@ -3632,15 +3690,13 @@ impl Lane {
                 addend,
                 negate_addend,
             } => {
-                let addend = registers[usize::from(addend)];
-                let addend = if negate_addend {
-                    addend.wrapping_neg()
-                } else {
-                    addend
-                };
-                registers[usize::from(dst)] = registers[usize::from(multiplicand)]
-                    .wrapping_mul(immediate)
-                    .wrapping_add(addend);
+                registers[usize::from(dst)] = multiply_add_immediate(
+                    registers,
+                    multiplicand,
+                    immediate,
+                    addend,
+                    negate_addend,
+                );
             }
             Instruction::MultiplyAddWide {
                 dst,

@@ -4110,6 +4110,11 @@ impl Instruction {
                     bfloat: mode & 2 != 0,
                 }
             }
+            // HFMA2 Rd, -RZ, RZ, 0, 0 yields positive zero in both
+            // halves under round-to-nearest, even with a negative-zero product.
+            0x7431 if src == ZERO_REGISTER && operand == 0 && mode == 0x1ff => {
+                Self::MoveImmediate(dst, 0)
+            }
             0x7231 | 0x7431 | 0x7831 | 0x7e31
                 if mode & !0x003e_0fff == if opcode == 0x7e31 { 0x0800_0000 } else { 0 }
                     && mode & 0xc00 != 0x400

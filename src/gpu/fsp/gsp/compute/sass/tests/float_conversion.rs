@@ -1972,6 +1972,8 @@ fn blackwell_hfma2_fuses_both_halves_of_the_immediate_addend() {
     with_memory(|memory| {
         let mut writes = StagedWrites::default();
         for (low, dst, expected) in [
+            // Segmented ArgMax clears both halves with HFMA2 Rd, -RZ, RZ, 0, 0.
+            (0x0000_0000_ff05_7431, 5, 0),
             // Unchanged CCCL 4D and 5D tensor-copy kernels, with halves (15, 0).
             (0x4b80_0000_ff05_7431, 5, 0x4b80_0000),
             (0x4b80_0000_ff04_7431, 4, 0x4b80_0000),
