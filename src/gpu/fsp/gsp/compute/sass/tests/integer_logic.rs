@@ -1505,6 +1505,24 @@ fn cccl_warp_scan_partial_selects_uniform_unsigned_minimum() {
 }
 
 #[test]
+fn warp_writes_discard_zero_register_words() {
+    let code = [
+        (0x0000_0042_00ff_7802, 0x0000_0f00), // MOV RZ, 0x42.
+        (0x0000_00ff_0012_7202, 0x0000_0f00), // MOV R18, RZ.
+        (0x4200_0000_55fe_7402, 0),           // MOV.64 R254, 0x4200000055.
+        (0x0000_00ff_0013_7202, 0x0000_0f00), // MOV R19, RZ.
+        (0x0000_0000_00ff_7919, 0x0000_2100), // S2R RZ, SR_TID.X.
+        (0x0000_00ff_0014_7202, 0x0000_0f00), // MOV R20, RZ.
+        EXIT,
+    ];
+    let grid = execute(&code, 33, |_| {});
+    for lane in &grid.ctas[0].lanes {
+        assert_eq!(&lane.registers[18..21], &[0; 3]);
+        assert_eq!(lane.registers[254], 0x55);
+    }
+}
+
+#[test]
 fn cccl_uniform_byte_extracts_and_moves_preserve_lane_values() {
     let code = [
         // UPRMT from mdspan and the four byte extracts in segmented Min.
