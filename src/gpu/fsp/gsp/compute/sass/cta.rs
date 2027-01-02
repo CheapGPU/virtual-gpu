@@ -381,6 +381,33 @@ impl Cta {
         None
     }
 
+    // Only continue a batch when normal round-robin selection would pick
+    // this entire warp. Reconvergence and divergent paths need dispatch.
+    #[inline]
+    pub(super) fn advance_full_warp(&mut self, dispatch: &mut Dispatch) -> bool {
+        debug_assert_eq!(dispatch.warp, self.next_warp);
+        debug_assert_eq!(dispatch.first_lane, 0);
+        let index = self.next_warp + 1;
+        let Some(warp) = self.warps.get_mut(index) else {
+            return false;
+        };
+        if warp.sleeping != 0
+            || warp.ready != u32::MAX
+            || warp.shared_pc_lanes != u32::MAX
+            || warp.active_reconvergence != 0
+            || warp.sequential_path.is_some()
+            || warp.exclusive_groups[warp.next_lane as usize] != 0
+            || self.lanes[index * WARP_THREADS].pc != dispatch.pc
+        {
+            return false;
+        }
+        self.next_warp = index;
+        warp.next_lane = (warp.next_lane + 1) % WARP_THREADS as u32;
+        dispatch.warp = index;
+        dispatch.lanes = u32::MAX;
+        true
+    }
+
     // Sequential execution preserves a common PC within the selected group.
     // Invalidate it when control flow changes or when parked lanes resume.
     pub fn invalidate_shared_pc(&mut self, warp: usize) {

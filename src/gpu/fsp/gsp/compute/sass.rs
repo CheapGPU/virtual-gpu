@@ -521,6 +521,7 @@ impl Grid {
                     }
                 }
             }
+            let mut original_immediate = false;
             if self.remaining == 0 {
                 self.extend_grid_budget()?;
             }
@@ -532,6 +533,12 @@ impl Grid {
                     // Record the original operation before warp broadcasts can
                     // replace it with a NOP. Resumed slices keep the same CTA.
                     self.ctas[self.rank].record_register_writes(&decoded.instruction);
+                    // Clock and convergence reads can become moves containing
+                    // a value sampled for this warp alone.
+                    original_immediate = matches!(
+                        decoded.instruction,
+                        Instruction::MoveImmediate(..) | Instruction::MoveImmediatePair(..)
+                    );
                     match decoded.instruction {
                         Instruction::BeginReconvergence { .. } => {
                             self.ctas[self.rank].open_reconvergence(dispatch, decoded)?;
@@ -1070,8 +1077,42 @@ impl Grid {
                 let lanes = &mut cta.lanes[first_thread..];
                 let pending = dispatch.lanes;
                 let hopper = memory.model.is_gh100();
-                // Select common operations once per dispatch. Each lane still
-                // reads its own operands and pays its instruction budget.
+                // Register operations may reuse their decoded operands across
+                // adjacent warps. Charge each full warp before issuing it so
+                // the usual fault path can refund just its unfinished lanes.
+                macro_rules! issue_register {
+                    ($op:expr) => {
+                        issue_register!($op, true)
+                    };
+                    ($op:expr, $share:expr $(,)?) => {{
+                        loop {
+                            let result = dispatch.issue(
+                                &mut cta.lanes[dispatch.warp * WARP_THREADS..],
+                                count,
+                                &decoded,
+                                block,
+                                self.entry,
+                                $op,
+                            );
+                            if result.is_err()
+                                || count != WARP_THREADS
+                                || inputs.cluster_ctas != 1
+                                || !$share
+                                || *budget < WARP_THREADS
+                                || self.remaining < WARP_THREADS
+                                || request_pending
+                                    .is_some_and(|pending| pending.load(Ordering::Acquire))
+                                || self.writes.has_sked_qmd()
+                                || !cta.advance_full_warp(&mut dispatch)
+                            {
+                                break result;
+                            }
+                            *budget -= WARP_THREADS;
+                            self.remaining -= WARP_THREADS;
+                        }
+                    }};
+                }
+                // Each lane reads its own operands and pays its instruction budget.
                 let result = match (&mut self.writes, decoded.instruction) {
                     (_, Instruction::Nop | Instruction::BeginReconvergence { .. }) => {
                         // Reconvergence was opened once for the dispatch. Only
@@ -1081,38 +1122,42 @@ impl Grid {
                     // Constant loads decoded to immediates still honor each lane's predicate.
                     (_, Instruction::MoveUniformImmediatePair(dst, values)) => {
                         let value = u64::from(values[0]) | u64::from(values[1]) << 32;
-                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
-                            lane.write_uniform_pair(dst, value, hopper)
-                        })
+                        issue_register!(|lane, _| lane.write_uniform_pair(dst, value, hopper))
                     }
                     (_, Instruction::MoveImmediatePair(dst, values)) => {
-                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
-                            write_pair_words(&mut lane.registers, usize::from(dst), values);
-                            Ok(())
-                        })
+                        issue_register!(
+                            |lane, _| {
+                                write_pair_words(&mut lane.registers, usize::from(dst), values);
+                                Ok(())
+                            },
+                            original_immediate
+                        )
                     }
                     (_, Instruction::MoveImmediate(dst, value)) => {
-                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
-                            lane.write_word(dst, value, false, hopper);
-                            Ok(())
-                        })
+                        issue_register!(
+                            |lane, _| {
+                                lane.write_word(dst, value, false, hopper);
+                                Ok(())
+                            },
+                            original_immediate
+                        )
                     }
                     (_, Instruction::Move(dst, src)) => {
-                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                        issue_register!(|lane, _| {
                             let value = lane.registers[usize::from(src)];
                             lane.write_word(dst, value, false, hopper);
                             Ok(())
                         })
                     }
                     (_, Instruction::MoveFromUniform(dst, src)) => {
-                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                        issue_register!(|lane, _| {
                             let value = lane.uniform[usize::from(src)];
                             lane.write_word(dst, value, false, hopper);
                             Ok(())
                         })
                     }
                     (_, Instruction::MoveUniformToPair(dst, src)) => {
-                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                        issue_register!(|lane, _| {
                             set_pair(&mut lane.registers, dst, pair(&lane.uniform, src)?)
                         })
                     }
@@ -1129,7 +1174,7 @@ impl Grid {
                         // Bytes 1 through 3 select URZ. Only the low selector
                         // chooses a byte from the source register.
                         let shift = 8 * (selectors & 3);
-                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                        issue_register!(|lane, _| {
                             let value = (lane.uniform[usize::from(low)] >> shift) & 0xff;
                             lane.write_word(dst, value, true, hopper);
                             Ok(())
@@ -1152,7 +1197,7 @@ impl Grid {
                     ) => {
                         // PRMT 0x7610 keeps bytes 0 and 1 of the low source
                         // and bytes 2 and 3 of the high source.
-                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                        issue_register!(|lane, _| {
                             let low = lane.registers[usize::from(low)];
                             let high = lane.registers[usize::from(high)];
                             let value = (low & 0xffff) | (high & 0xffff_0000);
@@ -1169,7 +1214,7 @@ impl Grid {
                             addend,
                             negate_addend,
                         },
-                    ) => dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                    ) => issue_register!(|lane, _| {
                         let value = multiply_add_immediate(
                             &lane.registers,
                             multiplicand,
@@ -1192,7 +1237,7 @@ impl Grid {
                             carry_out: None,
                         },
                     ) => {
-                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                        issue_register!(|lane, _| {
                             // Only the low 64 bits of the address are observable.
                             let registers = &mut lane.registers;
                             let product = u64::from(registers[usize::from(multiplicand)])
@@ -1204,14 +1249,14 @@ impl Grid {
                     (_, Instruction::ReadThreadId { dst, axis: 0 })
                         if inputs.block_dimensions[1..] == [1, 1] =>
                     {
-                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, thread| {
+                        issue_register!(|lane, thread| {
                             lane.write_word(dst, thread, false, hopper);
                             Ok(())
                         })
                     }
                     (_, Instruction::ReadBlockId { dst, axis }) => {
                         let value = inputs.block_coordinates[usize::from(axis)];
-                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                        issue_register!(|lane, _| {
                             lane.write_word(dst, value, false, hopper);
                             Ok(())
                         })
@@ -1237,7 +1282,7 @@ impl Grid {
                         },
                     ) => {
                         // Without carry inputs or outputs only the low word matters.
-                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                        issue_register!(|lane, _| {
                             let values = &lane.registers;
                             let sum = values[usize::from(left)]
                                 .wrapping_add(right.value(values))
@@ -1260,7 +1305,7 @@ impl Grid {
                         },
                     ) => {
                         // With no carry or negation, only the wrapping sum is observable.
-                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                        issue_register!(|lane, _| {
                             let registers = &mut lane.registers;
                             let a = pair(registers, left)?;
                             let b = right.wide_value(registers, true)?;
@@ -1281,7 +1326,7 @@ impl Grid {
                     ) if zero_uniform_pair(usize::from(third)) => {
                         // With URZ and no carries, only the low 64 bits are observed.
                         let addend = i64::from(immediate as i32) as u64;
-                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                        issue_register!(|lane, _| {
                             let value = pair(&lane.uniform, left)?;
                             lane.write_uniform_pair(dst, value.wrapping_add(addend), hopper)
                         })
@@ -1295,19 +1340,12 @@ impl Grid {
                         let plain_32 = plain && !op.uniform && !op.wide;
                         macro_rules! issue_compare {
                             ($test:expr) => {
-                                dispatch.issue(
-                                    lanes,
-                                    count,
-                                    &decoded,
-                                    block,
-                                    self.entry,
-                                    |lane, _| {
-                                        let left = lane.registers[usize::from(op.left)];
-                                        let right = lane.operand(op.source, op.right);
-                                        lane.predicates[op.target] = $test(left, right);
-                                        Ok(())
-                                    },
-                                )
+                                issue_register!(|lane, _| {
+                                    let left = lane.registers[usize::from(op.left)];
+                                    let right = lane.operand(op.source, op.right);
+                                    lane.predicates[op.target] = $test(left, right);
+                                    Ok(())
+                                })
                             };
                         }
                         match (plain_32, op.kind, op.signed) {
@@ -1319,18 +1357,11 @@ impl Grid {
                             {
                                 // Wide immediates are sign-extended even for unsigned ordering.
                                 let right = i64::from(op.right as i32) as u64;
-                                dispatch.issue(
-                                    lanes,
-                                    count,
-                                    &decoded,
-                                    block,
-                                    self.entry,
-                                    |lane, _| {
-                                        lane.uniform_predicates[op.target] =
-                                            pair(&lane.uniform, op.left)? >= right;
-                                        Ok(())
-                                    },
-                                )
+                                issue_register!(|lane, _| {
+                                    lane.uniform_predicates[op.target] =
+                                        pair(&lane.uniform, op.left)? >= right;
+                                    Ok(())
+                                })
                             }
                             (true, 5, _) => issue_compare!(|a, b| a != b),
                             (true, 6, false) => issue_compare!(|a, b| a >= b),
@@ -1338,14 +1369,7 @@ impl Grid {
                             (true, 3, false) => issue_compare!(|a, b| a <= b),
                             (true, 6, true) => issue_compare!(|a, b| (a as i32) >= (b as i32)),
                             (true, 4, true) => issue_compare!(|a, b| (a as i32) > (b as i32)),
-                            _ => dispatch.issue(
-                                lanes,
-                                count,
-                                &decoded,
-                                block,
-                                self.entry,
-                                |lane, _| lane.compare(op),
-                            ),
+                            _ => issue_register!(|lane, _| lane.compare(op)),
                         }
                     }
                     (_, Instruction::Logic(op)) => {
@@ -1353,17 +1377,10 @@ impl Grid {
                         // lane loop can inline the operation and skip unused inputs.
                         macro_rules! issue_logic {
                             ($combine:expr) => {
-                                dispatch.issue(
-                                    lanes,
-                                    count,
-                                    &decoded,
-                                    block,
-                                    self.entry,
-                                    |lane, _| {
-                                        lane.logic(op, hopper, $combine);
-                                        Ok(())
-                                    },
-                                )
+                                issue_register!(|lane, _| {
+                                    lane.logic(op, hopper, $combine);
+                                    Ok(())
+                                })
                             };
                         }
                         match op.truth {
@@ -1378,7 +1395,7 @@ impl Grid {
                         }
                     }
                     (_, Instruction::Select(op)) => {
-                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                        issue_register!(|lane, _| {
                             lane.select(op, hopper);
                             Ok(())
                         })
@@ -1488,10 +1505,10 @@ impl Grid {
                 // dispatch path, including pending child launches.
                 if self.blocks == 1
                     && first_thread == 0
-                    && lanes.len() == 1
+                    && cta.lanes.len() == 1
                     && decoded.instruction.is_register_arithmetic()
                 {
-                    let lane = &mut lanes[0];
+                    let lane = &mut cta.lanes[0];
                     let count = (*budget).min(self.remaining).min(lane.remaining);
                     for _ in 0..count {
                         let Some(CachedInstruction::Decoded(next)) = CachedInstruction::lookup(
@@ -6651,6 +6668,42 @@ mod tests {
                 "shader exceeds the per-grid execution budget"
             );
         });
+    }
+
+    #[test]
+    fn register_issue_resumes_at_a_fault_in_the_second_warp() {
+        let model = Model::RTX_5090;
+        let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
+        let bar = Bar2::new(framebuffer, model);
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let mut grid = Grid::new(0, Default::default(), [1; 3], [96, 1, 1], 0, [1; 3]).unwrap();
+        grid.ctas[0].reset(0);
+        grid.entry_instructions[0] = Some(CachedInstruction::Decoded(
+            Instruction::decode(0x0001_7919, 0x2100).unwrap(), // S2R R1, SR_TID.X
+        ));
+        let fault = WARP_THREADS + 17;
+        grid.ctas[0].lanes[fault].remaining = 0;
+        let before = grid.remaining;
+        let mut budget = 96;
+        assert_eq!(
+            grid.step(&memory, &mut budget).unwrap_err().to_string(),
+            "shader exceeds the per-thread execution budget"
+        );
+        assert_eq!(budget, 96 - fault);
+        assert_eq!(before - grid.remaining, fault);
+        for (thread, lane) in grid.ctas[0].lanes.iter().enumerate() {
+            assert_eq!(lane.pc, usize::from(thread < fault));
+        }
+        grid.ctas[0].lanes[fault].remaining = 1;
+        assert!(!grid.step(&memory, &mut budget).unwrap());
+        assert_eq!(budget, 0);
+        assert_eq!(before - grid.remaining, 96);
+        for (thread, lane) in grid.ctas[0].lanes.iter().enumerate() {
+            assert_eq!(lane.pc, 1);
+            assert_eq!(lane.registers[1], thread as u32);
+        }
     }
 
     #[test]
