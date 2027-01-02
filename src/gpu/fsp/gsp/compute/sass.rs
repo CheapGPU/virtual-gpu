@@ -255,8 +255,14 @@ impl Dispatch {
         let pc = self.pc;
         let unconditional = decoded.predicate == TRUE_PREDICATE && !decoded.inverted;
         let mut selected = self.lanes;
-        for _ in 0..count {
-            let index = selected.trailing_zeros() as usize;
+        for ordinal in 0..count {
+            // A full slice issues every lane in order, even when predicated
+            // off. Keep the pending mask for faults and partial slices.
+            let index = if count == WARP_THREADS {
+                ordinal
+            } else {
+                selected.trailing_zeros() as usize
+            };
             let lane = &mut lanes[index];
             let thread = first + index;
             if lane.remaining == 0 {
@@ -524,6 +530,9 @@ impl Grid {
                     let dispatch = self.next_dispatch()?;
                     let mut decoded = self.instruction(memory, dispatch)?;
                     match decoded.instruction {
+                        Instruction::BeginReconvergence { .. } => {
+                            self.ctas[self.rank].open_reconvergence(dispatch, decoded)?;
+                        }
                         Instruction::ReadClock { dst, uniform, wide } => {
                             // Take one sample for the dispatch, including when the
                             // service slice ends partway through the warp.
@@ -928,7 +937,6 @@ impl Grid {
                             }
                         }
                     }
-                    self.ctas[self.rank].open_reconvergence(dispatch, decoded)?;
                     if matches!(
                         decoded.instruction,
                         Instruction::BranchUniform(..)
