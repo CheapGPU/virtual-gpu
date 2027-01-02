@@ -6,6 +6,10 @@ use super::{invalid, Decoded, Instruction, Lane, UNIFORM_ZERO_REGISTER};
 
 pub(super) const WARP_THREADS: usize = 32;
 const BARRIERS: usize = 16;
+// SM120 segmented reductions use registers through R36 on short paths.
+// Round up to 48 words so clearing each bank covers three 64-byte ranges.
+// A single bound per CTA avoids tracking each lane or instrumenting stores.
+const LOW_REGISTERS: usize = 48;
 
 #[derive(Clone, Copy)]
 pub(super) struct Dispatch {
@@ -101,6 +105,7 @@ enum BarrierReduction {
 pub(super) struct Cta {
     pub lanes: Vec<Lane>,
     lane_limit: usize,
+    full_register_reset: bool,
     pub shared: Vec<u8>,
     pub coordinates: [u32; 3],
     pub tensor_barriers: BTreeMap<usize, super::tensor::TransactionBarrier>,
@@ -125,6 +130,7 @@ impl Cta {
     pub fn for_grid(threads: u32, shared_bytes: usize, entry: usize, lane_limit: usize) -> Self {
         let mut cta = Self {
             lane_limit,
+            full_register_reset: false,
             lanes: std::iter::repeat_with(|| Lane {
                 pc: entry,
                 remaining: lane_limit,
@@ -155,13 +161,63 @@ impl Cta {
         cta
     }
 
+    pub fn record_register_writes(&mut self, instruction: &Instruction) {
+        if self.full_register_reset {
+            return;
+        }
+        // Only narrow the reset for operations with known destinations.
+        // A split load or any unclassified operation requires both full banks.
+        self.full_register_reset = match *instruction {
+            Instruction::ReadThreadId { dst, .. }
+            | Instruction::ReadBlockId { dst, .. }
+            | Instruction::MoveFromUniform(dst, _)
+            | Instruction::MoveImmediate(dst, _)
+            | Instruction::MoveUniformImmediate(dst, _)
+            | Instruction::FunnelShift { dst, .. }
+            | Instruction::Permute { dst, .. } => usize::from(dst) >= LOW_REGISTERS,
+            Instruction::Logic(op) => usize::from(op.dst) >= LOW_REGISTERS,
+            Instruction::MoveUniformToPair(dst, _)
+            | Instruction::MoveImmediatePair(dst, _)
+            | Instruction::MoveUniformImmediatePair(dst, _)
+            | Instruction::MultiplyAddWide { dst, .. }
+            | Instruction::AddUniformPair { dst, .. } => usize::from(dst) + 2 > LOW_REGISTERS,
+            Instruction::LoadGlobal {
+                dst,
+                second_destination: None,
+                width,
+                ..
+            } => usize::from(dst) + width.div_ceil(size_of::<u32>()) > LOW_REGISTERS,
+            Instruction::BranchUniform(..)
+            | Instruction::Branch(..)
+            | Instruction::Compare(_)
+            | Instruction::Nop
+            | Instruction::Exit(_)
+            | Instruction::StoreGlobal { .. } => false,
+            _ => true,
+        };
+    }
+
     pub fn reset(&mut self, entry: usize) {
+        let full = std::mem::take(&mut self.full_register_reset);
         for lane in &mut self.lanes {
-            *lane = Lane {
-                pc: entry,
-                remaining: self.lane_limit,
-                ..Lane::default()
-            };
+            if full {
+                *lane = Lane::default();
+            } else {
+                debug_assert!(lane.registers[LOW_REGISTERS..].iter().all(|&v| v == 0));
+                debug_assert!(lane.uniform[LOW_REGISTERS..].iter().all(|&v| v == 0));
+                // Drop the local allocation first so replacing the lane can
+                // preserve both register banks in place across the assignment.
+                lane.local_memory = Default::default();
+                lane.registers[..LOW_REGISTERS].fill(0);
+                lane.uniform[..LOW_REGISTERS].fill(0);
+                *lane = Lane {
+                    registers: lane.registers,
+                    uniform: lane.uniform,
+                    ..Lane::default()
+                };
+            }
+            lane.pc = entry;
+            lane.remaining = self.lane_limit;
         }
         self.shared.fill(0);
         self.tensor_barriers.clear();

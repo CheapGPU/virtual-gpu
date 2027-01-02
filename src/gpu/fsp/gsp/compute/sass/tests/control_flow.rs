@@ -38,6 +38,58 @@ pub(super) fn execute(code: &[(u64, u64)], threads: u32, setup: impl FnOnce(&mut
 }
 
 #[test]
+fn reused_cta_clears_lane_and_uniform_destinations() {
+    let model = Model::RTX_5090;
+    let bar = Bar2::new(
+        allocate_framebuffer(model.framebuffer_bytes()).unwrap(),
+        model,
+    );
+    let dma = DmaMappings::default();
+    let memory = Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+
+    // Exercise the last low pair and each bank independently above it.
+    // R2UR broadcasts before the per-lane instruction becomes a NOP.
+    for (dst, uniform) in [(46, 46), (48, 46), (46, 48), (46, 74)] {
+        let mut grid = Grid::new(0, Default::default(), [3, 1, 1], [33, 1, 1], 0, [1; 3]).unwrap();
+        let write = if uniform == 74 {
+            Instruction::MoveToUniform {
+                dst: uniform,
+                src: dst,
+                unmatched: TRUE_PREDICATE,
+            }
+        } else {
+            Instruction::MoveUniformImmediatePair(uniform, [1, 2])
+        };
+        for (slot, instruction) in grid.entry_instructions.iter_mut().zip([
+            Instruction::MoveImmediatePair(dst, [1, 2]),
+            write,
+            Instruction::Exit(TRUE_PREDICATE as u8),
+        ]) {
+            *slot = Some(CachedInstruction::Decoded(Decoded {
+                instruction,
+                predicate: TRUE_PREDICATE,
+                inverted: false,
+                uniform_predicate: false,
+            }));
+        }
+        for block in 0..3 {
+            assert_eq!(grid.block, block);
+            for lane in &grid.ctas[0].lanes {
+                assert_eq!(lane.registers, [0; 256]);
+                assert_eq!(lane.uniform, [0; UNIFORM_SLOTS]);
+            }
+            // Split the first warp and reuse the cached instructions.
+            assert!(!grid.step(&memory, &mut 17).unwrap());
+            assert_eq!(grid.step(&memory, &mut (3 * 33 - 17)).unwrap(), block == 2);
+        }
+        for lane in &grid.ctas[0].lanes {
+            assert_eq!(pair(&lane.registers, dst).unwrap(), 0x2_0000_0001);
+            assert_eq!(lane.uniform[usize::from(uniform)], 1);
+        }
+    }
+}
+
+#[test]
 fn cccl_warp_bitonic_sort_breaks_reconvergence() {
     // @P0 BREAK B0 from the released warp bitonic-sort CTest.
     let decoded = Instruction::decode(0x0000_0000_0000_0942, 0x000f_ea00_0380_0000).unwrap();
