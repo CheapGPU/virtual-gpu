@@ -477,6 +477,8 @@ fn uniform_move_64_from_urz_clears_both_destination_words() {
 #[test]
 fn integer_adds_respect_operand_width_and_propagate_carry() {
     let code = [
+        // CUB uses IMAD.WIDE.U32 R6, R3, 4, R6 to address a segment boundary.
+        (0x0000_0004_0306_7825, 0x002f_ca00_078e_0006),
         (0x0000_0004_0208_7c25, 0x0f8e_0004), // R8:R9 = R2 * UR4 + R4:R5.
         (0x0000_0006_080a_7c35, 0x0f8e_0200), // R10:R11 = R8:R9 + UR6:UR7.
         (0x0000_0006_080c_7c35, 0x0f8e_0000), // R12 = R8 + UR6.
@@ -494,7 +496,9 @@ fn integer_adds_respect_operand_width_and_propagate_carry() {
     let grid = execute(&code, inputs.len() as u32, |grid| {
         for (lane, &(left, right, addend, offset)) in grid.ctas[0].lanes.iter_mut().zip(&inputs) {
             lane.registers[2] = left;
+            lane.registers[3] = left;
             lane.registers[4..6].copy_from_slice(&words(addend));
+            lane.registers[6..8].copy_from_slice(&words(addend));
             lane.uniform[4] = right;
             lane.uniform[6..8].copy_from_slice(&words(offset));
             lane.predicates[0] = left == 0;
@@ -503,6 +507,10 @@ fn integer_adds_respect_operand_width_and_propagate_carry() {
     });
 
     for (lane, (left, right, addend, offset)) in grid.ctas[0].lanes.iter().zip(inputs) {
+        assert_eq!(
+            lane.registers[6..8],
+            words(addend.wrapping_add(4 * u64::from(left)))
+        );
         let multiplied = (u64::from(left) * u64::from(right)).wrapping_add(addend);
         assert_eq!(lane.registers[8..10], words(multiplied));
         let sum = multiplied.wrapping_add(offset);

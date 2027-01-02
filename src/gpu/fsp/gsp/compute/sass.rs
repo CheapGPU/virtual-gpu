@@ -1067,6 +1067,68 @@ impl Grid {
                         // per-thread PC advancement and accounting remain.
                         dispatch.issue(lanes, count, &decoded, block, self.entry, |_, _| Ok(()))
                     }
+                    // Constant loads decoded to immediates still honor each lane's predicate.
+                    (_, Instruction::MoveUniformImmediatePair(dst, values)) => {
+                        let start = usize::from(dst);
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                            lane.uniform[start..start + 2].copy_from_slice(&values);
+                            Ok(())
+                        })
+                    }
+                    (_, Instruction::MoveImmediatePair(dst, values)) => {
+                        let start = usize::from(dst);
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                            lane.registers[start..start + 2].copy_from_slice(&values);
+                            Ok(())
+                        })
+                    }
+                    (_, Instruction::MoveImmediate(dst, value)) => {
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                            lane.registers[usize::from(dst)] = value;
+                            Ok(())
+                        })
+                    }
+                    (_, Instruction::BranchUniform(delta, condition)) => {
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                            branch_if(&mut lane.pc, delta, &lane.uniform_predicates, condition)
+                        })
+                    }
+                    (
+                        _,
+                        Instruction::MultiplyAddWide {
+                            dst,
+                            multiplicand,
+                            immediate,
+                            addend,
+                            signed: false,
+                            carry_in: None,
+                            carry_out: None,
+                        },
+                    ) => {
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                            // Only the low 64 bits of the address are observable.
+                            let registers = &mut lane.registers;
+                            let product = u64::from(registers[usize::from(multiplicand)])
+                                * u64::from(immediate);
+                            let sum = product.wrapping_add(pair(registers, addend)?);
+                            set_pair(registers, dst, sum)
+                        })
+                    }
+                    (_, Instruction::ReadThreadId { dst, axis: 0 })
+                        if inputs.block_dimensions[1..] == [1, 1] =>
+                    {
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, thread| {
+                            lane.registers[usize::from(dst)] = thread;
+                            Ok(())
+                        })
+                    }
+                    (_, Instruction::ReadBlockId { dst, axis }) => {
+                        let value = inputs.block_coordinates[usize::from(axis)];
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                            lane.registers[usize::from(dst)] = value;
+                            Ok(())
+                        })
+                    }
                     (_, Instruction::Branch(delta, condition)) => {
                         dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
                             branch_if(&mut lane.pc, delta, &lane.predicates, condition)
@@ -9737,17 +9799,17 @@ mod tests {
             (0x0000_0001_0828_7547, true),
         ] {
             let branch = Instruction::decode(encoding, 0x004f_ea00_0b80_0000).unwrap();
-            for condition in [false, true] {
-                // The stock kernel's branch at 0x90 either falls through to
-                // 0xa0 or jumps to 0x140. P0 is deliberately different from UP0.
-                let mut lane = Lane {
-                    pc: 0xa,
-                    ..Lane::default()
-                };
+            // The stock kernel's branch at 0x90 either falls through to
+            // 0xa0 or jumps to 0x140. P0 is deliberately different from UP0.
+            let mut grid =
+                Grid::new(0x90, Default::default(), [1; 3], [2, 1, 1], 0, [1; 3]).unwrap();
+            for (lane, condition) in grid.ctas[0].lanes.iter_mut().zip([false, true]) {
                 lane.predicates[0] = !condition;
                 lane.uniform_predicates[0] = condition;
-                lane.execute_for_test(&branch, &memory, &mut StagedWrites::default())
-                    .unwrap();
+            }
+            grid.dispatch = Some((grid.ctas[0].dispatch().unwrap(), branch));
+            assert!(!grid.step(&memory, &mut 2).unwrap());
+            for (lane, condition) in grid.ctas[0].lanes.iter().zip([false, true]) {
                 assert_eq!(lane.pc, if condition != inverted { 0x14 } else { 0xa });
             }
         }
