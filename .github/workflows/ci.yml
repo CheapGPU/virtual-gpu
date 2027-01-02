@@ -42,11 +42,12 @@ jobs:
           # The event base can be earlier than the candidate's immediate parent.
           fetch-depth: 0
           persist-credentials: false
+      - uses: tonypottera24/github-actions/actions/check-workflow-quality@5e29879fd6e9334edab03d6f9c7ab16765c261c2
       - name: Verify shared VM tools and action versions
-        uses: CheapGPU/github-actions/actions/check-tool-versions@b2851c834ef40b1b2ad3d5f5588c16fd07a08611
+        uses: CheapGPU/github-actions/actions/check-tool-versions@aacb4ec4b83537c198a061e71146b96461b064ab
       - name: Determine GPU acceptance scope
         id: scope
-        uses: CheapGPU/github-actions/actions/ci-scope@b2851c834ef40b1b2ad3d5f5588c16fd07a08611
+        uses: CheapGPU/github-actions/actions/ci-scope@aacb4ec4b83537c198a061e71146b96461b064ab
       - name: Set up Rust and restore quality caches
         uses: tonypottera24/github-actions/actions/setup-rust@fd53035a0c4a60d633e6fb088fdabba173a9facc
         with:
@@ -215,7 +216,7 @@ jobs:
           - driver_branch: '580'
             target: { model: gr100-nvlink }
     # Leave ten minutes for setup around the 70-minute B200 R580 two-rank guest (#206).
-    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@b2851c834ef40b1b2ad3d5f5588c16fd07a08611
+    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@aacb4ec4b83537c198a061e71146b96461b064ab
     with:
       runner: ubuntu-26.04
       checkpoint: runner-apt
@@ -297,7 +298,7 @@ jobs:
           - *stock_gr100
         exclude:
           - *skip_gr100_580
-    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@b2851c834ef40b1b2ad3d5f5588c16fd07a08611
+    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@aacb4ec4b83537c198a061e71146b96461b064ab
     with:
       runner: ubuntu-26.04
       checkpoint: first-pci
@@ -571,7 +572,7 @@ jobs:
             target: { model: gr100, mig: true }
           - driver_branch: '580'
             target: { model: gr100-nvlink, nccl_ranks: 2 }
-    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@b2851c834ef40b1b2ad3d5f5588c16fd07a08611
+    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@aacb4ec4b83537c198a061e71146b96461b064ab
     with:
       runner: ubuntu-26.04
       checkpoint: runner-apt
@@ -618,7 +619,7 @@ jobs:
         suite: [cccl]
         driver_branch: *stock_drivers
         target: [{ model: gb202 }]
-    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@b2851c834ef40b1b2ad3d5f5588c16fd07a08611
+    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@aacb4ec4b83537c198a061e71146b96461b064ab
     with:
       runner: ubuntu-26.04
       checkpoint: runner-apt
@@ -771,7 +772,7 @@ jobs:
           - { suite: compatibility, driver_branch: '580', target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 2 } }
           - { suite: compatibility, driver_branch: '580', target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 3 } }
           - { suite: compatibility, driver_branch: '580', target: { model: hgx-b300, fabric: true, timeout_minutes: 94, shard: 4 } }
-    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@b2851c834ef40b1b2ad3d5f5588c16fd07a08611
+    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@aacb4ec4b83537c198a061e71146b96461b064ab
     with:
       runner: ubuntu-26.04
       checkpoint: runner-apt
@@ -790,7 +791,7 @@ jobs:
         suite: [compatibility]
         driver_branch: *stock_drivers
         target: [{ model: gb202, mig: false, shard: '' }]
-    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@b2851c834ef40b1b2ad3d5f5588c16fd07a08611
+    uses: CheapGPU/github-actions/.github/workflows/nested-vm.yml@aacb4ec4b83537c198a061e71146b96461b064ab
     with:
       runner: ubuntu-26.04
       checkpoint: runner-apt

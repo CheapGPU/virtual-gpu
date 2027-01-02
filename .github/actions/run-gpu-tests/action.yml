@@ -67,9 +67,9 @@ runs:
         executable-sha256: ${{ fromJSON(inputs.build)[steps.case.outputs.coverage == 'true' && 'coverage-sha256' || 'executable-sha256'] }}
     - name: Set up VM console redaction
       id: redaction
-      uses: CheapGPU/github-actions/actions/setup-diagnostic-redaction@b2851c834ef40b1b2ad3d5f5588c16fd07a08611
+      uses: CheapGPU/github-actions/actions/setup-diagnostic-redaction@aacb4ec4b83537c198a061e71146b96461b064ab
     - name: Set up VM timing and console capture
-      uses: CheapGPU/github-actions/actions/capture-vm-console@b2851c834ef40b1b2ad3d5f5588c16fd07a08611
+      uses: CheapGPU/github-actions/actions/capture-vm-console@aacb4ec4b83537c198a061e71146b96461b064ab
       with:
         redactor: ${{ steps.redaction.outputs.script }}
     - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
