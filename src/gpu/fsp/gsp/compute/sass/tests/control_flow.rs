@@ -49,7 +49,7 @@ fn reused_cta_clears_lane_and_uniform_destinations() {
 
     // Exercise the last low pair and each bank independently above it.
     // R2UR broadcasts before the per-lane instruction becomes a NOP.
-    for (dst, uniform) in [(14, 14), (16, 14), (14, 16), (14, 74)] {
+    for (dst, uniform) in [(46, 46), (48, 46), (46, 48), (46, 74)] {
         let mut grid = Grid::new(0, Default::default(), [3, 1, 1], [33, 1, 1], 0, [1; 3]).unwrap();
         let write = if uniform == 74 {
             Instruction::MoveToUniform {

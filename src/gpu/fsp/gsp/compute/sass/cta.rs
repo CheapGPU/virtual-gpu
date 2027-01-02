@@ -6,9 +6,10 @@ use super::{invalid, Decoded, Instruction, Lane, UNIFORM_ZERO_REGISTER};
 
 pub(super) const WARP_THREADS: usize = 32;
 const BARRIERS: usize = 16;
-// Short kernels often use only the first 64 bytes of each register bank.
+// SM120 segmented reductions use registers through R36 on short paths.
+// Round up to 48 words so clearing each bank covers three 64-byte ranges.
 // A single bound per CTA avoids tracking each lane or instrumenting stores.
-const LOW_REGISTERS: usize = 16;
+const LOW_REGISTERS: usize = 48;
 
 #[derive(Clone, Copy)]
 pub(super) struct Dispatch {
@@ -169,11 +170,14 @@ impl Cta {
         self.full_register_reset = match *instruction {
             Instruction::ReadThreadId { dst, .. }
             | Instruction::ReadBlockId { dst, .. }
+            | Instruction::MoveFromUniform(dst, _)
             | Instruction::MoveImmediate(dst, _)
             | Instruction::MoveUniformImmediate(dst, _)
             | Instruction::FunnelShift { dst, .. }
             | Instruction::Permute { dst, .. } => usize::from(dst) >= LOW_REGISTERS,
-            Instruction::MoveImmediatePair(dst, _)
+            Instruction::Logic(op) => usize::from(op.dst) >= LOW_REGISTERS,
+            Instruction::MoveUniformToPair(dst, _)
+            | Instruction::MoveImmediatePair(dst, _)
             | Instruction::MoveUniformImmediatePair(dst, _)
             | Instruction::MultiplyAddWide { dst, .. }
             | Instruction::AddUniformPair { dst, .. } => usize::from(dst) + 2 > LOW_REGISTERS,
