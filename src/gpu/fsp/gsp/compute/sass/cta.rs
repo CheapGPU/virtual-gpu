@@ -61,7 +61,8 @@ struct Warp {
     live: u32,
     next_lane: u32,
     sequential_path: Option<(u32, usize)>,
-    shared_pc: bool,
+    // Ready members of this mask are known to have the same PC.
+    shared_pc_lanes: u32,
     exclusive_groups: [u32; WARP_THREADS],
     active_reconvergence: u32,
     reconvergence: [Vec<Reconvergence>; BARRIERS],
@@ -78,12 +79,12 @@ impl Warp {
     fn release_cluster_lanes(&mut self) {
         if self.cluster_arriving != 0 && self.cluster_arriving == self.live {
             self.ready |= std::mem::take(&mut self.cluster_arriving);
-            self.shared_pc = false;
+            self.shared_pc_lanes = 0;
         }
         if self.cluster_waiting != 0 && self.cluster_wait_ready == self.live {
             self.ready |= std::mem::take(&mut self.cluster_waiting);
             self.cluster_wait_ready = 0;
-            self.shared_pc = false;
+            self.shared_pc_lanes = 0;
         }
     }
 }
@@ -230,7 +231,7 @@ impl Cta {
                 ready: mask,
                 live: mask,
                 // All lanes were just reset to the same entry PC.
-                shared_pc: true,
+                shared_pc_lanes: mask,
                 ..Warp::default()
             };
             remaining -= count;
@@ -304,7 +305,7 @@ impl Cta {
             let warp = &mut self.warps[self.next_warp];
             if warp.sleeping != 0 && now() >= warp.wake_ns {
                 warp.ready |= std::mem::take(&mut warp.sleeping);
-                warp.shared_pc = false;
+                warp.shared_pc_lanes = 0;
             }
             if warp.ready == 0 {
                 continue;
@@ -327,9 +328,16 @@ impl Cta {
             };
             let pc = lanes[first as usize].pc;
             let mut selected = warp.ready;
-            if !warp.shared_pc {
-                selected = 0;
-                let mut ready = warp.ready;
+            if warp.shared_pc_lanes != warp.ready {
+                // Only the previous dispatch advanced together. Other ready
+                // lanes can join it as soon as it reaches their PC.
+                let first_bit = 1 << first;
+                selected = if warp.shared_pc_lanes & first_bit != 0 {
+                    warp.ready & warp.shared_pc_lanes
+                } else {
+                    first_bit
+                };
+                let mut ready = warp.ready & !selected;
                 while ready != 0 {
                     let lane = ready.trailing_zeros();
                     ready &= ready - 1;
@@ -337,13 +345,12 @@ impl Cta {
                         selected |= 1 << lane;
                     }
                 }
-                warp.shared_pc = selected == warp.ready;
             }
             let exclusive = warp.exclusive_groups[first as usize];
             if exclusive != 0 {
                 selected &= exclusive;
-                warp.shared_pc = selected == warp.ready;
             }
+            warp.shared_pc_lanes = selected;
             if selected != warp.ready {
                 warp.sequential_path = Some((first, pc + 1));
             }
@@ -371,10 +378,10 @@ impl Cta {
         None
     }
 
-    // Sequential execution preserves a common PC across ready lanes.
+    // Sequential execution preserves a common PC within the selected group.
     // Invalidate it when control flow changes or when parked lanes resume.
     pub fn invalidate_shared_pc(&mut self, warp: usize) {
-        self.warps[warp].shared_pc = false;
+        self.warps[warp].shared_pc_lanes = 0;
     }
 
     pub fn yield_path(&mut self, warp: usize) {
@@ -746,7 +753,7 @@ impl Cta {
             warp.ready &= !lane;
             if point.arrived == participating {
                 warp.ready |= participating;
-                warp.shared_pc = false;
+                warp.shared_pc_lanes = 0;
                 warp.warp_synchronizations.swap_remove(index);
                 if exclusive {
                     let mut lanes = participating;
@@ -806,7 +813,7 @@ impl Cta {
             .ok_or_else(|| invalid("Invalid warp collective continuation"))?;
         let participants = warp.live & mask;
         if participants & lane == 0 {
-            warp.shared_pc = false;
+            warp.shared_pc_lanes = 0;
             self.lanes[warp_index * WARP_THREADS + lane_index].pc = after;
             return Ok(());
         }
@@ -856,7 +863,7 @@ impl Cta {
                 self.lanes[warp_index * WARP_THREADS + lane].pc = collective.body.0;
             }
             warp.ready |= collective.participants;
-            warp.shared_pc = false;
+            warp.shared_pc_lanes = 0;
         }
     }
 
@@ -875,7 +882,7 @@ impl Cta {
         collective.arrived |= lane;
         if collective.arrived == collective.participants {
             warp.ready |= collective.participants;
-            warp.shared_pc = false;
+            warp.shared_pc_lanes = 0;
             warp.collective = None;
         }
         Ok(())
@@ -927,7 +934,7 @@ impl Cta {
         let point = &warp.reconvergence[id][index];
         if point.participating == point.arrived {
             warp.ready |= point.arrived;
-            warp.shared_pc = false;
+            warp.shared_pc_lanes = 0;
             warp.reconvergence[id].remove(index);
             if warp.reconvergence[id].is_empty() {
                 warp.active_reconvergence &= !(1 << id);
@@ -1032,7 +1039,7 @@ impl Cta {
         });
         if released != 0 {
             warp.ready |= released;
-            warp.shared_pc = false;
+            warp.shared_pc_lanes = 0;
         }
         warp.release_cluster_lanes();
         let mut reconvergence = warp.active_reconvergence;
@@ -1069,7 +1076,7 @@ impl Cta {
             for (index, (warp, waiting)) in self.warps.iter_mut().zip(barrier.waiting).enumerate() {
                 if waiting != 0 {
                     warp.ready |= waiting;
-                    warp.shared_pc = false;
+                    warp.shared_pc_lanes = 0;
                     if let Some(reduction) = barrier.reduction {
                         let result = match reduction {
                             BarrierReduction::Or(value) | BarrierReduction::And(value) => value,
@@ -1115,12 +1122,19 @@ mod tests {
 
     #[test]
     fn divergent_polling_path_does_not_starve_another_ready_path() {
-        let mut block = Cta::new(2, 0, 0);
+        let mut block = Cta::new(5, 0, 0);
         block.lanes[1].pc = 1;
-        let first = block.dispatch().unwrap();
-        assert_eq!(first.lanes, 0b01);
+        block.lanes[3].pc = 1;
+        block.lanes[4].pc = 3;
+        assert_eq!(block.dispatch().unwrap().lanes, 0b00101);
         // A polling back edge returns to the same PC.
-        assert_eq!(block.dispatch().unwrap().lanes, 0b10);
+        assert_eq!(block.dispatch().unwrap().lanes, 0b01010);
+        // The second path runs together and picks up lane 4 at its PC.
+        for (pc, expected) in [(2, 0b01010), (3, 0b11010)] {
+            block.lanes[1].pc = pc;
+            block.lanes[3].pc = pc;
+            assert_eq!(block.dispatch().unwrap().lanes, expected);
+        }
     }
 
     #[test]
