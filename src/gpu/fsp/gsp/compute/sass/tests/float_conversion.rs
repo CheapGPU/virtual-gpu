@@ -996,7 +996,7 @@ fn cccl_warp_reduce_checks_bfloat_nan() {
 }
 
 #[test]
-fn cccl_warp_reduce_selects_broadcast_half_minimum_and_maximum() {
+fn cccl_reductions_select_broadcast_half_minimum_and_maximum() {
     with_memory(|memory| {
         // HMNMX2 F16/BF16_V2 R2, R7.H0_H0, R2.H0_H0, PT/!PT from released warp reduce.
         let low = 0x2000_0002_0702_1240;
@@ -1018,6 +1018,30 @@ fn cccl_warp_reduce_selects_broadcast_half_minimum_and_maximum() {
                 .unwrap();
             assert_eq!(lane.registers[2], expected | expected << 16);
         }
+
+        // Segmented reduction reads UR4.H0_H0 into both halves of R2 (#862).
+        let uniform = 0x2000_0004_0202_7c40;
+        for (mode, left, right, expected) in [
+            (0x0b80_0800u64, 0x4000u32, 0x3c00u32, 0x3c00u32),
+            (0x0f80_0800, 0x4000, 0x3c00, 0x4000),
+            // 0x7e00 is finite in BF16 but a NaN in FP16.
+            (0x0ba0_0800, 0x4000, 0x7e00, 0x4000),
+            (0x0fa0_0800, 0x4000, 0x7e00, 0x7e00),
+        ] {
+            let instruction = Instruction::decode(uniform, 0x002f_e200_0000_0000 | mode).unwrap();
+            let mut lane = Lane::default();
+            lane.registers[2] = 0x4400_0000 | left;
+            lane.registers[4] = 0;
+            lane.uniform[4] = 0xc400_0000 | right;
+            lane.execute_for_test(&instruction, memory, &mut StagedWrites::default())
+                .unwrap();
+            assert_eq!(lane.registers[2], expected | expected << 16);
+        }
+        let minimum = 0x002f_e200_0b80_0800;
+        assert!(Instruction::decode(0x2000_0080_0202_7c40, minimum).is_err()); // UR128
+        assert!(Instruction::decode(0x1000_0004_0202_7c40, minimum).is_err()); // Reserved selector
+        assert!(Instruction::decode(uniform, minimum ^ 0x0800_0000).is_err());
+        assert!(Instruction::decode(low, minimum).is_err());
     });
 }
 
