@@ -101,17 +101,23 @@ jobs:
           cache-write: ${{ github.event_name != 'merge_group' }}
       - name: Install Rust coverage tools
         uses: tonypottera24/github-actions/actions/setup-rust-coverage@24e5ac8bb901aae6aa7cd604e9e6ee582d8afd28
-      - name: Run Rust tests and generate coverage
-        uses: tonypottera24/github-actions/actions/run-rust-coverage@cbd00be79d01ba28a7c999ad1ae53ca9c5b3813d
+      - name: Read coverage thresholds
+        id: floors
+        run: scripts/coverage.sh thresholds >> "$GITHUB_OUTPUT"
+      - name: Measure Rust test coverage
+        id: rust-measurement
+        uses: tonypottera24/github-actions/actions/run-rust-coverage@0275afe666324171828c17a4e1d9207e950df1d8
         with:
-          mode: script
-          script: scripts/coverage.sh
-          arguments: '["ci"]'
-      - name: Report coverage when the suite fails its threshold
-        if: ${{ failure() && !cancelled() && hashFiles('build/coverage/html/index.html') != '' }}
-        uses: tonypottera24/github-actions/actions/run-rust-coverage@cbd00be79d01ba28a7c999ad1ae53ca9c5b3813d
+          # Cached binaries can contain coverage mappings from an earlier revision.
+          clean: all
+      - name: Export HTML from the measured profiles
+        run: cargo llvm-cov report --locked --html --output-dir build/coverage
+      - name: Report Rust coverage and enforce both thresholds
+        uses: tonypottera24/github-actions/actions/report-rust-coverage@0275afe666324171828c17a4e1d9207e950df1d8
         with:
-          mode: report
+          measurement: ${{ steps.rust-measurement.outputs.measurement }}
+          min-lines: ${{ steps.floors.outputs.lines || 'missing-floor' }}
+          min-functions: ${{ steps.floors.outputs.functions || 'missing-floor' }}
       - name: Upload Rust coverage report
         if: ${{ !cancelled() && hashFiles('build/coverage/html/index.html') != '' }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
@@ -480,34 +486,17 @@ jobs:
           llvm-bin: ${{ steps.coverage-llvm.outputs.bin }}
           output-directory: build/qemu-coverage
           title: ${{ steps.coverage-inputs.outputs.scenarios }} (${{ github.sha }})
-      - name: Publish the QEMU acceptance coverage summary
+      - name: Preserve per-file QEMU coverage with the HTML report
         env:
-          COVERAGE_SCENARIOS: ${{ steps.coverage-inputs.outputs.scenarios }}
           COVERAGE_SUMMARY: ${{ steps.coverage-report.outputs.summary }}
-        run: |
-          cp "$COVERAGE_SUMMARY" build/qemu-coverage/html/summary.json
-          {
-            printf '### QEMU acceptance coverage\n\n%s at `%s`\n\n```text\n' "$COVERAGE_SCENARIOS" "$GITHUB_SHA"
-            cat build/qemu-coverage/coverage.txt
-            printf '```\n'
-          } >> "$GITHUB_STEP_SUMMARY"
-      - name: Enforce QEMU acceptance line coverage
-        env:
-          COVERAGE_SOURCE: ${{ matrix.target.coverage_source }}
-          COVERAGE_LINE_MINIMUM: ${{ matrix.target.coverage_line_minimum }}
-          COVERAGE_SUMMARY: ${{ steps.coverage-report.outputs.summary }}
-        run: |
-          jq -er --arg source "$COVERAGE_SOURCE" --argjson minimum "$COVERAGE_LINE_MINIMUM" '
-            [.data[].files[]
-              | select(.filename == $source or (.filename | endswith("/" + $source)))
-              | .summary.lines]
-            | if length != 1 then error("Expected one coverage entry for \($source), found \(length)")
-              else .[0] end
-            | if .count <= 0 then error("No measurable lines in \($source)") else . end
-            | "\($source) covered \(.covered)/\(.count) lines (minimum \($minimum)%)" as $measurement
-            | if .covered * 100 >= .count * $minimum then $measurement
-              else error("QEMU coverage below minimum. \($measurement)") end
-          ' "$COVERAGE_SUMMARY"
+        run: cp "$COVERAGE_SUMMARY" build/qemu-coverage/html/summary.json
+      - name: Report QEMU acceptance coverage and enforce the model minimum
+        uses: tonypottera24/github-actions/actions/report-rust-coverage@0275afe666324171828c17a4e1d9207e950df1d8
+        with:
+          measurement: ${{ steps.coverage-report.outputs.summary }}
+          source: ${{ matrix.target.coverage_source || '/missing-source' }}
+          min-lines: ${{ matrix.target.coverage_line_minimum || 'missing-floor' }}
+          scope-note: ${{ steps.coverage-inputs.outputs.scenarios }}
       - name: Upload QEMU acceptance coverage
         if: ${{ !cancelled() && hashFiles('build/qemu-coverage/html/summary.json') != '' }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f

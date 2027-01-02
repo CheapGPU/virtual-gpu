@@ -7,9 +7,12 @@ CI_LINE_MINIMUM=76
 CI_FUNCTION_MINIMUM=77
 PRE_PUSH_MARGIN=1
 case "${1:-}" in
-    ci) margin=0 ;;
+    thresholds)
+        printf 'lines=%s\nfunctions=%s\n' "$CI_LINE_MINIMUM" "$CI_FUNCTION_MINIMUM"
+        exit 0
+        ;;
     pre-push) margin=$PRE_PUSH_MARGIN ;;
-    *) printf 'Usage: %s ci|pre-push\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s thresholds|pre-push\n' "$0" >&2; exit 2 ;;
 esac
 line_minimum=$((CI_LINE_MINIMUM + margin))
 function_minimum=$((CI_FUNCTION_MINIMUM + margin))
