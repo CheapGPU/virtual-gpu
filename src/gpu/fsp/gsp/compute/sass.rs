@@ -523,6 +523,9 @@ impl Grid {
                 None => {
                     let dispatch = self.next_dispatch()?;
                     let mut decoded = self.instruction(memory, dispatch)?;
+                    // Record the original operation before warp broadcasts can
+                    // replace it with a NOP. Resumed slices keep the same CTA.
+                    self.ctas[self.rank].record_register_writes(&decoded.instruction);
                     match decoded.instruction {
                         Instruction::ReadClock { dst, uniform, wide } => {
                             // Take one sample for the dispatch, including when the
