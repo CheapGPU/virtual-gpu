@@ -8713,7 +8713,12 @@ mod tests {
         let dma = DmaMappings::default();
         let memory =
             Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
-        let mut grid = Grid::new(0, Default::default(), [1; 3], [1; 3], 4128, [1; 3]).unwrap();
+        // Start 16 bytes before a page boundary. The prefix crosses a
+        // completely clean page before reaching the page with staged data.
+        let prefix = 2 * STAGING_PAGE_BYTES;
+        let source = 0x1f_fff0 - prefix as u64;
+        let mut grid =
+            Grid::new(0, Default::default(), [1; 3], [1; 3], prefix + 32, [1; 3]).unwrap();
         let mut peer = grid.writes.share();
         let store = Instruction::decode(0x0000_0004_0800_73ba, 0x0800_0406).unwrap();
         let load = Instruction::decode(0x0000_0008_0400_73ba, 0x0800_0206).unwrap();
@@ -8739,18 +8744,18 @@ mod tests {
         assert_eq!(peer.read(0x20_0ffc), Some((0xcdcd_cdcd, 0xf)));
         assert_eq!(peer.read(0x20_1000), None);
         peer.stage_subword(0x1f_ffff, &[0x12]).unwrap();
-        memory.write(0x1f_eff0, &[0x34; 4096]).unwrap();
+        memory.write(source, &vec![0x34; prefix]).unwrap();
         let lane = &mut grid.ctas[0].lanes[0];
-        set_pair(&mut lane.uniform, 4, 0x1f_eff0).unwrap();
-        lane.uniform[6] = 258;
+        set_pair(&mut lane.uniform, 4, source).unwrap();
+        lane.uniform[6] = ((prefix + 32) / 16) as u32;
         grid.dispatch = Some((grid.ctas[0].dispatch().unwrap(), load));
         assert!(!grid.step(&memory, &mut 1).unwrap());
         let shared = &grid.ctas[0].shared;
-        assert_eq!(&shared[..4096], &[0x34; 4096]);
-        assert_eq!(&shared[4096..4111], &[0xab; 15]);
-        assert_eq!(shared[4111], 0x12);
-        assert_eq!(&shared[4112..], &[0xab; 16]);
-        assert_eq!(grid.ctas[0].lanes[0].completed_bulk_copy_bytes, 4128);
+        assert!(shared[..prefix].iter().all(|&byte| byte == 0x34));
+        assert_eq!(&shared[prefix..prefix + 15], &[0xab; 15]);
+        assert_eq!(shared[prefix + 15], 0x12);
+        assert_eq!(&shared[prefix + 16..], &[0xab; 16]);
+        assert_eq!(grid.ctas[0].lanes[0].completed_bulk_copy_bytes, prefix + 32);
     }
 
     #[test]
