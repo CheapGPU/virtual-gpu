@@ -285,6 +285,9 @@ impl Cta {
         }
     }
 
+    // Keep the single-CTA dispatch result in the grid loop. Outlining
+    // this call copies the warp, PC and lane masks through the stack.
+    #[inline(always)]
     pub fn dispatch(&mut self) -> io::Result<Dispatch> {
         self.try_dispatch(super::gpu_time_ns).ok_or_else(|| {
             if self.has_sleeping_lanes() {
@@ -297,7 +300,7 @@ impl Cta {
 
     // Keep the ready mask and selected PC in the caller on the hot path
     // through next_dispatch. The default build outlined this per-warp call.
-    #[inline]
+    #[inline(always)]
     pub fn try_dispatch(&mut self, now: impl Fn() -> u64) -> Option<Dispatch> {
         for _ in 0..self.warps.len() {
             self.next_warp += 1;
