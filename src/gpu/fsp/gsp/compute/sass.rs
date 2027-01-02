@@ -2028,6 +2028,13 @@ impl StagedWrites {
         }
     }
 
+    fn has_page(&self, page: u64) -> bool {
+        match self {
+            Self::Local(writes) => writes.page(page).is_some(),
+            Self::Shared(writes) => writes.buffer.read().unwrap().page(page).is_some(),
+        }
+    }
+
     fn overlaps(&self, page: u64, words: std::ops::RangeInclusive<usize>) -> bool {
         match self {
             Self::Local(writes) => writes.overlaps(page, words),
@@ -2040,6 +2047,28 @@ impl StagedWrites {
             Self::Local(writes) => writes.stage(address, values),
             Self::Shared(writes) => writes.buffer.write().unwrap().stage(address, values),
         }
+    }
+
+    fn stage_bulk(&mut self, destination: u64, bytes: &[u8]) -> io::Result<()> {
+        // Bound each lock hold to one page of data. Retain word order and
+        // the exact prefix staged before address overflow or a staging limit.
+        for (index, chunk) in bytes.chunks(STAGING_PAGE_BYTES).enumerate() {
+            let stage = |buffer: &mut StagedWriteBuffer| -> io::Result<()> {
+                for (word, bytes) in chunk.chunks_exact(4).enumerate() {
+                    let offset = index * STAGING_PAGE_BYTES + word * 4;
+                    let address = destination
+                        .checked_add(offset as u64)
+                        .ok_or_else(|| invalid("Bulk copy destination wraps"))?;
+                    buffer.stage(address, &[u32::from_le_bytes(bytes.try_into().unwrap())])?;
+                }
+                Ok(())
+            };
+            match self {
+                Self::Local(writes) => stage(writes)?,
+                Self::Shared(writes) => stage(&mut writes.buffer.write().unwrap())?,
+            }
+        }
+        Ok(())
     }
 
     fn stage_subword(&mut self, address: u64, bytes: &[u8]) -> io::Result<()> {
@@ -2616,10 +2645,29 @@ fn read_staged_global_bytes(
     if writes.is_empty() {
         return memory.read(address, output);
     }
-    for (index, bytes) in output.chunks_mut(MAX_GLOBAL_LOAD_BYTES).enumerate() {
+    let mut offset = 0;
+    while offset < output.len() {
         let address = address
-            .checked_add((index * MAX_GLOBAL_LOAD_BYTES) as u64)
+            .checked_add(offset as u64)
             .ok_or_else(|| invalid("Global memory address wraps"))?;
+        let remaining = &mut output[offset..];
+        if remaining.len() > MAX_GLOBAL_LOAD_BYTES {
+            // Unrelated stores need not split a bulk read into 32-byte lookups.
+            // Stay on this page and leave any straddling chunk intact so a
+            // fault still stops at the same chunk as the staged read below.
+            let (page, first) = StagedWrites::split(address);
+            let available = (WORDS_PER_PAGE - first) * size_of::<u32>();
+            let length = remaining.len().min(available);
+            let run = length - length % MAX_GLOBAL_LOAD_BYTES;
+            if run > MAX_GLOBAL_LOAD_BYTES && !writes.has_page(page) {
+                memory.read(address, &mut remaining[..run])?;
+                offset += run;
+                continue;
+            }
+        }
+        let length = remaining.len().min(MAX_GLOBAL_LOAD_BYTES);
+        let bytes = &mut remaining[..length];
+        offset += length;
         let words = bytes.len() / 4;
         let staged = writes.read_words(address, words);
         if staged[..words]
@@ -3882,12 +3930,7 @@ impl Lane {
                 let bytes = shared
                     .get(start..end)
                     .ok_or_else(|| invalid("Bulk copy exceeds CTA shared allocation"))?;
-                for (index, word) in bytes.chunks_exact(4).enumerate() {
-                    let address = destination
-                        .checked_add((index * 4) as u64)
-                        .ok_or_else(|| invalid("Bulk copy destination wraps"))?;
-                    writes.stage(address, &[u32::from_le_bytes(word.try_into().unwrap())])?;
-                }
+                writes.stage_bulk(destination, bytes)?;
             }
             Instruction::BulkCopySharedToGlobalMasked {
                 global,
@@ -8656,6 +8699,58 @@ mod tests {
                 .unwrap();
             assert_eq!(lane.registers[9], expected);
         }
+    }
+
+    #[test]
+    fn bulk_copy_preserves_peer_writes_and_the_prefix_before_a_fault() {
+        let model = Model::RTX_5090;
+        let bar = Bar2::new(
+            allocate_framebuffer(model.framebuffer_bytes()).unwrap(),
+            model,
+        );
+        bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
+            .unwrap();
+        let dma = DmaMappings::default();
+        let memory =
+            Memory::new(&bar, VirtualDirectory::new(0x1000, false, 21), &dma, model).unwrap();
+        let mut grid = Grid::new(0, Default::default(), [1; 3], [1; 3], 4128, [1; 3]).unwrap();
+        let mut peer = grid.writes.share();
+        let store = Instruction::decode(0x0000_0004_0800_73ba, 0x0800_0406).unwrap();
+        let load = Instruction::decode(0x0000_0008_0400_73ba, 0x0800_0206).unwrap();
+
+        // The first 16 bytes fit. The second unit must fail without wrapping.
+        grid.ctas[0].shared.fill(0xab);
+        let lane = &mut grid.ctas[0].lanes[0];
+        set_pair(&mut lane.uniform, 4, u64::MAX - 15).unwrap();
+        lane.uniform[6] = 2;
+        grid.dispatch = Some((grid.ctas[0].dispatch().unwrap(), store));
+        let error = grid.step(&memory, &mut 1).unwrap_err();
+        assert_eq!(error.to_string(), "Bulk copy destination wraps");
+        assert_eq!(peer.read(u64::MAX - 3), Some((0xabab_abab, 0xf)));
+        assert_eq!(peer.read(0), None);
+
+        // Retry across pages, then read a clean prefix and the staged tail.
+        // The last 16 bytes have no backing mapping at all.
+        let lane = &mut grid.ctas[0].lanes[0];
+        set_pair(&mut lane.uniform, 4, 0x1f_fff0).unwrap();
+        lane.uniform[6] = 257;
+        grid.ctas[0].shared[4096..4112].fill(0xcd);
+        assert!(!grid.step(&memory, &mut 1).unwrap());
+        assert_eq!(peer.read(0x20_0ffc), Some((0xcdcd_cdcd, 0xf)));
+        assert_eq!(peer.read(0x20_1000), None);
+        peer.stage_subword(0x1f_ffff, &[0x12]).unwrap();
+        memory.write(0x1f_eff0, &[0x34; 4096]).unwrap();
+        let lane = &mut grid.ctas[0].lanes[0];
+        set_pair(&mut lane.uniform, 4, 0x1f_eff0).unwrap();
+        lane.uniform[6] = 258;
+        grid.dispatch = Some((grid.ctas[0].dispatch().unwrap(), load));
+        assert!(!grid.step(&memory, &mut 1).unwrap());
+        let shared = &grid.ctas[0].shared;
+        assert_eq!(&shared[..4096], &[0x34; 4096]);
+        assert_eq!(&shared[4096..4111], &[0xab; 15]);
+        assert_eq!(shared[4111], 0x12);
+        assert_eq!(&shared[4112..], &[0xab; 16]);
+        assert_eq!(grid.ctas[0].lanes[0].completed_bulk_copy_bytes, 4128);
     }
 
     #[test]
