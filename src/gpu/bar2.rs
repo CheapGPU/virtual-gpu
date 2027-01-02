@@ -10,7 +10,7 @@ use rustix::fs::{
     fallocate, fcntl_add_seals, fcntl_get_seals, memfd_create, FallocateFlags, MemfdFlags,
     SealFlags,
 };
-use vm_memory::{FileOffset, MmapRegion, VolatileMemory};
+use vm_memory::{FileOffset, MmapRegion, VolatileMemory, VolatileSlice};
 
 use super::Model;
 use crate::atomic_memory::AtomicOperation;
@@ -443,15 +443,7 @@ impl Bar2 {
             let (segment, remainder) = buffer.split_at_mut(count);
             match destination {
                 Address::Video(address) => {
-                    let offset = usize::try_from(address).map_err(io::Error::other)?;
-                    // Reuse the shrink-sealed framebuffer mapping for GPU data reads.
-                    let mapping = match self.framebuffer_mapping.get() {
-                        Some(mapping) => mapping,
-                        None => self.map_framebuffer()?,
-                    };
-                    let slice = mapping
-                        .get_slice(offset, segment.len())
-                        .map_err(|error| io::Error::new(ErrorKind::UnexpectedEof, error))?;
+                    let slice = self.framebuffer_slice(address, segment.len())?;
                     if slice.copy_to(segment) != segment.len() {
                         return Err(io::Error::new(
                             ErrorKind::UnexpectedEof,
@@ -607,7 +599,9 @@ impl Bar2 {
         for (destination, count) in accesses {
             let (segment, remainder) = buffer.split_at(count);
             match destination {
-                Address::Video(address) => self.framebuffer.write_all_at(segment, address)?,
+                Address::Video(address) => {
+                    self.framebuffer_slice(address, count)?.copy_from(segment);
+                }
                 Address::System(address) => dma.write_all(address, segment)?,
                 Address::Peer { id, address } => {
                     let source = self.peer_endpoint()?;
@@ -748,13 +742,26 @@ impl Bar2 {
         }))
     }
 
+    // A validated run may cover only a few bytes of a sparsely written
+    // page. Use the shared mapping for those exact bytes on both paths.
+    fn framebuffer_slice(&self, address: u64, len: usize) -> io::Result<VolatileSlice<'_>> {
+        let offset = usize::try_from(address).map_err(io::Error::other)?;
+        let mapping = match self.framebuffer_mapping.get() {
+            Some(mapping) => mapping,
+            None => self.map_framebuffer()?,
+        };
+        mapping
+            .get_slice(offset, len)
+            .map_err(|error| io::Error::new(ErrorKind::UnexpectedEof, error))
+    }
+
     fn map_framebuffer(&self) -> io::Result<&MmapRegion<()>> {
         // Check the seal before measuring the file so it cannot shrink
         // between checking the range and accessing the mapping.
         if !fcntl_get_seals(self.framebuffer.as_ref())?.contains(SealFlags::SHRINK) {
             return Err(io::Error::new(
                 ErrorKind::Unsupported,
-                "GPU page tables require shrink-sealed video memory",
+                "GPU framebuffer mapping requires shrink-sealed video memory",
             ));
         }
         let size = usize::try_from(self.framebuffer.metadata()?.len()).map_err(io::Error::other)?;
@@ -855,7 +862,7 @@ mod tests {
     use crate::pci::NVIDIA_FRAMEBUFFER_SIZE;
 
     #[test]
-    fn page_table_mapping_requires_a_shrink_seal() {
+    fn framebuffer_mapping_requires_a_shrink_seal() {
         let framebuffer = File::from(
             memfd_create(
                 "bar2-page-table",
@@ -872,10 +879,27 @@ mod tests {
             ErrorKind::Unsupported
         );
 
+        let directory = VirtualDirectory::new(0, false, 21);
+        assert_eq!(
+            bar2.write_directory_root_entry(directory, 7, &dma)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+
         fcntl_add_seals(&framebuffer, SealFlags::SHRINK).unwrap();
         assert_eq!(bar2.read_entry(entry, &dma).unwrap(), 0);
         framebuffer.write_all_at(&1u64.to_le_bytes(), 0).unwrap();
         assert_eq!(bar2.read_entry(entry, &dma).unwrap(), 1);
+        bar2.write_directory_root_entry(directory, 2, &dma).unwrap();
+        let mut value = [0; 8];
+        framebuffer.read_exact_at(&mut value, 0).unwrap();
+        assert_eq!(u64::from_le_bytes(value), 2);
+
+        // An out-of-range write must not grow the backing file.
+        let beyond = VirtualDirectory::new(PAGE, false, 21);
+        assert!(bar2.write_directory_root_entry(beyond, 3, &dma).is_err());
+        assert_eq!(framebuffer.metadata().unwrap().len(), PAGE);
     }
 
     #[test]
