@@ -1080,22 +1080,58 @@ impl Grid {
                     }
                     // Constant loads decoded to immediates still honor each lane's predicate.
                     (_, Instruction::MoveUniformImmediatePair(dst, values)) => {
-                        let start = usize::from(dst);
+                        let value = u64::from(values[0]) | u64::from(values[1]) << 32;
                         dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
-                            lane.uniform[start..start + 2].copy_from_slice(&values);
-                            Ok(())
+                            lane.write_uniform_pair(dst, value, hopper)
                         })
                     }
                     (_, Instruction::MoveImmediatePair(dst, values)) => {
-                        let start = usize::from(dst);
                         dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
-                            lane.registers[start..start + 2].copy_from_slice(&values);
+                            write_pair_words(&mut lane.registers, usize::from(dst), values);
                             Ok(())
                         })
                     }
                     (_, Instruction::MoveImmediate(dst, value)) => {
                         dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
-                            lane.registers[usize::from(dst)] = value;
+                            lane.write_word(dst, value, false, hopper);
+                            Ok(())
+                        })
+                    }
+                    (_, Instruction::Move(dst, src)) => {
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                            let value = lane.registers[usize::from(src)];
+                            lane.write_word(dst, value, false, hopper);
+                            Ok(())
+                        })
+                    }
+                    (_, Instruction::MoveFromUniform(dst, src)) => {
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                            let value = lane.uniform[usize::from(src)];
+                            lane.write_word(dst, value, false, hopper);
+                            Ok(())
+                        })
+                    }
+                    (_, Instruction::MoveUniformToPair(dst, src)) => {
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                            set_pair(&mut lane.registers, dst, pair(&lane.uniform, src)?)
+                        })
+                    }
+                    (
+                        _,
+                        Instruction::Permute {
+                            dst,
+                            low,
+                            high: ScalarOperand::Register(high),
+                            selectors: ScalarOperand::Immediate(selectors @ 0x7770..=0x7773),
+                            uniform: true,
+                        },
+                    ) if usize::from(high) == UNIFORM_ZERO_REGISTER => {
+                        // Bytes 1 through 3 select URZ. Only the low selector
+                        // chooses a byte from the source register.
+                        let shift = 8 * (selectors & 3);
+                        dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
+                            let value = (lane.uniform[usize::from(low)] >> shift) & 0xff;
+                            lane.write_word(dst, value, true, hopper);
                             Ok(())
                         })
                     }
@@ -1129,14 +1165,14 @@ impl Grid {
                         if inputs.block_dimensions[1..] == [1, 1] =>
                     {
                         dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, thread| {
-                            lane.registers[usize::from(dst)] = thread;
+                            lane.write_word(dst, thread, false, hopper);
                             Ok(())
                         })
                     }
                     (_, Instruction::ReadBlockId { dst, axis }) => {
                         let value = inputs.block_coordinates[usize::from(axis)];
                         dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
-                            lane.registers[usize::from(dst)] = value;
+                            lane.write_word(dst, value, false, hopper);
                             Ok(())
                         })
                     }
@@ -1207,7 +1243,7 @@ impl Grid {
                         let addend = i64::from(immediate as i32) as u64;
                         dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
                             let value = pair(&lane.uniform, left)?;
-                            set_pair(&mut lane.uniform, dst, value.wrapping_add(addend))
+                            lane.write_uniform_pair(dst, value.wrapping_add(addend), hopper)
                         })
                     }
                     (_, Instruction::Compare(op)) => {
@@ -2701,6 +2737,17 @@ fn pair(registers: &[u32], index: u8) -> io::Result<u64> {
     Ok(u64::from(registers[index]) | (u64::from(registers[index + 1]) << 32))
 }
 
+// A pair starting at R254 still writes its low word. Warp dispatches can
+// read RZ again before the general executor gets a chance to clear it.
+fn write_pair_words(registers: &mut [u32], start: usize, words: [u32; 2]) {
+    if start < usize::from(ZERO_REGISTER) {
+        registers[start] = words[0];
+        if start + 1 < usize::from(ZERO_REGISTER) {
+            registers[start + 1] = words[1];
+        }
+    }
+}
+
 fn set_pair(registers: &mut [u32], index: u8, value: u64) -> io::Result<()> {
     let index = usize::from(index);
     // A wide result targeting RZ or URZ is discarded, while predicate outputs
@@ -2713,8 +2760,7 @@ fn set_pair(registers: &mut [u32], index: u8, value: u64) -> io::Result<()> {
     if index % 2 != 0 || index + 1 >= registers.len() {
         return Err(invalid("Invalid destination register pair"));
     }
-    registers[index] = value as u32;
-    registers[index + 1] = (value >> 32) as u32;
+    write_pair_words(registers, index, [value as u32, (value >> 32) as u32]);
     Ok(())
 }
 
@@ -3341,6 +3387,15 @@ impl Lane {
         } else if dst != ZERO_REGISTER {
             self.registers[usize::from(dst)] = value;
         }
+    }
+
+    fn write_uniform_pair(&mut self, dst: u8, value: u64, hopper: bool) -> io::Result<()> {
+        // UR62's high word is URZ on Hopper and a normal register on Blackwell.
+        if hopper && usize::from(dst) + 1 == HOPPER_URZ {
+            self.uniform[usize::from(dst)] = value as u32;
+            return Ok(());
+        }
+        set_pair(&mut self.uniform, dst, value)
     }
 
     fn logic(
@@ -4161,8 +4216,7 @@ impl Lane {
             Instruction::Compare(op) => return self.compare(op),
             Instruction::MoveImmediate(dst, value) => registers[usize::from(dst)] = value,
             Instruction::MoveImmediatePair(dst, values) => {
-                let start = usize::from(dst);
-                registers[start..start + 2].copy_from_slice(&values);
+                write_pair_words(registers, usize::from(dst), values);
             }
             Instruction::MoveFromUniform(dst, src) => {
                 registers[usize::from(dst)] = uniform[usize::from(src)]
