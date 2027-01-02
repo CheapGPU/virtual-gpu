@@ -173,6 +173,8 @@ impl Cta {
             *warp = Warp {
                 ready: mask,
                 live: mask,
+                // All lanes were just reset to the same entry PC.
+                shared_pc: true,
                 ..Warp::default()
             };
             remaining -= count;
