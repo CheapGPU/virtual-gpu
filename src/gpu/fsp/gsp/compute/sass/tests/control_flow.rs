@@ -7,7 +7,15 @@ use super::*;
 pub(super) const EXIT: (u64, u64) = (0x794d, 0x0380_0000);
 
 pub(super) fn execute(code: &[(u64, u64)], threads: u32, setup: impl FnOnce(&mut Grid)) -> Grid {
-    let model = Model::RTX_5090;
+    execute_on(Model::RTX_5090, code, threads, setup)
+}
+
+fn execute_on(
+    model: Model,
+    code: &[(u64, u64)],
+    threads: u32,
+    setup: impl FnOnce(&mut Grid),
+) -> Grid {
     let framebuffer = allocate_framebuffer(model.framebuffer_bytes()).unwrap();
     let bar = Bar2::new(framebuffer, model);
     bar.write_framebuffer(0x1000, &0x20_0001u64.to_le_bytes())
@@ -222,6 +230,25 @@ fn uniform_address_add_broadcasts_the_sum_and_preserves_unwritten_carries() {
         for lane in &grid.ctas[0].lanes {
             assert_eq!(lane.uniform[4], expected);
             assert_eq!(lane.uniform_predicates[0], next_carry);
+        }
+    }
+}
+
+#[test]
+fn uniform_pair_writes_distinguish_hopper_urz_from_blackwell_ur63() {
+    let code = [
+        (0x4200_0000_553e_7482, 0x0800_0000), // UMOV.64 UR62, 0x4200000055.
+        (0x0000_003f_0012_7c02, 0x0800_0f00), // MOV R18, UR63.
+        (0x0000_003e_0013_7c02, 0x0800_0f00), // MOV R19, UR62.
+        (0xffff_ffff_ff3e_7897, 0x0ffe_e0ff), // UIADD3.64 UR62, URZ, -1, URZ.
+        (0x0000_003f_0014_7c02, 0x0800_0f00), // MOV R20, UR63.
+        (0x0000_003e_0015_7c02, 0x0800_0f00), // MOV R21, UR62.
+        EXIT,
+    ];
+    for (model, moved, added) in [(Model::RTX_5090, 0x42, u32::MAX), (Model::H100_SXM, 0, 0)] {
+        let grid = execute_on(model, &code, 33, |_| {});
+        for lane in &grid.ctas[0].lanes {
+            assert_eq!(&lane.registers[18..22], &[moved, 0x55, added, u32::MAX]);
         }
     }
 }

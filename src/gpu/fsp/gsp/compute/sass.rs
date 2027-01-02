@@ -1080,10 +1080,9 @@ impl Grid {
                     }
                     // Constant loads decoded to immediates still honor each lane's predicate.
                     (_, Instruction::MoveUniformImmediatePair(dst, values)) => {
-                        let start = usize::from(dst);
+                        let value = u64::from(values[0]) | u64::from(values[1]) << 32;
                         dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
-                            lane.uniform[start..start + 2].copy_from_slice(&values);
-                            Ok(())
+                            lane.write_uniform_pair(dst, value, hopper)
                         })
                     }
                     (_, Instruction::MoveImmediatePair(dst, values)) => {
@@ -1244,7 +1243,7 @@ impl Grid {
                         let addend = i64::from(immediate as i32) as u64;
                         dispatch.issue(lanes, count, &decoded, block, self.entry, |lane, _| {
                             let value = pair(&lane.uniform, left)?;
-                            set_pair(&mut lane.uniform, dst, value.wrapping_add(addend))
+                            lane.write_uniform_pair(dst, value.wrapping_add(addend), hopper)
                         })
                     }
                     (_, Instruction::Compare(op)) => {
@@ -3365,6 +3364,15 @@ impl Lane {
         } else if dst != ZERO_REGISTER {
             self.registers[usize::from(dst)] = value;
         }
+    }
+
+    fn write_uniform_pair(&mut self, dst: u8, value: u64, hopper: bool) -> io::Result<()> {
+        // UR62's high word is URZ on Hopper and a normal register on Blackwell.
+        if hopper && usize::from(dst) + 1 == HOPPER_URZ {
+            self.uniform[usize::from(dst)] = value as u32;
+            return Ok(());
+        }
+        set_pair(&mut self.uniform, dst, value)
     }
 
     fn logic(
